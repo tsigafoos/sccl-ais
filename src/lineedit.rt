@@ -11,32 +11,55 @@ pub enum Read {
     End,
 }
 
-fn redraw(out: &mut dyn FnMut(&str), prompt: &str, buf: &[char], cur: usize) {
+/// Where the cursor sits on screen, as rows below the prompt's first row. Kept between redraws so a
+/// line that wraps past the screen edge is redrawn in place, not on a new line.
+pub struct Screen {
+    pub width: usize,
+    row: usize,
+}
+
+impl Screen {
+    pub fn new(width: usize) -> Screen { Screen { width: width.max(2), row: 0 } }
+}
+
+fn redraw(out: &mut dyn FnMut(&str), sc: &mut Screen, prompt: &str, buf: &[char], cur: usize) {
+    let w = sc.width;
+    let p = prompt.chars().count();
     let text: String = buf.iter().collect();
-    let mut s = format!("\r{prompt}{text}\x1b[K");
-    let back = buf.len() - cur;
-    if back > 0 { s += &format!("\x1b[{back}D"); }
+    let mut s = String::new();
+    if sc.row > 0 { s += &format!("\x1b[{}A", sc.row); }
+    s += &format!("\r\x1b[J{prompt}{text}");
+    let end = p + buf.len();
+    // At an exact multiple of the width the terminal waits to wrap; step onto the next row.
+    if end > 0 && end % w == 0 { s += "\r\n"; }
+    let (end_row, target) = (end / w, p + cur);
+    let (trow, tcol) = (target / w, target % w);
+    if end_row > trow { s += &format!("\x1b[{}A", end_row - trow); }
+    s += "\r";
+    if tcol > 0 { s += &format!("\x1b[{tcol}C"); }
+    sc.row = trow;
     out(&s);
 }
 
 /// Reads one line. `history` is oldest first; the line is added to it (not blanks, not repeats).
-pub fn read_line(prompt: &str, history: &mut Vec<String>, next: &mut dyn FnMut() -> Option<u8>, out: &mut dyn FnMut(&str)) -> Read {
+pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &mut dyn FnMut() -> Option<u8>, out: &mut dyn FnMut(&str)) -> Read {
     let mut buf: Vec<char> = Vec::new();
     let mut cur = 0usize;
     // Position in history while browsing; history.len() means "the line being typed".
     let mut pos = history.len();
     let mut draft: Vec<char> = Vec::new();
     let mut utf8: Vec<u8> = Vec::new();
+    let mut sc = Screen::new(width);
     out(prompt);
     loop {
         let Some(b) = next() else {
-            return if buf.is_empty() { Read::End } else { finish(buf, history, out) };
+            return if buf.is_empty() { Read::End } else { finish(buf, history, out, &mut sc, prompt) };
         };
         match b {
-            b'\r' | b'\n' => return finish(buf, history, out),
+            b'\r' | b'\n' => return finish(buf, history, out, &mut sc, prompt),
             0x04 if buf.is_empty() => { out("\r\n"); return Read::End; } // Ctrl-D
             0x04 => { if cur < buf.len() { buf.remove(cur); } }
-            0x03 => { out("^C\r\n"); return Read::Line(String::new()); } // Ctrl-C drops the line
+            0x03 => { let n = buf.len(); redraw(out, &mut sc, prompt, &buf, n); out("^C\r\n"); return Read::Line(String::new()); } // Ctrl-C drops the line
             0x01 => cur = 0,                                              // Ctrl-A
             0x05 => cur = buf.len(),                                      // Ctrl-E
             0x15 => { buf.drain(..cur); cur = 0; }                        // Ctrl-U
@@ -84,11 +107,13 @@ pub fn read_line(prompt: &str, history: &mut Vec<String>, next: &mut dyn FnMut()
                 }
             }
         }
-        redraw(out, prompt, &buf, cur);
+        redraw(out, &mut sc, prompt, &buf, cur);
     }
 }
 
-fn finish(buf: Vec<char>, history: &mut Vec<String>, out: &mut dyn FnMut(&str)) -> Read {
+fn finish(buf: Vec<char>, history: &mut Vec<String>, out: &mut dyn FnMut(&str), sc: &mut Screen, prompt: &str) -> Read {
+    // Leave the cursor after the whole line, then go to a fresh row.
+    if sc.row > 0 || !buf.is_empty() { let n = buf.len(); redraw(out, sc, prompt, &buf, n); }
     out("\r\n");
     let line: String = buf.into_iter().collect();
     remember(history, &line);

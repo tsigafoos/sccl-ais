@@ -1177,7 +1177,7 @@ fn main() {
                 let mut input = stdin.lock();
                 let mut next = || { let mut b = [0u8; 1]; match input.read(&mut b) { Ok(1) => Some(b[0]), _ => None } };
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
-                lineedit::read_line(&prompt, &mut history, &mut next, &mut out)
+                lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out)
             };
             sys::raw(false);
             match read {
