@@ -66,6 +66,9 @@ fn classify_commands() {
     assert_eq!(classify(&["watch", "--list"], no, no), Class::Observe);
     assert_eq!(classify(&["watch", "mem", ">", "90%", "->", "ls"], no, no), Class::Irreversible);
     assert_eq!(classify(&[], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "transform", "a.csv"], yes, no), Class::Observe);
+    assert_eq!(classify(&["ais", "transform", "a.csv", "--out", "b.csv"], no, no), Class::Reversible);
+    assert_eq!(classify(&["ais", "transform", "a.csv", "--out", "b.csv"], yes, no), Class::Overwrite);
 }
 #[test]
 fn context_from_conf_is_strict_by_default() {

@@ -1,0 +1,67 @@
+//! Format: an `Outcome`'s ready rows as CSV, JSON or Markdown. Pure; writing is the caller's job.
+//! Values are written exactly as transform produced them: no rounding, no reformatting.
+
+use crate::transform::Outcome;
+
+pub fn by_name(name: &str) -> Option<&'static str> {
+    match name { "csv" => Some("csv"), "json" => Some("json"), "md" | "markdown" => Some("md"), _ => None }
+}
+
+/// The format for `path` by its extension, if it has a known one.
+pub fn from_path(path: &str) -> Option<&'static str> {
+    by_name(&path.rsplit_once('.')?.1.to_lowercase())
+}
+
+pub fn render(o: &Outcome, format: &str) -> String {
+    match format { "json" => json(o), "md" => markdown(o), _ => csv(o) }
+}
+
+/// RFC 4180: comma-delimited, CRLF-free, fields quoted when they hold a comma, quote or line break.
+pub fn csv(o: &Outcome) -> String {
+    let field = |v: &str| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() };
+    let mut s = o.header.iter().map(|h| field(h)).collect::<Vec<_>>().join(",") + "\n";
+    for (_, r) in &o.rows {
+        s += &(r.iter().map(|v| field(v)).collect::<Vec<_>>().join(",") + "\n");
+    }
+    s
+}
+
+/// An array of objects. Integers and decimals are JSON numbers written digit for digit; booleans are
+/// true/false; empty cells are null; everything else (identifiers, dates, text) is a string.
+pub fn json(o: &Outcome) -> String {
+    use crate::inspect::js;
+    let mut rows = Vec::new();
+    for (_, r) in &o.rows {
+        let fields: Vec<String> = r.iter().enumerate().map(|(i, v)| {
+            let val = if v.is_empty() { "null".to_string() } else {
+                match o.types[i] {
+                    "integer" | "decimal" if json_number(v) => v.clone(),
+                    "boolean" if v == "true" || v == "false" => v.clone(),
+                    _ => js(v),
+                }
+            };
+            format!("{}:{}", js(&o.header[i]), val)
+        }).collect();
+        rows.push(format!("  {{{}}}", fields.join(",")));
+    }
+    format!("[\n{}\n]\n", rows.join(",\n"))
+}
+
+/// JSON's number grammar: -?(0|[1-9]\d*)(\.\d+)?
+fn json_number(v: &str) -> bool {
+    let t = v.strip_prefix('-').unwrap_or(v);
+    let (int, frac) = match t.split_once('.') { Some((a, b)) => (a, Some(b)), None => (t, None) };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(int) && (int == "0" || !int.starts_with('0')) && frac.map(digits).unwrap_or(true)
+}
+
+/// A GitHub-style table; `|` in values is escaped.
+pub fn markdown(o: &Outcome) -> String {
+    let cell = |v: &str| v.replace('|', "\\|").replace('\n', " ");
+    let mut s = format!("| {} |\n", o.header.iter().map(|h| cell(h)).collect::<Vec<_>>().join(" | "));
+    s += &format!("|{}\n", o.types.iter().map(|t| if *t == "integer" || *t == "decimal" { " ---: |" } else { " --- |" }).collect::<String>());
+    for (_, r) in &o.rows {
+        s += &format!("| {} |\n", r.iter().map(|v| cell(v)).collect::<Vec<_>>().join(" | "));
+    }
+    s
+}
