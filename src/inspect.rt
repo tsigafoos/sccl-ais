@@ -344,7 +344,7 @@ pub fn render(r: &Report, file: &str) -> String {
         let missing = if c.empty + c.na > 0 { format!(" missing {}", c.empty + c.na) } else { String::new() };
         let tag = if c.restricted { " RESTRICTED" } else { "" };
         let issues = if c.issues.is_empty() { String::new() } else { format!(" ! {}", c.issues.join(", ")) };
-        s += &format!("  {:<18} {:<28} e.g. {}{missing}{tag}{issues}\n", c.name, kind, if c.restricted { "(withheld)".to_string() } else { c.samples.join(" | ") });
+        s += &format!("  {:<18} {:<32} e.g. {}{missing}{tag}{issues}\n", c.name, kind, if c.restricted { "(withheld)".to_string() } else { c.samples.join(" | ") });
     }
     for n in &r.notes { s += &format!("\n  note: {n}\n"); }
     if !r.held.is_empty() {
