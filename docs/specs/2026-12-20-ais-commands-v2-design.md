@@ -109,5 +109,6 @@ QEMU serial: orient after first boot; mission new → act mkdir (PROCEED) → ac
 wrong then right code) → debrief → papertrail shows all; standdown → act ls gives STAND DOWN.
 
 ## 7. Open questions for Tim
-1. Should the Controller's own typed commands also pass the gate, or only `ais act` (Agent)? Draft: only the Agent.
+1. ~~Should the Controller's own typed commands also pass the gate?~~ Decided (Tim, 2026-12-20): only the
+   Agent's actions (`ais act`). Controller commands run as today and are logged to the papertrail.
 2. `ais act` approval: access code each time (draft), or a y/N confirm?
