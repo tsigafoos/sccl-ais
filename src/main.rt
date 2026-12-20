@@ -13,6 +13,7 @@
 
 mod ais;
 mod conf;
+mod format;
 mod inspect;
 mod intel;
 mod missions;
@@ -434,7 +435,7 @@ const SCHEMA: [(&str, &str, &str, &str); 27] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|inspect|transform|mission|debrief|papertrail|discretion|act|standdown|resume-ops|status|sitrep|reset",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|inspect|transform|receipts|mission|debrief|papertrail|discretion|act|standdown|resume-ops|status|sitrep|reset",
      "text reports",
      "act: runs CMD as the Agent through the discretion gate; mission/debrief/standdown write /vault; reset reruns the wizard"),
     ("help", "help", "text", "none"),
@@ -1061,6 +1062,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais debrief [--outcome T] [--lessons T]   ais papertrail [--last N]");
             println!("          ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]");
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
+            println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
@@ -1096,7 +1098,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "schema" => schema(args),
         "ais" if args.first() == Some(&"act") => act(sh, &args[1..]),
         "ais" => ais::command(args, &mut sh.ais),
-        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform"
+        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "receipts"
         | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais),
         "why" => why(sh, args),
         "remember" => remember(sh, args),

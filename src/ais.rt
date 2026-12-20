@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::inspect;
+use crate::format;
 use crate::transform;
 use crate::intel::{self, Facts};
 use crate::missions;
@@ -295,7 +296,7 @@ fn read_data(file: &str) -> Result<Vec<u8>, String> {
 /// `ais transform FILE [--recipe PATH] [--dates D] [--locale L] [--drop A,B] [--rename old:new,..] [--na blank|keep]
 /// [--private A,B] [--rows N] [--json]`. A preview: nothing is written.
 fn transform_cmd(args: &[&str]) -> Result<(), String> {
-    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais transform FILE [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
+    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais transform FILE [--out PATH [--format csv|json|md] [--replace] [--skip-held]] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
     let bytes = read_data(file)?;
     let mut r = match opt(args, "--recipe") {
         p if p.is_empty() => transform::Recipe::default(),
@@ -307,7 +308,49 @@ fn transform_cmd(args: &[&str]) -> Result<(), String> {
     }
     let n: usize = match opt(args, "--rows") { v if v.is_empty() => 10, v => v.parse().map_err(|_| "--rows takes a number")? };
     let o = transform::transform(&bytes, &r)?;
-    if args.contains(&"--json") { print!("{}", transform::render_json(&o, file, n)); } else { print!("{}", transform::render(&o, file, n)); }
+    let out = opt(args, "--out");
+    if out.is_empty() {
+        if args.contains(&"--json") { print!("{}", transform::render_json(&o, file, n)); } else { print!("{}", transform::render(&o, file, n)); }
+        return Ok(());
+    }
+    deliver(&o, file, &bytes, &out, args)
+}
+
+/// Output: writes the ready rows to `out`, only when nothing blocks the plan, then files a receipt.
+/// Held rows stop the write unless `--skip-held` says to leave them out; an existing file needs `--replace`.
+fn deliver(o: &transform::Outcome, file: &str, source: &[u8], out: &str, args: &[&str]) -> Result<(), String> {
+    let fmt = match opt(args, "--format") {
+        f if f.is_empty() => format::from_path(out).ok_or("say --format csv|json|md (or end the file name in .csv, .json or .md)")?,
+        f => format::by_name(&f).ok_or("--format is csv, json or md")?,
+    };
+    if !o.blockers.is_empty() {
+        print!("{}", transform::render(o, file, 0));
+        return Err("not written: settle the BLOCKED items in the recipe first".into());
+    }
+    let held = o.input - o.rows.len();
+    if held > 0 && !args.contains(&"--skip-held") {
+        print!("{}", transform::render(o, file, 0));
+        return Err(format!("not written: {held} row(s) held; settle them in the recipe, or add --skip-held to write only the ready rows"));
+    }
+    if fs::metadata(out).is_ok() && !args.contains(&"--replace") {
+        return Err(format!("{out} exists; add --replace to overwrite it"));
+    }
+    if out == file { return Err("--out must differ from the source file".into()); }
+    let text = format::render(o, fmt);
+    vault::write_atomic(out, &text)?;
+    let sum = seal::hex(&seal::sha256(text.as_bytes()));
+    let src = seal::hex(&seal::sha256(source));
+    let receipt = format!("{}T{}Z {} {} rows={} held={} sha256={} from={} sha256={}", zones::ymd(now() as i64), trail::hhmm(now()), out, fmt, o.rows.len(), held, sum, file, src);
+    println!("DELIVERED {out}  {fmt}  {} rows  held {held}", o.rows.len());
+    println!("sha256 {sum}");
+    if fs::metadata(vault::ROOT).map(|m| m.is_dir()).unwrap_or(false) {
+        let path = format!("{}/receipts.log", vault::ROOT);
+        let mut all = fs::read_to_string(&path).unwrap_or_default();
+        all.push_str(&receipt);
+        all.push('\n');
+        vault::write_atomic(&path, &all)?;
+        println!("Receipt filed in {path}.");
+    }
     Ok(())
 }
 
@@ -385,6 +428,13 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
         }
         "inspect" => inspect_cmd(args)?,
         "transform" => transform_cmd(args)?,
+        "receipts" => {
+            let n: usize = opt(args, "--last").parse().unwrap_or(20);
+            let text = fs::read_to_string(format!("{}/receipts.log", vault::ROOT)).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.is_empty() { println!("No deliveries on file."); }
+            for l in lines.iter().skip(lines.len().saturating_sub(n)) { println!("{l}"); }
+        }
         "papertrail" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let only = opt(args, "--mission");
