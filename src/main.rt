@@ -1037,6 +1037,9 @@ fn act(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     let status = run(sh, words);
     let tag = if d == policy::Disposition::Escalate { "ESCALATE/approved" } else { d.name() };
     ais::log("agent", words, tag, &status.to_string());
+    if status == 0 {
+        println!("{}; carried out.", if d == policy::Disposition::Escalate { "Approved" } else { "Proceeding" });
+    }
     if status == 0 { Ok(()) } else { Err(format!("finished with status {status}")) }
 }
 
