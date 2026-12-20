@@ -7,7 +7,12 @@ use std::io::{self, BufRead, Write};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::intel::{self, Facts};
+use crate::missions;
+use crate::policy::{self, Disposition};
 use crate::report::{self, VaultFacts};
+use crate::trail::{self, Entry};
+use crate::zones;
 use crate::seal;
 use crate::sys;
 use crate::vault;
@@ -154,15 +159,205 @@ pub fn boot(pid1: bool) -> Session {
     Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
 }
 
-/// `ais status` | `ais reset`.
+fn trail_path() -> String {
+    format!("{}/papertrail.log", vault::ROOT)
+}
+
+/// True when AIS is configured (vault mounted with a config).
+pub fn configured() -> bool {
+    vault::read_conf().is_some()
+}
+
+/// Loads everything the read-only commands need.
+fn gather() -> Result<Facts, String> {
+    let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+    let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
+    let armoury = intel::parse_armoury(&fs::read_to_string(format!("{}/armoury.conf", vault::ROOT)).unwrap_or_default());
+    let mut skills = Vec::new();
+    if let Ok(rd) = fs::read_dir(format!("{}/skills", vault::ROOT)) {
+        for e in rd.flatten() {
+            if !e.path().is_dir() { continue; }
+            let name = e.file_name().to_string_lossy().to_string();
+            let text = fs::read_to_string(e.path().join("SKILL.md"))
+                .or_else(|_| fs::read_to_string(e.path().join("README.md"))).unwrap_or_default();
+            let first = text.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            skills.push((name, first));
+        }
+    }
+    skills.sort();
+    let all = missions::list(vault::ROOT);
+    let mission = missions::active(vault::ROOT).map(|m| (m.id.clone(), m.get("name").to_string()));
+    let entries = trail::read(&trail_path());
+    let last_contact = entries.iter().rev().find(|e| e.actor == "controller").map(|e| {
+        let off = zones::offset_minutes(conf.get("timezone").map(|s| s.as_str()).unwrap_or(""), e.time as i64);
+        trail::hhmm((e.time as i64 + off * 60).max(0) as u64)
+    });
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    let mut disks = Vec::new();
+    for m in ["/", "/tmp", vault::ROOT] {
+        if let Some((t, f)) = sys::disk(m) { disks.push((m.to_string(), t, f)); }
+    }
+    Ok(Facts {
+        conf, orders, armoury, skills, mission,
+        active_missions: all.iter().filter(|m| m.get("status") == "active").count(),
+        pending_approvals: 0, last_contact, hostname, disks,
+    })
+}
+
+fn installed(name: &str) -> bool {
+    if name.contains('/') { return fs::metadata(name).is_ok(); }
+    ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"].iter().any(|d| fs::metadata(format!("{d}{name}")).is_ok())
+}
+
+fn exists(path: &str) -> bool {
+    fs::metadata(path).is_ok()
+}
+
+/// The disposition for the Agent running `words`, and the report to show.
+pub fn discretion(words: &[&str]) -> (Disposition, String) {
+    let conf = vault::read_conf().unwrap_or_default();
+    let get = |k: &str| conf.get(k).map(|s| s.as_str()).unwrap_or("");
+    let ctx = policy::Context::from_conf(get("autonomy"), get("escalation"), get("standdown"));
+    let class = policy::classify(words, exists, installed);
+    let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
+    let d = policy::decide(class, ctx);
+    (d, policy::render(&policy::report(class, ctx, mission.as_deref())))
+}
+
+/// Asks the Controller `Approve? [y/N]`. Only y or yes approves.
+pub fn approve() -> bool {
+    print!("Approve? [y/N] ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Appends a papertrail entry (no-op when AIS is not configured).
+pub fn log(actor: &str, words: &[&str], disposition: &str, status: &str) {
+    if !configured() { return; }
+    let mission = missions::active(vault::ROOT).map(|m| m.id).unwrap_or_default();
+    let _ = trail::append(&trail_path(), &Entry {
+        time: now(), actor: actor.to_string(), mission, disposition: disposition.to_string(),
+        status: status.to_string(), command: words.join(" "),
+    });
+}
+
+/// Persistent notes for remember/recall/forget.
+pub fn load_notes() -> BTreeMap<String, String> {
+    fs::read_to_string(format!("{}/memory.conf", vault::ROOT)).map(|t| crate::conf::parse(&t)).unwrap_or_default()
+}
+
+pub fn save_notes(notes: &BTreeMap<String, String>) {
+    if configured() {
+        let _ = vault::write_atomic(&format!("{}/memory.conf", vault::ROOT), &crate::conf::render(notes));
+    }
+}
+
+fn flag<'a>(args: &[&'a str]) -> &'a str {
+    args.get(1).copied().filter(|a| a.starts_with("--")).unwrap_or("")
+}
+
+/// Value after `--name` in args, joined to the next `--` flag.
+fn opt(args: &[&str], name: &str) -> String {
+    let Some(i) = args.iter().position(|a| *a == name) else { return String::new() };
+    args[i + 1..].iter().take_while(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ")
+}
+
+fn set_conf(key: &str, value: &str) -> Result<(), String> {
+    let mut c = vault::read_conf().ok_or("AIS is not configured")?;
+    c.insert(key.to_string(), value.to_string());
+    vault::write_conf(&c)
+}
+
+fn mission_cmd(args: &[&str]) -> Result<(), String> {
+    match args.get(1).copied() {
+        Some("new") => {
+            let name = args[2..].iter().take_while(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
+            let m = missions::create(vault::ROOT, &name, &opt(args, "--objective"), &zones::ymd(now() as i64), now())?;
+            println!("Mission {} established: {}", m.id, m.get("name"));
+        }
+        Some("resume") => {
+            let m = missions::resume(vault::ROOT, args.get(2).ok_or("usage: ais mission resume ID")?)?;
+            println!("Resuming mission {}: {}", m.id, m.get("name"));
+        }
+        Some("abort") => {
+            let id = match args.get(2) { Some(i) => i.to_string(), None => missions::active(vault::ROOT).ok_or("no active mission")?.id };
+            missions::close(vault::ROOT, &id, "aborted", now())?;
+            println!("Mission {id} aborted.");
+        }
+        Some("list") => {
+            for m in missions::list(vault::ROOT) {
+                println!("  {}  {:<8} {}", m.id, m.get("status"), m.get("name"));
+            }
+        }
+        Some("status") | None => match missions::active(vault::ROOT) {
+            Some(m) => println!("Mission {}: {}
+Objective: {}
+Status: {}", m.id, m.get("name"), m.get("objective"), m.get("status")),
+            None => println!("No active mission. Start one with: ais mission new NAME --objective TEXT"),
+        },
+        Some(o) => return Err(format!("unknown: ais mission {o}")),
+    }
+    Ok(())
+}
+
+/// `ais SUBCOMMAND ..` (everything but `act`, which main.rt runs through the gate).
 pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
-    match args.first().copied() {
-        Some("status") | None => {
+    let sub = args.first().copied().unwrap_or("status");
+    match sub {
+        "status" => {
             let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
             print!("{}", report_text(&conf));
-            Ok(())
         }
-        Some("reset") => {
+        "sitrep" => {
+            let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+            print!("{}", report_text(&conf));
+            mission_cmd(&["mission", "status"])?;
+        }
+        "orient" => print!("{}", intel::orient(&gather()?, flag(args) == "--full")),
+        "whoami" => print!("{}", intel::whoami(&gather()?, flag(args))),
+        "controller" => print!("{}", intel::controller(&gather()?, flag(args))),
+        "sphere" => print!("{}", intel::sphere(&gather()?, flag(args))),
+        "standing-orders" => print!("{}", intel::standing_orders(&gather()?)),
+        "clearance" => print!("{}", intel::clearance(&gather()?)),
+        "quartermaster" => print!("{}", intel::quartermaster(&gather()?, flag(args) == "--missing")),
+        "skills" => {
+            let q = if flag(args) == "--search" { args.get(2).copied() } else { None };
+            print!("{}", intel::skills(&gather()?, q));
+        }
+        "mission" => mission_cmd(args)?,
+        "debrief" => {
+            let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
+            println!("Mission {id} debriefed and closed.");
+        }
+        "papertrail" => {
+            let n: usize = opt(args, "--last").parse().unwrap_or(20);
+            let only = opt(args, "--mission");
+            let all = trail::read(&trail_path());
+            let rows: Vec<&Entry> = all.iter().filter(|e| only.is_empty() || e.mission == only).collect();
+            let tz = vault::read_conf().and_then(|c| c.get("timezone").cloned()).unwrap_or_default();
+            for e in rows.iter().skip(rows.len().saturating_sub(n)) {
+                let local = (e.time as i64 + zones::offset_minutes(&tz, e.time as i64) * 60).max(0) as u64;
+                println!("{} {:<10} {:<18} {:<4} {}", trail::hhmm(local), e.actor,
+                    if e.disposition.is_empty() { "-" } else { &e.disposition }, e.status, e.command);
+            }
+        }
+        "discretion" => {
+            if args.len() < 2 { return Err("usage: ais discretion CMD ARGS..".to_string()); }
+            print!("{}", discretion(&args[1..]).1);
+        }
+        "standdown" => {
+            set_conf("standdown", "1")?;
+            println!("All operations stood down. The Agent will refuse every action until: ais resume-ops");
+        }
+        "resume-ops" => {
+            let conf = vault::read_conf().ok_or("AIS is not configured")?;
+            if !login(&conf, false) { return Err("resume refused".to_string()); }
+            set_conf("standdown", "0")?;
+            println!("Operations resumed.");
+        }
+        "reset" => {
             let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
             if !login(&conf, false) {
                 return Err("reset refused".to_string());
@@ -172,8 +367,8 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             greet(&fresh);
             session.agent = fresh.get("agent").cloned();
             session.sphere = fresh.get("sphere").cloned();
-            Ok(())
         }
-        Some(other) => Err(format!("unknown subcommand {other}; use ais status | ais reset")),
+        other => return Err(format!("unknown subcommand {other}; try: ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills | mission | debrief | papertrail | discretion | act | standdown | resume-ops | status | sitrep | reset")),
     }
+    Ok(())
 }

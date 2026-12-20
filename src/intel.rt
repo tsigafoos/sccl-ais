@@ -1,0 +1,201 @@
+//! Read-only AIS commands: orient, whoami, controller, sphere, standing-orders, clearance,
+//! quartermaster, skills. Pure renderers over `Facts`; `gather` (in ais.rt) does the reading.
+
+use std::collections::BTreeMap;
+
+use crate::policy::{self, Class, Context};
+
+/// Everything the read-only commands need, loaded once per command.
+pub struct Facts {
+    pub conf: BTreeMap<String, String>,
+    pub orders: String,
+    pub armoury: Vec<(String, bool)>,
+    /// (skill name, first line of SKILL.md or README).
+    pub skills: Vec<(String, String)>,
+    /// (id, name) of the active mission.
+    pub mission: Option<(String, String)>,
+    pub active_missions: usize,
+    pub pending_approvals: usize,
+    /// "HH:MM" of the Controller's last command, if any.
+    pub last_contact: Option<String>,
+    pub hostname: String,
+    /// (mount, total bytes, free bytes).
+    pub disks: Vec<(String, u64, u64)>,
+}
+
+impl Facts {
+    pub fn get(&self, k: &str) -> &str {
+        self.conf.get(k).map(|s| s.as_str()).unwrap_or("")
+    }
+    pub fn context(&self) -> Context {
+        Context::from_conf(self.get("autonomy"), self.get("escalation"), self.get("standdown"))
+    }
+}
+
+fn line(k: &str, v: &str) -> String {
+    format!("{k:<20}: {v}\n")
+}
+
+/// Standing orders: one per `## ` section of orders.md, (number, heading, first body line).
+pub fn orders(text: &str) -> Vec<(usize, String, String)> {
+    let mut out: Vec<(usize, String, String)> = Vec::new();
+    for l in text.lines() {
+        if let Some(h) = l.strip_prefix("## ") {
+            out.push((out.len() + 1, h.trim().to_string(), String::new()));
+        } else if let Some(last) = out.last_mut() {
+            if last.2.is_empty() && !l.trim().is_empty() {
+                last.2 = l.trim().trim_start_matches("- ").to_string();
+            }
+        }
+    }
+    out
+}
+
+/// The body of one `## heading` section (everything until the next `## `).
+pub fn section(text: &str, heading: &str) -> String {
+    let mut out = String::new();
+    let mut on = false;
+    for l in text.lines() {
+        if let Some(h) = l.strip_prefix("## ") {
+            on = h.trim() == heading;
+            continue;
+        }
+        if on && !l.trim().is_empty() {
+            out.push_str(l.trim());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn orient(f: &Facts, full: bool) -> String {
+    let link = match f.get("provider") { "" | "none" => "NOT CONFIGURED", _ => "PENDING" };
+    let clearance = match f.context().autonomy {
+        policy::Autonomy::Ask => "RESTRICTED",
+        policy::Autonomy::Report => "DELEGATED",
+        policy::Autonomy::Discretion => "BROAD",
+    };
+    let issued = f.armoury.iter().filter(|(_, i)| *i).count();
+    let mut s = String::from("AIS // OPERATIONAL ORIENTATION\n\n");
+    s += &line("Identity", &f.get("agent").to_uppercase());
+    s += &line("Controller", &f.get("controller").to_uppercase());
+    s += &line("Sphere", &f.get("sphere").to_uppercase());
+    s += &line("Intelligence", link);
+    s += &line("Clearance", clearance);
+    s += &line("Standing Orders", &format!("{} ACTIVE", orders(&f.orders).len()));
+    s += &line("Available Tools", &format!("{issued} OF {}", f.armoury.len()));
+    s += &line("Available Skills", &f.skills.len().to_string());
+    s += &line("Active Missions", &f.active_missions.to_string());
+    s += &line("Pending Approvals", &f.pending_approvals.to_string());
+    s += &line("Last Contact", f.last_contact.as_deref().unwrap_or("NONE"));
+    s.push('\n');
+    let status = if f.get("standdown") == "1" { "STOOD DOWN" } else { "READY" };
+    s += &line("Operational status", status);
+    if full {
+        if let Some((id, name)) = &f.mission {
+            s += &format!("\nCurrent mission: {name} ({id})\n");
+        }
+        s.push('\n');
+        s += &whoami(f, "");
+        s.push('\n');
+        s += &quartermaster(f, false);
+    }
+    s
+}
+
+pub fn whoami(f: &Facts, flag: &str) -> String {
+    let purpose = section(&f.orders, "Primary objectives and responsibilities");
+    let authority = format!("{}{}",
+        section(&f.orders, "Levels of autonomy and delegated authority"),
+        section(&f.orders, "Authorization and escalation requirements"));
+    match flag {
+        "--role" => format!("Agent {}, serving Controller {} in Sphere {}.\n", f.get("agent"), f.get("controller"), f.get("sphere")),
+        "--purpose" => purpose,
+        "--authority" => authority,
+        _ => format!("Agent {}, serving Controller {} in Sphere {}.\nPurpose: {}Authority: {}",
+            f.get("agent"), f.get("controller"), f.get("sphere"), purpose, authority.replace('\n', " ").trim().to_string() + "\n"),
+    }
+}
+
+pub fn controller(f: &Facts, flag: &str) -> String {
+    let style = section(&f.orders, "Communication style and personality");
+    match flag {
+        "--preferences" => format!("Communication: {}Autonomy: {}\nEscalation: {}\n", style, f.get("autonomy"), f.get("escalation")),
+        "--directives" => {
+            let mut s = String::new();
+            for (n, h, first) in orders(&f.orders) {
+                s += &format!("ORDER {n:03}  {h}: {first}\n");
+            }
+            s
+        }
+        _ => format!("Controller {}\nCommunication: {}Time zone: {}\n", f.get("controller"), style,
+            if f.get("timezone").is_empty() { f.get("utc_offset") } else { f.get("timezone") }),
+    }
+}
+
+pub fn sphere(f: &Facts, flag: &str) -> String {
+    let mut s = format!("Sphere {} (host {})\n", f.get("sphere"), f.hostname);
+    if flag == "--boundaries" || flag.is_empty() {
+        s += "In scope: /vault (memory, orders, missions), / and /tmp (RAM, lost at power off)\n";
+        s += "Out of scope: network and communications (not yet issued)\n";
+    }
+    if flag == "--map" || flag == "--scope" || flag.is_empty() {
+        for (m, total, free) in &f.disks {
+            s += &format!("  {m:<8} {:>8} MiB total {:>8} MiB free\n", total / 1048576, free / 1048576);
+        }
+    }
+    s
+}
+
+pub fn standing_orders(f: &Facts) -> String {
+    let mut s = String::new();
+    for (n, h, first) in orders(&f.orders) {
+        s += &format!("ORDER {n:03}\n  {h}\n  \"{first}\"\n");
+    }
+    if s.is_empty() { "No standing orders. In the absence of specific orders, good judgment will be expected.\n".to_string() } else { s }
+}
+
+pub fn clearance(f: &Facts) -> String {
+    let ctx = f.context();
+    let mut s = format!("Clearance under current orders (autonomy {}, escalation {}{})\n\n",
+        f.get("autonomy"), f.get("escalation"), if ctx.standdown { ", STOOD DOWN" } else { "" });
+    for (class, what) in [
+        (Class::Observe, "Observe (ls, find, ps, health, ais lookups)"),
+        (Class::Reversible, "Reversible change (mkdir, new files)"),
+        (Class::Overwrite, "Overwrite (cp/mv onto existing data)"),
+        (Class::Irreversible, "Irreversible (programs, forget, power off)"),
+        (Class::Unissued, "Unissued equipment (network, comms)"),
+        (Class::Unknown, "Unknown command"),
+    ] {
+        s += &format!("  {what:<44} {}\n", policy::decide(class, ctx).name());
+    }
+    s
+}
+
+pub fn quartermaster(f: &Facts, missing_only: bool) -> String {
+    let mut s = String::from("Standard Issue\n");
+    for (name, issued) in &f.armoury {
+        if missing_only && *issued { continue; }
+        s += &format!("  {name:<34} {}\n", if *issued { "ISSUED" } else { "NOT YET ISSUED" });
+    }
+    s
+}
+
+pub fn skills(f: &Facts, search: Option<&str>) -> String {
+    let mut s = String::new();
+    for (name, first) in &f.skills {
+        if let Some(q) = search {
+            let q = q.to_lowercase();
+            if !name.to_lowercase().contains(&q) && !first.to_lowercase().contains(&q) { continue; }
+        }
+        s += &format!("  {name:<24} {first}\n");
+    }
+    if s.is_empty() { "No skills found. The best operatives know what they don't know.\n".to_string() } else { s }
+}
+
+/// armoury.conf lines `name=issued|not_issued`.
+pub fn parse_armoury(text: &str) -> Vec<(String, bool)> {
+    text.lines().filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim() == "issued")))
+        .collect()
+}

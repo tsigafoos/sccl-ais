@@ -118,6 +118,14 @@ On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `
 - No vault: plain shell, with a warning.
 
 `ais status` prints the readiness report; `ais reset` asks for the code and reruns the wizard.
+
+Agent commands (v2): `ais orient`, `whoami`, `controller`, `sphere`, `standing-orders`, `clearance`,
+`quartermaster`, `skills`, `mission new|status|list|resume|abort`, `debrief`, `papertrail`.
+`ais discretion CMD..` shows what the gate would decide; `ais act CMD..` runs CMD as the Agent through
+it (PROCEED runs, ESCALATE asks y/N, REQUISITION / INVESTIGATE / STAND DOWN refuse). `ais standdown`
+stops all Agent actions until `ais resume-ops` (access code). `remember`/`recall`/`forget` persist in /vault.
+Short forms: `orient`, `mission`, `sitrep`, `debrief`, `papertrail`, `discretion`, `standing-orders`,
+`quartermaster`, `clearance`.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
 
