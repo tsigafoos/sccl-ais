@@ -126,6 +126,10 @@ it (PROCEED runs, ESCALATE asks y/N, REQUISITION / INVESTIGATE / STAND DOWN refu
 stops all Agent actions until `ais resume-ops` (access code). `remember`/`recall`/`forget` persist in /vault.
 Short forms: `orient`, `mission`, `sitrep`, `debrief`, `papertrail`, `discretion`, `standing-orders`,
 `quartermaster`, `clearance`.
+`ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]` reads a
+CSV/TSV/semicolon file and reports each column's meaning (identifier, integer, decimal, money, quantity per
+unit, date, boolean, text), missing values, restricted columns and rows it would hold back. It never writes.
+Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
 

@@ -1,0 +1,390 @@
+//! `ais inspect`: what a delimited text file means, column by column, without changing it.
+//! Pure: takes the file's bytes, gives a `Report`. No floating point; decimals stay digit strings.
+
+pub struct Options {
+    /// "auto", "dot" or "comma": the decimal separator.
+    pub locale: String,
+    /// "auto", "dmy" or "mdy".
+    pub dates: String,
+    /// Extra column names to treat as restricted.
+    pub private: Vec<String>,
+}
+
+impl Options {
+    pub fn default() -> Options {
+        Options { locale: "auto".to_string(), dates: "auto".to_string(), private: Vec::new() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Kind { Identifier, Integer, Decimal, Money, QuantityPerUnit, Date, Boolean, Text, Empty }
+
+impl Kind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Identifier => "identifier",
+            Kind::Integer => "integer",
+            Kind::Decimal => "decimal",
+            Kind::Money => "money",
+            Kind::QuantityPerUnit => "quantity_per_unit",
+            Kind::Date => "date",
+            Kind::Boolean => "boolean",
+            Kind::Text => "text",
+            Kind::Empty => "empty",
+        }
+    }
+}
+
+pub struct Column {
+    pub name: String,
+    pub kind: Kind,
+    /// Currency code for money, unit for quantity_per_unit ("pcs/box"), date order ("ymd", "dmy", "mdy").
+    pub detail: String,
+    /// Decimal separator used: "." or ",".
+    pub separator: String,
+    pub samples: Vec<String>,
+    pub empty: usize,
+    pub na: usize,
+    pub restricted: bool,
+    pub issues: Vec<String>,
+}
+
+/// A cell that holds its row: (row number from 1, column name, code, value, choices).
+pub struct Held {
+    pub row: usize,
+    pub column: String,
+    pub code: String,
+    pub value: String,
+    pub choices: Vec<String>,
+}
+
+pub struct Report {
+    pub delimiter: char,
+    pub header: bool,
+    pub rows: usize,
+    pub ready: usize,
+    pub columns: Vec<Column>,
+    pub held: Vec<Held>,
+    pub notes: Vec<String>,
+}
+
+// ---- splitting ------------------------------------------------------------------
+
+/// Splits one line at `delim` outside double quotes; strips the quotes and turns `""` into `"`.
+pub fn split(line: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if quoted {
+            if c == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    cur.push('"');
+                    i += 1;
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if c == delim {
+            out.push(cur);
+            cur = String::new();
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+/// The delimiter whose field count is most consistent over the first 50 lines; ties go to more fields.
+pub fn detect_delimiter(lines: &[&str]) -> char {
+    let mut best = (',', 0usize, 0usize);
+    for d in [',', ';', '\t', '|'] {
+        let counts: Vec<usize> = lines.iter().take(50).map(|l| split(l, d).len()).collect();
+        let Some(first) = counts.first().copied() else { continue };
+        if first < 2 { continue; }
+        let same = counts.iter().filter(|c| **c == first).count();
+        if same > best.1 || (same == best.1 && first > best.2) {
+            best = (d, same, first);
+        }
+    }
+    best.0
+}
+
+// ---- cell readers -------------------------------------------------------------------
+
+const NA: &[&str] = &["NA", "N/A", "n/a", "na", "null", "NULL", "-", "None"];
+const CURRENCIES: &[(&str, &str)] = &[("€", "EUR"), ("$", "USD"), ("£", "GBP"), ("¥", "JPY")];
+const CODES: &[&str] = &["EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "PLN", "CNY", "INR"];
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A number with an optional sign, digits, and one separator from `seps`; gives the separator used.
+fn number(s: &str, sep: char) -> Option<bool> {
+    let t = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
+    match t.split_once(sep) {
+        None => if all_digits(t) { Some(false) } else { None },
+        Some((a, b)) => if all_digits(a) && all_digits(b) { Some(true) } else { None },
+    }
+}
+
+/// Splits "12,50 EUR", "€12.50", "12.50€", "USD 3" into (amount, currency code).
+pub fn money_parts(s: &str) -> Option<(String, String)> {
+    let t = s.trim();
+    for (sym, code) in CURRENCIES {
+        if let Some(r) = t.strip_prefix(sym) { return Some((r.trim().to_string(), code.to_string())); }
+        if let Some(r) = t.strip_suffix(sym) { return Some((r.trim().to_string(), code.to_string())); }
+    }
+    for code in CODES {
+        if let Some(r) = t.strip_suffix(code) { if r.ends_with(' ') || r.ends_with(|c: char| c.is_ascii_digit()) { return Some((r.trim().to_string(), code.to_string())); } }
+        if let Some(r) = t.strip_prefix(code) { if r.starts_with(' ') { return Some((r.trim().to_string(), code.to_string())); } }
+    }
+    None
+}
+
+/// "10 pcs/box" -> (10, "pcs/box").
+pub fn per_unit(s: &str) -> Option<(String, String)> {
+    // "12/case": a count per unit.
+    if let Some((n, per)) = s.trim().split_once('/') {
+        if all_digits(n) && !per.is_empty() && per.chars().all(|c| c.is_alphabetic()) {
+            return Some((n.to_string(), format!("each/{per}")));
+        }
+    }
+    let (n, rest) = s.trim().split_once(' ')?;
+    let rest = rest.trim();
+    let (u, per) = rest.split_once('/')?;
+    if all_digits(n) && !u.is_empty() && !per.is_empty() && u.chars().all(|c| c.is_alphabetic()) && per.chars().all(|c| c.is_alphabetic()) {
+        Some((n.to_string(), rest.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Date shapes: Some("ymd") for ISO, Some("xyz") with the three parts for a/b/c forms.
+fn date_parts(s: &str) -> Option<(u32, u32, u32, bool)> {
+    let t = s.trim();
+    let sep = ['/', '.', '-'].into_iter().find(|c| t.contains(*c))?;
+    let p: Vec<&str> = t.split(sep).collect();
+    if p.len() != 3 || !p.iter().all(|x| all_digits(x)) { return None; }
+    let iso = p[0].len() == 4;
+    let (a, b, c) = (p[0].parse().ok()?, p[1].parse().ok()?, p[2].parse().ok()?);
+    if iso {
+        if b >= 1 && b <= 12 && c >= 1 && c <= 31 { return Some((a, b, c, true)); }
+        return None;
+    }
+    if p[2].len() != 2 && p[2].len() != 4 { return None; }
+    if a == 0 || b == 0 || a > 31 || b > 31 || (a > 12 && b > 12) { return None; }
+    Some((a, b, c, false))
+}
+
+fn boolean(s: &str) -> bool {
+    matches!(s.to_lowercase().as_str(), "true" | "false" | "yes" | "no" | "y" | "n")
+}
+
+// ---- inference ---------------------------------------------------------------------
+
+fn restricted_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["note", "comment", "private", "internal", "email", "phone", "ssn", "password", "secret"].iter().any(|w| n.contains(w))
+}
+
+fn id_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["id", "sku", "code", "zip", "postal", "phone", "ean", "upc", "isbn"].iter()
+        .any(|w| n == *w || n.ends_with(&format!("_{w}")) || n.ends_with(&format!(" {w}")) || n.starts_with(&format!("{w}_")))
+}
+
+/// Infers one column's kind from its non-missing cells. Gives (kind, detail, separator, issues).
+fn infer(name: &str, cells: &[&str], delim: char, opts: &Options) -> (Kind, String, String, Vec<String>) {
+    let mut issues = Vec::new();
+    if cells.is_empty() { return (Kind::Empty, String::new(), String::new(), issues); }
+    let digits = cells.iter().all(|c| all_digits(c));
+    if digits && (cells.iter().any(|c| c.len() > 1 && c.starts_with('0')) || id_name(name)) {
+        return (Kind::Identifier, String::new(), String::new(), issues);
+    }
+    if digits { return (Kind::Integer, String::new(), String::new(), issues); }
+    if cells.iter().all(|c| boolean(c)) { return (Kind::Boolean, String::new(), String::new(), issues); }
+    if cells.iter().all(|c| per_unit(c).is_some()) {
+        let units: Vec<String> = cells.iter().filter_map(|c| per_unit(c).map(|p| p.1)).collect();
+        let first = units[0].clone();
+        if units.iter().any(|u| *u != first) { issues.push("MIXED_UNITS".to_string()); }
+        return (Kind::QuantityPerUnit, first, String::new(), issues);
+    }
+    // Dates.
+    let dates: Vec<_> = cells.iter().map(|c| date_parts(c)).collect();
+    if dates.iter().all(|d| d.is_some()) {
+        let ds: Vec<_> = dates.into_iter().flatten().collect();
+        if ds.iter().all(|d| d.3) { return (Kind::Date, "ymd".to_string(), String::new(), issues); }
+        let order = match opts.dates.as_str() {
+            "dmy" | "mdy" => opts.dates.clone(),
+            _ => {
+                let dmy = ds.iter().any(|d| !d.3 && d.0 > 12);
+                let mdy = ds.iter().any(|d| !d.3 && d.1 > 12);
+                if dmy && !mdy { "dmy".to_string() } else if mdy && !dmy { "mdy".to_string() } else if dmy && mdy { issues.push("MIXED_DATE_ORDER".to_string()); "mixed".to_string() } else { "unknown".to_string() }
+            }
+        };
+        return (Kind::Date, order, String::new(), issues);
+    }
+    // Money and plain decimals: pick the separator.
+    let money: Vec<_> = cells.iter().map(|c| money_parts(c)).collect();
+    let is_money = money.iter().all(|m| m.is_some());
+    let amounts: Vec<String> = if is_money { money.iter().map(|m| m.as_ref().map(|x| x.0.clone()).unwrap_or_default()).collect() } else { cells.iter().map(|c| c.to_string()).collect() };
+    let sep = match opts.locale.as_str() {
+        "dot" => Some('.'),
+        "comma" => Some(','),
+        _ => {
+            let dot = amounts.iter().all(|a| number(a, '.').is_some());
+            let comma = amounts.iter().all(|a| number(a, ',').is_some());
+            let any_sep_dot = amounts.iter().any(|a| a.contains('.'));
+            let any_sep_comma = amounts.iter().any(|a| a.contains(','));
+            match (dot && any_sep_dot, comma && any_sep_comma) {
+                (true, false) => Some('.'),
+                (false, true) => {
+                    // "1,250" could be one thousand two hundred fifty. With a ';' delimiter, or decimals that
+                    // are not exactly 3 digits, ',' is the decimal separator; otherwise it is ambiguous.
+                    if delim == ';' || amounts.iter().any(|a| a.split_once(',').map(|(_, b)| b.len() != 3).unwrap_or(false)) { Some(',') } else { issues.push("AMBIGUOUS_DECIMAL".to_string()); Some(',') }
+                }
+                _ => None,
+            }
+        }
+    };
+    if let Some(sep) = sep {
+        if amounts.iter().all(|a| number(a, sep).is_some()) {
+            let s = sep.to_string();
+            if is_money {
+                let code = money[0].as_ref().map(|m| m.1.clone()).unwrap_or_default();
+                if money.iter().any(|m| m.as_ref().map(|x| x.1 != code).unwrap_or(true)) { issues.push("MIXED_CURRENCY".to_string()); }
+                return (Kind::Money, code, s, issues);
+            }
+            return (Kind::Decimal, String::new(), s, issues);
+        }
+    }
+    issues.clear();
+    (Kind::Text, String::new(), String::new(), issues)
+}
+
+/// Reads `text` (a whole file) and reports what it means.
+pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8 (byte {}); convert the file first", e.valid_up_to()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() { return Err("the file is empty".to_string()); }
+    let delim = detect_delimiter(&lines);
+    let header: Vec<String> = split(lines[0], delim).into_iter().map(|h| h.trim().to_string()).collect();
+    let width = header.len();
+    let mut notes = Vec::new();
+    let rows: Vec<Vec<String>> = lines[1..].iter().map(|l| split(l, delim)).collect();
+    let mut ragged = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.len() != width { ragged.push(i + 1); }
+    }
+    if !ragged.is_empty() {
+        notes.push(format!("{} row(s) have a different number of fields than the header: {:?}", ragged.len(), &ragged[..ragged.len().min(10)]));
+    }
+    let mut columns = Vec::new();
+    let mut held: Vec<Held> = Vec::new();
+    for (ci, name) in header.iter().enumerate() {
+        let cells: Vec<String> = rows.iter().map(|r| r.get(ci).map(|c| c.trim().to_string()).unwrap_or_default()).collect();
+        let empty = cells.iter().filter(|c| c.is_empty()).count();
+        let na = cells.iter().filter(|c| NA.contains(&c.as_str())).count();
+        let present: Vec<&str> = cells.iter().map(|c| c.as_str()).filter(|c| !c.is_empty() && !NA.contains(c)).collect();
+        let (kind, detail, separator, issues) = infer(name, &present, delim, opts);
+        let restricted = restricted_name(name) || opts.private.iter().any(|p| p.eq_ignore_ascii_case(name));
+        let mut samples: Vec<String> = Vec::new();
+        for c in &present { if samples.len() < 3 && !samples.contains(&c.to_string()) { samples.push(c.to_string()); } }
+        // Cells that hold their row.
+        let filled = present.len();
+        let typed = kind != Kind::Text && kind != Kind::Empty;
+        for (ri, c) in cells.iter().enumerate() {
+            let missing = c.is_empty() || NA.contains(&c.as_str());
+            if missing && typed && !restricted && filled * 10 >= cells.len() * 9 {
+                held.push(Held { row: ri + 1, column: name.clone(), code: "MISSING_VALUE".to_string(), value: c.clone(), choices: vec!["supply".to_string(), "hold".to_string()] });
+            }
+            if kind == Kind::Date && !missing && (detail == "unknown" || detail == "mixed") {
+                if let Some((a, b, _, false)) = date_parts(c) {
+                    if a <= 12 && b <= 12 && a != b {
+                        held.push(Held { row: ri + 1, column: name.clone(), code: "DATE_ORDER_UNKNOWN".to_string(), value: c.clone(), choices: vec!["DMY".to_string(), "MDY".to_string(), "hold".to_string()] });
+                    }
+                }
+            }
+        }
+        columns.push(Column { name: name.clone(), kind, detail, separator, samples, empty, na, restricted, issues });
+    }
+    for r in &ragged {
+        held.push(Held { row: *r, column: String::new(), code: "FIELD_COUNT".to_string(), value: String::new(), choices: vec!["fix source".to_string(), "hold".to_string()] });
+    }
+    held.sort_by(|a, b| a.row.cmp(&b.row));
+    let mut held_rows: Vec<usize> = held.iter().map(|h| h.row).collect();
+    held_rows.dedup();
+    Ok(Report { delimiter: delim, header: true, rows: rows.len(), ready: rows.len() - held_rows.len(), columns, held, notes })
+}
+
+// ---- output ----------------------------------------------------------------------
+
+fn delim_name(d: char) -> &'static str {
+    match d { ',' => "comma", ';' => "semicolon", '\t' => "tab", '|' => "pipe", _ => "other" }
+}
+
+pub fn render(r: &Report, file: &str) -> String {
+    let mut s = format!("AIS // INSPECTION  {file}\n{} rows, {} columns, {}-delimited, UTF-8\n\n", r.rows, r.columns.len(), delim_name(r.delimiter));
+    for c in &r.columns {
+        let mut kind = c.kind.name().to_string();
+        if !c.detail.is_empty() { kind = format!("{kind} ({})", c.detail); }
+        if !c.separator.is_empty() && c.separator == "," { kind = format!("{kind} [decimal ,]"); }
+        let missing = if c.empty + c.na > 0 { format!(" missing {}", c.empty + c.na) } else { String::new() };
+        let tag = if c.restricted { " RESTRICTED" } else { "" };
+        let issues = if c.issues.is_empty() { String::new() } else { format!(" ! {}", c.issues.join(", ")) };
+        s += &format!("  {:<18} {:<28} e.g. {}{missing}{tag}{issues}\n", c.name, kind, if c.restricted { "(withheld)".to_string() } else { c.samples.join(" | ") });
+    }
+    for n in &r.notes { s += &format!("\n  note: {n}\n"); }
+    if !r.held.is_empty() {
+        s += "\nHeld:\n";
+        for h in r.held.iter().take(20) {
+            s += &format!("  row {:<5} {:<18} {:<20} {:<12} choices: {}\n", h.row, h.column, h.code, h.value, h.choices.join(" / "));
+        }
+        if r.held.len() > 20 { s += &format!("  ... {} more\n", r.held.len() - 20); }
+    }
+    s += &format!("\nROWS {} · READY {} · HELD {} · WRITTEN 0\n", r.rows, r.ready, r.rows - r.ready);
+    s
+}
+
+fn js(t: &str) -> String {
+    let mut o = String::from("\"");
+    for c in t.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn jarr(v: &[String]) -> String {
+    format!("[{}]", v.iter().map(|x| js(x)).collect::<Vec<_>>().join(","))
+}
+
+pub fn render_json(r: &Report, file: &str) -> String {
+    let cols: Vec<String> = r.columns.iter().map(|c| format!(
+        "{{\"name\":{},\"type\":{},\"detail\":{},\"decimal_separator\":{},\"samples\":{},\"empty\":{},\"na\":{},\"classification\":{},\"issues\":{}}}",
+        js(&c.name), js(c.kind.name()), js(&c.detail), js(&c.separator),
+        if c.restricted { "[]".to_string() } else { jarr(&c.samples) }, c.empty, c.na,
+        js(if c.restricted { "restricted" } else { "internal" }), jarr(&c.issues))).collect();
+    let held: Vec<String> = r.held.iter().map(|h| format!("{{\"row\":{},\"column\":{},\"code\":{},\"value\":{},\"choices\":{}}}",
+        h.row, js(&h.column), js(&h.code), js(&h.value), jarr(&h.choices))).collect();
+    format!("{{\"file\":{},\"dialect\":{{\"delimiter\":{},\"encoding\":\"utf-8\",\"header\":{}}},\"rows\":{{\"input\":{},\"ready\":{},\"held\":{},\"written\":0}},\"columns\":[{}],\"held\":[{}],\"notes\":{}}}\n",
+        js(file), js(delim_name(r.delimiter)), r.header, r.rows, r.ready, r.rows - r.ready, cols.join(","), held.join(","), jarr(&r.notes))
+}

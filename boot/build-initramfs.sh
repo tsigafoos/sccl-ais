@@ -92,6 +92,12 @@ if [[ -n $kver ]]; then
   echo "modules: $(wc -l < "$root/lib/rsh-modules/order") of ${#mods[@]} found for $kver"
 fi
 
+# Sample files for `ais inspect` (read-only demo data).
+here=$(cd "$(dirname "$0")/.." && pwd)
+if [ -d "$here/samples" ]; then
+  mkdir -p "$root/samples" && cp "$here"/samples/*.csv "$root/samples/"
+fi
+
 mkdir -p "$(dirname "$out")"
 (cd "$root" && find . -print0 | sort -z | cpio --null -o -H newc --owner=0:0 --quiet) | gzip -9 > "$out"
 echo "wrote $out ($(du -h "$out" | cut -f1))"

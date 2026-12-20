@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Write};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::inspect;
 use crate::intel::{self, Facts};
 use crate::missions;
 use crate::policy::{self, Disposition};
@@ -259,6 +260,32 @@ fn flag<'a>(args: &[&'a str]) -> &'a str {
 }
 
 /// Value after `--name` in args, joined to the next `--` flag.
+/// `ais inspect FILE [--json] [--locale L] [--dates D] [--private A,B] [--rows N]`. Reads only.
+fn inspect_cmd(args: &[&str]) -> Result<(), String> {
+    const MAX: u64 = 64 * 1024 * 1024;
+    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais inspect FILE [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
+    let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
+    if len > MAX { return Err(format!("{file}: {len} bytes; ais inspect reads at most 64 MiB")); }
+    let mut bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let mut o = inspect::Options::default();
+    for (key, slot) in [("--locale", &mut o.locale), ("--dates", &mut o.dates)] {
+        let v = opt(args, key);
+        if !v.is_empty() { *slot = v; }
+    }
+    if !["auto", "dot", "comma"].contains(&o.locale.as_str()) { return Err("--locale is auto, dot or comma".into()); }
+    if !["auto", "dmy", "mdy"].contains(&o.dates.as_str()) { return Err("--dates is auto, dmy or mdy".into()); }
+    o.private = opt(args, "--private").split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+    let rows = opt(args, "--rows");
+    if !rows.is_empty() {
+        let n: usize = rows.parse().map_err(|_| "--rows takes a number")?;
+        let cut = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').nth(n).map(|(i, _)| i + 1);
+        if let Some(c) = cut { bytes.truncate(c); }
+    }
+    let r = inspect::inspect(&bytes, &o)?;
+    if args.contains(&"--json") { println!("{}", inspect::render_json(&r, file)); } else { print!("{}", inspect::render(&r, file)); }
+    Ok(())
+}
+
 fn opt(args: &[&str], name: &str) -> String {
     let Some(i) = args.iter().position(|a| *a == name) else { return String::new() };
     args[i + 1..].iter().take_while(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ")
@@ -331,6 +358,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
             println!("Mission {id} debriefed and closed.");
         }
+        "inspect" => inspect_cmd(args)?,
         "papertrail" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let only = opt(args, "--mission");

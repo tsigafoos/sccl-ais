@@ -1,0 +1,6 @@
+sku,supplier,unit_price,pack,received,on_hand,notes
+00123,Acme Foods,4.50,12/case,2026-04-03,40,call Bob before reorder
+00456,Beta Supply,3.25,6/case,2026-04-05,12,
+00789,Gamma Ltd,NA,1/case,2026-04-13,0,price pending
+01011,Delta Co,12.00,24/case,2026-04-14,,
+01213,Acme Foods,7.80,12/case,2026-04-20,8,
