@@ -1,0 +1,110 @@
+//! Missions: /vault/missions/<id>/{mission.conf, debrief.md}, plus the active pointer in
+//! /vault/missions/active. `root` is the vault root, so tests run in a temp dir.
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use crate::conf;
+
+pub struct Mission {
+    pub id: String,
+    pub conf: BTreeMap<String, String>,
+}
+
+impl Mission {
+    pub fn get(&self, k: &str) -> &str {
+        self.conf.get(k).map(|s| s.as_str()).unwrap_or("")
+    }
+}
+
+fn dir(root: &str) -> String {
+    format!("{root}/missions")
+}
+
+fn write(path: &str, text: &str) -> Result<(), String> {
+    let tmp = format!("{path}.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("{tmp}: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Every mission, oldest first.
+pub fn list(root: &str) -> Vec<Mission> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir(root)) {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().to_string();
+            if let Ok(t) = fs::read_to_string(format!("{}/{id}/mission.conf", dir(root))) {
+                out.push(Mission { id, conf: conf::parse(&t) });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The active mission, if one is set and still active.
+pub fn active(root: &str) -> Option<Mission> {
+    let id = fs::read_to_string(format!("{}/active", dir(root))).ok()?;
+    let id = id.trim();
+    list(root).into_iter().find(|m| m.id == id && m.get("status") == "active")
+}
+
+fn save(root: &str, m: &Mission) -> Result<(), String> {
+    write(&format!("{}/{}/mission.conf", dir(root), m.id), &conf::render(&m.conf))
+}
+
+/// Creates a mission and makes it active. `day` is "YYYYMMDD" (the caller passes the date).
+pub fn create(root: &str, name: &str, objective: &str, day: &str, now: u64) -> Result<Mission, String> {
+    if name.trim().is_empty() {
+        return Err("a mission needs a name".to_string());
+    }
+    let n = list(root).iter().filter(|m| m.id.starts_with(day)).count() + 1;
+    let id = format!("{day}-{n:02}");
+    fs::create_dir_all(format!("{}/{id}", dir(root))).map_err(|e| format!("missions: {e}"))?;
+    let mut c = BTreeMap::new();
+    c.insert("name".to_string(), name.to_string());
+    c.insert("objective".to_string(), objective.to_string());
+    c.insert("status".to_string(), "active".to_string());
+    c.insert("created".to_string(), now.to_string());
+    let m = Mission { id: id.clone(), conf: c };
+    save(root, &m)?;
+    write(&format!("{}/active", dir(root)), &id)?;
+    Ok(m)
+}
+
+/// Makes an existing active mission the current one.
+pub fn resume(root: &str, id: &str) -> Result<Mission, String> {
+    let m = list(root).into_iter().find(|m| m.id == id).ok_or(format!("no mission {id}"))?;
+    if m.get("status") != "active" {
+        return Err(format!("mission {id} is {}", m.get("status")));
+    }
+    write(&format!("{}/active", dir(root)), id)?;
+    Ok(m)
+}
+
+/// Closes a mission with `status` ("done" or "aborted"); clears the pointer if it was current.
+pub fn close(root: &str, id: &str, status: &str, now: u64) -> Result<(), String> {
+    let mut m = list(root).into_iter().find(|m| m.id == id).ok_or(format!("no mission {id}"))?;
+    m.conf.insert("status".to_string(), status.to_string());
+    m.conf.insert("closed".to_string(), now.to_string());
+    save(root, &m)?;
+    let cur = fs::read_to_string(format!("{}/active", dir(root))).unwrap_or_default();
+    if cur.trim() == id {
+        let _ = fs::remove_file(format!("{}/active", dir(root)));
+    }
+    Ok(())
+}
+
+/// Appends a debrief to the active mission and closes it as done. Gives the mission id.
+pub fn debrief(root: &str, outcome: &str, lessons: &str, now: u64) -> Result<String, String> {
+    let m = active(root).ok_or("no active mission")?;
+    let path = format!("{}/{}/debrief.md", dir(root), m.id);
+    let mut text = fs::read_to_string(&path).unwrap_or_else(|_| format!("# Debrief: {}\n\nObjective: {}\n", m.get("name"), m.get("objective")));
+    text.push_str(&format!("\n## Outcome\n{}\n", if outcome.is_empty() { "(none recorded)" } else { outcome }));
+    if !lessons.is_empty() {
+        text.push_str(&format!("\n## Lessons\n{lessons}\n"));
+    }
+    write(&path, &text)?;
+    close(root, &m.id, "done", now)?;
+    Ok(m.id)
+}

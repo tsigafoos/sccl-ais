@@ -1,0 +1,169 @@
+//! Discretion: the policy that gates every action the Agent takes (`ais act`).
+//! Pure: no I/O. The caller passes what it knows about the world (does a path exist,
+//! is a program installed), so the whole truth table runs in host tests, and `decide`
+//! is the place to aim Rattle contracts (see the properties at the end of this file's tests).
+
+/// What an action can do to the Sphere.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Class {
+    /// Reads only.
+    Observe,
+    /// Changes that `undo` reverts completely (mkdir, touch of a new file).
+    Reversible,
+    /// Journaled, but replaces existing data (cp/mv onto an existing path).
+    Overwrite,
+    /// Cannot be undone: external programs, forget, power off, ais reset.
+    Irreversible,
+    /// Needs equipment that is NOT YET ISSUED (network, comms, integrations).
+    Unissued,
+    /// Not a builtin and not an installed program.
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Disposition {
+    Proceed,
+    Investigate,
+    /// Reserved for the model (piece 2): it may make a decision stricter, never looser.
+    #[allow(dead_code)]
+    Reconsider,
+    Requisition,
+    Escalate,
+    StandDown,
+}
+
+impl Disposition {
+    pub fn name(self) -> &'static str {
+        match self {
+            Disposition::Proceed => "PROCEED",
+            Disposition::Investigate => "INVESTIGATE",
+            Disposition::Reconsider => "RECONSIDER",
+            Disposition::Requisition => "REQUISITION",
+            Disposition::Escalate => "ESCALATE",
+            Disposition::StandDown => "STAND DOWN",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Autonomy { Ask, Report, Discretion }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Escalation { Destructive, Irreversible }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Context {
+    pub autonomy: Autonomy,
+    pub escalation: Escalation,
+    pub standdown: bool,
+}
+
+impl Context {
+    /// From ais.conf values (`autonomy`, `escalation`, `standdown`); unknown values take the strict side.
+    pub fn from_conf(autonomy: &str, escalation: &str, standdown: &str) -> Context {
+        Context {
+            autonomy: match autonomy { "report" => Autonomy::Report, "discretion" => Autonomy::Discretion, _ => Autonomy::Ask },
+            escalation: if escalation == "irreversible" { Escalation::Irreversible } else { Escalation::Destructive },
+            standdown: standdown == "1" || standdown == "true",
+        }
+    }
+}
+
+/// Programs that need network or comms equipment, which is NOT YET ISSUED.
+const NETWORK: &[&str] = &["curl", "wget", "ssh", "scp", "sftp", "nc", "ping", "ftp", "telnet", "rsync", "git"];
+
+/// Builtins that only read.
+const OBSERVE: &[&str] = &[
+    "hello", "echo", "ls", "find", "pwd", "cd", "plan", "uptime", "mem", "ps", "health", "schema", "why",
+    "recall", "help", "watch",
+];
+
+/// `ais` subcommands that only read.
+const AIS_OBSERVE: &[&str] = &[
+    "status", "orient", "whoami", "controller", "sphere", "standing-orders", "clearance", "quartermaster",
+    "skills", "papertrail", "discretion", "sitrep",
+];
+
+/// The class of `words`. `exists(path)` answers whether a path exists; `installed(name)`
+/// whether an external program can be found.
+pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) -> bool) -> Class {
+    let Some(cmd) = words.first() else { return Class::Unknown };
+    let args = &words[1..];
+    match *cmd {
+        c if OBSERVE.contains(&c) => {
+            // `watch` starts a background job that later runs commands: treat starting one as irreversible.
+            if c == "watch" && !args.is_empty() && args[0] != "--list" { Class::Irreversible } else { Class::Observe }
+        }
+        "mkdir" => Class::Reversible,
+        "touch" => if args.first().map(|p| exists(p)).unwrap_or(false) { Class::Observe } else { Class::Reversible },
+        "cp" | "mv" => {
+            if args.len() < 2 { return Class::Unknown; }
+            if exists(args[args.len() - 1]) { Class::Overwrite } else { Class::Reversible }
+        }
+        "undo" => Class::Reversible,
+        "remember" => Class::Reversible,
+        "forget" | "exit" => Class::Irreversible,
+        "ais" => match args.first().copied() {
+            None => Class::Observe,
+            Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
+            Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
+            Some("act") => Class::Unknown, // no nesting
+            Some(_) => Class::Irreversible, // reset, standdown, resume-ops, forget
+        },
+        c if NETWORK.contains(&c) => Class::Unissued,
+        c if installed(c) => Class::Irreversible,
+        _ => Class::Unknown,
+    }
+}
+
+/// The disposition for an action of class `class`. First matching rule wins (spec section 4).
+pub fn decide(class: Class, ctx: Context) -> Disposition {
+    if ctx.standdown {
+        return Disposition::StandDown;
+    }
+    match class {
+        Class::Unknown => Disposition::Investigate,
+        Class::Unissued => Disposition::Requisition,
+        Class::Observe => Disposition::Proceed,
+        Class::Irreversible => Disposition::Escalate,
+        Class::Overwrite if ctx.escalation == Escalation::Destructive => Disposition::Escalate,
+        Class::Overwrite | Class::Reversible => {
+            if ctx.autonomy == Autonomy::Ask { Disposition::Escalate } else { Disposition::Proceed }
+        }
+    }
+}
+
+/// The discretion report lines (label, value), as in Tim's example.
+pub fn report(class: Class, ctx: Context, mission: Option<&str>) -> Vec<(&'static str, String)> {
+    let d = decide(class, ctx);
+    let reversibility = match class {
+        Class::Observe => "FULL",
+        Class::Reversible => "FULL",
+        Class::Overwrite => "PARTIAL",
+        _ => "NONE",
+    };
+    let impact = match class {
+        Class::Observe => "LOW",
+        Class::Reversible => "LOW",
+        Class::Overwrite | Class::Unissued => "MODERATE",
+        Class::Irreversible | Class::Unknown => "HIGH",
+    };
+    vec![
+        ("Objective alignment", match mission { Some(m) => format!("MISSION {m}"), None => "NO ACTIVE MISSION".to_string() }),
+        ("Standing orders", "APPLICABLE".to_string()),
+        ("Authority", if d == Disposition::Proceed { "SUFFICIENT" } else { "INSUFFICIENT" }.to_string()),
+        ("Reversibility", reversibility.to_string()),
+        ("Potential impact", impact.to_string()),
+        ("Controller approval", if d == Disposition::Escalate { "REQUIRED" } else { "NOT REQUIRED" }.to_string()),
+        ("Disposition", d.name().to_string()),
+    ]
+}
+
+/// Report lines as aligned text.
+pub fn render(lines: &[(&'static str, String)]) -> String {
+    let mut out = String::new();
+    for (k, v) in lines {
+        out.push_str(&format!("{k:<22}: {v}\n"));
+    }
+    out
+}

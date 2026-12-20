@@ -22,7 +22,7 @@ pub fn parse(text: &str) -> BTreeMap<String, String> {
 
 /// Config as text, keys sorted. Newlines in values become spaces so a value stays on its line.
 pub fn render(map: &BTreeMap<String, String>) -> String {
-    let mut out = String::from("# AIS configuration. Written by the first-boot wizard.\n");
+    let mut out = String::from("# AIS. Managed by rsh; edit with care.\n");
     for (k, v) in map {
         out.push_str(k);
         out.push('=');

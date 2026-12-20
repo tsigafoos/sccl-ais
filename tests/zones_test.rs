@@ -43,3 +43,9 @@ fn choices_end_with_other() {
     assert_eq!(c.last().unwrap().0, "other");
     assert_eq!(c.len(), zones::ZONES.len() + 1);
 }
+#[test]
+fn ymd_dates() {
+    assert_eq!(zones::ymd(0), "19700101");
+    assert_eq!(zones::ymd(unix(2026, 12, 20, 15)), "20261220");
+    assert_eq!(zones::ymd(unix(2028, 2, 29, 23)), "20280229");
+}

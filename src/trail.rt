@@ -1,0 +1,45 @@
+//! The papertrail: append-only audit log, one tab-separated line per command:
+//! time, actor, mission, disposition, status, command.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+
+pub struct Entry {
+    pub time: u64,
+    pub actor: String,
+    pub mission: String,
+    pub disposition: String,
+    pub status: String,
+    pub command: String,
+}
+
+fn clean(s: &str) -> String {
+    s.replace('\t', " ").replace('\n', " ")
+}
+
+/// Appends one entry. Fields with tabs or newlines are flattened.
+pub fn append(path: &str, e: &Entry) -> Result<(), String> {
+    let line = format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.time, clean(&e.actor), clean(&e.mission),
+        clean(&e.disposition), clean(&e.status), clean(&e.command));
+    let mut f = OpenOptions::new().create(true).append(true).open(path).map_err(|ee| format!("{path}: {ee}"))?;
+    f.write_all(line.as_bytes()).map_err(|ee| format!("{path}: {ee}"))
+}
+
+/// Every entry, oldest first. Malformed lines are skipped.
+pub fn read(path: &str) -> Vec<Entry> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let p: Vec<&str> = line.splitn(6, '\t').collect();
+        if p.len() != 6 { continue; }
+        let Ok(time) = p[0].parse() else { continue };
+        out.push(Entry { time, actor: p[1].to_string(), mission: p[2].to_string(),
+            disposition: p[3].to_string(), status: p[4].to_string(), command: p[5].to_string() });
+    }
+    out
+}
+
+/// HH:MM (UTC) of a Unix time, for display.
+pub fn hhmm(unix: u64) -> String {
+    format!("{:02}:{:02}", (unix / 3600) % 24, (unix / 60) % 60)
+}

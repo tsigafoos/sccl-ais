@@ -13,9 +13,13 @@
 
 mod ais;
 mod conf;
+mod intel;
+mod missions;
+mod policy;
 mod report;
 mod seal;
 mod sys;
+mod trail;
 mod vault;
 mod wizard;
 mod zones;
@@ -428,8 +432,9 @@ const SCHEMA: [(&str, &str, &str, &str); 27] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais status | ais reset", "text readiness report",
-     "reset: after the access code, moves /vault/ais.conf to ais.conf.bak and reruns the wizard"),
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|papertrail|discretion|act|standdown|resume-ops|status|sitrep|reset",
+     "text reports",
+     "act: runs CMD as the Agent through the discretion gate; mission/debrief/standdown write /vault; reset reruns the wizard"),
     ("help", "help", "text", "none"),
     ("exit", "exit", "none", "powers the machine off when PID 1"),
     ("(program)", "NAME ARGS..", "whatever the program prints",
@@ -795,6 +800,7 @@ fn remember(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     }
     let value = args[1..].join(" ");
     sh.notes.insert(args[0].to_string(), value);
+    ais::save_notes(&sh.notes);
     Ok(())
 }
 
@@ -827,7 +833,10 @@ fn recall(sh: &Shell, args: &[&str]) -> Result<(), String> {
 fn forget(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     let Some(k) = args.first() else { return Err("usage: forget KEY".to_string()) };
     match sh.notes.remove(*k) {
-        Some(_) => Ok(()),
+        Some(_) => {
+            ais::save_notes(&sh.notes);
+            Ok(())
+        }
         None => Err(format!("nothing remembered as {k}")),
     }
 }
@@ -998,6 +1007,42 @@ fn fire(id: u32, label: &str, action: &[String]) {
     let _ = io::stdout().flush();
 }
 
+/// `ais act CMD ARGS..`: the Agent's only way to act. The discretion gate decides; ESCALATE
+/// asks the Controller y/N; everything is written to the papertrail as actor "agent".
+fn act(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
+    if !ais::configured() {
+        return Err("AIS is not configured".to_string());
+    }
+    if words.is_empty() {
+        return Err("usage: ais act CMD ARGS..".to_string());
+    }
+    let (d, report) = ais::discretion(words);
+    print!("{report}");
+    let approved = match d {
+        policy::Disposition::Proceed => true,
+        policy::Disposition::Escalate => {
+            let yes = ais::approve();
+            if !yes {
+                ais::log("agent", words, "ESCALATE/denied", "-");
+                return Err("denied by Control".to_string());
+            }
+            true
+        }
+        _ => false,
+    };
+    if !approved {
+        ais::log("agent", words, d.name(), "-");
+        return Err(format!("{}: not carried out", d.name()));
+    }
+    let status = run(sh, words);
+    let tag = if d == policy::Disposition::Escalate { "ESCALATE/approved" } else { d.name() };
+    ais::log("agent", words, tag, &status.to_string());
+    if status == 0 {
+        println!("{}; carried out.", if d == policy::Disposition::Escalate { "Approved" } else { "Proceeding" });
+    }
+    if status == 0 { Ok(()) } else { Err(format!("finished with status {status}")) }
+}
+
 /// Runs one line. Gives its status.
 fn run(sh: &mut Shell, words: &[&str]) -> i32 {
     let args = &words[1..];
@@ -1009,7 +1054,10 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("system:   uptime mem ps [-a] [--json] health [--json]");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
-            println!("agent:    ais status   ais reset");
+            println!("agent:    ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills");
+            println!("          ais mission new NAME --objective TEXT | status | list | resume ID | abort");
+            println!("          ais debrief [--outcome T] [--lessons T]   ais papertrail [--last N]");
+            println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
         }
@@ -1042,7 +1090,10 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "find" => find(args),
         "health" => health(args),
         "schema" => schema(args),
+        "ais" if args.first() == Some(&"act") => act(sh, &args[1..]),
         "ais" => ais::command(args, &mut sh.ais),
+        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders"
+        | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais),
         "why" => why(sh, args),
         "remember" => remember(sh, args),
         "recall" => recall(sh, args),
@@ -1091,7 +1142,7 @@ fn main() {
         journal: Vec::new(),
         backups: 0,
         events: Vec::new(),
-        notes: BTreeMap::new(),
+        notes: if pid1 { ais::load_notes() } else { BTreeMap::new() },
         watches: Vec::new(),
         next_watch: 0,
     };
@@ -1128,6 +1179,10 @@ fn main() {
         let words: Vec<&str> = line.split_whitespace().collect();
         if !words.is_empty() {
             status = run(&mut sh, &words);
+            // `ais act` writes its own entry as the Agent.
+            if sh.ais.agent.is_some() && !(words[0] == "ais" && words.get(1) == Some(&"act")) {
+                ais::log("controller", &words, "", &status.to_string());
+            }
         }
     }
 }

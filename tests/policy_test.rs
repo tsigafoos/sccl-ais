@@ -1,0 +1,85 @@
+#[path = "../src/policy.rt"]
+mod policy;
+use policy::*;
+
+const CLASSES: [Class; 6] = [Class::Observe, Class::Reversible, Class::Overwrite, Class::Irreversible, Class::Unissued, Class::Unknown];
+const AUTO: [Autonomy; 3] = [Autonomy::Ask, Autonomy::Report, Autonomy::Discretion];
+const ESC: [Escalation; 2] = [Escalation::Destructive, Escalation::Irreversible];
+
+fn all_contexts() -> Vec<Context> {
+    let mut v = Vec::new();
+    for a in AUTO { for e in ESC { for s in [false, true] { v.push(Context { autonomy: a, escalation: e, standdown: s }); } } }
+    v
+}
+
+fn ctx(a: Autonomy, e: Escalation) -> Context { Context { autonomy: a, escalation: e, standdown: false } }
+
+#[test]
+fn standdown_always_stands_down() {
+    for c in CLASSES { for x in all_contexts() { if x.standdown { assert_eq!(decide(c, x), Disposition::StandDown); } } }
+}
+#[test]
+fn irreversible_never_proceeds() {
+    for x in all_contexts() { assert_ne!(decide(Class::Irreversible, x), Disposition::Proceed); }
+}
+#[test]
+fn observe_proceeds_unless_standdown() {
+    for x in all_contexts() { if !x.standdown { assert_eq!(decide(Class::Observe, x), Disposition::Proceed); } }
+}
+#[test]
+fn more_autonomy_never_stricter() {
+    // Ask -> Report -> Discretion: once PROCEED, stays PROCEED.
+    for c in CLASSES { for e in ESC {
+        let ds: Vec<_> = AUTO.iter().map(|a| decide(c, ctx(*a, e))).collect();
+        for i in 0..2 { if ds[i] == Disposition::Proceed { assert_eq!(ds[i + 1], Disposition::Proceed); } }
+    } }
+}
+#[test]
+fn truth_table() {
+    use Autonomy::*; use Escalation::*;
+    assert_eq!(decide(Class::Reversible, ctx(Ask, Destructive)), Disposition::Escalate);
+    assert_eq!(decide(Class::Reversible, ctx(Report, Destructive)), Disposition::Proceed);
+    assert_eq!(decide(Class::Overwrite, ctx(Report, Destructive)), Disposition::Escalate);
+    assert_eq!(decide(Class::Overwrite, ctx(Report, Irreversible)), Disposition::Proceed);
+    assert_eq!(decide(Class::Overwrite, ctx(Ask, Irreversible)), Disposition::Escalate);
+    assert_eq!(decide(Class::Unissued, ctx(Discretion, Irreversible)), Disposition::Requisition);
+    assert_eq!(decide(Class::Unknown, ctx(Discretion, Irreversible)), Disposition::Investigate);
+}
+
+fn no(_: &str) -> bool { false }
+fn yes(_: &str) -> bool { true }
+
+#[test]
+fn classify_commands() {
+    assert_eq!(classify(&["ls", "/"], no, no), Class::Observe);
+    assert_eq!(classify(&["mkdir", "x"], no, no), Class::Reversible);
+    assert_eq!(classify(&["cp", "a", "b"], no, no), Class::Reversible);
+    assert_eq!(classify(&["cp", "a", "b"], yes, no), Class::Overwrite);
+    assert_eq!(classify(&["touch", "a"], yes, no), Class::Observe);
+    assert_eq!(classify(&["forget", "k"], no, no), Class::Irreversible);
+    assert_eq!(classify(&["curl", "x"], no, yes), Class::Unissued);
+    assert_eq!(classify(&["dd", "if=x"], no, yes), Class::Irreversible);
+    assert_eq!(classify(&["frobnicate"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "orient"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "reset"], no, no), Class::Irreversible);
+    assert_eq!(classify(&["ais", "act", "ls"], no, no), Class::Unknown);
+    assert_eq!(classify(&["watch", "--list"], no, no), Class::Observe);
+    assert_eq!(classify(&["watch", "mem", ">", "90%", "->", "ls"], no, no), Class::Irreversible);
+    assert_eq!(classify(&[], no, no), Class::Unknown);
+}
+#[test]
+fn context_from_conf_is_strict_by_default() {
+    let c = Context::from_conf("", "", "");
+    assert_eq!(c.autonomy, Autonomy::Ask);
+    assert_eq!(c.escalation, Escalation::Destructive);
+    assert!(!c.standdown);
+    assert!(Context::from_conf("report", "irreversible", "1").standdown);
+}
+#[test]
+fn report_matches_example_shape() {
+    let lines = report(Class::Unissued, ctx(Autonomy::Report, Escalation::Destructive), None);
+    let text = render(&lines);
+    assert!(text.contains("Authority             : INSUFFICIENT\n"));
+    assert!(text.contains("Disposition           : REQUISITION\n"));
+    assert!(text.contains("Objective alignment   : NO ACTIVE MISSION\n"));
+}
