@@ -1,0 +1,282 @@
+//! `ais transform`: turn a delimited file into clean, typed values by a recipe, and show the result
+//! before anything is written. Pure: takes bytes and a `Recipe`, gives an `Outcome`. No floating point.
+//! Rows that `inspect` holds stay held: they are listed, never guessed or dropped silently.
+
+use crate::conf;
+use crate::inspect::{self, Held, Kind, Options};
+
+/// What the Controller decided. Built from a recipe file (`key=value`) and/or flags.
+pub struct Recipe {
+    /// "auto", "dmy" or "mdy".
+    pub dates: String,
+    /// "auto", "dot" or "comma".
+    pub locale: String,
+    /// Columns left out of the output.
+    pub drop: Vec<String>,
+    /// (old name, new name).
+    pub rename: Vec<(String, String)>,
+    /// "blank" (NA markers become empty) or "keep".
+    pub na: String,
+    /// Extra columns to treat as restricted.
+    pub private: Vec<String>,
+}
+
+impl Recipe {
+    pub fn default() -> Recipe {
+        Recipe { dates: "auto".into(), locale: "auto".into(), drop: Vec::new(), rename: Vec::new(), na: "blank".into(), private: Vec::new() }
+    }
+
+    /// Reads recipe text: `dates=dmy`, `locale=comma`, `drop=a,b`, `rename=old:new,old2:new2`, `na=keep`,
+    /// `private=a,b`. Unknown keys and bad values are errors, so a typo never passes silently.
+    pub fn parse(text: &str) -> Result<Recipe, String> {
+        let mut r = Recipe::default();
+        for (k, v) in conf::parse(text) {
+            r.set(&k, &v)?;
+        }
+        Ok(r)
+    }
+
+    pub fn set(&mut self, key: &str, v: &str) -> Result<(), String> {
+        let list = |v: &str| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+        match key {
+            "dates" if ["auto", "dmy", "mdy"].contains(&v) => self.dates = v.into(),
+            "locale" | "decimal" if ["auto", "dot", "comma"].contains(&v) => self.locale = v.into(),
+            "na" if ["blank", "keep"].contains(&v) => self.na = v.into(),
+            "drop" => self.drop.extend(list(v)),
+            "private" => self.private.extend(list(v)),
+            "rename" => {
+                for pair in list(v) {
+                    let (a, b) = pair.split_once(':').or_else(|| pair.split_once('='))
+                        .ok_or(format!("rename takes old:new, got {pair}"))?;
+                    if a.trim().is_empty() || b.trim().is_empty() { return Err(format!("rename takes old:new, got {pair}")); }
+                    self.rename.push((a.trim().into(), b.trim().into()));
+                }
+            }
+            "dates" => return Err("dates is auto, dmy or mdy".into()),
+            "locale" | "decimal" => return Err("locale is auto, dot or comma".into()),
+            "na" => return Err("na is blank or keep".into()),
+            _ => return Err(format!("unknown recipe key: {key}")),
+        }
+        Ok(())
+    }
+}
+
+/// One output column's rule, shown in the preview: e.g. "received  date dmy -> ISO  03/04/2026 -> 2026-04-03".
+pub struct Change {
+    pub column: String,
+    pub rule: String,
+    pub before: String,
+    pub after: String,
+}
+
+pub struct Outcome {
+    pub header: Vec<String>,
+    /// (source row number from 1, cells).
+    pub rows: Vec<(usize, Vec<String>)>,
+    pub changes: Vec<Change>,
+    pub held: Vec<Held>,
+    /// Column-level problems that stop the whole plan until the recipe settles them.
+    pub blockers: Vec<String>,
+    pub restricted: Vec<String>,
+    pub input: usize,
+}
+
+impl Outcome {
+    pub fn ready(&self) -> usize { if self.blockers.is_empty() { self.rows.len() } else { 0 } }
+}
+
+/// A two-digit year: 00-69 -> 20xx, 70-99 -> 19xx (the POSIX strptime rule).
+fn full_year(y: u32, digits: usize) -> u32 {
+    if digits == 2 { if y < 70 { 2000 + y } else { 1900 + y } } else { y }
+}
+
+fn days_in(y: u32, m: u32) -> u32 {
+    match m { 2 => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+/// A date cell to ISO, by column order ("ymd", "dmy", "mdy", or "unknown"/"mixed": only self-evident cells).
+pub fn iso_date(cell: &str, order: &str) -> Option<String> {
+    let (a, b, c, iso) = inspect::date_parts(cell)?;
+    let (y, m, d) = if iso { (a, b, c) } else {
+        let ylen = cell.trim().rsplit(|ch| ch == '/' || ch == '.' || ch == '-').next().map(|s| s.len()).unwrap_or(4);
+        let y = full_year(c, ylen);
+        match order {
+            "dmy" => (y, b, a),
+            "mdy" => (y, a, b),
+            _ if a > 12 => (y, b, a),
+            _ if b > 12 => (y, a, b),
+            _ if a == b => (y, a, b),
+            _ => return None,
+        }
+    };
+    if m < 1 || m > 12 || d < 1 || d > days_in(y, m) { return None; }
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// A number with separator `sep` to plain dot form ("12,50" -> "12.50", "+3" -> "3").
+fn dot_number(s: &str, sep: char) -> Option<String> {
+    inspect::number(s.trim(), sep)?;
+    let t = s.trim().strip_prefix('+').unwrap_or(s.trim());
+    Some(if sep == ',' { t.replace(',', ".") } else { t.to_string() })
+}
+
+fn bool_word(s: &str) -> &'static str {
+    if matches!(s.to_lowercase().as_str(), "true" | "yes" | "y") { "true" } else { "false" }
+}
+
+/// Applies `recipe` to `bytes`. Never writes; the caller decides what to do with the outcome.
+pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
+    let opts = Options { locale: recipe.locale.clone(), dates: recipe.dates.clone(), private: recipe.private.clone() };
+    let report = inspect::inspect(bytes, &opts)?;
+    let table = inspect::read_table(bytes)?;
+    for d in &recipe.drop {
+        if !table.header.iter().any(|h| h == d) { return Err(format!("drop: no column named {d}")); }
+    }
+    for (a, _) in &recipe.rename {
+        if !table.header.iter().any(|h| h == a) { return Err(format!("rename: no column named {a}")); }
+    }
+    let mut blockers = Vec::new();
+    let mut held: Vec<Held> = report.held;
+    let mut header = Vec::new();
+    let mut changes = Vec::new();
+    let mut dropped: Vec<(usize, Change)> = Vec::new();
+    let mut restricted = Vec::new();
+    // Per column: the converter, applied to every row below.
+    let mut plan: Vec<(usize, Kind, String, String, String)> = Vec::new(); // (index, kind, detail, separator, output name)
+    for (ci, col) in report.columns.iter().enumerate() {
+        if recipe.drop.contains(&col.name) {
+            dropped.push((ci, Change { column: col.name.clone(), rule: "dropped".into(), before: String::new(), after: String::new() }));
+            continue;
+        }
+        let name = recipe.rename.iter().find(|(a, _)| *a == col.name).map(|(_, b)| b.clone()).unwrap_or(col.name.clone());
+        if col.restricted { restricted.push(name.clone()); }
+        if col.issues.iter().any(|i| i == "AMBIGUOUS_DECIMAL") {
+            blockers.push(format!("{}: decimal separator unclear (1,250 = 1250 or 1.25?); set locale=dot or locale=comma", col.name));
+        }
+        if col.issues.iter().any(|i| i == "MIXED_UNITS") {
+            blockers.push(format!("{}: more than one unit; split the file or convert by hand first", col.name));
+        }
+        match col.kind {
+            Kind::Money => { header.push(name.clone()); header.push(format!("{name}_currency")); }
+            Kind::QuantityPerUnit => { header.push(format!("{name}_qty")); header.push(format!("{name}_unit")); }
+            _ => header.push(name.clone()),
+        }
+        plan.push((ci, col.kind.clone(), col.detail.clone(), col.separator.clone(), name.clone()));
+    }
+    let held_rows: Vec<usize> = held.iter().map(|h| h.row).collect();
+    let mut rows = Vec::new();
+    let mut first_change: Vec<Option<(String, String)>> = vec![None; plan.len()];
+    for (ri, cells) in table.rows.iter().enumerate() {
+        let rowno = ri + 1;
+        if held_rows.contains(&rowno) { continue; }
+        let mut out = Vec::new();
+        let mut bad = false;
+        for (pi, (ci, kind, detail, sep, _)) in plan.iter().enumerate() {
+            let raw = cells.get(*ci).map(|c| c.trim().to_string()).unwrap_or_default();
+            let missing = raw.is_empty() || inspect::NA.contains(&raw.as_str());
+            let sepc = if sep == "," { ',' } else { '.' };
+            let mut vals: Vec<String> = if missing {
+                let v = if recipe.na == "keep" { raw.clone() } else { String::new() };
+                match kind { Kind::Money | Kind::QuantityPerUnit => vec![v, String::new()], _ => vec![v] }
+            } else {
+                let conv: Option<Vec<String>> = match kind {
+                    Kind::Integer => Some(vec![raw.strip_prefix('+').unwrap_or(&raw).to_string()]),
+                    Kind::Decimal => dot_number(&raw, sepc).map(|v| vec![v]),
+                    Kind::Money => inspect::money_parts(&raw).and_then(|(a, c)| dot_number(&a, sepc).map(|v| vec![v, c])),
+                    Kind::QuantityPerUnit => inspect::per_unit(&raw).map(|(n, u)| vec![n, u]),
+                    Kind::Date => iso_date(&raw, detail).map(|v| vec![v]),
+                    Kind::Boolean => Some(vec![bool_word(&raw).to_string()]),
+                    _ => Some(vec![raw.clone()]),
+                };
+                match conv {
+                    Some(v) => v,
+                    None => {
+                        held.push(Held { row: rowno, column: report.columns[*ci].name.clone(), code: "DOES_NOT_FIT".into(),
+                            value: raw.clone(), choices: vec!["fix source".into(), "hold".into()] });
+                        bad = true;
+                        vec![]
+                    }
+                }
+            };
+            if !missing && first_change[pi].is_none() && !bad {
+                let after = vals.join(" + ");
+                if after != raw { first_change[pi] = Some((raw.clone(), after)); }
+            }
+            out.append(&mut vals);
+        }
+        if bad { continue; }
+        rows.push((rowno, out));
+    }
+    for (pi, (ci, kind, detail, sep, name)) in plan.iter().enumerate() {
+        let col = &report.columns[*ci];
+        while dropped.first().map(|d| d.0 < *ci).unwrap_or(false) { changes.push(dropped.remove(0).1); }
+        let mut rule = match kind {
+            Kind::Integer => "integer, as is".to_string(),
+            Kind::Decimal => if sep == "," { "decimal, comma -> dot".into() } else { "decimal, as is".into() },
+            Kind::Money => format!("money -> amount + {}_currency{}", col.name, if sep == "," { ", comma -> dot" } else { "" }),
+            Kind::QuantityPerUnit => format!("quantity -> {0}_qty + {0}_unit", col.name),
+            Kind::Date if detail == "unknown" || detail == "mixed" => "date, order unclear: ambiguous rows held".to_string(),
+            Kind::Date => format!("date {} -> ISO", if detail.is_empty() { "ymd" } else { detail }),
+            Kind::Boolean => "boolean -> true/false".into(),
+            Kind::Identifier => "identifier, kept exactly".into(),
+            _ => "text, kept".into(),
+        };
+        if *name != col.name { rule = format!("{rule}; renamed {name}"); }
+        let (before, after) = if col.restricted { ("(withheld)".to_string(), "(withheld)".to_string()) } else { first_change[pi].clone().unwrap_or_default() };
+        changes.push(Change { column: col.name.clone(), rule, before, after });
+    }
+    changes.extend(dropped.into_iter().map(|d| d.1));
+    held.sort_by(|a, b| a.row.cmp(&b.row));
+    Ok(Outcome { header, rows, changes, held, blockers, restricted, input: table.rows.len() })
+}
+
+/// The preview: rules per column with one before/after, the first `n` output rows, held rows, summary.
+pub fn render(o: &Outcome, file: &str, n: usize) -> String {
+    let mut s = format!("AIS // TRANSFORM PREVIEW  {file}\n\n");
+    for c in &o.changes {
+        let ex = if c.before.is_empty() && c.after.is_empty() { String::new() } else { format!("   {} -> {}", c.before, c.after) };
+        s += &format!("  {:<18} {:<36}{ex}\n", c.column, c.rule);
+    }
+    for b in &o.blockers { s += &format!("\n  BLOCKED {b}\n"); }
+    if o.blockers.is_empty() && !o.rows.is_empty() {
+        let shown: Vec<&(usize, Vec<String>)> = o.rows.iter().take(n).collect();
+        let mut w: Vec<usize> = o.header.iter().map(|h| h.chars().count()).collect();
+        let cell = |o: &Outcome, i: usize, v: &str| if o.restricted.iter().any(|r| o.header[i] == *r) && !v.is_empty() { "(withheld)".to_string() } else { v.to_string() };
+        for (_, r) in &shown { for (i, v) in r.iter().enumerate() { w[i] = w[i].max(cell(o, i, v).chars().count()); } }
+        s += "\n  ";
+        for (i, h) in o.header.iter().enumerate() { s += &format!("{:<1$}  ", h, w[i]); }
+        s += "\n";
+        for (_, r) in &shown {
+            s += "  ";
+            for (i, v) in r.iter().enumerate() { s += &format!("{:<1$}  ", cell(o, i, v), w[i]); }
+            s += "\n";
+        }
+        if o.rows.len() > n { s += &format!("  ... {} more rows\n", o.rows.len() - n); }
+    }
+    if !o.held.is_empty() {
+        s += "\nHeld:\n";
+        for h in o.held.iter().take(20) {
+            s += &format!("  row {:<5} {:<18} {:<20} {:<12} choices: {}\n", h.row, h.column, h.code, h.value, h.choices.join(" / "));
+        }
+        if o.held.len() > 20 { s += &format!("  ... {} more\n", o.held.len() - 20); }
+    }
+    let ready = o.ready();
+    s += &format!("\nROWS {} · READY {} · HELD {} · WRITTEN 0\n", o.input, ready, o.input - o.rows.len());
+    s
+}
+
+pub fn render_json(o: &Outcome, file: &str, n: usize) -> String {
+    use inspect::{jarr, js};
+    let changes: Vec<String> = o.changes.iter().map(|c| format!("{{\"column\":{},\"rule\":{},\"before\":{},\"after\":{}}}",
+        js(&c.column), js(&c.rule), js(&c.before), js(&c.after))).collect();
+    let rows: Vec<String> = o.rows.iter().take(n).map(|(r, cells)| {
+        let cells: Vec<String> = cells.iter().enumerate().map(|(i, v)|
+            if o.restricted.contains(&o.header[i]) && !v.is_empty() { "(withheld)".to_string() } else { v.clone() }).collect();
+        format!("{{\"source_row\":{r},\"cells\":{}}}", jarr(&cells))
+    }).collect();
+    let held: Vec<String> = o.held.iter().map(|h| format!("{{\"row\":{},\"column\":{},\"code\":{},\"value\":{},\"choices\":{}}}",
+        h.row, js(&h.column), js(&h.code), js(&h.value), jarr(&h.choices))).collect();
+    format!("{{\"file\":{},\"header\":{},\"changes\":[{}],\"preview\":[{}],\"held\":[{}],\"blockers\":{},\"restricted\":{},\"rows\":{{\"input\":{},\"ready\":{},\"held\":{},\"written\":0}}}}\n",
+        js(file), jarr(&o.header), changes.join(","), rows.join(","), held.join(","), jarr(&o.blockers), jarr(&o.restricted),
+        o.input, o.ready(), o.input - o.rows.len())
+}

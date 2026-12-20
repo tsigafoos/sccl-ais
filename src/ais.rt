@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::inspect;
+use crate::transform;
 use crate::intel::{self, Facts};
 use crate::missions;
 use crate::policy::{self, Disposition};
@@ -262,11 +263,8 @@ fn flag<'a>(args: &[&'a str]) -> &'a str {
 /// Value after `--name` in args, joined to the next `--` flag.
 /// `ais inspect FILE [--json] [--locale L] [--dates D] [--private A,B] [--rows N]`. Reads only.
 fn inspect_cmd(args: &[&str]) -> Result<(), String> {
-    const MAX: u64 = 64 * 1024 * 1024;
     let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais inspect FILE [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
-    let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
-    if len > MAX { return Err(format!("{file}: {len} bytes; ais inspect reads at most 64 MiB")); }
-    let mut bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let mut bytes = read_data(file)?;
     let mut o = inspect::Options::default();
     for (key, slot) in [("--locale", &mut o.locale), ("--dates", &mut o.dates)] {
         let v = opt(args, key);
@@ -283,6 +281,33 @@ fn inspect_cmd(args: &[&str]) -> Result<(), String> {
     }
     let r = inspect::inspect(&bytes, &o)?;
     if args.contains(&"--json") { println!("{}", inspect::render_json(&r, file)); } else { print!("{}", inspect::render(&r, file)); }
+    Ok(())
+}
+
+/// A data file's bytes, at most 64 MiB.
+fn read_data(file: &str) -> Result<Vec<u8>, String> {
+    const MAX: u64 = 64 * 1024 * 1024;
+    let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
+    if len > MAX { return Err(format!("{file}: {len} bytes; at most 64 MiB")); }
+    fs::read(file).map_err(|e| format!("{file}: {e}"))
+}
+
+/// `ais transform FILE [--recipe PATH] [--dates D] [--locale L] [--drop A,B] [--rename old:new,..] [--na blank|keep]
+/// [--private A,B] [--rows N] [--json]`. A preview: nothing is written.
+fn transform_cmd(args: &[&str]) -> Result<(), String> {
+    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais transform FILE [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
+    let bytes = read_data(file)?;
+    let mut r = match opt(args, "--recipe") {
+        p if p.is_empty() => transform::Recipe::default(),
+        p => transform::Recipe::parse(&fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?,
+    };
+    for key in ["dates", "locale", "drop", "rename", "na", "private"] {
+        let v = opt(args, &format!("--{key}"));
+        if !v.is_empty() { r.set(key, &v)?; }
+    }
+    let n: usize = match opt(args, "--rows") { v if v.is_empty() => 10, v => v.parse().map_err(|_| "--rows takes a number")? };
+    let o = transform::transform(&bytes, &r)?;
+    if args.contains(&"--json") { print!("{}", transform::render_json(&o, file, n)); } else { print!("{}", transform::render(&o, file, n)); }
     Ok(())
 }
 
@@ -359,6 +384,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             println!("Mission {id} debriefed and closed.");
         }
         "inspect" => inspect_cmd(args)?,
+        "transform" => transform_cmd(args)?,
         "papertrail" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let only = opt(args, "--mission");

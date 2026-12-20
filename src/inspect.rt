@@ -121,7 +121,7 @@ pub fn detect_delimiter(lines: &[&str]) -> char {
 
 // ---- cell readers -------------------------------------------------------------------
 
-const NA: &[&str] = &["NA", "N/A", "n/a", "na", "null", "NULL", "-", "None"];
+pub const NA: &[&str] = &["NA", "N/A", "n/a", "na", "null", "NULL", "-", "None"];
 const CURRENCIES: &[(&str, &str)] = &[("€", "EUR"), ("$", "USD"), ("£", "GBP"), ("¥", "JPY")];
 const CODES: &[&str] = &["EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "PLN", "CNY", "INR"];
 
@@ -130,7 +130,7 @@ fn all_digits(s: &str) -> bool {
 }
 
 /// A number with an optional sign, digits, and one separator from `seps`; gives the separator used.
-fn number(s: &str, sep: char) -> Option<bool> {
+pub fn number(s: &str, sep: char) -> Option<bool> {
     let t = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
     match t.split_once(sep) {
         None => if all_digits(t) { Some(false) } else { None },
@@ -171,7 +171,7 @@ pub fn per_unit(s: &str) -> Option<(String, String)> {
 }
 
 /// Date shapes: Some("ymd") for ISO, Some("xyz") with the three parts for a/b/c forms.
-fn date_parts(s: &str) -> Option<(u32, u32, u32, bool)> {
+pub fn date_parts(s: &str) -> Option<(u32, u32, u32, bool)> {
     let t = s.trim();
     let sep = ['/', '.', '-'].into_iter().find(|c| t.contains(*c))?;
     let p: Vec<&str> = t.split(sep).collect();
@@ -187,7 +187,7 @@ fn date_parts(s: &str) -> Option<(u32, u32, u32, bool)> {
     Some((a, b, c, false))
 }
 
-fn boolean(s: &str) -> bool {
+pub fn boolean(s: &str) -> bool {
     matches!(s.to_lowercase().as_str(), "true" | "false" | "yes" | "no" | "y" | "n")
 }
 
@@ -273,17 +273,30 @@ fn infer(name: &str, cells: &[&str], delim: char, opts: &Options) -> (Kind, Stri
     (Kind::Text, String::new(), String::new(), issues)
 }
 
-/// Reads `text` (a whole file) and reports what it means.
-pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
+/// A delimited file split into cells: delimiter, header names (trimmed), data rows (untrimmed cells).
+pub struct Table {
+    pub delimiter: char,
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// UTF-8 check, BOM strip, blank lines skipped, delimiter detected, lines split.
+pub fn read_table(bytes: &[u8]) -> Result<Table, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8 (byte {}); convert the file first", e.valid_up_to()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() { return Err("the file is empty".to_string()); }
-    let delim = detect_delimiter(&lines);
-    let header: Vec<String> = split(lines[0], delim).into_iter().map(|h| h.trim().to_string()).collect();
+    let delimiter = detect_delimiter(&lines);
+    let header = split(lines[0], delimiter).into_iter().map(|h| h.trim().to_string()).collect();
+    let rows = lines[1..].iter().map(|l| split(l, delimiter)).collect();
+    Ok(Table { delimiter, header, rows })
+}
+
+/// Reads `bytes` (a whole file) and reports what it means.
+pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
+    let Table { delimiter: delim, header, rows } = read_table(bytes)?;
     let width = header.len();
     let mut notes = Vec::new();
-    let rows: Vec<Vec<String>> = lines[1..].iter().map(|l| split(l, delim)).collect();
     let mut ragged = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         if r.len() != width { ragged.push(i + 1); }
@@ -358,7 +371,7 @@ pub fn render(r: &Report, file: &str) -> String {
     s
 }
 
-fn js(t: &str) -> String {
+pub fn js(t: &str) -> String {
     let mut o = String::from("\"");
     for c in t.chars() {
         match c {
@@ -373,7 +386,7 @@ fn js(t: &str) -> String {
     o
 }
 
-fn jarr(v: &[String]) -> String {
+pub fn jarr(v: &[String]) -> String {
     format!("[{}]", v.iter().map(|x| js(x)).collect::<Vec<_>>().join(","))
 }
 
