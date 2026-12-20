@@ -42,6 +42,11 @@ pub fn run(words: &[u8], input: &[u8], output: &[u8], append: bool) -> i32 {
     rsh_run(words, input, output, if append { 1 } else { 0 })
 }
 
+/// Runs `words` with stdout and stderr sent to /dev/null (for tools whose messages AIS words itself).
+pub fn run_quiet(words: &[u8]) -> i32 {
+    rsh_run(words, b"", b"/dev/null", 2)
+}
+
 /// As PID 1: mounts /proc, /sys, /dev, /tmp and takes the console. Gives true if PID 1.
 pub fn init() -> bool {
     rsh_init() == 1

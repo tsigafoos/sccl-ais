@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn rsh_sethostname(n: *const u8, nl: usize) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
+pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
 pub fn init() -> bool { unsafe { rsh_init() == 1 } }
 pub fn reap() { unsafe { rsh_reap() } }
 pub fn power_off(r: bool) -> ! { unsafe { rsh_poweroff(r as u32) } }

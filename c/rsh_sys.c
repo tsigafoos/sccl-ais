@@ -208,10 +208,11 @@ int32_t rsh_run(const uint8_t *words, size_t words_len, const uint8_t *input, si
             }
             if (s + 1 < stages) sc2(SYS_dup2, fds[1], 1);
             else if (has_out) {
-                long flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+                long flags = O_WRONLY | O_CREAT | O_CLOEXEC | ((append & 1) ? O_APPEND : O_TRUNC);
                 long fd = sc4(SYS_openat, AT_FDCWD, out_path, flags, 0644);
                 if (fd < 0) { say("rsh: can't open output\n"); die(1); }
                 sc2(SYS_dup2, fd, 1);
+                if (append & 2) sc2(SYS_dup2, fd, 2);  // bit 2: stderr goes there too
             }
             // dup2 clears O_CLOEXEC on 0 and 1; every other pipe end closes at exec.
             exec_stage(argv[s]);

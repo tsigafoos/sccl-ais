@@ -106,13 +106,22 @@ const NEWKEYFILE: &str = "/tmp/.ais-newkey";
 
 /// Runs one program with `args`, on the terminal. Gives its exit status.
 fn tool(args: &[&str]) -> i32 {
+    sys::run(&words(args), b"", b"", false)
+}
+
+/// As `tool`, with its own messages hidden.
+fn tool_quiet(args: &[&str]) -> i32 {
+    sys::run_quiet(&words(args))
+}
+
+fn words(args: &[&str]) -> Vec<u8> {
     let mut w = Vec::new();
     for a in args {
         w.extend_from_slice(a.as_bytes());
         w.push(0);
     }
     w.push(0);
-    sys::run(&w, b"", b"", false)
+    w
 }
 
 /// Writes `code` to a RAM key file readable only by root, runs `f`, then removes the file.
@@ -135,7 +144,7 @@ pub fn can_seal() -> bool {
 
 /// Opens a sealed vault with `code` and mounts it at /vault. Err if the code is wrong (or it fails).
 pub fn unlock(dev: &str, code: &str) -> Result<(), String> {
-    let st = with_key(KEYFILE, code, || tool(&[CRYPTSETUP, "open", "--disable-locks", "--key-file", KEYFILE, dev, MAPPED]))?;
+    let st = with_key(KEYFILE, code, || tool_quiet(&[CRYPTSETUP, "open", "--disable-locks", "--key-file", KEYFILE, dev, MAPPED]))?;
     if st != 0 {
         return Err("the vault did not open".into());
     }
@@ -195,7 +204,7 @@ pub fn seal(dev: &str, code: &str, grow: bool) -> Result<(), String> {
     if st != 0 {
         return Err("sealing failed (cryptsetup luksFormat)".into());
     }
-    let st = with_key(KEYFILE, code, || tool(&[CRYPTSETUP, "open", "--disable-locks", "--key-file", KEYFILE, dev, MAPPED]))?;
+    let st = with_key(KEYFILE, code, || tool_quiet(&[CRYPTSETUP, "open", "--disable-locks", "--key-file", KEYFILE, dev, MAPPED]))?;
     if st != 0 {
         return Err("the new vault did not open".into());
     }
