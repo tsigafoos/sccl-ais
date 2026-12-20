@@ -1,6 +1,6 @@
 # AIS Commands v2: first `ais` commands + discretion, Design
 
-Date: 2026-12-20 · Status: draft for Tim · Scope: roadmap piece 3 (no model needed)
+Date: 2026-12-20 · Status: approved by Tim · Scope: roadmap piece 3 (no model needed)
 Roadmap source: docs/roadmap/ais-commands.md
 
 ## 1. Goal
@@ -73,9 +73,9 @@ Rules, first match wins:
 
 (RECONSIDER is reserved for the model in piece 2: it can only make a decision stricter, never looser.)
 
-`ais act` then: PROCEED runs and logs; ESCALATE shows the report and asks the Controller to confirm
-with the access code (one-off approval, logged as `approved`); REQUISITION, INVESTIGATE and STAND DOWN refuse
-and log. Escalation prompts use the existing echo-off code path.
+`ais act` then: PROCEED runs and logs; ESCALATE shows the report and asks the Controller `Approve? [y/N]`
+(one-off approval, logged as `approved` or `denied`); REQUISITION, INVESTIGATE and STAND DOWN refuse
+and log. Only an exact `y` or `yes` approves; anything else, including Enter, denies.
 
 Properties to prove (Rattle contracts on `decide`, stretch goal) and to test now:
 - standdown ⇒ STAND DOWN, always.
@@ -106,9 +106,9 @@ Disposition           : PROCEED | ...
 Host tests: policy truth table (every class × autonomy × escalation × flags) plus the four properties as
 exhaustive checks; mission lifecycle in a temp dir; papertrail append/parse; renderer golden outputs.
 QEMU serial: orient after first boot; mission new → act mkdir (PROCEED) → act cp over a file (ESCALATE,
-wrong then right code) → debrief → papertrail shows all; standdown → act ls gives STAND DOWN.
+n then y) → debrief → papertrail shows all; standdown → act ls gives STAND DOWN.
 
 ## 7. Open questions for Tim
 1. ~~Should the Controller's own typed commands also pass the gate?~~ Decided (Tim, 2026-12-20): only the
    Agent's actions (`ais act`). Controller commands run as today and are logged to the papertrail.
-2. `ais act` approval: access code each time (draft), or a y/N confirm?
+2. ~~`ais act` approval: access code or y/N?~~ Decided (Tim, 2026-12-20): y/N confirm.
