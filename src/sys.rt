@@ -26,6 +26,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_echo(on: u32) -> i32;
     #[unconfined]
+    safe fn rsh_raw(on: u32) -> i32;
+    #[unconfined]
     safe fn rsh_sethostname(name: &[u8]) -> i32;
 }
 
@@ -71,6 +73,11 @@ pub fn mount(source: &str, target: &str, fstype: &str) -> i32 {
 /// Shows (true) or hides (false) what's typed on the terminal.
 pub fn echo(on: bool) {
     let _ = rsh_echo(if on { 1 } else { 0 });
+}
+
+/// Raw keyboard input (true) for the line editor, or normal line input (false). False if stdin is no terminal.
+pub fn raw(on: bool) -> bool {
+    rsh_raw(if on { 1 } else { 0 }) == 0
 }
 
 /// Sets the hostname. Gives 0, or -errno.
