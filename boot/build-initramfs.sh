@@ -12,6 +12,9 @@
 #               samples: fizzbuzz, explorer)
 #   --modules KVER  ship the keyboard modules (xhci-pci, usbhid, i2c-hid ...) of
 #               /lib/modules/KVER, for USB images. KVER must match the kernel.
+#   --vault-tools   ship cryptsetup, mke2fs and sgdisk (with their shared
+#               libraries and loader) in /sbin, so the wizard can grow and seal
+#               the vault (LUKS2). Taken from the build host.
 #
 # Needs: cpio, gzip. No root: /dev/console comes from the kernel's built-in
 # initramfs, and rsh mounts devtmpfs on /dev at start.
@@ -24,11 +27,13 @@ if [[ $# -gt 0 && $1 != --* ]]; then out=$1; shift; fi
 busybox=0
 extra=""
 kver=""
+vtools=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --busybox) busybox=1 ;;
     --extra) extra=${2:?--extra needs a folder}; shift ;;
     --modules) kver=${2:?--modules needs a kernel version}; shift ;;
+    --vault-tools) vtools=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -90,6 +95,27 @@ if [[ -n $kver ]]; then
     fi
   done
   echo "modules: $(wc -l < "$root/lib/rsh-modules/order") of ${#mods[@]} found for $kver"
+fi
+
+if [[ $vtools == 1 ]]; then
+  # Copies a binary and every library ldd lists for it (with the loader) to the
+  # same path in the image, so dynamic tools run from the initramfs.
+  ship() {
+    local bin=$1 dest=$2 lib
+    install -D -m 0755 "$bin" "$root$dest"
+    for lib in $(ldd "$bin" | grep -o '/[^ ]*' | sort -u); do
+      [[ -e $root$lib ]] || install -D -m 0755 "$(readlink -f "$lib")" "$root$lib"
+    done
+  }
+  for t in cryptsetup mke2fs sgdisk; do
+    p=$(command -v "$t" || true)
+    [[ -z $p && -x /sbin/$t ]] && p=/sbin/$t
+    [[ -z $p && -x /usr/sbin/$t ]] && p=/usr/sbin/$t
+    [[ -n $p ]] || { echo "$t not found (Arch: pacman -S cryptsetup e2fsprogs gptfdisk)" >&2; exit 1; }
+    ship "$p" "/sbin/$t"
+  done
+  mkdir -p "$root/run/cryptsetup" "$root/dev/mapper"
+  echo "vault tools: cryptsetup mke2fs sgdisk ($(du -sh "$root" | cut -f1) so far)"
 fi
 
 # Sample files for `ais inspect` (read-only demo data).

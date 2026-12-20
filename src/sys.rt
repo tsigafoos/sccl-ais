@@ -28,6 +28,10 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_raw(on: u32) -> i32;
     #[unconfined]
+    safe fn rsh_umount(target: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_rereadpt(dev: &[u8]) -> i32;
+    #[unconfined]
     safe fn rsh_sethostname(name: &[u8]) -> i32;
 }
 
@@ -78,6 +82,16 @@ pub fn echo(on: bool) {
 /// Raw keyboard input (true) for the line editor, or normal line input (false). False if stdin is no terminal.
 pub fn raw(on: bool) -> bool {
     rsh_raw(if on { 1 } else { 0 }) == 0
+}
+
+/// Unmounts `target`. Gives 0, or -errno.
+pub fn umount(target: &str) -> i32 {
+    rsh_umount(target.as_bytes())
+}
+
+/// Makes the kernel re-read `disk`'s partition table. Gives 0, or -errno.
+pub fn reread_partitions(disk: &str) -> i32 {
+    rsh_rereadpt(disk.as_bytes())
 }
 
 /// Sets the hostname. Gives 0, or -errno.

@@ -97,6 +97,16 @@ x86_64_defconfig + `boot/kernel/ais.config` with every driver AIS needs built in
 NVMe/SATA/virtio, ext4/vfat, framebuffer + TER16x32, dm-crypt, wired NICs. No modules, so build the initramfs
 without `--modules` and pass `out/kernel/vmlinuz-ais` to make-usb-image.sh.
 
+## Sealed vault
+
+First boot screen 04b offers to seal the vault with the access code: LUKS2 (aes-xts, argon2id) via
+`cryptsetup`, optionally growing the AIS-VAULT partition to the end of the device first. Build the initramfs with
+`--vault-tools` so the image carries `cryptsetup`, `mke2fs` and `sgdisk` (taken from the build host; on Arch:
+`pacman -S cryptsetup e2fsprogs gptfdisk`). Without them, 04b is skipped and the vault stays plain.
+At boot one prompt both unlocks the vault and logs in; three wrong codes power off. `ais reset` re-keys the vault
+when the code changes. There is no recovery: a forgotten code means a lost vault. Spec:
+docs/specs/2026-12-20-ais-sealed-vault-design.md.
+
 ## Bootable USB
 
 ```sh
