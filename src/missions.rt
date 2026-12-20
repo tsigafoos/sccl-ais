@@ -21,10 +21,15 @@ fn dir(root: &str) -> String {
     format!("{root}/missions")
 }
 
+/// Temp file, flush to disk, rename, flush the directory: survives a power cut.
 fn write(path: &str, text: &str) -> Result<(), String> {
+    use std::io::Write;
     let tmp = format!("{path}.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("{tmp}: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{tmp}: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
+    if let Some(d) = std::path::Path::new(path).parent() { if let Ok(d) = fs::File::open(d) { let _ = d.sync_all(); } }
+    Ok(())
 }
 
 /// Every mission, oldest first.

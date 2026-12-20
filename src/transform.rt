@@ -71,6 +71,8 @@ pub struct Change {
 
 pub struct Outcome {
     pub header: Vec<String>,
+    /// Per output column: "string", "integer", "decimal", "date" or "boolean" (how Format writes it).
+    pub types: Vec<&'static str>,
     /// (source row number from 1, cells).
     pub rows: Vec<(usize, Vec<String>)>,
     pub changes: Vec<Change>,
@@ -138,6 +140,7 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
     let mut blockers = Vec::new();
     let mut held: Vec<Held> = report.held;
     let mut header = Vec::new();
+    let mut types: Vec<&'static str> = Vec::new();
     let mut changes = Vec::new();
     let mut dropped: Vec<(usize, Change)> = Vec::new();
     let mut restricted = Vec::new();
@@ -157,9 +160,12 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
             blockers.push(format!("{}: more than one unit; split the file or convert by hand first", col.name));
         }
         match col.kind {
-            Kind::Money => { header.push(name.clone()); header.push(format!("{name}_currency")); }
-            Kind::QuantityPerUnit => { header.push(format!("{name}_qty")); header.push(format!("{name}_unit")); }
-            _ => header.push(name.clone()),
+            Kind::Money => { header.push(name.clone()); header.push(format!("{name}_currency")); types.extend(["decimal", "string"]); }
+            Kind::QuantityPerUnit => { header.push(format!("{name}_qty")); header.push(format!("{name}_unit")); types.extend(["integer", "string"]); }
+            _ => {
+                header.push(name.clone());
+                types.push(match col.kind { Kind::Integer => "integer", Kind::Decimal => "decimal", Kind::Date => "date", Kind::Boolean => "boolean", _ => "string" });
+            }
         }
         plan.push((ci, col.kind.clone(), col.detail.clone(), col.separator.clone(), name.clone()));
     }
@@ -227,7 +233,7 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
     }
     changes.extend(dropped.into_iter().map(|d| d.1));
     held.sort_by(|a, b| a.row.cmp(&b.row));
-    Ok(Outcome { header, rows, changes, held, blockers, restricted, input: table.rows.len() })
+    Ok(Outcome { header, types, rows, changes, held, blockers, restricted, input: table.rows.len() })
 }
 
 /// The preview: rules per column with one before/after, the first `n` output rows, held rows, summary.

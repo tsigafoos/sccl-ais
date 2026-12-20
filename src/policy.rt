@@ -105,6 +105,12 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
         "forget" | "exit" => Class::Irreversible,
         "ais" => match args.first().copied() {
             None => Class::Observe,
+            // `ais transform .. --out PATH` writes a file: new is reversible, replacing one is an overwrite.
+            Some("transform") if args.contains(&"--out") => {
+                let i = args.iter().position(|a| *a == "--out").unwrap_or(0);
+                match args.get(i + 1) { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown }
+            }
+            Some("receipts") => Class::Observe,
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting

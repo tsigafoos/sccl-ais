@@ -116,6 +116,12 @@ sudo dd if=out/rsh-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
 
 On the target PC, turn off Secure Boot (the image isn't signed) and pick the USB stick in the boot menu. rsh talks on the screen. Kernel messages also go to the serial port.
 
+## Prompt keys
+
+Up/Down walk the command history (kept in `/vault/history`, 500 lines, across boots). Left/Right, Home/End,
+Backspace/Delete, Ctrl-A/E (line start/end), Ctrl-U (clear to start), Ctrl-C (drop the line), Ctrl-D (end).
+Access codes are read by their own prompts and never enter the history.
+
 ## AIS (Agent in Shell)
 
 On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `/vault`.
@@ -139,6 +145,9 @@ unit, date, boolean, text), missing values, restricted columns and rows it would
 `ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename old:new] [--na keep]`
 previews the clean, typed result (ISO dates, dot decimals, money and quantities split into value + unit) without
 writing anything; ambiguous rows stay held until the recipe decides.
+`--out PATH [--format csv|json|md]` writes the ready rows, but only when nothing is blocked or held
+(`--skip-held` writes the ready rows anyway, `--replace` overwrites). Each write files a receipt (rows, sha256 of
+output and source) in `/vault/receipts.log`; `ais receipts` lists them.
 Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
