@@ -99,6 +99,9 @@ without `--modules` and pass `out/kernel/vmlinuz-ais` to make-usb-image.sh.
 
 ## Bootable USB
 
+Easiest: `boot/write-stick.sh [--fresh] [out/ais.img]` lists only USB disks, makes you type the device back,
+unmounts, writes, syncs and checks the partitions. `--fresh` gives the stick an empty vault (wizard on first boot).
+
 ```sh
 boot/build-initramfs.sh bazel-bin/shell/rsh out/usb.cpio.gz --modules $(uname -r)
 boot/make-usb-image.sh out/vmlinuz out/usb.cpio.gz out/rsh-usb.img
