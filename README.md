@@ -109,6 +109,12 @@ sudo dd if=out/rsh-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
 
 On the target PC, turn off Secure Boot (the image isn't signed) and pick the USB stick in the boot menu. rsh talks on the screen. Kernel messages also go to the serial port.
 
+## Prompt keys
+
+Up/Down walk the command history (kept in `/vault/history`, 500 lines, across boots). Left/Right, Home/End,
+Backspace/Delete, Ctrl-A/E (line start/end), Ctrl-U (clear to start), Ctrl-C (drop the line), Ctrl-D (end).
+Access codes are read by their own prompts and never enter the history.
+
 ## AIS (Agent in Shell)
 
 On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `/vault`.

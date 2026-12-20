@@ -1,0 +1,124 @@
+#[path = "../src/lineedit.rt"]
+mod lineedit;
+use lineedit::*;
+
+fn feed(keys: &[u8], hist: &mut Vec<String>) -> Read {
+    let mut it = keys.iter().copied();
+    let mut screen = String::new();
+    read_line("> ", 80, hist, &mut || it.next(), &mut |s: &str| screen.push_str(s))
+}
+fn line(s: &str) -> Read { Read::Line(s.to_string()) }
+const UP: &[u8] = b"\x1b[A";
+const DOWN: &[u8] = b"\x1b[B";
+const LEFT: &[u8] = b"\x1b[D";
+
+#[test]
+fn typing_and_enter() {
+    let mut h = Vec::new();
+    assert_eq!(feed(b"ls -1\r", &mut h), line("ls -1"));
+    assert_eq!(h, ["ls -1"]);
+}
+
+#[test]
+fn up_and_down_walk_history_and_keep_the_draft() {
+    let mut h = vec!["one".to_string(), "two".to_string()];
+    assert_eq!(feed(&[UP, b"\r"].concat(), &mut h), line("two"));
+    let mut h = vec!["one".to_string(), "two".to_string()];
+    assert_eq!(feed(&[UP, UP, UP, b"\r"].concat(), &mut h), line("one"));
+    let mut h = vec!["one".to_string(), "two".to_string()];
+    assert_eq!(feed(&[b"dra".as_slice(), UP, UP, DOWN, DOWN, b"ft\r"].concat(), &mut h), line("draft"));
+}
+
+#[test]
+fn editing_in_the_middle() {
+    let mut h = Vec::new();
+    assert_eq!(feed(&[b"ac".as_slice(), LEFT, b"b\r"].concat(), &mut h), line("abc"));
+    assert_eq!(feed(b"abx\x7fc\r", &mut h), line("abc"));
+    assert_eq!(feed(&[b"abc".as_slice(), b"\x01", b"\x1b[3~", b"\r"].concat(), &mut h), line("bc"));
+    assert_eq!(feed(b"junk\x15ok\r", &mut h), line("ok"));
+}
+
+#[test]
+fn ctrl_keys_and_utf8() {
+    let mut h = Vec::new();
+    assert_eq!(feed(b"\x04", &mut h), Read::End);
+    assert_eq!(feed(b"oops\x03", &mut h), line(""));
+    assert_eq!(feed("caf\u{e9}\x7f\u{e8}\r".as_bytes(), &mut h), line("caf\u{e8}"));
+    assert_eq!(feed(b"a\tb\r", &mut h), line("ab"));
+}
+
+#[test]
+fn history_skips_blanks_and_repeats_and_is_capped() {
+    let mut h = Vec::new();
+    remember(&mut h, "  ");
+    remember(&mut h, "ls");
+    remember(&mut h, "ls");
+    assert_eq!(h, ["ls"]);
+    for i in 0..600 { remember(&mut h, &format!("c{i}")); }
+    assert_eq!(h.len(), MAX_HISTORY);
+    assert_eq!(h.last().unwrap(), "c599");
+}
+
+/// A tiny terminal: applies CR, LF, ESC[nA/B/C/D, ESC[J, ESC[K and printable text with auto-wrap,
+/// so the test sees what the screen shows.
+fn screen(bytes: &str, w: usize, h: usize) -> Vec<String> {
+    let mut g = vec![vec![' '; w]; h];
+    let (mut r, mut c, mut pending) = (0usize, 0usize, false);
+    let cs: Vec<char> = bytes.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let ch = cs[i];
+        if ch == '\x1b' && cs.get(i + 1) == Some(&'[') {
+            let mut j = i + 2; let mut n = 0usize; let mut has = false;
+            while cs[j].is_ascii_digit() { n = n * 10 + cs[j].to_digit(10).unwrap() as usize; j += 1; has = true; }
+            let n1 = if has { n } else { 1 };
+            match cs[j] {
+                'A' => r = r.saturating_sub(n1), 'B' => r += n1, 'C' => c = (c + n1).min(w - 1), 'D' => c = c.saturating_sub(n1),
+                'J' => { for x in c..w { g[r][x] = ' '; } for y in r + 1..h { g[y] = vec![' '; w]; } }
+                'K' => for x in c..w { g[r][x] = ' ' },
+                _ => {}
+            }
+            pending = false; i = j + 1; continue;
+        }
+        match ch {
+            '\r' => { c = 0; pending = false; }
+            '\n' => { r += 1; pending = false; }
+            _ => {
+                if pending { r += 1; c = 0; pending = false; }
+                g[r][c] = ch;
+                if c == w - 1 { pending = true; } else { c += 1; }
+            }
+        }
+        i += 1;
+    }
+    g.into_iter().map(|row| row.into_iter().collect::<String>().trim_end().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+fn run_screen(keys: &[u8], w: usize) -> (Read, Vec<String>) {
+    let mut it = keys.iter().copied();
+    let mut out = String::new();
+    let mut h = Vec::new();
+    let r = read_line("$ ", w, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s));
+    (r, screen(&out, w, 20))
+}
+
+#[test]
+fn wrapped_line_edits_in_place() {
+    // 10 columns: "$ " + 14 chars wraps onto a second row. Left arrows and an insert must not add rows.
+    let keys = [b"abcdefghijklmn".as_slice(), LEFT, LEFT, LEFT, LEFT, LEFT, LEFT, LEFT, LEFT, LEFT, b"X\r"].concat();
+    let (r, rows) = run_screen(&keys, 10);
+    assert_eq!(r, line("abcdeXfghijklmn"));
+    assert_eq!(rows, ["$ abcdeXfg", "hijklmn"]);
+}
+
+#[test]
+fn exact_width_and_history_on_wrapped_lines() {
+    let (r, rows) = run_screen(b"abcdefgh\x7fh\r", 10); // fills the row exactly
+    assert_eq!(r, line("abcdefgh"));
+    assert_eq!(rows, ["$ abcdefgh"]);
+    let mut out = String::new();
+    let mut h = vec!["a long command that wraps".to_string(), "ls".to_string()];
+    let mut it = [UP, UP, DOWN].concat().into_iter();
+    let _ = read_line("$ ", 10, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s));
+    assert_eq!(screen(&out, 10, 20), ["$ ls"]);
+}

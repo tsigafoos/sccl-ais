@@ -16,6 +16,7 @@ mod conf;
 mod format;
 mod inspect;
 mod intel;
+mod lineedit;
 mod missions;
 mod policy;
 mod report;
@@ -30,7 +31,7 @@ mod zones;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -1153,6 +1154,7 @@ fn main() {
         next_watch: 0,
     };
     let stdin = io::stdin();
+    let mut history: Vec<String> = if pid1 { load_history() } else { Vec::new() };
     let mut status = 0;
     loop {
         if pid1 {
@@ -1166,10 +1168,26 @@ fn main() {
             (Some(a), Some(s)) => format!("{a}@{s}"),
             _ => "rsh".to_string(),
         };
-        if status == 0 { print!("{who}:{dir}# ") } else { print!("[{status}] {who}:{dir}# ") }
-        let _ = io::stdout().flush();
+        let prompt = if status == 0 { format!("{who}:{dir}# ") } else { format!("[{status}] {who}:{dir}# ") };
 
         let mut line = String::new();
+        // Line editor (arrows, history) when stdin is a terminal; plain lines otherwise.
+        if sys::raw(true) {
+            let read = {
+                let mut input = stdin.lock();
+                let mut next = || { let mut b = [0u8; 1]; match input.read(&mut b) { Ok(1) => Some(b[0]), _ => None } };
+                let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
+                lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out)
+            };
+            sys::raw(false);
+            match read {
+                lineedit::Read::Line(l) => { line = l; if pid1 { save_history(&history); } }
+                lineedit::Read::End if !pid1 => return,
+                lineedit::Read::End => { println!("(type 'exit' to power off)"); continue; }
+            }
+        } else {
+        print!("{prompt}");
+        let _ = io::stdout().flush();
         match stdin.read_line(&mut line) {
             Ok(0) if !pid1 => return, // Ctrl-D
             Ok(0) => {
@@ -1182,6 +1200,7 @@ fn main() {
                 continue;
             }
         }
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         if !words.is_empty() {
             status = run(&mut sh, &words);
@@ -1190,5 +1209,20 @@ fn main() {
                 ais::log("controller", &words, "", &status.to_string());
             }
         }
+    }
+}
+
+const HISTORY: &str = "/vault/history";
+
+/// Command history kept in the vault across boots (nothing is kept without a vault).
+fn load_history() -> Vec<String> {
+    fs::read_to_string(HISTORY).map(|t| t.lines().map(|l| l.to_string()).collect()).unwrap_or_default()
+}
+
+fn save_history(history: &[String]) {
+    if fs::metadata("/vault").map(|m| m.is_dir()).unwrap_or(false) {
+        let mut text = history.join("\n");
+        text.push('\n');
+        let _ = vault::write_atomic(HISTORY, &text);
     }
 }
