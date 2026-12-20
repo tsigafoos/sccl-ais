@@ -22,7 +22,7 @@ pub fn append(path: &str, e: &Entry) -> Result<(), String> {
     let line = format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.time, clean(&e.actor), clean(&e.mission),
         clean(&e.disposition), clean(&e.status), clean(&e.command));
     let mut f = OpenOptions::new().create(true).append(true).open(path).map_err(|ee| format!("{path}: {ee}"))?;
-    f.write_all(line.as_bytes()).map_err(|ee| format!("{path}: {ee}"))
+    f.write_all(line.as_bytes()).and_then(|_| f.sync_data()).map_err(|ee| format!("{path}: {ee}"))
 }
 
 /// Every entry, oldest first. Malformed lines are skipped.

@@ -62,10 +62,18 @@ pub fn find_and_mount() -> Option<String> {
 }
 
 /// Writes `text` to `path` through a temp file and a rename, so a crash leaves the old file.
+/// Both the data and the rename are flushed to disk before it returns, so pulling the power
+/// afterwards keeps the new file.
 pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
+    use std::io::Write;
     let tmp = format!("{path}.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("{tmp}: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+    f.write_all(text.as_bytes()).map_err(|e| format!("{tmp}: {e}"))?;
+    f.sync_all().map_err(|e| format!("{tmp}: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
+    let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if let Ok(d) = fs::File::open(dir) { let _ = d.sync_all(); }
+    Ok(())
 }
 
 /// The saved config, or None if there is none.
