@@ -129,6 +129,9 @@ Short forms: `orient`, `mission`, `sitrep`, `debrief`, `papertrail`, `discretion
 `ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]` reads a
 CSV/TSV/semicolon file and reports each column's meaning (identifier, integer, decimal, money, quantity per
 unit, date, boolean, text), missing values, restricted columns and rows it would hold back. It never writes.
+`ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename old:new] [--na keep]`
+previews the clean, typed result (ISO dates, dot decimals, money and quantities split into value + unit) without
+writing anything; ambiguous rows stay held until the recipe decides.
 Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
