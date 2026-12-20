@@ -90,6 +90,13 @@ Add `--busybox` to get grep, vi and the rest as programs to run. Leave it out fo
 
 To test today without Rattle, use `boot/build-standin.sh` in step 1, or boot `standin/rsh-usb-standin.img` directly with `boot/run-qemu-uefi.sh`.
 
+## AIS kernel
+
+`boot/build-kernel.sh` (on OMEN) builds a pinned LTS kernel (6.18 series) from kernel.org, checksum-verified,
+x86_64_defconfig + `boot/kernel/ais.config` with every driver AIS needs built in: keyboard, USB storage,
+NVMe/SATA/virtio, ext4/vfat, framebuffer + TER16x32, dm-crypt, wired NICs. No modules, so build the initramfs
+without `--modules` and pass `out/kernel/vmlinuz-ais` to make-usb-image.sh.
+
 ## Bootable USB
 
 ```sh
