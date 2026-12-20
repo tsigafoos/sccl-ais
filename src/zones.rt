@@ -1,0 +1,92 @@
+//! Named time zones for the wizard, with daylight saving rules. No tz database:
+//! a short list of common zones and the four DST rules they use.
+
+/// Daylight saving rule.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dst { No, Us, Eu, Au, Nz }
+
+/// (id, label shown in the wizard, standard offset in minutes, DST rule).
+pub const ZONES: &[(&str, &str, i64, Dst)] = &[
+    ("pacific", "Pacific: Los Angeles, Seattle, Vancouver", -480, Dst::Us),
+    ("mountain", "Mountain: Denver, Salt Lake City, Calgary", -420, Dst::Us),
+    ("arizona", "Arizona: Phoenix (no daylight saving)", -420, Dst::No),
+    ("central", "Central: Chicago, Dallas, Winnipeg", -360, Dst::Us),
+    ("eastern", "Eastern: New York, Toronto, Miami", -300, Dst::Us),
+    ("alaska", "Alaska: Anchorage", -540, Dst::Us),
+    ("hawaii", "Hawaii: Honolulu", -600, Dst::No),
+    ("saopaulo", "Brazil: Sao Paulo, Rio de Janeiro", -180, Dst::No),
+    ("utc", "UTC / GMT (no daylight saving)", 0, Dst::No),
+    ("london", "UK and Ireland: London, Dublin, Lisbon", 0, Dst::Eu),
+    ("paris", "Central Europe: Paris, Berlin, Madrid, Rome", 60, Dst::Eu),
+    ("athens", "Eastern Europe: Athens, Helsinki, Kyiv", 120, Dst::Eu),
+    ("moscow", "Moscow, Istanbul", 180, Dst::No),
+    ("dubai", "Gulf: Dubai, Abu Dhabi", 240, Dst::No),
+    ("india", "India: Mumbai, Delhi, Bengaluru", 330, Dst::No),
+    ("china", "China, Singapore, Perth", 480, Dst::No),
+    ("japan", "Japan, Korea: Tokyo, Seoul", 540, Dst::No),
+    ("brisbane", "Queensland: Brisbane", 600, Dst::No),
+    ("sydney", "East Australia: Sydney, Melbourne", 600, Dst::Au),
+    ("auckland", "New Zealand: Auckland", 720, Dst::Nz),
+];
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Year of a day number.
+fn year_of(days: i64) -> i64 {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mp = (5 * (doe - (365 * yoe + yoe / 4 - yoe / 100)) + 2) / 153;
+    let y = yoe + era * 400;
+    if mp >= 10 { y + 1 } else { y }
+}
+
+/// Day number of the n-th Sunday (n >= 1) of a month, or the last one if n == 0.
+fn sunday(y: i64, m: i64, n: i64) -> i64 {
+    // 1970-01-01 was a Thursday; (days + 4) % 7 == 0 is a Sunday.
+    if n == 0 {
+        let next = if m == 12 { days_from_civil(y + 1, 1, 1) } else { days_from_civil(y, m + 1, 1) };
+        let last = next - 1;
+        last - (last + 4).rem_euclid(7)
+    } else {
+        let first = days_from_civil(y, m, 1);
+        let first_sun = first + (7 - (first + 4).rem_euclid(7)) % 7;
+        first_sun + 7 * (n - 1)
+    }
+}
+
+/// Offset from UTC in minutes for a zone id at a Unix time. Unknown ids give 0.
+pub fn offset_minutes(zone: &str, unix: i64) -> i64 {
+    let Some(&(_, _, std, rule)) = ZONES.iter().find(|z| z.0 == zone) else { return 0 };
+    let y = year_of(unix.div_euclid(86400));
+    let at = |day: i64, utc_minutes: i64| day * 86400 + utc_minutes * 60;
+    let dst = match rule {
+        Dst::No => false,
+        // 2:00 local standard time on the 2nd Sunday of March to 2:00 local daylight time on the 1st Sunday of November.
+        Dst::Us => unix >= at(sunday(y, 3, 2), 120 - std) && unix < at(sunday(y, 11, 1), 60 - std),
+        // 01:00 UTC on the last Sunday of March to 01:00 UTC on the last Sunday of October.
+        Dst::Eu => unix >= at(sunday(y, 3, 0), 60) && unix < at(sunday(y, 10, 0), 60),
+        // Southern hemisphere: on from the 1st Sunday of October, off at the 1st Sunday of April (2:00 standard).
+        Dst::Au => unix < at(sunday(y, 4, 1), 120 - std) || unix >= at(sunday(y, 10, 1), 120 - std),
+        // On from the last Sunday of September, off at the 1st Sunday of April.
+        Dst::Nz => unix < at(sunday(y, 4, 1), 120 - std) || unix >= at(sunday(y, 9, 0), 120 - std),
+    };
+    if dst { std + 60 } else { std }
+}
+
+/// Zone choices for the wizard: (id, label), plus "other" for a typed UTC offset.
+pub fn choices() -> Vec<(&'static str, &'static str)> {
+    let mut v: Vec<(&str, &str)> = ZONES.iter().map(|z| (z.0, z.1)).collect();
+    v.push(("other", "Other: type a UTC offset in hours"));
+    v
+}

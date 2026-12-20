@@ -1,0 +1,179 @@
+//! AIS boot sequence: find the vault, then run the wizard or ask for the access code.
+//! Also the `ais` builtin (status, reset).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::report::{self, VaultFacts};
+use crate::seal;
+use crate::sys;
+use crate::vault;
+use crate::wizard::{self, Io};
+
+/// Who is in the shell after boot. `None` fields mean AIS is not configured.
+pub struct Session {
+    pub agent: Option<String>,
+    pub sphere: Option<String>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn echo(on: bool) {
+    sys::echo(on)
+}
+
+/// What the vault holds, for the readiness report.
+fn facts() -> VaultFacts {
+    let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).ok();
+    VaultFacts {
+        orders: orders.is_some(),
+        orders_has_sop: orders.map(|t| t.contains("## Standard Operating Procedures")).unwrap_or(false),
+        armoury: vault::exists("armoury.conf"),
+        skills: vault::exists("skills"),
+    }
+}
+
+fn report_text(conf: &BTreeMap<String, String>) -> String {
+    let seal_ok = conf.get("seal").map(|s| seal::is_seal(s)).unwrap_or(false);
+    let (lines, overall) = report::readiness(conf, &facts(), seal_ok);
+    report::render(&lines, &overall)
+}
+
+/// Runs the wizard, seals the code, writes every vault file. Nothing is written if the
+/// wizard is abandoned; the config goes last, so a failed run starts over next boot.
+fn first_boot() -> Result<BTreeMap<String, String>, String> {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut out = io::stdout();
+    let answers = {
+        let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now() };
+        wizard::run(&mut w, now()).ok_or("wizard ended early")?
+    };
+    let mut conf = answers.clone();
+    let code = conf.remove("code").ok_or("no access code")?;
+    conf.insert("seal".to_string(), seal::seal_with(&code, &vault::salt()?, seal::ROUNDS));
+    if conf.get("endpoint").map(|e| e.is_empty()).unwrap_or(true) {
+        let p = conf.get("provider").cloned().unwrap_or_default();
+        conf.insert("endpoint".to_string(), wizard::default_endpoint(&p).to_string());
+    }
+    conf.insert("created".to_string(), now().to_string());
+
+    vault::write_atomic(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&conf))?;
+    vault::write_atomic(&format!("{}/armoury.conf", vault::ROOT), &wizard::armoury_conf())?;
+    fs::create_dir_all(format!("{}/skills", vault::ROOT)).map_err(|e| format!("skills: {e}"))?;
+    vault::write_atomic(&format!("{}/skills/README.md", vault::ROOT), wizard::SKILLS_README)?;
+    vault::write_conf(&conf)?;
+
+    print!("\x1b[2J\x1b[H13 / Mission Readiness\n\n{}\n", report_text(&conf));
+    println!("{}", wizard::signoff(conf.get("agent").map(|s| s.as_str()).unwrap_or("")));
+    print!("\n[ Begin Operations ]  Enter to continue: ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    // Read through the lock held above: io::stdin() again would deadlock on it.
+    let _ = input.read_line(&mut line);
+    Ok(conf)
+}
+
+/// Asks for the access code up to 3 times. Powers off after the third failure when PID 1.
+fn login(conf: &BTreeMap<String, String>, pid1: bool) -> bool {
+    let seal_text = conf.get("seal").cloned().unwrap_or_default();
+    for _ in 0..3 {
+        print!("AIS // Clearance required. Access code: ");
+        let _ = io::stdout().flush();
+        sys::echo(false);
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        sys::echo(true);
+        println!();
+        if seal::check(line.trim(), &seal_text) {
+            return true;
+        }
+        println!("Verification failed.");
+    }
+    println!("Clearance denied.");
+    if pid1 {
+        thread::sleep(Duration::from_secs(5));
+        sys::power_off(false);
+    }
+    false
+}
+
+/// A Sphere designation as a hostname: lowercase letters, digits and '-', at most 63.
+pub fn hostname(sphere: &str) -> String {
+    let mut h: String = sphere.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    h.truncate(63);
+    let h = h.trim_matches('-').to_string();
+    if h.is_empty() { "ais".to_string() } else { h }
+}
+
+fn greet(conf: &BTreeMap<String, String>) {
+    let part = wizard::part_of_day(wizard::local_hour_for(now(), conf));
+    let controller = conf.get("controller").cloned().unwrap_or_default();
+    let agent = conf.get("agent").cloned().unwrap_or_default();
+    println!("\nGood {part}, {controller}.\nAgent {agent}, standing by.\n");
+}
+
+/// The boot sequence. Gives the session, or an unconfigured one with a warning printed.
+pub fn boot(pid1: bool) -> Session {
+    let none = Session { agent: None, sphere: None };
+    if vault::find_and_mount().is_none() {
+        println!("AIS: no vault found, running unconfigured.");
+        return none;
+    }
+    let conf = match vault::read_conf() {
+        Some(c) if c.get("seal").map(|s| seal::is_seal(s)).unwrap_or(false) => {
+            if !login(&c, pid1) {
+                return none;
+            }
+            c
+        }
+        found => {
+            if found.is_some() {
+                let _ = fs::rename(vault::CONF, format!("{}.bad", vault::CONF));
+            }
+            match first_boot() {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("AIS: could not save ({e}). Running unconfigured.");
+                    return none;
+                }
+            }
+        }
+    };
+    if let Some(s) = conf.get("sphere") {
+        let _ = sys::set_hostname(&hostname(s));
+    }
+    greet(&conf);
+    Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
+}
+
+/// `ais status` | `ais reset`.
+pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
+    match args.first().copied() {
+        Some("status") | None => {
+            let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+            print!("{}", report_text(&conf));
+            Ok(())
+        }
+        Some("reset") => {
+            let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+            if !login(&conf, false) {
+                return Err("reset refused".to_string());
+            }
+            fs::rename(vault::CONF, format!("{}.bak", vault::CONF)).map_err(|e| format!("{e}"))?;
+            let fresh = first_boot()?;
+            greet(&fresh);
+            session.agent = fresh.get("agent").cloned();
+            session.sphere = fresh.get("sphere").cloned();
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown subcommand {other}; use ais status | ais reset")),
+    }
+}

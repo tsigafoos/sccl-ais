@@ -1,0 +1,34 @@
+// Host test for ext4_label against a real mkfs.ext4 image (needs e2fsprogs).
+mod sys { pub fn mount(_: &str, _: &str, _: &str) -> i32 { -1 } }
+#[path = "../src/conf.rt"] mod conf;
+#[path = "../src/vault.rt"] mod vault;
+use std::process::Command;
+
+#[test]
+fn reads_label_from_ext4_image() {
+    let img = std::env::temp_dir().join(format!("ais-vault-{}.img", std::process::id()));
+    let ok = Command::new("mkfs.ext4").args(["-q", "-F", "-L", "AIS-VAULT"]).arg(&img).arg("4M")
+        .status().expect("mkfs.ext4 runs").success();
+    assert!(ok);
+    assert_eq!(vault::ext4_label(img.to_str().unwrap()).as_deref(), Some("AIS-VAULT"));
+    let _ = std::fs::remove_file(&img);
+}
+
+#[test]
+fn non_ext4_has_no_label() {
+    let p = std::env::temp_dir().join(format!("ais-zero-{}.img", std::process::id()));
+    std::fs::write(&p, vec![0u8; 4096]).unwrap();
+    assert_eq!(vault::ext4_label(p.to_str().unwrap()), None);
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn atomic_write_replaces() {
+    let p = std::env::temp_dir().join(format!("ais-conf-{}", std::process::id()));
+    let ps = p.to_str().unwrap();
+    vault::write_atomic(ps, "a=1\n").unwrap();
+    vault::write_atomic(ps, "a=2\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a=2\n");
+    assert!(std::fs::metadata(format!("{ps}.tmp")).is_err());
+    let _ = std::fs::remove_file(&p);
+}

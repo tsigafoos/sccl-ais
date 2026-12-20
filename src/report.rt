@@ -1,0 +1,57 @@
+//! The readiness report: each line is a real check on the saved config and vault files.
+
+use std::collections::BTreeMap;
+
+/// What exists in the vault, gathered by the caller (keeps this module free of I/O).
+pub struct VaultFacts {
+    pub orders: bool,
+    pub orders_has_sop: bool,
+    pub armoury: bool,
+    pub skills: bool,
+}
+
+/// (label, status) lines, then the overall status.
+pub fn readiness(conf: &BTreeMap<String, String>, facts: &VaultFacts, seal_ok: bool)
+    -> (Vec<(&'static str, String)>, String) {
+    let set = |k: &str| conf.get(k).map(|v| !v.is_empty()).unwrap_or(false);
+    let st = |ok: bool, yes: &str| if ok { yes.to_string() } else { "MISSING".to_string() };
+    let link = match conf.get("provider").map(|s| s.as_str()) {
+        None | Some("") | Some("none") => "NOT CONFIGURED".to_string(),
+        Some(_) => "PENDING".to_string(),
+    };
+    let lines = vec![
+        ("Controller Identity", st(set("controller"), "VERIFIED")),
+        ("Security Clearance", st(seal_ok, "ESTABLISHED")),
+        ("Sphere of Influence", st(set("sphere"), "DESIGNATED")),
+        ("Agent Identity", st(set("agent"), "ASSIGNED")),
+        ("Intelligence Link", link),
+        ("Standing Orders", st(facts.orders, "RECEIVED")),
+        ("Standard Operating Procedures", st(facts.orders_has_sop, "ACKNOWLEDGED")),
+        ("Equipment", st(facts.armoury, "ISSUED")),
+        ("Field Training", st(facts.skills, "COMPLETE")),
+        ("Headquarters", st(set("hq"), "ESTABLISHED")),
+    ];
+    let others_ok = lines.iter().filter(|(l, _)| *l != "Intelligence Link").all(|(_, s)| s != "MISSING");
+    let link_ok = lines[4].1 == "SECURE";
+    let overall = if others_ok && link_ok { "READY" } else if others_ok { "READY (LIMITED)" } else { "NOT READY" };
+    (lines, overall.to_string())
+}
+
+/// The report as dotted lines, in the wizard's style.
+pub fn render(lines: &[(&'static str, String)], overall: &str) -> String {
+    let mut out = String::from("AIS // OPERATIONAL READINESS REPORT\n\n");
+    for (label, status) in lines {
+        out.push_str(&dotted(label, status));
+    }
+    out.push('\n');
+    out.push_str(&dotted("OPERATIONAL STATUS", overall));
+    out
+}
+
+fn dotted(label: &str, status: &str) -> String {
+    let mut s = format!("  {label} ");
+    while s.len() < 34 {
+        s.push('.');
+    }
+    format!("{s} {status}\n")
+}

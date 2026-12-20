@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# The trusted C edge: fork/execve/wait4, mounts, power off. Raw syscalls, no libc calls.
+cc_library(
+    name = "rsh_sys",
+    srcs = ["c/rsh_sys.c"],
+    copts = ["-O2", "-fno-stack-protector"],
+)
+
+rattle_binary(
+    name = "rsh",
+    # The C imports in src/sys.rt are taken as axioms; the verdict prints them.
+    # GUESS: path form `crate::module::*`, from compiler/backend/abi/ffi/README.md.
+    axioms = ["rsh::sys::*"],
+    cc_deps = [":rsh_sys"],
+    deps = ["@rattle//library/std"],
+)

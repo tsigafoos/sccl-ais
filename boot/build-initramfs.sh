@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Packs the Rattle shell as /init in an initramfs.
+#
+#   boot/build-initramfs.sh RSH_BINARY [OUT] [--busybox] [--extra DIR]
+#
+#   RSH_BINARY  the static rsh executable (bazel-bin/shell/rsh)
+#   OUT         output file, default out/initramfs.cpio.gz
+#   --busybox   also put a static busybox in /bin with its applets linked
+#               (gives grep, sort, vi, ps ... to run from rsh). Leave it out
+#               for an all-Rattle userland.
+#   --extra DIR copy every file in DIR into /bin (for example the other Rattle
+#               samples: fizzbuzz, explorer)
+#   --modules KVER  ship the keyboard modules (xhci-pci, usbhid, i2c-hid ...) of
+#               /lib/modules/KVER, for USB images. KVER must match the kernel.
+#
+# Needs: cpio, gzip. No root: /dev/console comes from the kernel's built-in
+# initramfs, and rsh mounts devtmpfs on /dev at start.
+set -euo pipefail
+
+rsh=${1:?usage: build-initramfs.sh RSH_BINARY [OUT] [--busybox] [--extra DIR]}
+shift
+out=out/initramfs.cpio.gz
+if [[ $# -gt 0 && $1 != --* ]]; then out=$1; shift; fi
+busybox=0
+extra=""
+kver=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --busybox) busybox=1 ;;
+    --extra) extra=${2:?--extra needs a folder}; shift ;;
+    --modules) kver=${2:?--modules needs a kernel version}; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if ! file "$rsh" | grep -q 'statically linked\|static-pie'; then
+  echo "warning: $rsh may not be static; it must not need a dynamic loader" >&2
+fi
+
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+mkdir -p "$root"/{bin,sbin,dev,proc,sys,tmp,root,etc,usr/bin}
+install -m 0755 "$rsh" "$root/init"
+ln -s /init "$root/bin/rsh"
+echo "Rattle shell PoC" > "$root/etc/motd"
+
+if [[ $busybox == 1 ]]; then
+  bb=$(command -v busybox || true)
+  [[ -n $bb ]] || { echo "busybox not found (apt install busybox-static)" >&2; exit 1; }
+  file "$bb" | grep -q 'statically linked\|static-pie' || { echo "$bb is not static" >&2; exit 1; }
+  install -m 0755 "$bb" "$root/bin/busybox"
+  # Link applets, but keep rsh's builtins as rsh's.
+  for app in $("$bb" --list); do
+    case $app in sh|ash|init|linuxrc) continue ;; esac
+    [[ -e $root/bin/$app ]] || ln -s busybox "$root/bin/$app"
+  done
+fi
+
+if [[ -n $extra ]]; then
+  for f in "$extra"/*; do [[ -f $f ]] && install -m 0755 "$f" "$root/bin/"; done
+fi
+
+if [[ -n $kver ]]; then
+  # Input drivers that Ubuntu builds as modules, dependencies first. Any that are
+  # built in (=y) or not installed have no file and are skipped.
+  #   xhci: USB 3 controller (QEMU's qemu-xhci and nearly every PC's USB ports)
+  #   hid, usbhid, hid-generic: USB keyboards
+  #   i2c-hid*: many laptops' built-in keyboards and touchpads
+  #   scsi_mod, sd_mod, usb-storage, uas: the USB stick itself, so AIS can find its vault
+  #   ahci, nvme: internal disks (a vault may live there later)
+  #   ext4 and its helpers: only if this kernel builds ext4 as a module (Ubuntu builds it in)
+  mods=(
+    drivers/usb/host/xhci-pci-renesas drivers/usb/host/xhci-pci
+    drivers/hid/hid drivers/hid/usbhid/usbhid drivers/hid/hid-generic
+    drivers/hid/i2c-hid/i2c-hid drivers/hid/i2c-hid/i2c-hid-acpi drivers/hid/hid-multitouch
+    drivers/scsi/scsi_mod drivers/scsi/scsi_common drivers/scsi/sd_mod
+    drivers/usb/storage/usb-storage drivers/usb/storage/uas
+    drivers/ata/libahci drivers/ata/ahci
+    drivers/nvme/common/nvme-auth drivers/nvme/host/nvme-core drivers/nvme/host/nvme
+    lib/crc16 fs/mbcache fs/jbd2/jbd2 fs/ext4/ext4
+  )
+  mkdir -p "$root/lib/rsh-modules"
+  : > "$root/lib/rsh-modules/order"
+  for m in "${mods[@]}"; do
+    f=/lib/modules/$kver/kernel/$m.ko.zst
+    if [[ -f $f ]]; then
+      cp "$f" "$root/lib/rsh-modules/"
+      echo "/lib/rsh-modules/$(basename "$f")" >> "$root/lib/rsh-modules/order"
+    fi
+  done
+  echo "modules: $(wc -l < "$root/lib/rsh-modules/order") of ${#mods[@]} found for $kver"
+fi
+
+mkdir -p "$(dirname "$out")"
+(cd "$root" && find . -print0 | sort -z | cpio --null -o -H newc --owner=0:0 --quiet) | gzip -9 > "$out"
+echo "wrote $out ($(du -h "$out" | cut -f1))"

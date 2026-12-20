@@ -1,0 +1,91 @@
+//! The AIS vault: an ext4 partition labelled AIS-VAULT, mounted at /vault.
+//! Finding it reads sysfs and block devices; mounting goes through `sys`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::thread;
+use std::time::Duration;
+
+use crate::conf;
+use crate::sys;
+
+pub const LABEL: &str = "AIS-VAULT";
+pub const ROOT: &str = "/vault";
+pub const CONF: &str = "/vault/ais.conf";
+
+/// The ext4 volume label of `dev` (16 bytes at 1024 + 120), if it reads as one.
+pub fn ext4_label(dev: &str) -> Option<String> {
+    let mut f = fs::File::open(dev).ok()?;
+    let mut sb = [0u8; 136];
+    f.seek(SeekFrom::Start(1024)).ok()?;
+    f.read_exact(&mut sb).ok()?;
+    // s_magic at superblock offset 56 must be 0xEF53.
+    if sb[56] != 0x53 || sb[57] != 0xEF {
+        return None;
+    }
+    let name = &sb[120..136];
+    let end = name.iter().position(|b| *b == 0).unwrap_or(16);
+    String::from_utf8(name[..end].to_vec()).ok()
+}
+
+/// Partitions the kernel knows: /sys/class/block entries that have a `partition` file.
+fn partitions() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(dir) = fs::read_dir("/sys/class/block") {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if fs::metadata(format!("/sys/class/block/{name}/partition")).is_ok() {
+                out.push(format!("/dev/{name}"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Finds the AIS-VAULT partition and mounts it at /vault. Retries for about 5 s,
+/// because USB disks appear late. Gives the device on success.
+pub fn find_and_mount() -> Option<String> {
+    let _ = fs::create_dir_all(ROOT);
+    for _ in 0..20 {
+        for dev in partitions() {
+            if ext4_label(&dev).as_deref() == Some(LABEL) {
+                if sys::mount(&dev, ROOT, "ext4") == 0 {
+                    return Some(dev);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
+/// Writes `text` to `path` through a temp file and a rename, so a crash leaves the old file.
+pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
+    let tmp = format!("{path}.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("{tmp}: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The saved config, or None if there is none.
+pub fn read_conf() -> Option<BTreeMap<String, String>> {
+    fs::read_to_string(CONF).ok().map(|t| conf::parse(&t))
+}
+
+pub fn write_conf(map: &BTreeMap<String, String>) -> Result<(), String> {
+    write_atomic(CONF, &conf::render(map))
+}
+
+/// True if `rel` exists under /vault.
+pub fn exists(rel: &str) -> bool {
+    fs::metadata(format!("{ROOT}/{rel}")).is_ok()
+}
+
+/// 16 random bytes for a salt.
+pub fn salt() -> Result<Vec<u8>, String> {
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+    let mut b = vec![0u8; 16];
+    f.read_exact(&mut b).map_err(|e| format!("/dev/urandom: {e}"))?;
+    Ok(b)
+}

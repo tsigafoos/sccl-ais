@@ -1,0 +1,79 @@
+//! The trusted edge: starting programs and PID 1's chores, done in C (../c/rsh_sys.c).
+//!
+//! Rattle's logic leaves out fork, execve and wait4, so no proof can cover them.
+//! BUILD.bazel lists `rsh::sys::*` under `axioms`, so the verdict prints each of
+//! these declarations as an assumption. Everything outside this module is checked.
+//!
+//! A slice parameter is two C parameters, its address and its length.
+
+unsafe extern "C" {
+    // GUESS: `#[unconfined]` on an import, as tests/ffi/libc does for `exit`.
+    // The crate is in the Rust dialect, which may already make these unconfined.
+    #[unconfined]
+    safe fn rsh_run(words: &[u8], input: &[u8], output: &[u8], append: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_init() -> i32;
+    #[unconfined]
+    safe fn rsh_reap();
+    #[unconfined]
+    safe fn rsh_columns() -> i32;
+    #[unconfined]
+    safe fn rsh_disk(path: &[u8], out: &mut [u64]) -> i32;
+    #[unconfined]
+    safe fn rsh_poweroff(reboot: u32) -> !;
+    #[unconfined]
+    safe fn rsh_mount(source: &[u8], target: &[u8], fstype: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_echo(on: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_sethostname(name: &[u8]) -> i32;
+}
+
+/// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
+/// `input` and `output` are file paths, or empty for the terminal.
+/// Gives the last stage's status, 128 + signal if killed, or -1 if it couldn't start.
+pub fn run(words: &[u8], input: &[u8], output: &[u8], append: bool) -> i32 {
+    rsh_run(words, input, output, if append { 1 } else { 0 })
+}
+
+/// As PID 1: mounts /proc, /sys, /dev, /tmp and takes the console. Gives true if PID 1.
+pub fn init() -> bool {
+    rsh_init() == 1
+}
+
+/// The terminal's width, or 80 if unknown.
+pub fn columns() -> usize {
+    let n = rsh_columns();
+    if n > 0 { n as usize } else { 80 }
+}
+
+/// Total and free bytes of the file system that holds `path`, if Linux answers.
+pub fn disk(path: &str) -> Option<(u64, u64)> {
+    let mut out = [0u64; 2];
+    if rsh_disk(path.as_bytes(), &mut out) == 0 { Some((out[0], out[1])) } else { None }
+}
+
+/// Collects finished orphans (PID 1's job).
+pub fn reap() {
+    rsh_reap()
+}
+
+/// Syncs and powers off, or reboots.
+pub fn power_off(reboot: bool) -> ! {
+    rsh_poweroff(if reboot { 1 } else { 0 })
+}
+
+/// Mounts `source` at `target` as `fstype` (noatime). Gives 0, or -errno.
+pub fn mount(source: &str, target: &str, fstype: &str) -> i32 {
+    rsh_mount(source.as_bytes(), target.as_bytes(), fstype.as_bytes())
+}
+
+/// Shows (true) or hides (false) what's typed on the terminal.
+pub fn echo(on: bool) {
+    let _ = rsh_echo(if on { 1 } else { 0 });
+}
+
+/// Sets the hostname. Gives 0, or -errno.
+pub fn set_hostname(name: &str) -> i32 {
+    rsh_sethostname(name.as_bytes())
+}

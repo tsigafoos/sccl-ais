@@ -1,0 +1,580 @@
+//! The AIS first-boot wizard: Tim's 13 screens as data, one runner, and the files it produces.
+//! No system calls here: the caller passes input, output, an echo switch and the typing delay,
+//! so the whole flow runs in host tests.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::thread;
+use std::time::Duration;
+
+use crate::zones;
+
+pub enum Field {
+    /// Free text stored under `key`. `default` is used on an empty answer; required if None.
+    Text { label: &'static str, key: &'static str, default: Option<&'static str> },
+    /// Asked twice with echo off, must match, at least 8 characters. Stored raw under `key`
+    /// (the caller seals it before saving).
+    Secret { label: &'static str, key: &'static str },
+    /// Suggestions as a numbered list; the answer is a number, `?` (a random suggestion),
+    /// or any typed text.
+    Pick { label: &'static str, key: &'static str, suggestions: &'static [&'static str] },
+    /// Time zone: a region, then a named zone (stored under "timezone"), or "other" and a
+    /// typed UTC offset (stored under "utc_offset").
+    Zone,
+    /// Model for the provider chosen just before (suggested list + type your own). Skipped for "none".
+    Model,
+    /// Endpoint for the provider, with its default shown; Enter accepts it. Skipped for "none".
+    Endpoint,
+    /// Numbered options; stored value is the option's id. `locked` ids are shown, not selectable.
+    Choice { label: &'static str, key: &'static str, options: &'static [(&'static str, &'static str)],
+             locked: &'static [&'static str] },
+}
+
+pub struct Screen {
+    pub number: &'static str,
+    pub title: &'static str,
+    pub body: &'static [&'static str],
+    pub fields: &'static [Field],
+    pub button: &'static str,
+}
+
+pub const PROVIDERS: &[(&str, &str)] = &[
+    ("llamacpp", "Local (llama.cpp)"),
+    ("ollama", "Ollama"),
+    ("anthropic", "Anthropic"),
+    ("openai", "OpenAI"),
+    ("none", "None yet"),
+];
+
+/// Default endpoint per provider (screen 08), used when the endpoint answer is empty.
+pub fn default_endpoint(provider: &str) -> &'static str {
+    match provider {
+        "llamacpp" => "http://10.0.2.2:8080",
+        "ollama" => "http://10.0.2.2:11434",
+        "anthropic" => "https://api.anthropic.com",
+        "openai" => "https://api.openai.com",
+        _ => "",
+    }
+}
+
+/// Suggested Sphere designations (screen 05). Also used as the hostname.
+pub const SPHERES: &[&str] = &["Langley", "Whitehall", "Blackfriars", "Station-Nine", "Meridian", "Vauxhall"];
+
+/// Suggested models per provider (screen 08). A live list from the provider comes with the
+/// Intelligence Link; these are starting points, and any name can be typed instead.
+pub fn models(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "llamacpp" => &["default (whatever the server has loaded)"],
+        "ollama" => &["llama3.1:8b", "qwen2.5:7b", "mistral:7b", "gemma2:9b", "phi3:mini"],
+        "anthropic" => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        _ => &[],
+    }
+}
+
+/// Regions for the time zone question, each with its zone ids from `zones::ZONES`.
+pub const REGIONS: &[(&str, &[&str])] = &[
+    ("The Americas", &["pacific", "mountain", "arizona", "central", "eastern", "alaska", "hawaii", "saopaulo"]),
+    ("Europe and the Middle East", &["london", "paris", "athens", "moscow", "dubai"]),
+    ("Asia and the Pacific", &["india", "china", "japan", "brisbane", "sydney", "auckland"]),
+    ("UTC, or type an offset", &["utc", "other"]),
+];
+
+/// Codenames for "Let the Agent choose" (`?` on screen 06).
+pub const CODENAMES: &[&str] = &["Nightjar", "Marlowe", "Kestrel", "Sable", "Wren", "Cipher", "Halcyon", "Quill"];
+
+pub const SCREENS: &[Screen] = &[
+    Screen { number: "01", title: "Welcome", body: &[
+        "Welcome to Agent in Shell.",
+        "An experiment in computing, artificial intelligence, and the delegation of authority.",
+        "Within the Shell resides an Agent, embedded into the very fabric of its operating environment. Capable of observation, interpretation, and action, the Agent exists to further the interests of its Controller.",
+        "Before operations can commence, certain arrangements must be made.",
+    ], fields: &[], button: "Proceed" },
+    Screen { number: "02", title: "The Controller", body: &[
+        "The Controller is the administrator, principal, architect, and ultimate beneficiary of the Agent's activities. Operating overtly or covertly, the Controller directs, influences, or otherwise conspires to bring about desired outcomes within the Shell and throughout its sphere of influence.",
+        "The Controller may issue explicit directives, establish standing orders, manipulate environmental conditions, or simply allow the Agent to exercise its own discretion.",
+        "The extent of the Controller's involvement is known only to the Controller.",
+        "Or so the Controller believes.",
+    ], fields: &[], button: "Assume Control" },
+    Screen { number: "03", title: "Establish Identity", body: &[
+        "Every operation requires a responsible party.",
+        "Choose the identity by which you will be known to the Agent and recognized throughout the Shell.",
+    ], fields: &[Field::Text { label: "Controller designation", key: "controller", default: None }],
+       button: "Confirm Identity" },
+    Screen { number: "04", title: "Establish Clearance", body: &[
+        "Access to the Shell and its privileged operations is restricted to authorized personnel.",
+        "Establish a confidential access code to authenticate your identity and exercise your authority as Controller.",
+    ], fields: &[Field::Secret { label: "Access code", key: "code" }], button: "Secure Access" },
+    Screen { number: "05", title: "Sphere of Influence", body: &[
+        "Every Agent requires a theatre of operations.",
+        "The Sphere of Influence encompasses the environment in which the Agent resides and the resources, systems, and services over which it may exercise its delegated authority.",
+        "Assign a designation to this Sphere. It will serve as the identity of this installation within the wider network.",
+    ], fields: &[
+        Field::Pick { label: "Sphere designation", key: "sphere", suggestions: SPHERES },
+        Field::Zone,
+    ], button: "Establish Sphere" },
+    Screen { number: "06", title: "The Agent", body: &[
+        "An identity has been established. Authority has been secured. A theatre of operations has been designated.",
+        "One introduction remains.",
+        "Your Agent will reside within the Shell, observing its environment, carrying out assignments, and attending to matters of interest on your behalf.",
+        "You may now assign your Agent a codename.",
+    ], fields: &[Field::Pick { label: "Agent codename", key: "agent", suggestions: CODENAMES }],
+       button: "Activate Agent" },
+    Screen { number: "07", title: "Operational Readiness", body: &[], fields: &[], button: "Enter Shell" },
+    Screen { number: "08", title: "Intelligence Acquisition", body: &[
+        "An Agent is only as effective as the intelligence at its disposal.",
+        "Before your Agent can begin operations, a suitable source of intelligence must be established. You may enlist the services of an external provider or maintain your own intelligence apparatus.",
+        "  * Select Intelligence Provider: Choose your AI provider.",
+        "  * Establish Communications: Select the API and model.",
+        "  * Authenticate: Supply the necessary credentials.",
+        "  * Verify Connection: Confirm that intelligence services are operational.",
+    ], fields: &[
+        Field::Choice { label: "Intelligence provider", key: "provider", options: PROVIDERS, locked: &[] },
+        Field::Model,
+        Field::Endpoint,
+    ], button: "Establish Intelligence Link" },
+    Screen { number: "09", title: "Standing Orders", body: &[
+        "Every Agent requires direction. Particularly those capable of thinking for themselves.",
+        "Establish the fundamental instructions, preferences, and Standard Operating Procedures (SOPs) that will govern your Agent's conduct across all operations.",
+    ], fields: &[
+        Field::Choice { label: "Autonomy", key: "autonomy", options: &[
+            ("ask", "Ask first"), ("report", "Act and report"), ("discretion", "Full discretion")], locked: &[] },
+        Field::Choice { label: "Communication style", key: "tone", options: &[
+            ("formal", "Formal"), ("wit", "Dry wit"), ("terse", "Terse")], locked: &[] },
+        Field::Choice { label: "Escalation", key: "escalation", options: &[
+            ("destructive", "Always confirm destructive actions"),
+            ("irreversible", "Confirm only irreversible actions")], locked: &[] },
+    ], button: "Issue Standing Orders" },
+    Screen { number: "10", title: "Meet the Quartermaster", body: &[
+        "Intelligence alone will only get you so far.",
+        "The Quartermaster is responsible for the acquisition, maintenance, and distribution of the tools and equipment necessary to conduct operations within the Sphere.",
+        "Your Agent will be introduced to its standard-issue equipment, instructed in its use, and made aware of the conditions under which each instrument may be deployed.",
+        "Standard Issue",
+    ], fields: &[], button: "Visit the Armoury" },
+    Screen { number: "11", title: "Field Training", body: &[
+        "Possession of the appropriate equipment does not necessarily imply competence in its use.",
+        "Your Agent will now undergo orientation, reviewing the knowledge, skills, procedures, and available resources necessary to conduct operations successfully.",
+        "Training Programme",
+        "  * Read the operational orientation.",
+        "  * Familiarize yourself with the Shell and its environment.",
+        "  * Review standing orders and applicable SOPs.",
+        "  * Inventory available skills and capabilities.",
+        "  * Identify and acquire mission-specific skills.",
+        "  * Verify operational proficiency.",
+        "Prior to undertaking any assignment, the Agent is expected to consult the relevant training materials and identify any deficiencies in its capabilities.",
+    ], fields: &[], button: "Commence Training" },
+    Screen { number: "12", title: "Establish Headquarters", body: &[
+        "Every operation needs a base.",
+        "Configure the environment from which you will oversee operations, review intelligence, communicate with your Agent, and exercise Control.",
+    ], fields: &[Field::Choice { label: "Select a base layout (Enter = Skip for Now)", key: "hq", options: &[
+        ("terminal", "The Terminal: A traditional command-line environment."),
+        ("bureau", "The Bureau: A structured desktop workspace."),
+        ("situation", "The Situation Room: An operational dashboard."),
+        ("safehouse", "The Safe House: A minimal, distraction-free environment."),
+    ], locked: &["bureau", "situation", "safehouse"] }], button: "Select Layout" },
+];
+
+/// Tim's closing lines (italic asides) shown under each screen's body, before the fields.
+pub fn aside(number: &str) -> &'static str {
+    match number {
+        "03" => "Aliases are perfectly acceptable. In some circles, encouraged.",
+        "04" => "Trust is a fundamental component of intelligence work. Verification is another.",
+        "05" => "The extent of your influence may change. Ambition is encouraged.",
+        "06" => "Choose carefully. You may find yourself saying it quite often.",
+        "08" => "The reliability of foreign intelligence is a matter of ongoing debate.",
+        "09" => "These instructions may be amended at any time by the Controller.\nIn the absence of specific orders, good judgment will be expected.",
+        "10" => "Additional equipment may be requisitioned as operational requirements dictate.\nDo try to bring everything back in working order.",
+        "11" => "The best operatives know what they don't know.",
+        "12" => "Advanced interface configuration will be available in a future deployment.",
+        _ => "",
+    }
+}
+
+/// Standard Issue (screen 10): name, rsh commands, issued?
+pub const ARMOURY: &[(&str, &str, bool)] = &[
+    ("Shell and command execution", "builtins, external programs", true),
+    ("File and document management", "ls find mkdir touch cp mv plan undo", true),
+    ("Search and reconnaissance", "find ps health mem uptime watch", true),
+    ("Browser and network services", "", false),
+    ("Communications", "", false),
+    ("Memory and intelligence storage", "remember recall forget", true),
+    ("External tools and integrations", "", false),
+];
+
+/// "morning", "afternoon" or "evening" for an hour 0..23.
+pub fn part_of_day(hour: i64) -> &'static str {
+    if hour >= 5 && hour < 12 { "morning" } else if hour >= 12 && hour < 18 { "afternoon" } else { "evening" }
+}
+
+/// Local hour from Unix seconds and an offset like "-8" (bad offsets count as 0).
+pub fn local_hour(unix_secs: u64, offset: &str) -> i64 {
+    let off: i64 = offset.trim().parse().unwrap_or(0);
+    ((unix_secs as i64 / 3600 + off) % 24 + 24) % 24
+}
+
+/// Local hour from the saved answers: a named "timezone" (with daylight saving) if set,
+/// else "utc_offset".
+pub fn local_hour_for(unix_secs: u64, answers: &BTreeMap<String, String>) -> i64 {
+    match answers.get("timezone").map(|s| s.as_str()) {
+        Some(z) if z != "other" => {
+            let mins = unix_secs as i64 / 60 + zones::offset_minutes(z, unix_secs as i64);
+            (mins.div_euclid(60)).rem_euclid(24)
+        }
+        _ => local_hour(unix_secs, answers.get("utc_offset").map(|s| s.as_str()).unwrap_or("0")),
+    }
+}
+
+/// A numbered list, then an answer: a number from 1..=n, or None for anything else.
+fn numbered<R: BufRead, W: Write>(io: &mut Io<R, W>, items: &[&str]) {
+    for (i, t) in items.iter().enumerate() {
+        let _ = writeln!(io.out, "  {}. {t}", i + 1);
+    }
+}
+
+fn pick_index(answer: &str, n: usize) -> Option<usize> {
+    answer.parse::<usize>().ok().filter(|k| *k >= 1 && *k <= n).map(|k| k - 1)
+}
+
+/// How the wizard talks to the terminal. `echo(false)` hides typed characters.
+pub struct Io<'a, R: BufRead, W: Write> {
+    pub input: &'a mut R,
+    pub out: &'a mut W,
+    pub echo: fn(bool),
+    /// Milliseconds per character for the typewriter effect; 0 prints at once.
+    pub type_ms: u64,
+    /// Seed for "Let the Agent choose" (the caller passes the clock).
+    pub seed: u64,
+}
+
+/// Prints text with the typewriter effect, wrapped to 76 columns. A screen never takes
+/// more than about 2 s of typing: after 160 characters the rest prints at once.
+fn type_out<R: BufRead, W: Write>(io: &mut Io<R, W>, text: &str, budget: &mut usize) {
+    for line in wrap(text, 76) {
+        for c in line.chars() {
+            let _ = write!(io.out, "{c}");
+            if io.type_ms > 0 && *budget > 0 {
+                let _ = io.out.flush();
+                thread::sleep(Duration::from_millis(io.type_ms));
+                *budget -= 1;
+            }
+        }
+        let _ = writeln!(io.out);
+    }
+}
+
+/// Splits text into lines of at most `width` characters, at spaces. Keeps existing newlines.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut cur = String::new();
+        for word in para.split(' ') {
+            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > width {
+                lines.push(cur);
+                cur = String::new();
+            }
+            if !cur.is_empty() || para.starts_with(' ') && lines.is_empty() && word.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Reads one line; None at end of input. Trims the newline and surrounding spaces.
+fn ask<R: BufRead, W: Write>(io: &mut Io<R, W>, prompt: &str) -> Option<String> {
+    let _ = write!(io.out, "{prompt}: ");
+    let _ = io.out.flush();
+    let mut line = String::new();
+    match io.input.read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim().to_string()),
+    }
+}
+
+/// What one screen's prompts ended with.
+enum Step { Next, Back, Eof }
+
+/// Runs one screen's fields into `answers`.
+fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mut BTreeMap<String, String>) -> Step {
+    for field in screen.fields {
+        match field {
+            Field::Text { label, key, default } => loop {
+                let Some(a) = ask(io, label) else { return Step::Eof };
+                if a == "back" { return Step::Back; }
+                let a = if a.is_empty() { match default { Some(d) => d.to_string(), None => a } } else { a };
+                if a.is_empty() && default.is_none() {
+                    let _ = writeln!(io.out, "  A designation is required.");
+                    continue;
+                }
+                answers.insert(key.to_string(), a);
+                break;
+            },
+            Field::Pick { label, key, suggestions } => {
+                let _ = writeln!(io.out, "{label}: choose a number, type your own, or ? to let the Agent choose");
+                numbered(io, suggestions);
+                loop {
+                    let Some(a) = ask(io, label) else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    let v = if a == "?" {
+                        suggestions[(io.seed % suggestions.len() as u64) as usize].to_string()
+                    } else if let Some(i) = pick_index(&a, suggestions.len()) {
+                        suggestions[i].to_string()
+                    } else { a };
+                    if v.is_empty() {
+                        let _ = writeln!(io.out, "  A designation is required.");
+                        continue;
+                    }
+                    answers.insert(key.to_string(), v);
+                    break;
+                }
+            }
+            Field::Zone => {
+                let _ = writeln!(io.out, "Local time zone: choose your region");
+                let names: Vec<&str> = REGIONS.iter().map(|r| r.0).collect();
+                numbered(io, &names);
+                let region = loop {
+                    let Some(a) = ask(io, "Region") else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    match pick_index(&a, REGIONS.len()) {
+                        Some(i) => break REGIONS[i].1,
+                        None => { let _ = writeln!(io.out, "  Choose 1 to {}.", REGIONS.len()); }
+                    }
+                };
+                let choices = zones::choices();
+                let labels: Vec<&str> = region.iter()
+                    .map(|id| choices.iter().find(|c| c.0 == *id).map(|c| c.1).unwrap_or(id))
+                    .collect();
+                numbered(io, &labels);
+                let zone = loop {
+                    let Some(a) = ask(io, "Time zone") else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    match pick_index(&a, region.len()) {
+                        Some(i) => break region[i],
+                        None => { let _ = writeln!(io.out, "  Choose 1 to {}.", region.len()); }
+                    }
+                };
+                answers.insert("timezone".to_string(), zone.to_string());
+                if zone == "other" {
+                    loop {
+                        let Some(a) = ask(io, "UTC offset in whole hours (e.g. -8)") else { return Step::Eof };
+                        if a == "back" { return Step::Back; }
+                        if a.parse::<i64>().map(|n| n >= -12 && n <= 14).unwrap_or(false) {
+                            answers.insert("utc_offset".to_string(), a);
+                            break;
+                        }
+                        let _ = writeln!(io.out, "  Use a whole number from -12 to 14.");
+                    }
+                } else {
+                    answers.remove("utc_offset");
+                }
+            }
+            Field::Model => {
+                let provider = answers.get("provider").cloned().unwrap_or_default();
+                if provider == "none" || provider.is_empty() {
+                    answers.insert("model".to_string(), String::new());
+                    continue;
+                }
+                let list = models(&provider);
+                let _ = writeln!(io.out, "Model: choose a number or type a model name");
+                numbered(io, list);
+                loop {
+                    let Some(a) = ask(io, "Model") else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    let v = match pick_index(&a, list.len()) {
+                        Some(i) => list[i].split(' ').next().unwrap_or("").to_string(),
+                        None => a,
+                    };
+                    if v.is_empty() {
+                        let _ = writeln!(io.out, "  Choose 1 to {}, or type a name.", list.len());
+                        continue;
+                    }
+                    answers.insert("model".to_string(), v);
+                    break;
+                }
+            }
+            Field::Endpoint => {
+                let provider = answers.get("provider").cloned().unwrap_or_default();
+                let def = default_endpoint(&provider);
+                if def.is_empty() {
+                    answers.insert("endpoint".to_string(), String::new());
+                    continue;
+                }
+                let Some(a) = ask(io, &format!("Endpoint [Enter = {def}]")) else { return Step::Eof };
+                if a == "back" { return Step::Back; }
+                answers.insert("endpoint".to_string(), if a.is_empty() { def.to_string() } else { a });
+            }
+            Field::Secret { label, key } => loop {
+                (io.echo)(false);
+                let first = ask(io, label);
+                let _ = writeln!(io.out);
+                let second = if first.as_deref().map(|s| s == "back").unwrap_or(true) { None }
+                    else { ask(io, &format!("Confirm {}", label.to_lowercase())) };
+                let _ = writeln!(io.out);
+                (io.echo)(true);
+                let Some(first) = first else { return Step::Eof };
+                if first == "back" { return Step::Back; }
+                let Some(second) = second else { return Step::Eof };
+                if first.chars().count() < 8 {
+                    let _ = writeln!(io.out, "  The access code must be at least 8 characters.");
+                    continue;
+                }
+                if first != second {
+                    let _ = writeln!(io.out, "  The codes do not match. Verification failed.");
+                    continue;
+                }
+                answers.insert(key.to_string(), first);
+                break;
+            },
+            Field::Choice { label, key, options, locked } => {
+                let _ = writeln!(io.out, "{label}");
+                for (i, (id, text)) in options.iter().enumerate() {
+                    let note = if locked.contains(id) { "  [future deployment]" } else { "" };
+                    let _ = writeln!(io.out, "  {}. {text}{note}", i + 1);
+                }
+                loop {
+                    let Some(a) = ask(io, "Select") else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    // Empty answer on a screen with locked options means "Skip for Now": the first option.
+                    let pick = if a.is_empty() && !locked.is_empty() { Some(0) }
+                        else { a.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= options.len()).map(|n| n - 1) };
+                    match pick {
+                        Some(i) if !locked.contains(&options[i].0) => {
+                            answers.insert(key.to_string(), options[i].0.to_string());
+                            break;
+                        }
+                        Some(_) => { let _ = writeln!(io.out, "  Available in a future deployment."); }
+                        None => { let _ = writeln!(io.out, "  Choose 1 to {}.", options.len()); }
+                    }
+                }
+            }
+        }
+    }
+    Step::Next
+}
+
+/// Screen 07's INITIALIZATION block and the Agent's first words.
+fn initialization<R: BufRead, W: Write>(io: &mut Io<R, W>, greeting: &str) {
+    let _ = writeln!(io.out, "AIS // INITIALIZATION\n");
+    for (k, v) in [("Controller", "RECOGNIZED"), ("Clearance", "ESTABLISHED"), ("Sphere", "ESTABLISHED"),
+                   ("Shell", "ONLINE"), ("Agent", "ACTIVE")] {
+        let _ = writeln!(io.out, "{k:<17}: {v}");
+    }
+    let _ = writeln!(io.out, "\nAwaiting instructions...\n");
+    let mut budget = 160;
+    type_out(io, &format!("Agent: Good {greeting}, Control."), &mut budget);
+    type_out(io, "I've taken the liberty of familiarizing myself with our surroundings.", &mut budget);
+    type_out(io, "I believe we're going to get along rather well.", &mut budget);
+}
+
+/// Runs screens 01-12. Gives the answers (with the raw access code under "code"), or None
+/// if input ended. `hour_now` is Unix seconds, for screen 07's greeting.
+pub fn run<R: BufRead, W: Write>(io: &mut Io<R, W>, unix_now: u64) -> Option<BTreeMap<String, String>> {
+    let mut answers: BTreeMap<String, String> = BTreeMap::new();
+    let mut i = 0;
+    while i < SCREENS.len() {
+        let s = &SCREENS[i];
+        let _ = write!(io.out, "\x1b[2J\x1b[H");
+        if s.number == "08" {
+            let _ = writeln!(io.out, "AIS · Phase II · Operational Onboarding\n");
+        } else {
+            let _ = writeln!(io.out, "AIS · First Boot · Initial Configuration\n");
+        }
+        let _ = writeln!(io.out, "{} / {}\n", s.number, s.title);
+        let mut budget = 160;
+        for para in s.body {
+            type_out(io, para, &mut budget);
+            let _ = writeln!(io.out);
+        }
+        if s.number == "07" {
+            initialization(io, part_of_day(local_hour_for(unix_now, &answers)));
+        }
+        if s.number == "10" {
+            for (name, cmds, issued) in ARMOURY {
+                let st = if *issued { "ISSUED" } else { "NOT YET ISSUED" };
+                let _ = writeln!(io.out, "  * {name:<34} {st}");
+                if *issued { let _ = writeln!(io.out, "      {cmds}"); }
+            }
+            let _ = writeln!(io.out);
+        }
+        let a = aside(s.number);
+        if !a.is_empty() {
+            type_out(io, a, &mut budget);
+            let _ = writeln!(io.out);
+        }
+        match fields(io, s, &mut answers) {
+            Step::Eof => return None,
+            Step::Back => { if i > 0 { i -= 1; } continue; }
+            Step::Next => {}
+        }
+        if s.fields.is_empty() || s.number == "12" {
+            let Some(a) = ask(io, &format!("[ {} ]  Enter to continue, 'back' to return", s.button)) else { return None };
+            if a == "back" { if i > 0 { i -= 1; } continue; }
+        }
+        i += 1;
+    }
+    Some(answers)
+}
+
+/// Standing Orders text for /vault/orders.md from screen 09's answers.
+pub fn orders_md(a: &BTreeMap<String, String>) -> String {
+    let get = |k: &str| a.get(k).map(|s| s.as_str()).unwrap_or("");
+    let autonomy = match get("autonomy") {
+        "ask" => "Ask the Controller before acting.",
+        "discretion" => "Act on your own judgment within the Sphere; report notable actions.",
+        _ => "Act, then report what you did.",
+    };
+    let tone = match get("tone") {
+        "formal" => "Formal and precise.",
+        "terse" => "Terse. Facts first, no flourishes.",
+        _ => "Composed, with dry wit.",
+    };
+    let escalation = match get("escalation") {
+        "irreversible" => "Confirm with the Controller only before irreversible actions.",
+        _ => "Confirm with the Controller before any destructive action.",
+    };
+    format!(
+"# Standing Orders
+
+Issued by Controller {controller} to Agent {agent}, Sphere {sphere}.
+These instructions may be amended at any time by the Controller.
+
+## Primary objectives and responsibilities
+Further the interests of the Controller within the Sphere.
+
+## Communication style and personality
+{tone}
+
+## Levels of autonomy and delegated authority
+{autonomy}
+
+## Authorization and escalation requirements
+{escalation}
+
+## Standard Operating Procedures
+- Before an assignment, consult /vault/skills and the relevant training materials.
+- Prefer `plan` before changes, and record what you change so `undo` and `why` can explain it.
+- Report outcomes plainly, including failures.
+
+## Reporting and documentation procedures
+Report results to the Controller in the shell. In the absence of specific orders, good judgment will be expected.
+",
+        controller = get("controller"), agent = get("agent"), sphere = get("sphere"),
+        tone = tone, autonomy = autonomy, escalation = escalation)
+}
+
+/// /vault/armoury.conf: one `tool=issued|not_issued` line per Standard Issue item.
+pub fn armoury_conf() -> String {
+    let mut out = String::from("# AIS armoury. Clearance levels arrive with the Quartermaster.\n");
+    for (name, _, issued) in ARMOURY {
+        out.push_str(&format!("{name}={}\n", if *issued { "issued" } else { "not_issued" }));
+    }
+    out
+}
+
+pub const SKILLS_README: &str = "# Field Training\n\nOne folder per skill. The Agent consults these before an assignment.\nThe best operatives know what they don't know.\n";
+
+/// Screen 13's closing lines.
+pub fn signoff(agent: &str) -> String {
+    format!("Agent: Control, this is Agent {agent}.\nI've reviewed your instructions, inspected the equipment, familiarized myself with the territory, and made the necessary arrangements.\nThe Quartermaster has expressed some reservations about my expense account.\nOtherwise, everything appears to be in order.\nWhat shall we get ourselves into?")
+}

@@ -1,0 +1,124 @@
+# rsh: a Rattle shell that boots on Linux
+
+A stock Linux kernel boots straight into `rsh`, a shell written in Rattle, running as PID 1. There's no other init and no other userland. It runs in QEMU and from a UEFI USB stick.
+
+```
+rsh: a Rattle shell running as PID 1. Try 'hello', 'help', or 'exit' to power off.
+rsh:/# hello
+Hello, world! (from Rattle, PID 1)
+rsh:/# mem
+total 457 MiB, used 32 MiB, free 430 MiB, available 425 MiB
+rsh:/# ps
+   PID  S    RSS kB  NAME
+     1  R      1024  init
+rsh:/# exit
+[   24.57] reboot: Power down
+```
+
+## Status
+
+- **Tested:** the same source compiled with rustc (a stand-in for the Rattle compiler, see below), booted in QEMU on Ubuntu's 6.8 kernel, both direct (`-kernel`) and as a UEFI USB image under OVMF with a USB keyboard. Every builtin, external programs, Ctrl-C on a child and `exit` to power off all work.
+- **Not yet done:** compiling with Rattle. `src/` is written against Rattle's std sources, and lines marked `GUESS` are the likely first fixes.
+
+## Commands
+
+| Group | Commands |
+|---|---|
+| Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
+| Changes | `mkdir` `touch` `cp` `mv` are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal (backups in /tmp/.rsh-undo) |
+| System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) |
+| For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
+| Memory | `remember KEY VALUE..`, `recall [KEY] [--json]`, `forget KEY` (until power off) |
+| History | `why [PATH] [--json]`: which rsh command created or changed a path, and when (UTC) |
+| Triggers | `watch mem\|load\|disk PATH > N[%] -> CMD..`, `watch file PATH -> CMD..`, `watch --list`, `watch --stop N` (checks every 2 s on its own thread; fires when the condition turns true) |
+| Shell | `help`, `exit` (powers off as PID 1) |
+| Other words | run a program from /bin, /sbin, /usr/bin, /usr/sbin; `$?`-style status shows in the prompt |
+
+`next/main.rt` is a fuller version, parked: quotes, pipes, `<` `>` `>>`, `cat` `rm` `rmdir` `uname` `history` `reboot`. It also passed the QEMU test.
+
+## What Rattle proves, and what it doesn't
+
+| Part | Status |
+|---|---|
+| `src/main.rt`: parsing, builtins, /proc readers | **Proved memory safe** (Rust dialect: no contracts needed). It may still panic, and it isn't proved correct. |
+| `src/sys.rt`: 4 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `c/rsh_sys.c`: fork, execve, wait4, mount, finit_module, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| Kernel, programs it runs | Outside Rattle. |
+
+Next steps up the proof ladder: mark the parser and /proc readers `#[never_panics]` (no crash on any input), then `#[total]` for the parser, then a spec for `lex` and `parse` (for example, words round-trip).
+
+## Layout
+
+```
+BUILD.bazel             rattle_binary rsh + cc_library for the C
+src/main.rt             the shell (Rust dialect)
+src/sys.rt              the 4 C imports, as axioms
+c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
+next/main.rt            fuller shell, parked
+boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
+boot/run-qemu.sh        boot kernel + initramfs on this terminal
+boot/make-usb-image.sh  one UEFI file (kernel + initramfs + cmdline) on a FAT disk image
+boot/run-qemu-uefi.sh   boot that image in QEMU with OVMF, like a real PC
+boot/build-standin.sh   build rsh with rustc instead of Rattle, to test now
+standin/                the tested stand-in build: initramfs + USB image (not Rattle-compiled)
+```
+
+## As PID 1
+
+- `rsh_init` mounts /proc, /sys, /dev (devtmpfs) and /tmp (tmpfs), then makes the console its controlling terminal, so Ctrl-C kills the running child and the kernel shields PID 1 itself.
+- `exit` powers off, since PID 1 exiting panics the kernel. Ctrl-D only prints a hint.
+- Orphans are reaped at each prompt.
+- Children get a fixed environment: `PATH=/bin:/sbin:/usr/bin:/usr/sbin`, `HOME=/root`, `TERM=linux`.
+
+## Build and boot (on OMEN, once Rattle is built)
+
+```sh
+sudo apt install qemu-system-x86 cpio ovmf systemd-ukify systemd-boot-efi gdisk mtools dosfstools busybox-static
+
+# 1. Build. GUESS: run from a Bazel module that depends on @rattle (rattle/tests/outside).
+bazel build //shell:rsh
+
+# 2. Kernel: Ubuntu's own works. It's root-only, so copy it.
+sudo cp /boot/vmlinuz-$(uname -r) out/vmlinuz && sudo chown $USER out/vmlinuz
+
+# 3. QEMU on this terminal
+boot/build-initramfs.sh bazel-bin/shell/rsh out/initramfs.cpio.gz
+boot/run-qemu.sh out/vmlinuz out/initramfs.cpio.gz           # Ctrl-A X quits
+```
+
+Add `--busybox` to get grep, vi and the rest as programs to run. Leave it out for an all-Rattle userland.
+
+To test today without Rattle, use `boot/build-standin.sh` in step 1, or boot `standin/rsh-usb-standin.img` directly with `boot/run-qemu-uefi.sh`.
+
+## Bootable USB
+
+```sh
+boot/build-initramfs.sh bazel-bin/shell/rsh out/usb.cpio.gz --modules $(uname -r)
+boot/make-usb-image.sh out/vmlinuz out/usb.cpio.gz out/rsh-usb.img
+boot/run-qemu-uefi.sh out/rsh-usb.img            # check it in a window first
+```
+
+`--modules` ships the keyboard drivers that Ubuntu builds as modules: `xhci-pci` (USB 3 ports), `usbhid` and `hid-generic` (USB keyboards), and `i2c-hid` (many laptops' built-in keyboards, if installed). `rsh_init` loads them at boot. The version must match the kernel you pass. Without `xhci-pci`, no USB keyboard works, not even QEMU's.
+
+Writing the stick wipes it, so do this by hand and check the device name twice:
+
+```sh
+lsblk -o NAME,SIZE,MODEL,TRAN        # find the USB stick, e.g. sdX with TRAN=usb
+sudo dd if=out/rsh-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+On the target PC, turn off Secure Boot (the image isn't signed) and pick the USB stick in the boot menu. rsh talks on the screen. Kernel messages also go to the serial port.
+
+## AIS (Agent in Shell)
+
+On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `/vault`.
+- No `/vault/ais.conf`: the 13-screen first-boot wizard runs, then writes `ais.conf`, `orders.md`,
+  `armoury.conf` and `skills/`.
+- With `ais.conf`: asks for the access code (3 tries, then power off), greets the Controller.
+- No vault: plain shell, with a warning.
+
+`ais status` prints the readiness report; `ais reset` asks for the code and reruns the wizard.
+`make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
+Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
+
+Host tests: `tests/run.sh` (rustc; vault test needs mkfs.ext4). Design: docs/specs/.
