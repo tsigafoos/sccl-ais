@@ -17,13 +17,14 @@ pub struct Iface {
     pub wireless: bool,
 }
 
-/// Every interface except loopback, wired first, by name.
+/// Every hardware interface, wired first, by name.
 pub fn interfaces() -> Vec<Iface> {
     let mut out = Vec::new();
     if let Ok(dir) = fs::read_dir("/sys/class/net") {
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name == "lo" {
+            // Only hardware: virtual devices (lo, sit0, tunnels) have no `device` link.
+            if fs::metadata(format!("/sys/class/net/{name}/device")).is_err() {
                 continue;
             }
             let wireless = fs::metadata(format!("/sys/class/net/{name}/wireless")).is_ok()

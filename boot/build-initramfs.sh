@@ -17,7 +17,8 @@
 #               the vault (LUKS2). Taken from the build host.
 #   --net-tools     ship wpa_supplicant and wpa_cli (Wi-Fi), from the build host.
 #   --firmware FILE put FILE in /lib/firmware (repeatable; .zst/.xz are unpacked),
-#               e.g. /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst for a Surface Pro 7.
+#               e.g. /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst for a Surface Pro 7,
+#               plus /usr/lib/firmware/regulatory.db and regulatory.db.p7s (Wi-Fi country rules).
 #
 # Needs: cpio, gzip. No root: /dev/console comes from the kernel's built-in
 # initramfs, and rsh mounts devtmpfs on /dev at start.
@@ -143,14 +144,17 @@ if [[ $ntools == 1 ]]; then
 fi
 
 for f in "${firmware[@]}"; do
-  [[ -f $f ]] || { echo "no firmware file $f" >&2; exit 1; }
+  [[ -e $f ]] || { echo "no firmware file $f" >&2; exit 1; }
   mkdir -p "$root/lib/firmware"
+  # Keep the name asked for (the kernel requests it by that name) but read the real file:
+  # distro firmware is often a symlink, which zstd refuses.
   base=$(basename "$f")
   name=${base%.zst}; name=${name%.xz}
-  case $f in
-    *.zst) zstd -qdc "$f" > "$root/lib/firmware/$name" ;;
-    *.xz) xz -dc "$f" > "$root/lib/firmware/$name" ;;
-    *) cp "$f" "$root/lib/firmware/$name" ;;
+  real=$(readlink -f "$f")
+  case $real in
+    *.zst) zstd -qdc "$real" > "$root/lib/firmware/$name" || { echo "could not unpack $f" >&2; exit 1; } ;;
+    *.xz) xz -dc "$real" > "$root/lib/firmware/$name" || { echo "could not unpack $f" >&2; exit 1; } ;;
+    *) cp "$real" "$root/lib/firmware/$name" ;;
   esac
   echo "firmware: $name"
 done

@@ -118,7 +118,8 @@ firmware, e.g. for a Surface Pro 7 (Intel AX201):
 
 ```sh
 boot/build-initramfs.sh out/rsh-standin out/net.cpio.gz --vault-tools --net-tools \
-  --firmware /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst
+  --firmware /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst \
+  --firmware /usr/lib/firmware/regulatory.db --firmware /usr/lib/firmware/regulatory.db.p7s
 ```
 
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
