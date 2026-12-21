@@ -11,8 +11,10 @@ cc_library(
 rattle_binary(
     name = "rsh",
     # The C imports in src/sys.rt are taken as axioms; the verdict prints them.
-    # GUESS: path form `crate::module::*`, from compiler/backend/abi/ffi/README.md.
+    # Path form `crate::module::*` (confirmed with the real compiler on 2026-12-21).
     axioms = ["rsh::sys::*"],
+    # The wizard's screens are a `pub const` table of &str: Rattle evaluates it at compile time.
+    const_eval = True,
     cc_deps = [":rsh_sys"],
     deps = ["@rattle//library/std"],
 )

@@ -725,13 +725,21 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
+/// configuration with the access-code seal, or a key file in /tmp. Symlinks and `..` are resolved first.
+fn secret_path(path: &str) -> bool {
+    let r = fs::canonicalize(path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string());
+    r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || r == "/vault/net/wifi.conf"
+        || r == "/vault/ais.conf" || r.starts_with("/tmp/.ais") || r.ends_with(".key")
+}
+
 /// `cat FILE`: shows a text file (first 64 KB). The vault's secrets (API key, configuration with the
 /// access-code seal, key files in /tmp) are refused, whatever path names them.
 fn cat(args: &[&str]) -> Result<(), String> {
     let Some(path) = args.first() else { return Err("usage: cat FILE".to_string()) };
     let real = fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
     let r = real.to_string_lossy().to_string();
-    if r.starts_with("/vault/intel") || r == "/vault/ais.conf" || r.starts_with("/tmp/.ais") || r.ends_with(".key") {
+    if secret_path(&r) {
         return Err(format!("{path}: secrets are not shown"));
     }
     let bytes = fs::read(&real).map_err(|e| format!("{path}: {e}"))?;
@@ -1113,6 +1121,12 @@ const ACT_OUT: &str = "/tmp/.ais-act.out";
 /// One action the model asked for: through the gate, then run with its output captured
 /// (and shown). Gives what the model is told, and whether it failed.
 fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
+    // Secrets are the Controller's alone: no Agent action may name one (copying, moving, reading).
+    if let Some(w) = words.iter().skip(1).find(|w| secret_path(w)) {
+        println!("Not carried out: {w} is a secret.");
+        ais::log("agent", words, "REFUSED-SECRET", "-");
+        return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
+    }
     let (d, report) = ais::discretion(words);
     print!("{report}");
     let tag = match gate(d, words) {
@@ -1253,7 +1267,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
-            println!("          ais link [pair|setup|model|verify|forget]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
+            println!("          ais link [pair|setup|model|verify|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
         }

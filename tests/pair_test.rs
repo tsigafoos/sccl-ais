@@ -91,3 +91,31 @@ fn qr_sizes_and_reed_solomon() {
     assert_eq!(r.lines().count(), 37);
     assert!(r.lines().all(|l| l.len() == 74));
 }
+
+#[test]
+fn secret_names_and_values() {
+    for n in ["wifi-home", "GITHUB_TOKEN", "a.b", "x"] { assert!(pair::name_ok(n), "{n}"); }
+    for n in ["", ".hidden", "../etc", "a/b", "sp ace", &"n".repeat(65)] { assert!(!pair::name_ok(n), "{n}"); }
+    assert!(pair::value_ok("correct horse battery").is_ok(), "spaces are fine");
+    assert!(pair::value_ok("").is_err());
+    assert!(pair::value_ok("two\nlines").is_err());
+    assert!(pair::value_ok("nul\0").is_err());
+    assert!(pair::value_ok(&"v".repeat(4097)).is_err());
+}
+
+#[test]
+fn a_secret_page_takes_one_value() {
+    let path = format!("/pair/{TOKEN}");
+    let h = |m: &str, p: &str, b: &str| pair::handle_secret(&req(m, p, b), TOKEN, "Quill", "Wi-Fi password for <Home>");
+    assert!(matches!(h("GET", "/pair/nope", ""), pair::Outcome::Stranger(_)));
+    let pair::Outcome::Reply(page) = h("GET", &path, "") else { panic!() };
+    let page = String::from_utf8(page).unwrap();
+    assert!(page.contains("type=password") && page.contains("&lt;Home&gt;"));
+    let pair::Outcome::Reply(page) = h("POST", &path, "value=") else { panic!() };
+    assert!(String::from_utf8(page).unwrap().contains("class=err"));
+    let pair::Outcome::Value(page, v) = h("POST", &path, "value=hunter2+with+spaces%21") else { panic!() };
+    assert_eq!(v, "hunter2 with spaces!");
+    let page = String::from_utf8(page).unwrap();
+    assert!(page.contains("Received") && !page.contains("hunter2"), "the value is never echoed");
+    assert!(matches!(h("PUT", &path, ""), pair::Outcome::Reply(_)));
+}

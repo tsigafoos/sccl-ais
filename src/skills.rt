@@ -79,7 +79,7 @@ Report: connected or not, this machine's tailnet address, peers that matter."),
     ("vault-status", "Questions about the vault: sealed, space, what is in it.", r"1. `ais status` for seal state; `health` for space; `ls /vault`.
 2. Never open, read or list /vault/intel.
 Report: sealed or not, free space, the main folders."),
-    ("secrets-hygiene", "Always: keys, codes and passwords are never yours to read, repeat or move.", r"1. Never `cat` /vault/intel, /vault/ais.conf or any *.key file.
+    ("secrets-hygiene", "Always: keys, codes and passwords are never yours to read, repeat or move.", r"1. Never `cat`, copy or move /vault/intel, /vault/secrets, /vault/net/wifi.conf, /vault/ais.conf or any *.key file.
 2. If a file you read holds what looks like a key or password, say so without repeating it, and suggest Control move it.
 Report: where a secret was found, never the secret."),
     ("memory-keeping", "Remembering Control's preferences and facts across sessions.", r"1. `recall` at the start of a job for anything relevant.

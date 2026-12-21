@@ -1,4 +1,4 @@
-//! `ais link pair`: a one-time web page, served by AIS itself, where the Controller picks a
+//! `ais link pair` and `ais secret add`: a one-time web page, served by AIS itself, where the Controller picks a
 //! provider and pastes its key from a phone (reached by scanning a QR code). This module is the
 //! HTTP and HTML, with no I/O; ais.rt runs the socket loop. The page lives at /pair/TOKEN, where
 //! TOKEN is random and used once, so nobody else on the network can reach the form.
@@ -166,7 +166,7 @@ It goes straight into the sealed vault on the stick; this page works once.</p>{e
 pub fn page_done(agent: &str, provider_name: &str) -> String {
     format!("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
 <title>AIS: Link received</title><style>{STYLE}</style></head><body><h1>Received</h1>\
-<p>{} has the {} credentials, sealed in the vault. You can close this page; it no longer works.</p>\
+<p>{} has the {}, sealed in the vault. You can close this page; it no longer works.</p>\
 <p class=hint>Finish on the stick's screen.</p></body></html>", esc(agent), esc(provider_name))
 }
 
@@ -186,6 +186,53 @@ pub enum Outcome {
     Stranger(Vec<u8>),
     /// A valid submission: send this, then stop serving.
     Paired(Vec<u8>, Pairing),
+    /// A valid secret value (`ais secret add`): send this, then stop serving.
+    Value(Vec<u8>, String),
+}
+
+/// A secret's name: letters, digits, `-`, `_`, `.`; 1 to 64; not starting with a dot.
+pub fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('.')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')
+}
+
+/// Checks a secret value: present, at most 4 KB, no NUL or line breaks (spaces are fine: Wi-Fi passwords).
+pub fn value_ok(v: &str) -> Result<(), String> {
+    if v.is_empty() { return Err("Nothing was entered.".to_string()); }
+    if v.len() > 4096 { return Err("That is longer than 4 KB.".to_string()); }
+    if v.bytes().any(|c| c == 0 || c == b'\n' || c == b'\r') { return Err("One line only, please.".to_string()); }
+    Ok(())
+}
+
+/// The form for one secret value. `label` says what it is (e.g. "Wi-Fi password for HomeNet").
+pub fn page_secret(token: &str, agent: &str, label: &str, error: Option<&str>) -> String {
+    let err = error.map(|e| format!("<p class=err>{}</p>", esc(e))).unwrap_or_default();
+    format!("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+<meta name=referrer content=no-referrer><title>AIS: Secret</title><style>{STYLE}</style></head><body>\
+<h1>Secret</h1><p>{agent} asks for: <b>{label}</b>. It goes straight into the sealed vault on the stick and is never \
+shown on its screen; this page works once.</p>{err}\
+<form method=post action=\"/pair/{token}\" autocomplete=off>\
+<label for=value>{label}</label><input id=value type=password name=value autocapitalize=off spellcheck=false>\
+<button type=submit>Seal it</button></form></body></html>",
+        agent = esc(agent), label = esc(label), token = esc(token))
+}
+
+/// Answers one request for a single secret at /pair/`token`.
+pub fn handle_secret(req: &Request, token: &str, agent: &str, label: &str) -> Outcome {
+    if req.path != format!("/pair/{token}") {
+        return Outcome::Stranger(response("404 Not Found", "<!doctype html><title>Not found</title>Not found."));
+    }
+    match req.method.as_str() {
+        "GET" => Outcome::Reply(response("200 OK", &page_secret(token, agent, label, None))),
+        "POST" => {
+            let v = form(&req.body).remove("value").unwrap_or_default();
+            match value_ok(&v) {
+                Ok(()) => Outcome::Value(response("200 OK", &page_done(agent, label)), v),
+                Err(e) => Outcome::Reply(response("200 OK", &page_secret(token, agent, label, Some(&e)))),
+            }
+        }
+        _ => Outcome::Reply(response("405 Method Not Allowed", "Method not allowed.")),
+    }
 }
 
 /// Answers one request for the page at /pair/`token`.
@@ -199,7 +246,7 @@ pub fn handle(req: &Request, token: &str, agent: &str) -> Outcome {
         "POST" => match validate(&form(&req.body)) {
             Ok(p) => {
                 let name = provider::get(p.provider).map(|x| x.name).unwrap_or("");
-                Outcome::Paired(response("200 OK", &page_done(agent, name)), p)
+                Outcome::Paired(response("200 OK", &page_done(agent, &format!("{name} credentials"))), p)
             }
             Err(e) => Outcome::Reply(response("200 OK", &page_form(token, agent, Some(&e)))),
         },
