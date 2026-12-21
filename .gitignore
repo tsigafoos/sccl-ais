@@ -1,3 +1,7 @@
 out/
 *.img
 *.cpio.gz
+
+# API keys are never committed
+ais-key.txt
+*.key
