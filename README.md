@@ -129,6 +129,25 @@ prints a login link and QR code; approve it from a signed-in device. The machine
 
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
 
+## Intelligence Link (Claude)
+
+The Agent thinks with the Claude API. Screen 08 offers Anthropic first: pick a model (Opus 5.5 by default, Sonnet 5.5,
+Haiku 5.5) and paste an API key from platform.claude.com (Settings, API keys; billed apart from any claude.ai plan).
+The key is typed hidden and stored only in the vault (`/vault/intel/anthropic.key`, 0600), never in `ais.conf` or the
+image. Later: `ais link` (status), `ais link setup`, `ais link verify` (checks the key and model, no tokens spent),
+`ais link forget`.
+
+`ais ask WHAT YOU NEED` hands the request to the Agent. It has one tool, `act`: each command it proposes is shown with
+its reason and goes through the same discretion gate as `ais act` (PROCEED runs, ESCALATE asks you y/N, the rest are
+refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
+25 rounds of actions at most per request.
+
+HTTPS goes through curl for now (own TLS later): build with `--curl`, which ships the host's curl and CA bundle. The
+key reaches curl through a 0600 header file in RAM, removed after each call, so it is never on a command line. Requests
+use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a
+model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:
+docs/specs/2026-12-21-ais-intelligence-link-design.md.
+
 ## Bootable USB
 
 Easiest: `boot/write-stick.sh [--fresh] [out/ais.img]` lists only USB disks, makes you type the device back,

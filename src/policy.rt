@@ -119,6 +119,9 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
                 Some("scan") | Some("resolve") => Class::Unissued,
                 Some(_) => Class::Irreversible,
             },
+            // The Intelligence Link: looking at it is fine; changing it, or spending on it, is Control's.
+            Some("link") if matches!(args.get(1).copied(), None | Some("status")) => Class::Observe,
+            Some("ask") => Class::Unknown, // the Agent does not ask itself
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting

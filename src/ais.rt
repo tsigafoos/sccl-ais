@@ -7,7 +7,9 @@ use std::io::{self, BufRead, Write};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::agent;
 use crate::inspect;
+use crate::link;
 use crate::format;
 use crate::transform;
 use crate::intel::{self, Facts};
@@ -72,6 +74,8 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     };
     let mut conf = answers.clone();
     let code = conf.remove("code").ok_or("no access code")?;
+    // The API key never goes in ais.conf: it gets its own 0600 file in the vault, below.
+    let api_key = conf.remove("api_key");
     match vault_at {
         vault::Found::Plain(dev) => {
             let choice = conf.get("vault").cloned().unwrap_or_else(|| "open".to_string());
@@ -105,6 +109,12 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     }
     conf.insert("created".to_string(), now().to_string());
 
+    if let Some(k) = api_key {
+        match link::save_key(&k) {
+            Ok(()) => println!("API key stored in the vault."),
+            Err(e) => println!("Could not store the API key ({e}). Add it later with: ais link setup"),
+        }
+    }
     vault::write_atomic(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&conf))?;
     vault::write_atomic(&format!("{}/armoury.conf", vault::ROOT), &wizard::armoury_conf())?;
     fs::create_dir_all(format!("{}/skills", vault::ROOT)).map_err(|e| format!("skills: {e}"))?;
@@ -645,6 +655,109 @@ Status: {}", m.id, m.get("name"), m.get("objective"), m.get("status")),
     Ok(())
 }
 
+/// "YYYY-MM-DD HH:MM" in the Controller's time zone, and the zone's name.
+pub fn local_now() -> String {
+    let conf = vault::read_conf().unwrap_or_default();
+    let tz = conf.get("timezone").cloned().unwrap_or_default();
+    let t = now() as i64;
+    let off = match conf.get("utc_offset").and_then(|o| o.parse::<i64>().ok()) {
+        Some(h) if tz == "other" => h * 60,
+        _ => zones::offset_minutes(&tz, t),
+    };
+    let local = t + off * 60;
+    format!("{} {} (UTC{}{:02}:{:02})", zones::ymd(local), trail::hhmm(local.max(0) as u64),
+        if off < 0 { "-" } else { "+" }, off.abs() / 60, off.abs() % 60)
+}
+
+fn read_secret(prompt: &str) -> String {
+    print!("{prompt}: ");
+    let _ = io::stdout().flush();
+    echo(false);
+    let line = read_line();
+    echo(true);
+    println!();
+    line.trim().to_string()
+}
+
+/// `ais link [status|setup|verify|forget]`: the Intelligence Link (screen 08, Anthropic).
+fn link_cmd(args: &[&str]) -> Result<(), String> {
+    let conf = vault::read_conf().ok_or("AIS is not configured")?;
+    let get = |k: &str| conf.get(k).cloned().unwrap_or_default();
+    match args.get(1).copied() {
+        None | Some("status") => {
+            let key = link::key();
+            println!("Provider   : {}", if get("provider").is_empty() { "none".to_string() } else { get("provider") });
+            println!("Model      : {}", if get("model").is_empty() { "-".to_string() } else { get("model") });
+            println!("Endpoint   : {}", if get("endpoint").is_empty() { "-".to_string() } else { get("endpoint") });
+            println!("API key    : {}", key.as_deref().map(agent::key_hint).unwrap_or_else(|| "not set".to_string()));
+            println!("Verified   : {}", if get("link_verified").is_empty() { "not yet (ais link verify)".to_string() } else { get("link_verified") });
+            if get("provider") != "anthropic" || key.is_none() {
+                println!("Set it up with: ais link setup");
+            }
+        }
+        Some("setup") => {
+            println!("08 / Intelligence Acquisition\n");
+            println!("Provider: Anthropic (Claude). Other providers come with a later deployment.\n");
+            let cur = get("model");
+            println!("Model: choose a number or type a model name");
+            for (i, (id, note)) in agent::MODELS.iter().enumerate() {
+                println!("  {}. {id:<18} {note}", i + 1);
+            }
+            let def = if cur.starts_with("claude-") { cur.clone() } else { agent::DEFAULT_MODEL.to_string() };
+            print!("Model [Enter = {def}]: ");
+            let _ = io::stdout().flush();
+            let a = read_line().trim().to_string();
+            let model = match a.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= agent::MODELS.len() => agent::MODELS[n - 1].0.to_string(),
+                _ if a.is_empty() => def,
+                _ => a,
+            };
+            println!("\nAPI key: from platform.claude.com, Settings, API keys. Billed by Anthropic, apart from any claude.ai plan.");
+            let have = link::key();
+            let prompt = match &have {
+                Some(k) => format!("API key (hidden; Enter = keep {})", agent::key_hint(k)),
+                None => "API key (hidden)".to_string(),
+            };
+            let key = loop {
+                let k = read_secret(&prompt);
+                if k.is_empty() {
+                    match &have { Some(h) => break h.clone(), None => return Err("no key given; nothing changed".to_string()) }
+                }
+                if agent::key_ok(&k) { break k; }
+                println!("  That does not look like an Anthropic key (sk-ant-...). Try again{}.",
+                    if have.is_some() { ", or Enter to keep the stored one" } else { ", or Enter to stop" });
+            };
+            link::save_key(&key)?;
+            let mut c = conf.clone();
+            c.insert("provider".to_string(), "anthropic".to_string());
+            c.insert("model".to_string(), model.clone());
+            c.insert("endpoint".to_string(), agent::API.to_string());
+            c.remove("link_verified");
+            vault::write_conf(&c)?;
+            println!("Stored. Verifying the link...");
+            link_verify(&model)?;
+        }
+        Some("verify") => {
+            let model = get("model");
+            if get("provider") != "anthropic" || model.is_empty() { return Err("not set up; run: ais link setup".to_string()); }
+            link_verify(&model)?;
+        }
+        Some("forget") => {
+            if link::forget_key() { println!("API key removed from the vault."); } else { println!("No API key was stored."); }
+            let _ = set_conf("link_verified", "");
+        }
+        Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | setup | verify | forget")),
+    }
+    Ok(())
+}
+
+fn link_verify(model: &str) -> Result<(), String> {
+    let name = link::verify(model)?;
+    set_conf("link_verified", &local_now())?;
+    println!("Intelligence link established: {name}. Your Agent is ready: ais ask WHAT YOU NEED");
+    Ok(())
+}
+
 /// `ais SUBCOMMAND ..` (everything but `act`, which main.rt runs through the gate).
 pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
@@ -671,6 +784,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
         }
         "mission" => mission_cmd(args)?,
         "net" => net_cmd(args)?,
+        "link" => link_cmd(args)?,
         "debrief" => {
             let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
             println!("Mission {id} debriefed and closed.");
@@ -721,7 +835,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             session.agent = fresh.get("agent").cloned();
             session.sphere = fresh.get("sphere").cloned();
         }
-        other => return Err(format!("unknown subcommand {other}; try: ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills | mission | debrief | papertrail | discretion | act | standdown | resume-ops | status | sitrep | net | reset")),
+        other => return Err(format!("unknown subcommand {other}; try: ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills | mission | debrief | papertrail | discretion | act | standdown | resume-ops | status | sitrep | net | link | ask | reset")),
     }
     Ok(())
 }

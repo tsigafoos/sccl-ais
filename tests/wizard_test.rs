@@ -148,3 +148,28 @@ fn vault_screen_defaults_to_seal_all_and_can_be_skipped() {
     assert!(!r.contains_key("vault"));
     assert_eq!(r["sphere"], "Gliff");
 }
+
+// 08: provider 1 (Anthropic), model 2, a key, endpoint default.
+fn anthropic(key_lines: &str) -> String {
+    HAPPY.replacen("\n2\n1\n\n2\n2\n1\n", &format!("\n1\n2\n{key_lines}\n2\n2\n1\n"), 1)
+}
+
+#[test]
+fn anthropic_takes_a_hidden_key() {
+    let (r, out) = run(&anthropic("not-a-key\nsk-ant-api03-abcdefghijklmnop\n"));
+    let a = r.unwrap();
+    assert_eq!(a["provider"], "anthropic");
+    assert_eq!(a["model"], "claude-sonnet-5-5");
+    assert_eq!(a["api_key"], "sk-ant-api03-abcdefghijklmnop");
+    assert_eq!(a["endpoint"], "https://api.anthropic.com");
+    assert!(out.contains("does not look like an Anthropic key"));
+    assert!(!out.contains("sk-ant-api03-abcdefghijklmnop")); // never echoed
+}
+
+#[test]
+fn anthropic_key_can_wait() {
+    let (r, _) = run(&anthropic("\n"));
+    let a = r.unwrap();
+    assert_eq!(a["provider"], "anthropic");
+    assert!(!a.contains_key("api_key"));
+}

@@ -25,6 +25,9 @@ pub enum Field {
     Model,
     /// Endpoint for the provider, with its default shown; Enter accepts it. Skipped for "none".
     Endpoint,
+    /// API key for providers that need one (Anthropic), typed hidden, stored raw under "api_key"
+    /// (the caller moves it into the vault's key file). Enter leaves it for `ais link setup`.
+    ApiKey,
     /// Numbered options; stored value is the option's id. `locked` ids are shown, not selectable.
     Choice { label: &'static str, key: &'static str, options: &'static [(&'static str, &'static str)],
              locked: &'static [&'static str], enter: Option<usize> },
@@ -39,9 +42,9 @@ pub struct Screen {
 }
 
 pub const PROVIDERS: &[(&str, &str)] = &[
-    ("llamacpp", "Local (llama.cpp)"),
+    ("anthropic", "Anthropic (Claude)"),
     ("ollama", "Ollama"),
-    ("anthropic", "Anthropic"),
+    ("llamacpp", "Local (llama.cpp)"),
     ("openai", "OpenAI"),
     ("none", "None yet"),
 ];
@@ -138,6 +141,7 @@ pub const SCREENS: &[Screen] = &[
     ], fields: &[
         Field::Choice { label: "Intelligence provider", key: "provider", options: PROVIDERS, locked: &[], enter: None },
         Field::Model,
+        Field::ApiKey,
         Field::Endpoint,
     ], button: "Establish Intelligence Link" },
     Screen { number: "09", title: "Standing Orders", body: &[
@@ -414,6 +418,27 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                 let Some(a) = ask(io, &format!("Endpoint [Enter = {def}]")) else { return Step::Eof };
                 if a == "back" { return Step::Back; }
                 answers.insert("endpoint".to_string(), if a.is_empty() { def.to_string() } else { a });
+            }
+            Field::ApiKey => {
+                let provider = answers.get("provider").cloned().unwrap_or_default();
+                answers.remove("api_key");
+                if provider != "anthropic" { continue; }
+                let _ = writeln!(io.out, "API key: from platform.claude.com, Settings, API keys. Typed hidden; stored only in the vault.");
+                loop {
+                    (io.echo)(false);
+                    let a = ask(io, "API key (Enter = later, with ais link setup)");
+                    let _ = writeln!(io.out);
+                    (io.echo)(true);
+                    let Some(a) = a else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    if a.is_empty() { break; }
+                    if !a.starts_with("sk-ant-") || a.len() < 20 || a.bytes().any(|c| !c.is_ascii_graphic()) {
+                        let _ = writeln!(io.out, "  That does not look like an Anthropic key (sk-ant-...). Paste it again, or Enter for later.");
+                        continue;
+                    }
+                    answers.insert("api_key".to_string(), a);
+                    break;
+                }
             }
             Field::Secret { label, key } => loop {
                 (io.echo)(false);

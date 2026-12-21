@@ -11,6 +11,7 @@
 // same code with rustc and booting it in QEMU.
 #![dialect(Rust)]
 
+mod agent;
 mod ais;
 mod conf;
 mod dhcp;
@@ -18,7 +19,9 @@ mod dns;
 mod format;
 mod inspect;
 mod intel;
+mod json;
 mod lineedit;
+mod link;
 mod missions;
 mod net;
 mod policy;
@@ -1027,29 +1030,148 @@ fn act(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     }
     let (d, report) = ais::discretion(words);
     print!("{report}");
-    let approved = match d {
-        policy::Disposition::Proceed => true,
-        policy::Disposition::Escalate => {
-            let yes = ais::approve();
-            if !yes {
-                ais::log("agent", words, "ESCALATE/denied", "-");
-                return Err("denied by Control".to_string());
-            }
-            true
-        }
-        _ => false,
-    };
-    if !approved {
-        ais::log("agent", words, d.name(), "-");
-        return Err(format!("{}: not carried out", d.name()));
-    }
+    let tag = gate(d, words)?;
     let status = run(sh, words);
-    let tag = if d == policy::Disposition::Escalate { "ESCALATE/approved" } else { d.name() };
     ais::log("agent", words, tag, &status.to_string());
     if status == 0 {
         println!("{}; carried out.", if d == policy::Disposition::Escalate { "Approved" } else { "Proceeding" });
     }
     if status == 0 { Ok(()) } else { Err(format!("finished with status {status}")) }
+}
+
+/// The discretion gate for one Agent action whose report is already shown: PROCEED passes,
+/// ESCALATE asks Control (y/N), anything else is refused. Refusals are logged here; the
+/// caller logs what it runs under the tag given back.
+fn gate(d: policy::Disposition, words: &[&str]) -> Result<&'static str, String> {
+    match d {
+        policy::Disposition::Proceed => Ok(d.name()),
+        policy::Disposition::Escalate => {
+            if ais::approve() {
+                Ok("ESCALATE/approved")
+            } else {
+                ais::log("agent", words, "ESCALATE/denied", "-");
+                Err("denied by Control".to_string())
+            }
+        }
+        _ => {
+            ais::log("agent", words, d.name(), "-");
+            Err(format!("{}: not carried out", d.name()))
+        }
+    }
+}
+
+const ACT_OUT: &str = "/tmp/.ais-act.out";
+
+/// One action the model asked for: through the gate, then run with its output captured
+/// (and shown). Gives what the model is told, and whether it failed.
+fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
+    let (d, report) = ais::discretion(words);
+    print!("{report}");
+    let tag = match gate(d, words) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("Not carried out.");
+            let why = if d == policy::Disposition::Escalate {
+                "Control denied this action. Do not attempt it another way; report back.".to_string()
+            } else {
+                format!("{e}.\n{report}")
+            };
+            return (why, true);
+        }
+    };
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    let captured = sys::capture(ACT_OUT) == 0;
+    let status = run(sh, words);
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    if captured { sys::uncapture(); }
+    let out = fs::read_to_string(ACT_OUT).unwrap_or_default();
+    let _ = fs::remove_file(ACT_OUT);
+    print!("{out}");
+    if !out.is_empty() && !out.ends_with('\n') { println!(); }
+    ais::log("agent", words, tag, &status.to_string());
+    (format!("{out}[status {status}]"), status != 0)
+}
+
+/// The shell's commands, for the Agent's briefing.
+const AGENT_COMMANDS: &str = "\
+files:    echo TEXT | ls [-1] [--json] PATH | find PATH [NAME] | pwd | cd PATH
+changes:  mkdir PATH | touch PATH | cp FROM TO | mv FROM TO   (journaled: undo reverts the last one)
+          plan CMD.. (dry run of a change)
+system:   uptime | mem | ps [-a] [--json] | health [--json]
+memory:   remember KEY VALUE | recall [KEY] | forget KEY   (kept in the vault)
+history:  why [PATH] (change journal)
+agent:    ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills
+          ais mission new NAME --objective TEXT | ais mission status | list | ais debrief --outcome T --lessons T
+          ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
+data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
+network:  ais net (status)
+";
+
+/// `ais ask WHAT YOU NEED`: the Agent works the request through the Claude API, acting only via the gate.
+fn ask(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
+    if !ais::configured() {
+        return Err("AIS is not configured".to_string());
+    }
+    let task = words.join(" ");
+    if task.trim().is_empty() {
+        return Err("usage: ais ask WHAT YOU NEED".to_string());
+    }
+    let conf = vault::read_conf().unwrap_or_default();
+    if conf.get("provider").map(|p| p.as_str()) != Some("anthropic") || link::key().is_none() {
+        return Err("the Intelligence Link is not set up; run: ais link setup".to_string());
+    }
+    let model = conf.get("model").cloned().filter(|m| m.starts_with("claude-")).unwrap_or_else(|| agent::DEFAULT_MODEL.to_string());
+    let name = conf.get("agent").cloned().unwrap_or_else(|| "Agent".to_string());
+    let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
+    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &ais::local_now());
+    let mut convo = agent::Conversation::new(&model, &system, &task);
+    let mut usage = agent::Usage::default();
+    let mut round = 0;
+    loop {
+        print!("\x1b[2m[{name} is working]\x1b[0m");
+        let _ = io::stdout().flush();
+        let reply = agent::Conversation::body(&convo);
+        let reply = link::messages(&reply, &model);
+        print!("\r\x1b[K");
+        let reply = reply?;
+        usage.add(&reply);
+        let turn = convo.absorb(&reply);
+        if !turn.text.trim().is_empty() {
+            println!("{name}: {}", turn.text.trim());
+        }
+        if !turn.model.is_empty() && turn.model != model {
+            println!("(answered by {} after a fallback)", turn.model);
+        }
+        match turn.step {
+            agent::Step::Done => break,
+            agent::Step::Refused => { println!("{name} declines this request."); break; }
+            agent::Step::Cut => { println!("(the reply hit the token limit and was cut off)"); break; }
+            agent::Step::Act(actions) => {
+                if round >= agent::MAX_ROUNDS {
+                    println!("(stopped: {} rounds of actions without a report)", agent::MAX_ROUNDS);
+                    break;
+                }
+                let mut done: Vec<(String, String, bool)> = Vec::new();
+                for a in actions {
+                    if let Some(p) = a.problem {
+                        done.push((a.id, p, true));
+                        continue;
+                    }
+                    println!("\n{name} proposes: {}{}", a.words.join(" "),
+                        if a.reason.is_empty() { String::new() } else { format!("\n  Reason: {}", a.reason) });
+                    let ws: Vec<&str> = a.words.iter().map(|w| w.as_str()).collect();
+                    let (out, err) = agent_act(sh, &ws);
+                    done.push((a.id, out, err));
+                }
+                round += 1;
+                if round >= agent::MAX_ROUNDS { convo.wrap_up(&done); } else { convo.results(&done); }
+            }
+        }
+    }
+    println!("\x1b[2m({}, {model})\x1b[0m", usage.show());
+    Ok(())
 }
 
 /// Runs one line. Gives its status.
@@ -1070,6 +1192,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
+            println!("          ais link [setup|verify|forget]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
         }
@@ -1103,6 +1226,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "health" => health(args),
         "schema" => schema(args),
         "ais" if args.first() == Some(&"act") => act(sh, &args[1..]),
+        "ais" if args.first() == Some(&"ask") => ask(sh, &args[1..]),
         "ais" => ais::command(args, &mut sh.ais),
         "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "receipts"
         | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais),
