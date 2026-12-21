@@ -165,7 +165,7 @@ It goes straight into the sealed vault on the stick; this page works once.</p>{e
 /// The page after a good submission.
 pub fn page_done(agent: &str, provider_name: &str) -> String {
     format!("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-<title>AIS: Link received</title><style>{STYLE}</style></head><body><h1>Received</h1>\
+<title>AIS: Received</title><style>{STYLE}</style></head><body><h1>Received</h1>\
 <p>{} has the {}, sealed in the vault. You can close this page; it no longer works.</p>\
 <p class=hint>Finish on the stick's screen.</p></body></html>", esc(agent), esc(provider_name))
 }
