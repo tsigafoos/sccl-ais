@@ -115,6 +115,7 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             // changing a network needs the Controller.
             Some("net") => match args.get(1).copied() {
                 None | Some("status") => Class::Observe,
+                Some("tailscale") if matches!(args.get(2).copied(), None | Some("status") | Some("ip")) => Class::Observe,
                 Some("scan") | Some("resolve") => Class::Unissued,
                 Some(_) => Class::Irreversible,
             },

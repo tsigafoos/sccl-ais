@@ -15,6 +15,7 @@ use crate::missions;
 use crate::net;
 use crate::dhcp;
 use crate::wifi;
+use crate::tailscale;
 use crate::policy::{self, Disposition};
 use crate::report::{self, VaultFacts};
 use crate::trail::{self, Entry};
@@ -278,7 +279,22 @@ fn net_auto(host: &str) {
     let Some(name) = pick else { return };
     match net::lease(&name, host) {
         Ok(r) => println!("Network: {name} {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default()),
-        Err(e) => println!("Network: {e}"),
+        Err(e) => { println!("Network: {e}"); return; }
+    }
+    // Signed in to the tailnet before: reconnect (tailscaled remembers it, state in the vault).
+    if tailscale::available() && tailscale::enrolled() {
+        if let Err(e) = tailscale::start() {
+            println!("Tailscale: {e}");
+            return;
+        }
+        for _ in 0..40 {
+            if let Some(ip) = tailscale::ip() {
+                println!("Tailscale: {ip}");
+                return;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        println!("Tailscale: not connected yet; check with: ais net tailscale");
     }
 }
 
@@ -373,7 +389,23 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             }
             if wifi::forget(&ssid) { println!("Forgot {ssid}."); } else { return Err(format!("{ssid} is not saved")); }
         }
-        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | scan | join | forget NAME | resolve HOST")),
+        Some("tailscale") => match args.get(2).copied() {
+            None | Some("status") => { tailscale::cli(&["status"])?; }
+            Some("up") => {
+                println!("Joining your tailnet as {host}. First time: open the link (or scan the code) on a signed-in device.");
+                if tailscale::up(&host, true)? != 0 {
+                    return Err("tailscale up did not finish".to_string());
+                }
+                if let Some(ip) = tailscale::ip() { println!("Tailscale: {ip}"); }
+            }
+            Some(sub @ ("down" | "logout" | "ip" | "ping")) => {
+                let mut a = vec![sub];
+                a.extend_from_slice(&args[3..]);
+                tailscale::cli(&a)?;
+            }
+            Some(other) => return Err(format!("unknown: ais net tailscale {other}; try: status | up | down | logout | ip | ping HOST")),
+        },
+        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | scan | join | forget NAME | resolve HOST | tailscale")),
     }
     Ok(())
 }

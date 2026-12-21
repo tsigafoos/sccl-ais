@@ -49,6 +49,8 @@ unsafe extern "C" {
     safe fn rsh_udp_recv(fd: i32, buf: &mut [u8], from: &mut [u8], ms: u32) -> i32;
     #[unconfined]
     safe fn rsh_close(fd: i32);
+    #[unconfined]
+    safe fn rsh_spawn(words: &[u8], log: &[u8]) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -185,4 +187,9 @@ pub fn udp_recv(fd: i32, ms: u32) -> Option<(Vec<u8>, [u8; 4])> {
 /// Closes a socket.
 pub fn close(fd: i32) {
     rsh_close(fd)
+}
+
+/// Starts one program in the background (a daemon), output appended to `log`. Gives its pid, or < 0.
+pub fn spawn(words: &[u8], log: &str) -> i32 {
+    rsh_spawn(words, log.as_bytes())
 }
