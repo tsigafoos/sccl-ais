@@ -55,6 +55,8 @@ unsafe extern "C" {
     safe fn rsh_capture(path: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_uncapture();
+    #[unconfined]
+    safe fn rsh_set_clock(t: &[u64]) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -211,4 +213,9 @@ pub fn capture(path: &str) -> i32 {
 /// Ends `capture`.
 pub fn uncapture() {
     rsh_uncapture()
+}
+
+/// Sets the system clock to `secs` + `nanos` since 1970 (UTC). Gives 0, or -errno.
+pub fn set_clock(secs: u64, nanos: u32) -> i32 {
+    rsh_set_clock(&[secs, nanos as u64])
 }

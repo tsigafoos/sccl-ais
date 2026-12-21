@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use crate::agent;
 use crate::json::{self, Json};
+use crate::net;
 use crate::sys;
 use crate::vault;
 
@@ -138,6 +139,10 @@ fn curl() -> Option<&'static str> {
 pub fn call(path: &str, body: Option<&str>, model: &str) -> Result<(u16, String), String> {
     let key = key().ok_or("no API key yet; run: ais link setup")?;
     let curl = curl().ok_or("curl is not in this image (build-initramfs.sh --curl)")?;
+    // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.
+    if net::clock_unset() {
+        let _ = net::sync_clock();
+    }
     let url = format!("{}{path}", agent::API);
     let mut args: Vec<&str> = vec![curl, "-sS", "--connect-timeout", "20", "--max-time", "600", "-H", "@/tmp/.ais-hdr",
                                    "-w", agent::CURL_WRITE_OUT];
@@ -171,6 +176,10 @@ pub fn call(path: &str, body: Option<&str>, model: &str) -> Result<(u16, String)
     let _ = fs::remove_file(RESP);
     let (code, text, errs) = agent::split_curl(&out);
     if code == 0 {
+        if net::clock_unset() {
+            return Err("the clock is not set (it thinks it is 1970), so the API's certificate can't be checked. \
+                        Connect to the internet and run: ais net time".to_string());
+        }
         let why = if !errs.is_empty() { errs } else { format!("curl ended with status {st}") };
         return Err(format!("no answer from the API: {why}"));
     }

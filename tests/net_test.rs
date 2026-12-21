@@ -178,3 +178,52 @@ fn tailscale_keeps_our_dns_and_firewall() {
     assert_eq!(a[a.iter().position(|x| *x == "--hostname").unwrap() + 1], "sccl");
     assert_eq!(tailscale::words(&["a", "bc"]), b"a\0bc\0\0".to_vec());
 }
+
+#[path = "../src/sntp.rt"]
+mod sntp;
+
+fn sntp_reply(cookie: u64, secs: u32, frac: u32) -> Vec<u8> {
+    let mut p = vec![0u8; 48];
+    p[0] = 0x24; // version 4, mode 4
+    p[1] = 2;
+    p[24..32].copy_from_slice(&cookie.to_be_bytes());
+    p[40..44].copy_from_slice(&secs.to_be_bytes());
+    p[44..48].copy_from_slice(&frac.to_be_bytes());
+    p
+}
+
+#[test]
+fn sntp_request_is_a_v4_client_packet() {
+    let p = sntp::request(0x0102030405060708);
+    assert_eq!(p.len(), 48);
+    assert_eq!(p[0], 0x23);
+    assert_eq!(&p[40..48], &[1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn sntp_reply_gives_unix_time() {
+    // 2026-12-21 05:30:00 UTC = 1797831000 Unix = 4006819800 NTP.
+    let p = sntp_reply(42, 4_006_819_800, 0x8000_0000);
+    assert_eq!(sntp::parse(&p, 42), Some((1_797_831_000, 500_000_000)));
+}
+
+#[test]
+fn sntp_rejects_bad_replies() {
+    let good = sntp_reply(42, 4_006_819_800, 0);
+    assert_eq!(sntp::parse(&good, 43), None, "wrong cookie");
+    let mut kod = good.clone();
+    kod[1] = 0;
+    assert_eq!(sntp::parse(&kod, 42), None, "kiss-of-death");
+    let mut client = good.clone();
+    client[0] = 0x23;
+    assert_eq!(sntp::parse(&client, 42), None, "not a server");
+    assert_eq!(sntp::parse(&good[..40], 42), None, "short");
+    assert_eq!(sntp::parse(&sntp_reply(42, 2_208_988_800, 0), 42), None, "1970 is not believable");
+}
+
+#[test]
+fn sntp_handles_era_one() {
+    // NTP seconds wrap in Feb 2036; 100 means just after the wrap.
+    let p = sntp_reply(7, 100, 0);
+    assert_eq!(sntp::parse(&p, 7), Some(((1u64 << 32) + 100 - 2_208_988_800, 0)));
+}

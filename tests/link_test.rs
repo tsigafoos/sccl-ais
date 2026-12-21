@@ -7,6 +7,10 @@ mod sys {
     pub fn mount(_: &str, _: &str, _: &str) -> i32 { -1 }
     pub fn umount(_: &str) -> i32 { 0 }
 }
+mod net {
+    pub fn clock_unset() -> bool { false }
+    pub fn sync_clock() -> Result<(String, i64), String> { Err("stand-in".into()) }
+}
 mod vault {
     pub const ROOT: &str = "/nonexistent-vault";
     pub enum Found { Plain(String), Sealed(String), Missing }

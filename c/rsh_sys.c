@@ -41,6 +41,7 @@
 #define SYS_pipe2 293
 #define SYS_finit_module 313
 #define SYS_statfs 137
+#define SYS_clock_settime 227
 
 static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     long ret;
@@ -690,4 +691,12 @@ void rsh_uncapture(void) {
     sc1(SYS_close, saved_out);
     sc1(SYS_close, saved_err);
     saved_out = saved_err = -1;
+}
+
+// Sets the system clock (CLOCK_REALTIME) to t[0] seconds + t[1] nanoseconds since 1970.
+// Returns 0, or -errno.
+int32_t rsh_set_clock(const uint64_t *t, size_t len) {
+    if (len < 2 || t[1] >= 1000000000ULL) return -22;
+    struct { long sec; long nsec; } ts = { (long)t[0], (long)t[1] };
+    return (int32_t)sc2(SYS_clock_settime, 0 /* CLOCK_REALTIME */, &ts);
 }

@@ -28,6 +28,7 @@ mod policy;
 mod report;
 mod seal;
 mod skills;
+mod sntp;
 mod sys;
 mod tailscale;
 mod transform;
@@ -1152,7 +1153,7 @@ agent:    ais orient | whoami | controller | sphere | standing-orders | clearanc
           ais mission new NAME --objective TEXT | ais mission status | list | ais debrief --outcome T --lessons T
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
-network:  ais net (status)
+network:  ais net (status) | ais net time (set the clock from the internet)
 ";
 
 /// `ais ask WHAT YOU NEED`: the Agent works the request through the Claude API, acting only via the gate.

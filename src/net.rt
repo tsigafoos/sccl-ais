@@ -1,8 +1,10 @@
 //! Network: interfaces, DHCP lease, DNS lookups. Protocol bytes are in dhcp.rt and dns.rt;
 //! sockets and ioctls are the C edge (sys.rt). Wi-Fi joins via wpa_supplicant (wifi.rt).
+//! The clock is set by SNTP (sntp.rt) after each lease.
 
 use crate::dhcp::{self, Reply};
 use crate::dns::{self, Answer};
+use crate::sntp;
 use crate::sys;
 use std::fs;
 use std::thread;
@@ -212,4 +214,67 @@ pub fn status() -> String {
     let ns: Vec<String> = nameservers().into_iter().map(dhcp::show).collect();
     s.push_str(&format!("dns          {}\n", if ns.is_empty() { "none".to_string() } else { ns.join(", ") }));
     s
+}
+
+/// Time servers, asked in turn; the default gateway is tried last (many routers answer).
+pub const TIME_SERVERS: [&str; 3] = ["time.cloudflare.com", "time.google.com", "pool.ntp.org"];
+
+/// The system clock, Unix seconds.
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// True when the clock is surely unset (before 2025), as on a machine whose hardware clock
+/// the kernel can't read. TLS fails then: every certificate looks "not yet valid".
+pub fn clock_unset() -> bool {
+    now_secs() < sntp::SANE
+}
+
+fn ask_time(fd: i32, ip: [u8; 4]) -> Option<(u64, u32)> {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+    let cookie = t ^ ((xid() as u64) << 32);
+    if sys::udp_send(fd, ip, 123, &sntp::request(cookie)) < 0 {
+        return None;
+    }
+    let waited = SystemTime::now();
+    while waited.elapsed().map(|d| d.as_millis()).unwrap_or(2000) < 2000 {
+        let Some((bytes, from)) = sys::udp_recv(fd, 1000) else { continue };
+        if from != ip {
+            continue;
+        }
+        if let Some(t) = sntp::parse(&bytes, cookie) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Sets the clock from a time server. Gives (server, seconds the clock moved), or why not.
+pub fn sync_clock() -> Result<(String, i64), String> {
+    let fd = sys::udp_open("", 0);
+    if fd < 0 {
+        return Err(format!("no time socket ({fd})"));
+    }
+    let mut targets: Vec<(String, [u8; 4])> = Vec::new();
+    for host in TIME_SERVERS {
+        if let Ok(ips) = resolve(host) {
+            if let Some(ip) = ips.first() {
+                targets.push((host.to_string(), *ip));
+            }
+        }
+    }
+    if let Some((_, gw)) = gateway() {
+        targets.push((dhcp::show(gw), gw));
+    }
+    let mut outcome = Err("no time server answered".to_string());
+    for (name, ip) in targets {
+        if let Some((secs, nanos)) = ask_time(fd, ip) {
+            let before = now_secs() as i64;
+            let rc = sys::set_clock(secs, nanos);
+            outcome = if rc == 0 { Ok((name, secs as i64 - before)) } else { Err(format!("could not set the clock ({rc})")) };
+            break;
+        }
+    }
+    sys::close(fd);
+    outcome
 }

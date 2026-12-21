@@ -111,6 +111,9 @@ docs/specs/2026-12-20-ais-sealed-vault-design.md.
 
 `ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net scan` and
 `ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`.
+After every lease the clock is set by SNTP (time.cloudflare.com, time.google.com, pool.ntp.org, then the
+gateway); `ais net time` does it by hand. Machines whose hardware clock the kernel can't read (Surface Pro 7)
+would otherwise boot in 1970, and TLS (the Claude link) would refuse every certificate.
 DHCP and DNS are AIS's own code (src/dhcp.rt, src/dns.rt); Wi-Fi login is wpa_supplicant. Saved Wi-Fi networks
 live in `/vault/net/wifi.conf`, so they are sealed with the vault. At boot AIS leases on a wired link with a cable
 in, else joins a saved Wi-Fi network. Build the image with `--net-tools` (wpa_supplicant) and the machine's Wi-Fi

@@ -301,6 +301,7 @@ fn net_auto(host: &str) {
         Ok(r) => println!("Network: {name} {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default()),
         Err(e) => { println!("Network: {e}"); return; }
     }
+    clock_sync();
     // Signed in to the tailnet before: reconnect (tailscaled remembers it, state in the vault).
     if tailscale::available() && tailscale::enrolled() {
         if let Err(e) = tailscale::start() {
@@ -322,6 +323,16 @@ fn read_line() -> String {
     let mut line = String::new();
     let _ = io::stdin().read_line(&mut line);
     line.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// Sets the clock from the internet after a lease. Quiet unless it was wrong or can't be set.
+fn clock_sync() {
+    match net::sync_clock() {
+        Ok((server, moved)) if moved.abs() > 5 => println!("Clock: set from {server}."),
+        Ok(_) => {}
+        Err(e) if net::clock_unset() => println!("Clock: not set ({e}); the Claude link needs the right time."),
+        Err(_) => {}
+    }
 }
 
 fn wireless_iface(args: &[&str]) -> Result<String, String> {
@@ -358,7 +369,12 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             println!("{name}: {}/{}{}, dns {}", dhcp::show(r.ip), dhcp::prefix(r.mask),
                 r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default(),
                 r.dns.iter().map(|d| dhcp::show(*d)).collect::<Vec<_>>().join(", "));
+            clock_sync();
         }
+        Some("time") => match net::sync_clock() {
+            Ok((server, moved)) => println!("Clock set from {server} (moved {moved}s)."),
+            Err(e) => return Err(format!("clock: {e}")),
+        },
         Some("resolve") => {
             let name = args.get(2).ok_or("usage: ais net resolve HOST")?;
             let ips = net::resolve(name)?;
@@ -401,6 +417,7 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             println!("Joined {}. Saved in the vault. Requesting an address...", net.ssid);
             let r = net::lease(&iface, &host)?;
             println!("{iface}: {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default());
+            clock_sync();
         }
         Some("forget") => {
             let ssid = args[2..].join(" ");
