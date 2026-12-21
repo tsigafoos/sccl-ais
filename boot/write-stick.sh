@@ -63,6 +63,12 @@ while read -r name type; do
   [[ $type == crypt ]] || continue
   udisksctl lock -b "$(lsblk -nlpso NAME "$name" | sed -n 2p)" >/dev/null 2>&1 || sudo cryptsetup close "$name"
 done < <(lsblk -nlpo NAME,TYPE "$dev")
+# The Anthropic API key, if ~/Documents/ais-key.txt (or AIS_KEY_FILE) exists, rides along on the boot
+# partition; AIS moves it into the vault at first boot or `ais link import`.
+keyfile=${AIS_KEY_FILE:-$HOME/Documents/ais-key.txt}
+if [[ -f $keyfile ]]; then
+  bash "$(dirname "$0")/put-key.sh" "$src" < "$keyfile"
+fi
 sudo dd if="$src" of="$dev" bs=4M conv=fsync status=progress
 sync
 sudo partprobe "$dev" 2>/dev/null || true
