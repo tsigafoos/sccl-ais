@@ -161,3 +161,13 @@ fn key_checks() {
     assert!(!agent::key_ok("hunter2hunter2hunter2"));
     assert_eq!(agent::key_hint("sk-ant-api03-abcdefghijklmnopWXYZ"), "sk-ant-…WXYZ");
 }
+
+#[test]
+fn reply_continues_the_conversation() {
+    let mut c = agent::Conversation::new("claude-haiku-5-5", "s", "make a list");
+    c.absorb(&json::parse(r#"{"content":[{"type":"text","text":"Which fruits?"}],"stop_reason":"end_turn"}"#).unwrap());
+    c.reply("apples and pears");
+    let roles: Vec<&str> = c.messages.iter().map(|m| m.s("role")).collect();
+    assert_eq!(roles, vec!["user", "assistant", "user"]);
+    assert_eq!(c.messages[2].s("content"), "apples and pears");
+}
