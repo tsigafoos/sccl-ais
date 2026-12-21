@@ -24,7 +24,10 @@ mod lineedit;
 mod link;
 mod missions;
 mod net;
+mod pair;
 mod policy;
+mod provider;
+mod qr;
 mod report;
 mod seal;
 mod skills;
@@ -1166,21 +1169,19 @@ fn ask(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
         return Err("usage: ais ask WHAT YOU NEED".to_string());
     }
     let conf = vault::read_conf().unwrap_or_default();
-    if conf.get("provider").map(|p| p.as_str()) != Some("anthropic") || link::key().is_none() {
-        return Err("the Intelligence Link is not set up; run: ais link setup".to_string());
-    }
-    let model = conf.get("model").cloned().filter(|m| m.starts_with("claude-")).unwrap_or_else(|| agent::DEFAULT_MODEL.to_string());
+    let link = link::from_conf(&conf)?;
+    let model = link.model.clone();
     let name = conf.get("agent").cloned().unwrap_or_else(|| "Agent".to_string());
     let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
     let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &skills::briefing(&ais::skill_list()), &ais::local_now());
-    let mut convo = agent::Conversation::new(&model, &system, &task);
+    let mut convo = agent::Conversation::on(link.p.wire, link.p.id, &model, &system, &task);
     let mut usage = agent::Usage::default();
     let mut round = 0;
     loop {
         print!("\x1b[2m[{name} is working]\x1b[0m");
         let _ = io::stdout().flush();
         let reply = agent::Conversation::body(&convo);
-        let reply = link::messages(&reply, &model);
+        let reply = link::chat(&link, &reply);
         print!("\r\x1b[K");
         let reply = reply?;
         usage.add(&reply);
@@ -1252,7 +1253,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
-            println!("          ais link [setup|verify|forget]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
+            println!("          ais link [pair|setup|model|verify|forget]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
         }

@@ -700,3 +700,60 @@ int32_t rsh_set_clock(const uint64_t *t, size_t len) {
     struct { long sec; long nsec; } ts = { (long)t[0], (long)t[1] };
     return (int32_t)sc2(SYS_clock_settime, 0 /* CLOCK_REALTIME */, &ts);
 }
+
+// ---- AIS: TCP, for the one-time pairing page (src/pair.rt does the HTTP) ------
+
+#define SYS_listen 50
+#define SYS_accept4 288
+#define SOCK_STREAM 1
+
+// A TCP socket listening on every IPv4 address at `port`. Gives it, or -errno.
+int32_t rsh_tcp_listen(uint32_t port) {
+    long s = sc3(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return (int32_t)s;
+    int one = 1;
+    sc5(SYS_setsockopt, s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct in4 a;
+    zero(&a, sizeof a);
+    a.family = AF_INET;
+    a.port = (uint16_t)(((port & 0xff) << 8) | ((port >> 8) & 0xff));
+    long r = sc3(SYS_bind, s, &a, sizeof a);
+    if (r >= 0) r = sc2(SYS_listen, s, 4);
+    if (r < 0) { sc1(SYS_close, s); return (int32_t)r; }
+    return (int32_t)s;
+}
+
+// Waits up to `ms` for a connection on `fd`; the peer's IPv4 goes to from[0..4].
+// Gives the new connection, 0 on timeout, or -errno.
+int32_t rsh_tcp_accept(int32_t fd, uint8_t *from, size_t from_len, uint32_t ms) {
+    struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
+    long n = sc3(SYS_poll, &p, 1, (long)ms);
+    if (n <= 0) return (int32_t)n;
+    struct in4 a;
+    zero(&a, sizeof a);
+    uint32_t alen = sizeof a;
+    long c = sc4(SYS_accept4, fd, &a, &alen, SOCK_CLOEXEC);
+    if (c >= 0 && from_len >= 4)
+        for (int i = 0; i < 4; i++) from[i] = a.addr[i];
+    return (int32_t)c;
+}
+
+// Waits up to `ms` for bytes on a connection. Gives how many were read, 0 on timeout
+// or end of stream, or -errno.
+int32_t rsh_tcp_read(int32_t fd, uint8_t *buf, size_t buf_len, uint32_t ms) {
+    struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
+    long n = sc3(SYS_poll, &p, 1, (long)ms);
+    if (n <= 0) return (int32_t)n;
+    return (int32_t)sc3(SYS_read, fd, buf, buf_len);
+}
+
+// Writes all of `data`. Gives 0, or -errno.
+int32_t rsh_tcp_write(int32_t fd, const uint8_t *data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        long w = sc6(SYS_sendto, fd, (long)(data + done), (long)(len - done), 0x4000 /* MSG_NOSIGNAL */, 0, 0);
+        if (w <= 0) return w < 0 ? (int32_t)w : -5;
+        done += (size_t)w;
+    }
+    return 0;
+}

@@ -1,4 +1,4 @@
-//! The Intelligence Link's I/O: the API key in the vault, and HTTPS calls through curl.
+//! The Intelligence Link's I/O: provider keys in the vault, and HTTP(S) calls through curl.
 //! The key goes to curl in a 0600 header file in RAM (/tmp), removed after each call,
 //! so it is never on a command line. The request and reply also stay in /tmp.
 
@@ -6,14 +6,16 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
+use std::collections::BTreeMap;
+
 use crate::agent;
+use crate::provider::{self, Provider};
 use crate::json::{self, Json};
 use crate::net;
 use crate::sys;
 use crate::vault;
 
 pub const KEY_DIR: &str = "/vault/intel";
-pub const KEY: &str = "/vault/intel/anthropic.key";
 const HDR: &str = "/tmp/.ais-hdr";
 const REQ: &str = "/tmp/.ais-req.json";
 const RESP: &str = "/tmp/.ais-resp";
@@ -26,33 +28,68 @@ fn write_private(path: &str, text: &str) -> Result<(), String> {
     f.sync_all().map_err(|e| format!("{path}: {e}"))
 }
 
-/// The saved API key, if any.
-pub fn key() -> Option<String> {
-    fs::read_to_string(KEY).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+/// Where provider `id`'s key lives (one file per provider, so switching keeps the others).
+pub fn key_path(id: &str) -> String {
+    format!("{KEY_DIR}/{id}.key")
 }
 
-/// Saves the key in the vault (0600).
-pub fn save_key(key: &str) -> Result<(), String> {
+/// The saved key for provider `id`, if any.
+pub fn key(id: &str) -> Option<String> {
+    fs::read_to_string(key_path(id)).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+/// Saves provider `id`'s key in the vault (0600).
+pub fn save_key(id: &str, key: &str) -> Result<(), String> {
     if !fs::metadata(vault::ROOT).map(|m| m.is_dir()).unwrap_or(false) {
         return Err("no vault to keep the key in".to_string());
     }
     fs::create_dir_all(KEY_DIR).map_err(|e| format!("{KEY_DIR}: {e}"))?;
-    let tmp = format!("{KEY}.tmp");
+    let path = key_path(id);
+    let tmp = format!("{path}.tmp");
     write_private(&tmp, key)?;
-    fs::rename(&tmp, KEY).map_err(|e| format!("{KEY}: {e}"))
+    fs::rename(&tmp, &path).map_err(|e| format!("{path}: {e}"))
 }
 
-pub fn forget_key() -> bool {
-    fs::remove_file(KEY).is_ok()
+pub fn forget_key(id: &str) -> bool {
+    fs::remove_file(key_path(id)).is_ok()
+}
+
+/// The link as configured: provider, endpoint, model and key.
+pub struct Link {
+    pub p: &'static Provider,
+    pub endpoint: String,
+    pub model: String,
+    pub key: Option<String>,
+}
+
+/// The link from ais.conf, or what is missing.
+pub fn from_conf(conf: &BTreeMap<String, String>) -> Result<Link, String> {
+    let id = conf.get("provider").map(|s| s.as_str()).unwrap_or("");
+    let p = provider::get(id).ok_or("no intelligence provider set up; run: ais link setup")?;
+    let endpoint = conf.get("endpoint").cloned().filter(|e| !e.is_empty()).unwrap_or_else(|| p.endpoint.to_string());
+    if endpoint.is_empty() {
+        return Err(format!("{} needs an endpoint; run: ais link setup", p.name));
+    }
+    let model = conf.get("model").cloned().filter(|m| !m.is_empty()).unwrap_or_else(|| p.model.to_string());
+    if model.is_empty() {
+        return Err("no model chosen; run: ais link setup".to_string());
+    }
+    let key = key(p.id);
+    if p.key_needed && key.is_none() {
+        return Err(format!("no {} key yet; run: ais link pair (phone) or ais link setup", p.name));
+    }
+    Ok(Link { p, endpoint, model, key })
 }
 
 /// The key file the Controller can drop on a FAT partition (the stick's boot partition).
+/// Shipped blank (provider::KEY_TEMPLATE); a blank one holds no key, so it is left alone.
 pub const DROP: &str = "ais-key.txt";
 const DROP_MNT: &str = "/run/ais-drop";
 
-/// The first key in the top folder of a mounted drop partition: `ais-key.txt` first, else any small
-/// `.txt` file whose text holds an Anthropic key. Gives (file, key).
-pub fn find_key_in(dir: &str) -> Option<(String, String)> {
+/// The first key file in the top folder of a mounted drop partition: `ais-key.txt` first, else any
+/// small `.txt` file holding a key (an env-style `NAME=KEY` line, or a bare key with a known prefix).
+/// Gives (file, [(provider id, key)]).
+pub fn find_key_in(dir: &str) -> Option<(String, Vec<(&'static str, String)>)> {
     let mut names: Vec<String> = fs::read_dir(dir).ok()?.flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| n.to_lowercase().ends_with(".txt"))
@@ -62,8 +99,9 @@ pub fn find_key_in(dir: &str) -> Option<(String, String)> {
         let path = format!("{dir}/{n}");
         if fs::metadata(&path).map(|m| m.len() > 4096).unwrap_or(true) { continue; }
         let Ok(text) = fs::read_to_string(&path) else { continue };
-        if let Some(k) = text.split_whitespace().find(|w| agent::key_ok(w)) {
-            return Some((path, k.to_string()));
+        let keys = provider::keys_in(&text);
+        if !keys.is_empty() {
+            return Some((path, keys));
         }
     }
     None
@@ -110,19 +148,23 @@ pub fn dropped_present() -> bool {
     false
 }
 
-/// Looks for a key file (see `find_key_in`) on the stick's FAT partition(s). If one is found, stores the key in
-/// the vault, overwrites and deletes the file, and gives Some(Ok("FILE on PARTITION")). None if none.
-pub fn import_dropped() -> Option<Result<String, String>> {
+/// Looks for a key file (see `find_key_in`) on the stick's FAT partition(s). If one is found, stores its keys
+/// in the vault, overwrites and deletes the file, and gives Some(Ok((providers, "FILE on PARTITION"))). None if none.
+pub fn import_dropped() -> Option<Result<(Vec<&'static str>, String), String>> {
     let _ = fs::create_dir_all(DROP_MNT);
     for dev in stick_partitions() {
         if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
-        let r = find_key_in(DROP_MNT).map(|(path, key)| {
-            save_key(&key)?;
+        let r = find_key_in(DROP_MNT).map(|(path, keys)| {
+            for (id, key) in &keys {
+                save_key(id, key)?;
+            }
             // Overwrite before deleting, so the key does not linger in the FAT's free space.
-            let len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(key.len());
+            let len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(64);
             let _ = write_private(&path, &"0".repeat(len));
             let _ = fs::remove_file(&path);
-            Ok(format!("{} on {dev}", path.rsplit('/').next().unwrap_or("")))
+            // Leave a fresh blank template in its place for next time.
+            let _ = fs::write(format!("{DROP_MNT}/{DROP}"), provider::KEY_TEMPLATE);
+            Ok((keys.iter().map(|(id, _)| *id).collect(), format!("{} on {dev}", path.rsplit('/').next().unwrap_or(""))))
         });
         let _ = sys::umount(DROP_MNT);
         if r.is_some() { return r; }
@@ -134,19 +176,19 @@ fn curl() -> Option<&'static str> {
     ["/bin/curl", "/sbin/curl", "/usr/bin/curl"].into_iter().find(|p| fs::metadata(p).is_ok())
 }
 
-/// One HTTPS call to the API: GET when `body` is None, else POST. Gives (status, body).
+/// One HTTP(S) call: GET when `body` is None, else POST. Gives (status, body).
 /// Status 0 means no HTTP answer; the error then says why.
-pub fn call(path: &str, body: Option<&str>, model: &str) -> Result<(u16, String), String> {
-    let key = key().ok_or("no API key yet; run: ais link setup")?;
+pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
     let curl = curl().ok_or("curl is not in this image (build-initramfs.sh --curl)")?;
+    let https = link.endpoint.starts_with("https://");
     // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.
-    if net::clock_unset() {
+    if https && net::clock_unset() {
         let _ = net::sync_clock();
     }
-    let url = format!("{}{path}", agent::API);
+    let url = format!("{}{path}", link.endpoint);
     let mut args: Vec<&str> = vec![curl, "-sS", "--connect-timeout", "20", "--max-time", "600", "-H", "@/tmp/.ais-hdr",
                                    "-w", agent::CURL_WRITE_OUT];
-    if fs::metadata(CA).is_ok() {
+    if https && fs::metadata(CA).is_ok() {
         args.push("--cacert");
         args.push(CA);
     }
@@ -161,7 +203,8 @@ pub fn call(path: &str, body: Option<&str>, model: &str) -> Result<(u16, String)
     }
     words.push(0);
 
-    write_private(HDR, &agent::headers(&key, model))?;
+    let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
+    write_private(HDR, &provider::headers(link.p, link.key.as_deref(), beta))?;
     if let Some(b) = body {
         if let Err(e) = write_private(REQ, b) {
             let _ = fs::remove_file(HDR);
@@ -176,32 +219,46 @@ pub fn call(path: &str, body: Option<&str>, model: &str) -> Result<(u16, String)
     let _ = fs::remove_file(RESP);
     let (code, text, errs) = agent::split_curl(&out);
     if code == 0 {
-        if net::clock_unset() {
-            return Err("the clock is not set (it thinks it is 1970), so the API's certificate can't be checked. \
+        if https && net::clock_unset() {
+            return Err("the clock is not set (it thinks it is 1970), so the certificate can't be checked. \
                         Connect to the internet and run: ais net time".to_string());
         }
         let why = if !errs.is_empty() { errs } else { format!("curl ended with status {st}") };
-        return Err(format!("no answer from the API: {why}"));
+        return Err(format!("no answer from {}: {why}", link.endpoint));
     }
     Ok((code, text))
 }
 
-/// Checks the key and model with GET /v1/models/{model} (no tokens spent). Gives the model's display name.
-pub fn verify(model: &str) -> Result<String, String> {
-    let (code, body) = call(&format!("/v1/models/{model}"), None, model)?;
+/// The model ids the provider offers (GET .../models), in its order.
+pub fn models(link: &Link) -> Result<Vec<String>, String> {
+    let (code, body) = call(link, provider::models_path(link.p), None)?;
     if code != 200 {
         return Err(agent::http_error(code, &body));
     }
-    let j = json::parse(&body).unwrap_or(Json::Null);
-    let name = j.s("display_name");
-    Ok(if name.is_empty() { model.to_string() } else { name.to_string() })
+    Ok(model_ids(&body))
 }
 
-/// One Messages API round: the reply as JSON, or the error in the Controller's words.
-pub fn messages(body: &str, model: &str) -> Result<Json, String> {
-    let (code, text) = call("/v1/messages", Some(body), model)?;
+/// The ids in a model list reply: {"data": [{"id": ..}, ..]} (Anthropic, OpenAI, xAI, Ollama).
+pub fn model_ids(body: &str) -> Vec<String> {
+    let j = json::parse(body).unwrap_or(Json::Null);
+    j.get("data").map(|d| d.arr()).unwrap_or(&[]).iter()
+        .map(|m| m.s("id").to_string()).filter(|id| !id.is_empty()).collect()
+}
+
+/// Checks the key, endpoint and model with the model list (no tokens spent).
+pub fn verify(link: &Link) -> Result<String, String> {
+    let ids = models(link)?;
+    if !ids.is_empty() && !ids.iter().any(|i| *i == link.model) {
+        return Err(format!("{} does not offer {}; run: ais link setup to pick from its list", link.p.name, link.model));
+    }
+    Ok(format!("{} at {}", link.model, link.p.name))
+}
+
+/// One chat round: the reply as JSON, or the error in the Controller's words.
+pub fn chat(link: &Link, body: &str) -> Result<Json, String> {
+    let (code, text) = call(link, provider::chat_path(link.p), Some(body))?;
     if code != 200 {
         return Err(agent::http_error(code, &text));
     }
-    json::parse(&text).map_err(|e| format!("unreadable reply from the API ({e})"))
+    json::parse(&text).map_err(|e| format!("unreadable reply from {} ({e})", link.p.name))
 }

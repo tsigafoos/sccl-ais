@@ -132,20 +132,28 @@ prints a login link and QR code; approve it from a signed-in device. The machine
 
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
 
-## Intelligence Link (Claude)
+## Intelligence Link (Claude, OpenAI, Grok, Ollama, custom)
 
-The Agent thinks with the Claude API. Screen 08 offers Anthropic first: pick a model (Opus 5.5 by default, Sonnet 5.5,
-Haiku 5.5) and paste an API key from platform.claude.com (Settings, API keys; billed apart from any claude.ai plan).
-No typing (Tim's pick): plug the stick into any computer, drop a text file holding the key (best named
-`ais-key.txt`; any small `.txt` with the key in it works) onto its RSH drive, eject, boot. At every boot AIS looks on
-the stick's own boot partition (never the machine's internal disks), moves the key into the vault, and overwrites and
-deletes the file. For development: save the key in `~/Documents/ais-key.txt` on the build machine. `boot/run-qemu-uefi.sh` and
-`boot/write-stick.sh` put it on the image's boot partition by themselves (`AIS_KEY_FILE` names another file;
-`boot/put-key.sh IMAGE [FILE]` does it by hand). Or copy a file named `ais-key.txt` onto the stick's RSH partition. At first boot, or with `ais link import`, AIS
-moves it into the vault and overwrites and deletes the file. Typing or pasting it hidden on screen 08 also works.
-The key lives only in the vault (`/vault/intel/anthropic.key`, 0600), never in `ais.conf` or the image. Later:
-`ais link` (status), `ais link setup`, `ais link import`, `ais link verify` (checks the key and model, no tokens
-spent), `ais link forget`.
+The Agent thinks with a model from one of six providers: Anthropic (Claude, the default), OpenAI, xAI (Grok), Ollama on
+your own machine (no key; e.g. over Tailscale), Ollama Cloud, or Custom: any OpenAI-compatible server (LM Studio,
+llama.cpp, vLLM, OpenRouter). Anthropic speaks the Messages API; the rest speak chat/completions.
+
+**Pair from your phone (no typing):** `ais link pair` shows a QR code. Scan it, pick the provider and paste the key on
+the one-time page AIS serves itself; the key goes straight into the sealed vault, then you pick the model from the
+provider's live list on the stick. The page lives at a random path, works once, closes after 5 minutes or 5 wrong
+requests, and is plain HTTP on your local network: `ais link pair --tailscale` serves it on the tailnet (encrypted).
+
+**Or a file:** the stick's boot partition ships a blank `ais-key.txt` with one line per provider
+(`ANTHROPIC_API_KEY=` ...). Fill one in on any computer and boot; AIS seals the key in the vault and erases the file.
+Any small `.txt` holding a bare key with a known prefix (sk-ant-, sk-, xai-) works too. For development,
+`~/Documents/ais-key.txt` on the build machine is put on the image by `boot/run-qemu-uefi.sh` and `boot/write-stick.sh`.
+
+Keys live only in the vault, one file per provider (`/vault/intel/PROVIDER.key`, 0600), never in `ais.conf` or the
+image. `ais link` (status), `ais link setup` (at the keyboard), `ais link model` (pick again from the live list),
+`ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`.
+
+A claude.ai, ChatGPT or Grok chat subscription is not an API key, and those providers don't allow other apps to use
+one. Anthropic's Max, Ultra and Team plans include monthly API credits you can claim in a Console account.
 
 `ais ask WHAT YOU NEED` hands the request to the Agent. It has one tool, `act`: each command it proposes is shown with
 its reason and goes through the same discretion gate as `ais act` (PROCEED runs, ESCALATE asks you y/N, the rest are

@@ -1,5 +1,7 @@
 #[path = "../src/zones.rt"]
 mod zones;
+#[path = "../src/provider.rt"]
+mod provider;
 #[path = "../src/wizard.rt"]
 mod wizard;
 use std::io::Cursor;
@@ -32,7 +34,7 @@ fn happy_path_collects_everything() {
     assert_eq!(a["agent"], "Nightjar");
     assert_eq!(a["provider"], "ollama");
     assert_eq!(a["model"], "llama3.1:8b");
-    assert_eq!(a["endpoint"], "http://10.0.2.2:11434");
+    assert_eq!(a["endpoint"], ""); // Ollama: address later (ais link setup)
     assert_eq!(a["hq"], "terminal");
     assert!(out.contains("Agent: Good morning, Control.")); // 14:00 UTC, PST (-8) = 06:00
     assert!(out.contains("Welcome to Agent in Shell."));
@@ -116,7 +118,7 @@ fn picks_by_number_and_random() {
 
 #[test]
 fn none_provider_skips_model_and_endpoint() {
-    let (r, _) = run(&HAPPY.replacen("\n2\n1\n\n2\n2\n1\n", "\n5\n2\n2\n1\n", 1));
+    let (r, _) = run(&HAPPY.replacen("\n2\n1\n\n2\n2\n1\n", "\n7\n2\n2\n1\n", 1));
     let a = r.unwrap();
     assert_eq!(a["provider"], "none");
     assert_eq!(a["model"], "");
@@ -162,7 +164,7 @@ fn anthropic_takes_a_hidden_key() {
     assert_eq!(a["model"], "claude-sonnet-5-5");
     assert_eq!(a["api_key"], "sk-ant-api03-abcdefghijklmnop");
     assert_eq!(a["endpoint"], "https://api.anthropic.com");
-    assert!(out.contains("does not look like an Anthropic key"));
+    assert!(out.contains("does not look like a key for Anthropic (Claude)"));
     assert!(!out.contains("sk-ant-api03-abcdefghijklmnop")); // never echoed
 }
 

@@ -61,4 +61,15 @@ part="$out@@1M"
 mformat -i "$part" -F -v RSH ::
 mmd -i "$part" ::/EFI ::/EFI/BOOT
 mcopy -i "$part" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+# A blank key file (same text as src/provider.rt KEY_TEMPLATE): fill in a line on any computer.
+cat > "$work/ais-key.txt" <<'TEMPLATE'
+# AIS key file. Fill in the line for your provider, save, and boot the stick.
+# AIS moves the key into the sealed vault and erases this file.
+# Or skip this file: on the stick, run  ais link pair  and scan the code with your phone.
+ANTHROPIC_API_KEY=
+OPENAI_API_KEY=
+XAI_API_KEY=
+OLLAMA_API_KEY=
+TEMPLATE
+mcopy -i "$part" "$work/ais-key.txt" ::/ais-key.txt
 echo "wrote $out ($(du -h "$out" | cut -f1))"

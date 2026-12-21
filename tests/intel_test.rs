@@ -1,5 +1,7 @@
 #[path = "../src/conf.rt"] mod conf;
 #[path = "../src/zones.rt"] mod zones;
+#[path = "../src/provider.rt"]
+mod provider;
 #[path = "../src/wizard.rt"] mod wizard;
 #[path = "../src/policy.rt"] mod policy;
 #[path = "../src/intel.rt"] mod intel;

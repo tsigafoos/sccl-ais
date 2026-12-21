@@ -7,10 +7,12 @@ use std::io::{self, BufRead, Write};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::agent;
 use crate::inspect;
 use crate::skills;
 use crate::link;
+use crate::pair;
+use crate::provider;
+use crate::qr;
 use crate::format;
 use crate::transform;
 use crate::intel::{self, Facts};
@@ -111,12 +113,11 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     conf.insert("created".to_string(), now().to_string());
 
     if let Some(k) = api_key {
-        match link::save_key(&k) {
+        let id = conf.get("provider").cloned().unwrap_or_default();
+        match link::save_key(&id, &k) {
             Ok(()) => println!("API key stored in the vault."),
             Err(e) => println!("Could not store the API key ({e}). Add it later with: ais link setup"),
         }
-    } else if conf.get("provider").map(|p| p.as_str()) == Some("anthropic") {
-        report_import(link::import_dropped());
     }
     vault::write_atomic(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&conf))?;
     vault::write_atomic(&format!("{}/armoury.conf", vault::ROOT), &wizard::armoury_conf())?;
@@ -261,11 +262,7 @@ pub fn boot(pid1: bool) -> Session {
     }
     greet(&conf);
     // A key file dropped on the stick since the last boot is taken in now, with no command.
-    if report_import(link::import_dropped()) && conf.get("provider").map(|p| p.as_str()) != Some("anthropic") {
-        let _ = set_conf("provider", "anthropic");
-        let _ = set_conf("endpoint", agent::API);
-        if !conf.get("model").map(|m| m.starts_with("claude-")).unwrap_or(false) { let _ = set_conf("model", agent::DEFAULT_MODEL); }
-    }
+    report_import(link::import_dropped());
     net_auto(&hostname(conf.get("sphere").map(|s| s.as_str()).unwrap_or("")));
     Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
 }
@@ -807,92 +804,268 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
     let get = |k: &str| conf.get(k).cloned().unwrap_or_default();
     match args.get(1).copied() {
         None | Some("status") => {
-            let key = link::key();
-            println!("Provider   : {}", if get("provider").is_empty() { "none".to_string() } else { get("provider") });
+            let p = provider::get(&get("provider"));
+            println!("Provider   : {}", p.map(|p| p.name).unwrap_or("none"));
             println!("Model      : {}", if get("model").is_empty() { "-".to_string() } else { get("model") });
             println!("Endpoint   : {}", if get("endpoint").is_empty() { "-".to_string() } else { get("endpoint") });
-            println!("API key    : {}", key.as_deref().map(agent::key_hint).unwrap_or_else(|| "not set".to_string()));
+            if let Some(p) = p {
+                let key = link::key(p.id);
+                println!("Key        : {}", key.as_deref().map(provider::key_hint)
+                    .unwrap_or_else(|| if p.key_needed { "not set".to_string() } else { "none (not needed)".to_string() }));
+            }
+            let others: Vec<&str> = provider::ALL.iter().filter(|o| Some(o.id) != p.map(|p| p.id) && link::key(o.id).is_some())
+                .map(|o| o.name).collect();
+            if !others.is_empty() {
+                println!("Also keyed : {}", others.join(", "));
+            }
             println!("Verified   : {}", if get("link_verified").is_empty() { "not yet (ais link verify)".to_string() } else { get("link_verified") });
-            if get("provider") != "anthropic" || key.is_none() {
-                println!("Set it up with: ais link setup");
+            if link::from_conf(&conf).is_err() {
+                println!("Set it up from your phone: ais link pair   (or here: ais link setup)");
             }
         }
-        Some("setup") => {
-            println!("08 / Intelligence Acquisition\n");
-            println!("Provider: Anthropic (Claude). Other providers come with a later deployment.\n");
-            let cur = get("model");
-            println!("Model: choose a number or type a model name");
-            for (i, (id, note)) in agent::MODELS.iter().enumerate() {
-                println!("  {}. {id:<18} {note}", i + 1);
-            }
-            let def = if cur.starts_with("claude-") { cur.clone() } else { agent::DEFAULT_MODEL.to_string() };
-            print!("Model [Enter = {def}]: ");
-            let _ = io::stdout().flush();
-            let a = read_line().trim().to_string();
-            let model = match a.parse::<usize>() {
-                Ok(n) if n >= 1 && n <= agent::MODELS.len() => agent::MODELS[n - 1].0.to_string(),
-                _ if a.is_empty() => def,
-                _ => a,
-            };
-            println!("\nAPI key: from platform.claude.com, Settings, API keys. Billed by Anthropic, apart from any claude.ai plan.");
-            println!("No typing needed: a file named {} on the stick's boot partition is picked up now.", link::DROP);
-            report_import(link::import_dropped());
-            let have = link::key();
-            let prompt = match &have {
-                Some(k) => format!("API key (hidden; Enter = keep {})", agent::key_hint(k)),
-                None => "API key (hidden)".to_string(),
-            };
-            let key = loop {
-                let k = read_secret(&prompt);
-                if k.is_empty() {
-                    match &have { Some(h) => break h.clone(), None => return Err("no key given; nothing changed".to_string()) }
-                }
-                if agent::key_ok(&k) { break k; }
-                println!("  That does not look like an Anthropic key (sk-ant-...). Try again{}.",
-                    if have.is_some() { ", or Enter to keep the stored one" } else { ", or Enter to stop" });
-            };
-            link::save_key(&key)?;
-            let mut c = conf.clone();
-            c.insert("provider".to_string(), "anthropic".to_string());
-            c.insert("model".to_string(), model.clone());
-            c.insert("endpoint".to_string(), agent::API.to_string());
-            c.remove("link_verified");
-            vault::write_conf(&c)?;
-            println!("Stored. Verifying the link...");
-            link_verify(&model)?;
+        Some("pair") => link_pair(args.contains(&"--tailscale"))?,
+        Some("setup") => link_setup(&conf)?,
+        Some("model") => {
+            let link = link::from_conf(&conf)?;
+            let m = choose_model(&link)?;
+            set_conf("model", &m)?;
+            set_conf("link_verified", "")?;
+            link_verify()?;
         }
-        Some("verify") => {
-            let model = get("model");
-            if get("provider") != "anthropic" || model.is_empty() { return Err("not set up; run: ais link setup".to_string()); }
-            link_verify(&model)?;
-        }
+        Some("verify") => link_verify()?,
         Some("import") => {
             if !report_import(link::import_dropped()) {
-                return Err(format!("no {} found on any FAT partition", link::DROP));
+                return Err(format!("no key found in {} (or any .txt) on the stick's boot partition", link::DROP));
             }
         }
         Some("forget") => {
-            if link::forget_key() { println!("API key removed from the vault."); } else { println!("No API key was stored."); }
+            let id = args.get(2).copied().unwrap_or(get("provider").as_str()).to_string();
+            let p = provider::get(&id).ok_or(format!("no provider named {id}"))?;
+            if link::forget_key(p.id) { println!("{} key removed from the vault.", p.name); } else { println!("No {} key was stored.", p.name); }
             let _ = set_conf("link_verified", "");
         }
-        Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | setup | import | verify | forget")),
+        Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | pair | setup | model | verify | import | forget")),
     }
     Ok(())
 }
 
-fn report_import(r: Option<Result<String, String>>) -> bool {
+/// Reports a key file taken in from the stick; points the link at it if none is set up yet.
+fn report_import(r: Option<Result<(Vec<&'static str>, String), String>>) -> bool {
     match r {
-        Some(Ok(from)) => { println!("API key taken from {from}: stored in the vault, file erased."); true }
+        Some(Ok((ids, from))) => {
+            let names: Vec<&str> = ids.iter().filter_map(|i| provider::get(i)).map(|p| p.name).collect();
+            println!("Key{} for {} taken from {from}: sealed in the vault, file erased.", if ids.len() > 1 { "s" } else { "" }, names.join(", "));
+            let conf = vault::read_conf().unwrap_or_default();
+            if link::from_conf(&conf).is_err() {
+                if let Some(p) = ids.first().and_then(|i| provider::get(i)) {
+                    let _ = set_conf("provider", p.id);
+                    let _ = set_conf("endpoint", p.endpoint);
+                    let _ = set_conf("model", p.model);
+                    let _ = set_conf("link_verified", "");
+                    if p.model.is_empty() { println!("Pick {}'s model with: ais link model", p.name); }
+                }
+            }
+            true
+        }
         Some(Err(e)) => { println!("{e}"); false }
         None => false,
     }
 }
 
-fn link_verify(model: &str) -> Result<(), String> {
-    let name = link::verify(model)?;
+fn link_verify() -> Result<(), String> {
+    let conf = vault::read_conf().ok_or("AIS is not configured")?;
+    let link = link::from_conf(&conf)?;
+    let what = link::verify(&link)?;
     set_conf("link_verified", &local_now())?;
-    println!("Intelligence link established: {name}. Your Agent is ready: ais ask WHAT YOU NEED");
+    println!("Intelligence link established: {what}. Your Agent is ready: ais ask WHAT YOU NEED");
     Ok(())
+}
+
+/// Model ids that are not chat models (embeddings, speech, images, moderation), left off pick lists.
+fn chat_model(id: &str) -> bool {
+    !["embed", "tts", "whisper", "dall-e", "image", "audio", "moderation", "realtime", "transcribe", "search", "babbage", "davinci", "sora"]
+        .iter().any(|w| id.contains(w))
+}
+
+/// A pick list of the provider's live models; a number or a typed name. Enter = current or first.
+fn choose_model(link: &link::Link) -> Result<String, String> {
+    let ids: Vec<String> = match link::models(link) {
+        Ok(ids) => ids.into_iter().filter(|i| chat_model(i)).take(40).collect(),
+        Err(e) => { println!("Could not list {}'s models ({e}).", link.p.name); Vec::new() }
+    };
+    for (i, id) in ids.iter().enumerate() {
+        println!("  {:>2}. {id}", i + 1);
+    }
+    let def = if !link.model.is_empty() && (ids.is_empty() || ids.contains(&link.model)) { link.model.clone() }
+              else { ids.first().cloned().unwrap_or_default() };
+    loop {
+        print!("Model{}: ", if def.is_empty() { String::new() } else { format!(" [Enter = {def}]") });
+        let _ = io::stdout().flush();
+        let a = read_line().trim().to_string();
+        let m = match a.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= ids.len() => ids[n - 1].clone(),
+            _ if a.is_empty() => def.clone(),
+            _ => a,
+        };
+        if !m.is_empty() && m.bytes().all(|c| c.is_ascii_graphic()) { return Ok(m); }
+        println!("  Choose a number, or type the model's name.");
+    }
+}
+
+/// `ais link setup`: provider, address, key and model at this keyboard.
+fn link_setup(conf: &BTreeMap<String, String>) -> Result<(), String> {
+    let get = |k: &str| conf.get(k).cloned().unwrap_or_default();
+    println!("08 / Intelligence Acquisition\n");
+    println!("No typing a key on this keyboard: ais link pair shows a QR code; scan it and paste the key on your phone.\n");
+    for (i, p) in provider::ALL.iter().enumerate() {
+        println!("  {}. {}", i + 1, p.name);
+    }
+    let cur = provider::ALL.iter().position(|p| p.id == get("provider")).unwrap_or(0);
+    print!("Provider [Enter = {}]: ", provider::ALL[cur].name);
+    let _ = io::stdout().flush();
+    let a = read_line().trim().to_string();
+    let p = match a.parse::<usize>() {
+        Ok(n) if n >= 1 && n <= provider::ALL.len() => &provider::ALL[n - 1],
+        _ if a.is_empty() => &provider::ALL[cur],
+        _ => return Err("no such provider; nothing changed".to_string()),
+    };
+    let same = p.id == get("provider");
+    let endpoint = match p.id {
+        "ollama" | "custom" => {
+            let def = if same { get("endpoint") } else { String::new() };
+            let q = if p.id == "ollama" { "Address of the machine running Ollama (e.g. its Tailscale IP)" } else { "Server address (e.g. http://192.168.1.20:1234/v1)" };
+            print!("{q}{}: ", if def.is_empty() { String::new() } else { format!(" [Enter = {def}]") });
+            let _ = io::stdout().flush();
+            let a = read_line().trim().to_string();
+            let e = if a.is_empty() { def } else if p.id == "ollama" { provider::ollama_endpoint(&a) } else { provider::clean_endpoint(&a) };
+            if !provider::endpoint_ok(&e) { return Err("the address must start with http:// or https://; nothing changed".to_string()); }
+            e
+        }
+        _ => p.endpoint.to_string(),
+    };
+    report_import(link::import_dropped());
+    let have = link::key(p.id);
+    let ask_key = p.key_needed || p.id == "custom";
+    if ask_key {
+        println!("Key: from {}. Stored only in the sealed vault.", p.key_from);
+        let prompt = match &have {
+            Some(k) => format!("Key (hidden; Enter = keep {})", provider::key_hint(k)),
+            None if p.key_needed => "Key (hidden; Enter = stop, then use ais link pair)".to_string(),
+            None => "Key (hidden; Enter = none)".to_string(),
+        };
+        loop {
+            let k = read_secret(&prompt);
+            if k.is_empty() {
+                if have.is_none() && p.key_needed { return Err("no key given; nothing changed".to_string()); }
+                break;
+            }
+            if provider::key_ok(p, &k) { link::save_key(p.id, &k)?; break; }
+            println!("  That does not look like a key for {}. Try again, or Enter to stop.", p.name);
+        }
+    }
+    let mut c = conf.clone();
+    c.insert("provider".to_string(), p.id.to_string());
+    c.insert("endpoint".to_string(), endpoint.clone());
+    c.insert("model".to_string(), if same { get("model") } else { p.model.to_string() });
+    c.remove("link_verified");
+    vault::write_conf(&c)?;
+    let link = link::Link { p, endpoint, model: c["model"].clone(), key: link::key(p.id) };
+    let m = choose_model(&link)?;
+    set_conf("model", &m)?;
+    println!("Verifying the link...");
+    link_verify()
+}
+
+fn random_token() -> Result<String, String> {
+    let mut b = [0u8; 12];
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+    io::Read::read_exact(&mut f, &mut b).map_err(|e| format!("/dev/urandom: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// This machine's address for the pairing link: the tailnet one if asked (and connected), else
+/// the first network interface with an address.
+fn pair_address(tailnet: bool) -> Option<String> {
+    if tailnet {
+        return tailscale::ip();
+    }
+    net::interfaces().iter()
+        .filter_map(|i| sys::if_info(&i.name))
+        .find(|info| info.ip != [0; 4])
+        .map(|info| dhcp::show(info.ip))
+}
+
+/// `ais link pair`: a QR code on screen; the phone opens a one-time page served by AIS, where the
+/// Controller picks a provider and pastes the key. Then the model is picked here and the link verified.
+fn link_pair(tailnet: bool) -> Result<(), String> {
+    let conf = vault::read_conf().ok_or("AIS is not configured")?;
+    let agent = conf.get("agent").cloned().unwrap_or_else(|| "Your Agent".to_string());
+    let addr = pair_address(tailnet).ok_or(if tailnet { "not on the tailnet; run: ais net tailscale up" }
+                                           else { "no network address yet; join Wi-Fi first: ais net join" })?;
+    let token = random_token()?;
+    let url = format!("http://{addr}:{}/pair/{token}", pair::PORT);
+    let fd = sys::tcp_listen(pair::PORT);
+    if fd < 0 {
+        return Err(format!("could not open port {} ({fd})", pair::PORT));
+    }
+    let q = qr::encode(url.as_bytes()).ok_or("the link is too long for a QR code")?;
+    println!("Scan this with your phone (it must be on the same network{}):\n", if tailnet { ": your tailnet" } else { " as this machine" });
+    print!("{}", qr::render(&q));
+    println!("\nOr open: {url}");
+    if !tailnet {
+        println!("The page is plain HTTP on your local network; on a network you don't trust, use: ais link pair --tailscale");
+    }
+    println!("Waiting up to {} minutes. Ctrl-C to stop.", pair::LIFETIME / 60);
+    let started = SystemTime::now();
+    let mut strangers = 0;
+    let result = loop {
+        let spent = started.elapsed().map(|d| d.as_secs()).unwrap_or(pair::LIFETIME);
+        if spent >= pair::LIFETIME { break Err("the pairing page expired; run ais link pair again".to_string()); }
+        let Some((c, _from)) = sys::tcp_accept(fd, 1000) else { continue };
+        let mut raw: Vec<u8> = Vec::new();
+        let req = loop {
+            let got = sys::tcp_read(c, 3000);
+            if got.is_empty() { break None; }
+            raw.extend_from_slice(&got);
+            if raw.len() > pair::MAX_REQUEST { break Some(Err("too large")); }
+            if let Some(r) = pair::parse(&raw) { break Some(r); }
+        };
+        let outcome = match req {
+            Some(Ok(r)) => pair::handle(&r, &token, &agent),
+            Some(Err(_)) => pair::Outcome::Stranger(pair::response("400 Bad Request", "Bad request.")),
+            None => { sys::close(c); continue; }
+        };
+        match outcome {
+            pair::Outcome::Reply(bytes) => { let _ = sys::tcp_write(c, &bytes); sys::close(c); }
+            pair::Outcome::Stranger(bytes) => {
+                let _ = sys::tcp_write(c, &bytes);
+                sys::close(c);
+                strangers += 1;
+                if strangers >= pair::MAX_STRANGERS { break Err("closed the pairing page: too many requests without the link's code".to_string()); }
+            }
+            pair::Outcome::Paired(bytes, p) => {
+                // Store first, then confirm to the phone: "Received" means it is in the vault.
+                let stored = match &p.key { Some(k) => link::save_key(p.provider, k), None => Ok(()) };
+                let bytes = if stored.is_ok() { bytes } else { pair::response("500 Internal Server Error", "Could not store the key; see the stick's screen.") };
+                let _ = sys::tcp_write(c, &bytes);
+                sys::close(c);
+                break stored.map(|_| p);
+            }
+        }
+    };
+    sys::close(fd);
+    let p = result?;
+    let prov = provider::get(p.provider).ok_or("unknown provider")?;
+    println!("\nReceived from your phone: {}{}.", prov.name, if p.key.is_some() { ", key sealed in the vault" } else { "" });
+    set_conf("provider", prov.id)?;
+    set_conf("endpoint", &p.endpoint)?;
+    set_conf("link_verified", "")?;
+    let model = if !p.model.is_empty() { p.model.clone() } else {
+        let link = link::Link { p: prov, endpoint: p.endpoint.clone(), model: prov.model.to_string(), key: link::key(prov.id) };
+        choose_model(&link)?
+    };
+    set_conf("model", &model)?;
+    link_verify()
 }
 
 /// `ais SUBCOMMAND ..` (everything but `act`, which main.rt runs through the gate).

@@ -24,6 +24,10 @@ unsafe extern "C" {
     fn rsh_capture(p: *const u8, pl: usize) -> i32;
     fn rsh_uncapture();
     fn rsh_set_clock(t: *const u64, tl: usize) -> i32;
+    fn rsh_tcp_listen(port: u32) -> i32;
+    fn rsh_tcp_accept(fd: i32, f: *mut u8, fl: usize, ms: u32) -> i32;
+    fn rsh_tcp_read(fd: i32, b: *mut u8, bl: usize, ms: u32) -> i32;
+    fn rsh_tcp_write(fd: i32, d: *const u8, dl: usize) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -61,3 +65,7 @@ pub fn udp_recv(fd: i32, ms: u32) -> Option<(Vec<u8>, [u8; 4])> {
 pub fn close(fd: i32) { unsafe { rsh_close(fd) } }
 pub fn spawn(w: &[u8], log: &str) -> i32 { unsafe { rsh_spawn(w.as_ptr(), w.len(), log.as_ptr(), log.len()) } }
 pub fn set_clock(secs: u64, nanos: u32) -> i32 { let t = [secs, nanos as u64]; unsafe { rsh_set_clock(t.as_ptr(), 2) } }
+pub fn tcp_listen(port: u16) -> i32 { unsafe { rsh_tcp_listen(port as u32) } }
+pub fn tcp_accept(fd: i32, ms: u32) -> Option<(i32, [u8; 4])> { let mut f = [0u8; 4]; let c = unsafe { rsh_tcp_accept(fd, f.as_mut_ptr(), 4, ms) }; if c > 0 { Some((c, f)) } else { None } }
+pub fn tcp_read(fd: i32, ms: u32) -> Vec<u8> { let mut b = vec![0u8; 4096]; let n = unsafe { rsh_tcp_read(fd, b.as_mut_ptr(), b.len(), ms) }; b.truncate(if n > 0 { n as usize } else { 0 }); b }
+pub fn tcp_write(fd: i32, d: &[u8]) -> i32 { unsafe { rsh_tcp_write(fd, d.as_ptr(), d.len()) } }
