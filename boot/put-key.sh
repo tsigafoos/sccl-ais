@@ -3,15 +3,20 @@
 # At first boot (screen 08 left empty) or `ais link setup` / `ais link import`, AIS moves it into
 # the vault and erases the file.
 #
+#   boot/put-key.sh out/claude-qemu.img ~/ais-key.txt   key from a file (keep it outside the repo)
 #   boot/put-key.sh out/claude-qemu.img          key from the clipboard (wl-paste), else asked hidden
 #   pass show anthropic | boot/put-key.sh IMG    key from stdin
 #
 # For a real stick, just copy a file named ais-key.txt onto its RSH partition instead.
 # Needs: mtools.
 set -euo pipefail
-img=${1:?usage: put-key.sh IMAGE}
+img=${1:?usage: put-key.sh IMAGE [KEYFILE]}
+src=${2:-}
 [[ -f $img ]] || { echo "$img is not an image file (for a stick, copy ais-key.txt onto its RSH partition)" >&2; exit 1; }
-if [[ ! -t 0 ]]; then
+if [[ -n $src ]]; then
+  [[ -f $src ]] || { echo "no file $src" >&2; exit 1; }
+  key=$(cat "$src")
+elif [[ ! -t 0 ]]; then
   key=$(cat)
 elif command -v wl-paste >/dev/null && key=$(wl-paste -n 2>/dev/null) && [[ $key == sk-ant-* ]]; then
   echo "Key taken from the clipboard."
