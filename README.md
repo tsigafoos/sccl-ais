@@ -260,3 +260,7 @@ Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspe
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
 
 Host tests: `tests/run.sh` (rustc; vault test needs mkfs.ext4). Design: docs/specs/.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
