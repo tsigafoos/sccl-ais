@@ -22,10 +22,21 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Honest status.** The source is Rattle, but today it is compiled with a rustc stand-in (`boot/build-standin.sh`),
-because the Rattle toolchain is still a research preview. Lines marked `GUESS` are where a real Rattle compile is
-expected to need fixes. The C edge (`c/rsh_sys.c`) holds the system calls Rattle leaves out on purpose
-(fork, execve, mount).
+**Status: real Rattle, not yet proven.** The whole shell and AIS (every `src/*.rt` file) compile with the real
+Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface Pro 7. Rattle's verdict is
+honest about the rest: "No theorem covers the executable." The proofs (Drop derives, bounds goals, then a
+whole-program theorem) are the next piece of work.
+
+What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
+execve, mount, sockets), which the verdict lists as 28 axioms; the Linux kernel; and the outside tools the image
+carries (curl for HTTPS, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
+is kept for fast development without the Rattle toolchain.
+
+**How it was built.** The author directed the design and tested every piece on real hardware; much of
+the code was written with Claude (Claude Code).
+
+**Providers.** Claude (Anthropic) by default, plus OpenAI, Grok (xAI), Ollama on your own machine, Ollama Cloud,
+or any OpenAI-compatible endpoint. Keys are typed on your phone through a one-time QR page and sealed in the vault.
 
 Details of each piece follow. The original rsh notes are below.
 
@@ -50,8 +61,9 @@ rsh:/# exit
 
 ## Status
 
-- **Tested:** the same source compiled with rustc (a stand-in for the Rattle compiler, see below), booted in QEMU on Ubuntu's 6.8 kernel, both direct (`-kernel`) and as a UEFI USB image under OVMF with a USB keyboard. Every builtin, external programs, Ctrl-C on a child and `exit` to power off all work.
-- **Not yet done:** compiling with Rattle. `src/` is written against Rattle's std sources, and lines marked `GUESS` are the likely first fixes.
+- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` all pass.
+- **Not yet proven:** the verdict says no theorem covers the executable. The proofs are the next step.
+- **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
 
@@ -73,10 +85,10 @@ rsh:/# exit
 
 | Part | Status |
 |---|---|
-| `src/main.rt`: parsing, builtins, /proc readers | **Proved memory safe** (Rust dialect: no contracts needed). It may still panic, and it isn't proved correct. |
-| `src/sys.rt`: 4 C imports | **Axioms.** The verdict prints them as assumptions. |
-| `c/rsh_sys.c`: fork, execve, wait4, mount, finit_module, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
-| Kernel, programs it runs | Outside Rattle. |
+| `src/*.rt`: the shell, AIS, network, vault, QR, JSON | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable; Drop derives and bounds goals come next. |
+| `src/sys.rt`: 28 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 
 Next steps up the proof ladder: mark the parser and /proc readers `#[never_panics]` (no crash on any input), then `#[total]` for the parser, then a spec for `lex` and `parse` (for example, words round-trip).
 
@@ -85,7 +97,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 4 C imports, as axioms
+src/sys.rt              the 28 C imports, as axioms
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
@@ -104,7 +116,7 @@ standin/                the tested stand-in build: initramfs + USB image (not Ra
 - Orphans are reaped at each prompt.
 - Children get a fixed environment: `PATH=/bin:/sbin:/usr/bin:/usr/sbin`, `HOME=/root`, `TERM=linux`.
 
-## Build and boot (on OMEN, once Rattle is built)
+## Build and boot (on an x86-64 Linux box with Rattle built)
 
 ```sh
 sudo apt install qemu-system-x86 cpio ovmf systemd-ukify systemd-boot-efi gdisk mtools dosfstools busybox-static
@@ -128,7 +140,7 @@ With Rattle bootstrapped on an x86-64 build box, `boot/build-rattle.sh` builds t
 
 ## AIS kernel
 
-`boot/build-kernel.sh` (on OMEN) builds a pinned LTS kernel (6.18 series) from kernel.org, checksum-verified,
+`boot/build-kernel.sh` (on the build box) builds a pinned LTS kernel (6.18 series) from kernel.org, checksum-verified,
 x86_64_defconfig + `boot/kernel/ais.config` with every driver AIS needs built in: keyboard, USB storage,
 NVMe/SATA/virtio, ext4/vfat, framebuffer + TER16x32, dm-crypt, wired NICs. No modules, so build the initramfs
 without `--modules` and pass `out/kernel/vmlinuz-ais` to make-usb-image.sh.
