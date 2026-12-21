@@ -10,7 +10,7 @@ fn run(script: &str) -> (Option<std::collections::BTreeMap<String, String>>, Str
     let mut input = Cursor::new(script.as_bytes().to_vec());
     let mut out = Vec::new();
     let r = {
-        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &[] };
+        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &[], key_file: false };
         wizard::run(&mut io, 1_766_239_200) // 2025-12-20 14:00 UTC
     };
     (r, String::from_utf8(out).unwrap())
@@ -141,7 +141,7 @@ fn vault_screen_defaults_to_seal_all_and_can_be_skipped() {
     let mut input = Cursor::new(HAPPY.replacen("hunter2hunter2\n\nGliff", "hunter2hunter2\nGliff", 1).into_bytes());
     let mut out = Vec::new();
     let r = {
-        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &["04b"] };
+        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &["04b"], key_file: false };
         wizard::run(&mut io, 1_766_239_200)
     };
     let r = r.unwrap();
@@ -172,4 +172,19 @@ fn anthropic_key_can_wait() {
     let a = r.unwrap();
     assert_eq!(a["provider"], "anthropic");
     assert!(!a.contains_key("api_key"));
+}
+
+#[test]
+fn key_file_skips_the_key_prompt() {
+    let script = anthropic(""); // no key line: provider, model, endpoint
+    let mut input = Cursor::new(script.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let r = {
+        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &[], key_file: true };
+        wizard::run(&mut io, 1_766_239_200)
+    };
+    let a = r.unwrap();
+    assert_eq!(a["provider"], "anthropic");
+    assert!(!a.contains_key("api_key"));
+    assert!(String::from_utf8(out).unwrap().contains("found ais-key.txt"));
 }

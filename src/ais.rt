@@ -69,7 +69,7 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     let sealed = matches!(vault_at, vault::Found::Sealed(_));
     let skip: &[&'static str] = if sealed || !vault::can_seal() { &["04b"] } else { &[] };
     let answers = {
-        let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now(), skip };
+        let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now(), skip, key_file: link::dropped_present() };
         wizard::run(&mut w, now()).ok_or("wizard ended early")?
     };
     let mut conf = answers.clone();

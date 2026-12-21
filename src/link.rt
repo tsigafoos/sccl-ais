@@ -49,6 +49,18 @@ pub fn forget_key() -> bool {
 pub const DROP: &str = "ais-key.txt";
 const DROP_MNT: &str = "/run/ais-drop";
 
+/// True if some FAT partition holds an `ais-key.txt` (read only; nothing is moved).
+pub fn dropped_present() -> bool {
+    let _ = fs::create_dir_all(DROP_MNT);
+    for dev in vault::partitions() {
+        if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
+        let found = fs::metadata(format!("{DROP_MNT}/{DROP}")).is_ok();
+        let _ = sys::umount(DROP_MNT);
+        if found { return true; }
+    }
+    false
+}
+
 /// Looks for `ais-key.txt` on every FAT partition. If one holds a valid key, stores it in the vault,
 /// overwrites and deletes the file, and gives Some(Ok(partition)). None when no file was found.
 pub fn import_dropped() -> Option<Result<String, String>> {
