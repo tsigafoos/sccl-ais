@@ -52,11 +52,17 @@ if (( fresh )); then
   src=$tmp
 fi
 
-for p in $(lsblk -nlpo NAME "$dev" | tail -n +2); do
-  if [[ -n $(lsblk -no MOUNTPOINTS "$p" | tr -d '[:space:]') ]]; then
+# Unmount everything on the stick, deepest first (an opened sealed vault mounts its
+# mapped device, not the partition), then close any opened LUKS vault.
+while read -r p; do
+  if [[ -n $(lsblk -dno MOUNTPOINTS "$p" | tr -d '[:space:]') ]]; then
     udisksctl unmount -b "$p" >/dev/null 2>&1 || sudo umount "$p"
   fi
-done
+done < <(lsblk -nlpo NAME "$dev" | tail -n +2 | tac)
+while read -r name type; do
+  [[ $type == crypt ]] || continue
+  udisksctl lock -b "$(lsblk -nlpso NAME "$name" | sed -n 2p)" >/dev/null 2>&1 || sudo cryptsetup close "$name"
+done < <(lsblk -nlpo NAME,TYPE "$dev")
 sudo dd if="$src" of="$dev" bs=4M conv=fsync status=progress
 sync
 sudo partprobe "$dev" 2>/dev/null || true
