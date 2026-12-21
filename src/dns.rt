@@ -2,6 +2,7 @@
 //! Pure byte work; the UDP exchange lives in net.rt.
 
 /// An A-record query for `name`, recursion desired. None if the name isn't a valid host name.
+#[never_panics]
 pub fn query(id: u16, name: &str) -> Option<Vec<u8>> {
     let name = name.trim_end_matches('.');
     if name.is_empty() || name.len() > 253 {
@@ -30,6 +31,7 @@ pub enum Answer {
 }
 
 /// Skips a (possibly compressed) name at `i`. Gives the index after it.
+#[never_panics]
 fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
     loop {
         let len = *p.get(i)? as usize;
@@ -44,11 +46,13 @@ fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
+#[never_panics]
 fn u16_at(p: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?]))
 }
 
 /// Reads a reply to query `id`. None if it isn't one, or is malformed.
+#[never_panics]
 pub fn parse(p: &[u8], id: u16) -> Option<Answer> {
     if p.len() < 12 || u16_at(p, 0)? != id || p[2] & 0x80 == 0 {
         return None;
@@ -64,19 +68,22 @@ pub fn parse(p: &[u8], id: u16) -> Option<Answer> {
     let an = u16_at(p, 6)?;
     let mut i = 12;
     for _ in 0..qd {
-        i = skip_name(p, i)? + 4;
+        i = skip_name(p, i)?.checked_add(4)?;
     }
     let mut ips = Vec::new();
     for _ in 0..an {
         i = skip_name(p, i)?;
         let kind = u16_at(p, i)?;
-        let class = u16_at(p, i + 2)?;
-        let len = u16_at(p, i + 8)? as usize;
-        let data = p.get(i + 10..i + 10 + len)?;
+        // checked_add: an index near usize::MAX is impossible here, but the prover needs it spelled out.
+        let class = u16_at(p, i.checked_add(2)?)?;
+        let len = u16_at(p, i.checked_add(8)?)? as usize;
+        let start = i.checked_add(10)?;
+        let end = start.checked_add(len)?;
+        let data = p.get(start..end)?;
         if kind == 1 && class == 1 && len == 4 {
             ips.push([data[0], data[1], data[2], data[3]]);
         }
-        i += 10 + len;
+        i = end;
     }
     Some(Answer::Found(ips))
 }
