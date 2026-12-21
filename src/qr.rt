@@ -34,6 +34,7 @@ const ALIGN: [&[usize]; 10] = [
 ];
 
 /// A finished code: `size` x `size` modules, true = dark.
+#[derive(Drop)]
 pub struct Qr {
     pub size: usize,
     pub dark: Vec<bool>,
@@ -171,6 +172,7 @@ fn interleave(data: &[u8], v: usize) -> Vec<u8> {
 
 // ---- the grid --------------------------------------------------------------------
 
+#[derive(Drop)]
 struct Grid {
     size: usize,
     dark: Vec<bool>,
