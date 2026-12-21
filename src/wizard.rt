@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 use std::thread;
 use std::time::Duration;
 
+use crate::provider;
 use crate::zones;
 
 pub enum Field {
@@ -43,21 +44,17 @@ pub struct Screen {
 
 pub const PROVIDERS: &[(&str, &str)] = &[
     ("anthropic", "Anthropic (Claude)"),
-    ("ollama", "Ollama"),
-    ("llamacpp", "Local (llama.cpp)"),
+    ("ollama", "Ollama (your own machine)"),
     ("openai", "OpenAI"),
+    ("xai", "xAI (Grok)"),
+    ("ollama-cloud", "Ollama Cloud"),
+    ("custom", "Custom (any OpenAI-compatible server)"),
     ("none", "None yet"),
 ];
 
-/// Default endpoint per provider (screen 08), used when the endpoint answer is empty.
-pub fn default_endpoint(provider: &str) -> &'static str {
-    match provider {
-        "llamacpp" => "http://10.0.2.2:8080",
-        "ollama" => "http://10.0.2.2:11434",
-        "anthropic" => "https://api.anthropic.com",
-        "openai" => "https://api.openai.com",
-        _ => "",
-    }
+/// Default endpoint per provider (screen 08); empty where the Controller must give one.
+pub fn default_endpoint(id: &str) -> &'static str {
+    provider::get(id).map(|p| p.endpoint).unwrap_or("")
 }
 
 /// Suggested Sphere designations (screen 05). Also used as the hostname.
@@ -67,7 +64,6 @@ pub const SPHERES: &[&str] = &["Langley", "Whitehall", "Blackfriars", "Station-N
 /// Intelligence Link; these are starting points, and any name can be typed instead.
 pub fn models(provider: &str) -> &'static [&'static str] {
     match provider {
-        "llamacpp" => &["default (whatever the server has loaded)"],
         "ollama" => &["llama3.1:8b", "qwen2.5:7b", "mistral:7b", "gemma2:9b", "phi3:mini"],
         "anthropic" => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
         _ => &[],
@@ -413,6 +409,16 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
             Field::Endpoint => {
                 let provider = answers.get("provider").cloned().unwrap_or_default();
                 let def = default_endpoint(&provider);
+                if provider == "ollama" || provider == "custom" {
+                    let q = if provider == "ollama" { "Address of the machine running Ollama (e.g. its Tailscale IP; Enter = later)" }
+                            else { "Server address, e.g. http://192.168.1.20:1234/v1 (Enter = later)" };
+                    let Some(a) = ask(io, q) else { return Step::Eof };
+                    if a == "back" { return Step::Back; }
+                    let e = if a.is_empty() { String::new() }
+                            else if provider == "ollama" { provider::ollama_endpoint(&a) } else { provider::clean_endpoint(&a) };
+                    answers.insert("endpoint".to_string(), e);
+                    continue;
+                }
                 if def.is_empty() {
                     answers.insert("endpoint".to_string(), String::new());
                     continue;
@@ -424,13 +430,14 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
             Field::ApiKey => {
                 let provider = answers.get("provider").cloned().unwrap_or_default();
                 answers.remove("api_key");
-                if provider != "anthropic" { continue; }
+                let Some(p) = provider::get(&provider) else { continue };
+                if !p.key_needed { continue; }
                 if io.key_file {
                     let _ = writeln!(io.out, "API key: found ais-key.txt on the boot partition. It goes into the vault when setup finishes.");
                     continue;
                 }
-                let _ = writeln!(io.out, "API key: from platform.claude.com, Settings, API keys. Stored only in the vault.");
-                let _ = writeln!(io.out, "Easiest: leave this empty and put the key in a file named ais-key.txt on the stick's boot partition; AIS moves it into the vault and erases the file.");
+                let _ = writeln!(io.out, "API key: from {}. Stored only in the vault.", p.key_from);
+                let _ = writeln!(io.out, "Easiest: leave this empty, then run  ais link pair  and paste the key on your phone (scan the code).");
                 loop {
                     (io.echo)(false);
                     let a = ask(io, "API key (Enter = later, with ais link setup)");
@@ -439,8 +446,8 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                     let Some(a) = a else { return Step::Eof };
                     if a == "back" { return Step::Back; }
                     if a.is_empty() { break; }
-                    if !a.starts_with("sk-ant-") || a.len() < 20 || a.bytes().any(|c| !c.is_ascii_graphic()) {
-                        let _ = writeln!(io.out, "  That does not look like an Anthropic key (sk-ant-...). Paste it again, or Enter for later.");
+                    if !provider::key_ok(p, &a) {
+                        let _ = writeln!(io.out, "  That does not look like a key for {}. Paste it again, or Enter for later.", p.name);
                         continue;
                     }
                     answers.insert("api_key".to_string(), a);

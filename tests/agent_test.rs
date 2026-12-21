@@ -1,5 +1,6 @@
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/agent.rt"] mod agent;
+#[path = "../src/provider.rt"] mod provider;
 use std::collections::BTreeMap;
 use json::Json;
 
@@ -60,9 +61,14 @@ fn request_body_has_model_tool_cache_and_fallback() {
     // Haiku has no server-side fallback.
     let h = agent::Conversation::new("claude-haiku-5-5", "s", "t");
     assert!(json::parse(&h.body()).unwrap().get("fallbacks").is_none());
-    assert!(agent::headers("sk-ant-x", "claude-opus-5-5").contains("anthropic-beta: server-side-fallback-2026-07-01\n"));
-    assert!(!agent::headers("sk-ant-x", "claude-haiku-5-5").contains("anthropic-beta"));
-    assert!(agent::headers("sk-ant-x", "m").contains("anthropic-version: 2026-10-21\n"));
+    let a = provider::get("anthropic").unwrap();
+    assert!(provider::headers(a, Some("sk-ant-x"), Some(agent::FALLBACK_BETA)).contains("anthropic-beta: server-side-fallback-2026-07-01\n"));
+    assert!(!provider::headers(a, Some("sk-ant-x"), None).contains("anthropic-beta"));
+    assert!(provider::headers(a, Some("sk-ant-x"), None).contains("anthropic-version: 2026-10-21\n"));
+    assert!(provider::headers(a, Some("sk-ant-x"), None).contains("x-api-key: sk-ant-x\n"));
+    let o = provider::get("openai").unwrap();
+    assert!(provider::headers(o, Some("sk-x"), None).contains("authorization: Bearer sk-x\n"));
+    assert!(!provider::headers(provider::get("ollama").unwrap(), None, None).contains("authorization"));
 }
 
 const TOOL_REPLY: &str = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5",
@@ -155,11 +161,87 @@ fn curl_output_and_errors() {
 
 #[test]
 fn key_checks() {
-    assert!(agent::key_ok("sk-ant-api03-abcdefghijklmnop"));
-    assert!(!agent::key_ok("sk-ant-short"));
-    assert!(!agent::key_ok("sk-ant-api03-abc defghijklmnop"));
-    assert!(!agent::key_ok("hunter2hunter2hunter2"));
-    assert_eq!(agent::key_hint("sk-ant-api03-abcdefghijklmnopWXYZ"), "sk-ant-…WXYZ");
+    let a = provider::get("anthropic").unwrap();
+    assert!(provider::key_ok(a, "sk-ant-api03-abcdefghijklmnop"));
+    assert!(!provider::key_ok(a, "sk-ant-short"));
+    assert!(!provider::key_ok(a, "sk-ant-api03-abc defghijklmnop"));
+    assert!(!provider::key_ok(a, "hunter2hunter2hunter2"));
+    let o = provider::get("openai").unwrap();
+    assert!(provider::key_ok(o, "sk-proj-abcdefghijklmnop"));
+    assert!(!provider::key_ok(o, "sk-ant-api03-abcdefghijklmnop"), "an Anthropic key is not OpenAI's");
+    assert!(provider::key_ok(provider::get("xai").unwrap(), "xai-abcdefghijklmnop"));
+    assert!(provider::key_ok(provider::get("ollama-cloud").unwrap(), "0123456789abcdef.abcdef"));
+    assert_eq!(provider::key_hint("sk-ant-api03-abcdefghijklmnopWXYZ"), "sk-ant-…WXYZ");
+}
+
+#[test]
+fn keys_from_files() {
+    let k = provider::keys_in("# mine\nANTHROPIC_API_KEY=\"sk-ant-api03-abcdefghijklmnop\"\nexport XAI_API_KEY=xai-abcdefghijklmnop\nOPENAI_API_KEY=\n");
+    assert_eq!(k, vec![("anthropic", "sk-ant-api03-abcdefghijklmnop".to_string()), ("xai", "xai-abcdefghijklmnop".to_string())]);
+    assert!(provider::keys_in(provider::KEY_TEMPLATE).is_empty(), "the blank template holds no key");
+    assert_eq!(provider::keys_in("my key:  sk-proj-abcdefghijklmnop  ")[0].0, "openai");
+    assert_eq!(provider::keys_in("OLLAMA_API_KEY=0123456789abcdef.abc")[0].0, "ollama-cloud");
+}
+
+#[test]
+fn endpoints() {
+    assert_eq!(provider::ollama_endpoint("100.1.2.3"), "http://100.1.2.3:11434/v1");
+    assert_eq!(provider::ollama_endpoint("omen:8080"), "http://omen:8080/v1");
+    assert_eq!(provider::ollama_endpoint("http://h:11434/"), "http://h:11434/v1");
+    assert!(provider::endpoint_ok("http://192.168.1.20:1234/v1"));
+    assert!(!provider::endpoint_ok("ftp://x"));
+    assert!(!provider::endpoint_ok("http:// x"));
+    assert!(!provider::endpoint_ok("https://"));
+}
+
+const OPENAI_TOOL_REPLY: &str = r#"{"id":"chatcmpl-1","model":"grok-x","choices":[{"index":0,"finish_reason":"tool_calls",
+ "message":{"role":"assistant","content":null,"tool_calls":[
+   {"id":"call_1","type":"function","function":{"name":"act","arguments":"{\"words\":[\"ls\",\"/tmp\"],\"reason\":\"look\"}"}},
+   {"id":"call_2","type":"function","function":{"name":"act","arguments":"not json"}}]}}],
+ "usage":{"prompt_tokens":100,"completion_tokens":7}}"#;
+
+#[test]
+fn openai_wire_round_trip() {
+    let mut c = agent::Conversation::on(provider::Wire::OpenAi, "xai", "grok-x", "SYS", "tidy /tmp");
+    let b = json::parse(&c.body()).unwrap();
+    assert_eq!(b.get("messages").unwrap().arr()[0].s("role"), "system");
+    assert_eq!(b.get("messages").unwrap().arr()[0].s("content"), "SYS");
+    assert_eq!(b.n("max_tokens"), 16000);
+    let f = &b.get("tools").unwrap().arr()[0];
+    assert_eq!(f.s("type"), "function");
+    assert_eq!(f.get("function").unwrap().s("name"), "act");
+    assert!(f.get("function").unwrap().get("strict").is_none(), "strict only for OpenAI itself");
+    assert!(f.get("function").unwrap().get("parameters").unwrap().get("properties").is_some());
+    let r = json::parse(OPENAI_TOOL_REPLY).unwrap();
+    let mut u = agent::Usage::default();
+    u.add(&r);
+    assert_eq!((u.input, u.output), (100, 7));
+    let t = c.absorb(&r);
+    let agent::Step::Act(acts) = t.step else { panic!("expected actions") };
+    assert_eq!(acts[0].words, vec!["ls", "/tmp"]);
+    assert_eq!(acts[0].reason, "look");
+    assert!(acts[0].problem.is_none());
+    assert!(acts[1].problem.is_some());
+    c.results(&[("call_1".into(), "a\nb".into(), false), ("call_2".into(), "bad".into(), true)]);
+    let roles: Vec<&str> = c.messages.iter().map(|m| m.s("role")).collect();
+    assert_eq!(roles, vec!["system", "user", "assistant", "tool", "tool"]);
+    assert_eq!(c.messages[3].s("tool_call_id"), "call_1");
+    assert!(c.messages[4].s("content").starts_with("ERROR: "));
+    assert_eq!(c.messages[2].get("tool_calls").unwrap().arr().len(), 2);
+    // OpenAI itself: max_completion_tokens and a strict tool.
+    let o = agent::Conversation::on(provider::Wire::OpenAi, "openai", "m", "s", "t");
+    let ob = json::parse(&o.body()).unwrap();
+    assert_eq!(ob.n("max_completion_tokens"), 16000);
+    assert_eq!(ob.get("tools").unwrap().arr()[0].get("function").unwrap().get("strict"), Some(&Json::Bool(true)));
+    // Done, cut, filtered.
+    let mut d = agent::Conversation::on(provider::Wire::OpenAi, "ollama", "m", "s", "t");
+    let t = d.absorb(&json::parse(r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Done."}}]}"#).unwrap());
+    assert_eq!((t.step, t.text.as_str()), (agent::Step::Done, "Done."));
+    let t = d.absorb(&json::parse(r#"{"choices":[{"finish_reason":"length","message":{"content":"x"}}]}"#).unwrap());
+    assert_eq!(t.step, agent::Step::Cut);
+    let t = d.absorb(&json::parse(r#"{"choices":[{"finish_reason":"content_filter","message":{"content":""}}]}"#).unwrap());
+    assert_eq!(t.step, agent::Step::Refused);
+    assert_eq!(agent::http_error(404, r#"{"error":"model \"x\" not found"}"#), "HTTP 404: not found (check the model name) (model \"x\" not found)");
 }
 
 #[test]

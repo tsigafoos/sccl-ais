@@ -1,6 +1,7 @@
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/agent.rt"] mod agent;
 #[path = "../src/link.rt"] mod link;
+#[path = "../src/provider.rt"] mod provider;
 // Stand-ins: link.rt's key-file search needs no system calls.
 mod sys {
     pub fn run_to(_: &[u8], _: &str) -> i32 { -1 }
@@ -34,7 +35,7 @@ fn finds_a_key_in_any_small_txt_file() {
     fs::write(format!("{d}/key.md"), "sk-ant-api03-zzzzzzzzzzzzzzzz").unwrap(); // not .txt
     let (path, key) = link::find_key_in(&d).unwrap();
     assert!(path.ends_with("My Key.TXT"));
-    assert_eq!(key, "sk-ant-api03-abcdefghijklmnop");
+    assert_eq!(key, vec![("anthropic", "sk-ant-api03-abcdefghijklmnop".to_string())]);
 }
 
 #[test]
@@ -42,7 +43,7 @@ fn ais_key_txt_comes_first_and_big_files_are_skipped() {
     let d = dir("first");
     fs::write(format!("{d}/a.txt"), "sk-ant-api03-aaaaaaaaaaaaaaaa").unwrap();
     fs::write(format!("{d}/AIS-KEY.txt"), "sk-ant-api03-bbbbbbbbbbbbbbbb\n").unwrap();
-    assert_eq!(link::find_key_in(&d).unwrap().1, "sk-ant-api03-bbbbbbbbbbbbbbbb");
+    assert_eq!(link::find_key_in(&d).unwrap().1[0].1, "sk-ant-api03-bbbbbbbbbbbbbbbb");
     let e = dir("big");
     fs::write(format!("{e}/big.txt"), format!("{}sk-ant-api03-cccccccccccccccc", "x ".repeat(3000))).unwrap();
     assert!(link::find_key_in(&e).is_none());
@@ -53,4 +54,15 @@ fn disk_prefix_by_name() {
     assert_eq!(link::disk_prefix("/dev/sda2"), "/dev/sda");
     assert_eq!(link::disk_prefix("/dev/nvme0n1p2"), "/dev/nvme0n1p");
     assert_eq!(link::disk_prefix("/dev/mmcblk0p12"), "/dev/mmcblk0p");
+}
+
+#[test]
+fn blank_template_is_left_alone_and_model_lists_parse() {
+    let d = dir("tmpl");
+    fs::write(format!("{d}/ais-key.txt"), provider::KEY_TEMPLATE).unwrap();
+    assert!(link::find_key_in(&d).is_none());
+    fs::write(format!("{d}/ais-key.txt"), provider::KEY_TEMPLATE.replace("XAI_API_KEY=", "XAI_API_KEY=xai-abcdefghijklmnop")).unwrap();
+    assert_eq!(link::find_key_in(&d).unwrap().1, vec![("xai", "xai-abcdefghijklmnop".to_string())]);
+    assert_eq!(link::model_ids(r#"{"object":"list","data":[{"id":"grok-a"},{"id":"grok-b","x":1}]}"#), vec!["grok-a", "grok-b"]);
+    assert!(link::model_ids("nope").is_empty());
 }

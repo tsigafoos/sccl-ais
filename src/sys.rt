@@ -57,6 +57,14 @@ unsafe extern "C" {
     safe fn rsh_uncapture();
     #[unconfined]
     safe fn rsh_set_clock(t: &[u64]) -> i32;
+    #[unconfined]
+    safe fn rsh_tcp_listen(port: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_tcp_accept(fd: i32, from: &mut [u8], ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_tcp_read(fd: i32, buf: &mut [u8], ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_tcp_write(fd: i32, data: &[u8]) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -218,4 +226,29 @@ pub fn uncapture() {
 /// Sets the system clock to `secs` + `nanos` since 1970 (UTC). Gives 0, or -errno.
 pub fn set_clock(secs: u64, nanos: u32) -> i32 {
     rsh_set_clock(&[secs, nanos as u64])
+}
+
+/// A TCP socket listening on every IPv4 address at `port`. Gives it, or -errno.
+pub fn tcp_listen(port: u16) -> i32 {
+    rsh_tcp_listen(port as u32)
+}
+
+/// Waits up to `ms` for a connection. Gives it and the peer's address, None on timeout or error.
+pub fn tcp_accept(fd: i32, ms: u32) -> Option<(i32, [u8; 4])> {
+    let mut from = [0u8; 4];
+    let c = rsh_tcp_accept(fd, &mut from, ms);
+    if c > 0 { Some((c, from)) } else { None }
+}
+
+/// Waits up to `ms` for bytes. Gives them; empty on timeout, end of stream or error.
+pub fn tcp_read(fd: i32, ms: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 4096];
+    let n = rsh_tcp_read(fd, &mut buf, ms);
+    buf.truncate(if n > 0 { n as usize } else { 0 });
+    buf
+}
+
+/// Writes all of `data`. Gives 0, or -errno.
+pub fn tcp_write(fd: i32, data: &[u8]) -> i32 {
+    rsh_tcp_write(fd, data)
 }

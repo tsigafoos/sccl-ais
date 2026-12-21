@@ -1,0 +1,208 @@
+//! `ais link pair`: a one-time web page, served by AIS itself, where the Controller picks a
+//! provider and pastes its key from a phone (reached by scanning a QR code). This module is the
+//! HTTP and HTML, with no I/O; ais.rt runs the socket loop. The page lives at /pair/TOKEN, where
+//! TOKEN is random and used once, so nobody else on the network can reach the form.
+
+use std::collections::BTreeMap;
+
+use crate::provider;
+
+pub const PORT: u16 = 8411;
+/// How long the page stays up, in seconds.
+pub const LIFETIME: u64 = 300;
+/// Requests with a wrong token before the page shuts (someone guessing).
+pub const MAX_STRANGERS: usize = 5;
+/// Largest request read, in bytes.
+pub const MAX_REQUEST: usize = 16 * 1024;
+
+/// A request, as far as the page needs it.
+#[derive(Debug, PartialEq)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub body: String,
+}
+
+/// Parses a complete request; None while more bytes are needed (or it is not HTTP).
+/// Gives Some(Err) for one that can never be served (too large, malformed).
+pub fn parse(raw: &[u8]) -> Option<Result<Request, &'static str>> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let first: Vec<&str> = lines.next()?.split(' ').collect();
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") {
+        return Some(Err("bad request line"));
+    }
+    let mut length = 0usize;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = match v.trim().parse() { Ok(n) => n, Err(_) => return Some(Err("bad length")) };
+            }
+        }
+    }
+    if end + 4 + length > MAX_REQUEST {
+        return Some(Err("too large"));
+    }
+    if raw.len() < end + 4 + length {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&raw[end + 4..end + 4 + length]).to_string();
+    Some(Ok(Request { method: first[0].to_string(), path: first[1].to_string(), body }))
+}
+
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes an application/x-www-form-urlencoded body.
+pub fn form(body: &str) -> BTreeMap<String, String> {
+    let dec = |s: &str| {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'+' => { out.push(b' '); i += 1; }
+                b'%' if i + 2 < b.len() => {
+                    match (hex(b[i + 1]), hex(b[i + 2])) {
+                        (Some(h), Some(l)) => { out.push(h * 16 + l); i += 3; }
+                        _ => { out.push(b'%'); i += 1; }
+                    }
+                }
+                c => { out.push(c); i += 1; }
+            }
+        }
+        String::from_utf8_lossy(&out).to_string()
+    };
+    body.split('&').filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') { Some((k, v)) => (dec(k), dec(v)), None => (dec(p), String::new()) })
+        .collect()
+}
+
+/// What the Controller sent from the phone.
+#[derive(Debug, PartialEq)]
+pub struct Pairing {
+    pub provider: &'static str,
+    pub endpoint: String,
+    pub key: Option<String>,
+    pub model: String,
+}
+
+/// Checks the form. Errors are shown on the page, which is offered again.
+pub fn validate(f: &BTreeMap<String, String>) -> Result<Pairing, String> {
+    let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+    let p = provider::get(&get("provider")).ok_or("Choose a provider.")?;
+    let key = get("key");
+    let key = if key.is_empty() { None } else { Some(key) };
+    if p.key_needed && key.is_none() {
+        return Err(format!("{} needs a key ({}).", p.name, p.key_from));
+    }
+    if let Some(k) = &key {
+        if !provider::key_ok(p, k) {
+            return Err(if p.prefix.is_empty() { "That key does not look right (one word, no spaces).".to_string() }
+                       else { format!("That does not look like a key for {} ({}...).", p.name, p.prefix) });
+        }
+    }
+    let raw = get("endpoint");
+    let endpoint = match p.id {
+        "ollama" if raw.is_empty() => return Err("Give the address of the machine running Ollama, e.g. 100.101.102.103.".to_string()),
+        "ollama" => provider::ollama_endpoint(&raw),
+        "custom" if raw.is_empty() => return Err("Give the server's address, e.g. http://192.168.1.20:1234/v1.".to_string()),
+        _ if raw.is_empty() => p.endpoint.to_string(),
+        _ => provider::clean_endpoint(&raw),
+    };
+    if !provider::endpoint_ok(&endpoint) {
+        return Err("The address must start with http:// or https://.".to_string());
+    }
+    let model = get("model");
+    if model.bytes().any(|c| !c.is_ascii_graphic()) {
+        return Err("A model name is one word.".to_string());
+    }
+    Ok(Pairing { provider: p.id, endpoint, key, model })
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+const STYLE: &str = "body{font-family:-apple-system,system-ui,sans-serif;background:#0b0d10;color:#e8e6e3;margin:0;padding:24px;max-width:520px}\
+h1{font-size:20px;letter-spacing:.08em;text-transform:uppercase;color:#9fd3a8}p{line-height:1.45}\
+label{display:block;margin:18px 0 6px;font-weight:600}.opt{display:flex;gap:10px;align-items:center;margin:8px 0;font-weight:400}\
+input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:12px;font-size:16px;border-radius:8px;border:1px solid #3a3f45;background:#15181c;color:#e8e6e3}\
+button{margin-top:24px;width:100%;padding:14px;font-size:17px;border:0;border-radius:8px;background:#9fd3a8;color:#0b0d10;font-weight:700}\
+.err{background:#3b1d1d;border:1px solid #7a3b3b;padding:10px;border-radius:8px}.hint{color:#9aa0a6;font-size:14px}";
+
+/// The form. `error` is shown above it after a bad submission.
+pub fn page_form(token: &str, agent: &str, error: Option<&str>) -> String {
+    let mut opts = String::new();
+    for (i, p) in provider::ALL.iter().enumerate() {
+        opts.push_str(&format!(
+            "<label class=opt><input type=radio name=provider value=\"{}\"{}> {} <span class=hint>{}</span></label>",
+            p.id, if i == 0 { " checked" } else { "" }, esc(p.name), esc(p.key_from)));
+    }
+    let err = error.map(|e| format!("<p class=err>{}</p>", esc(e))).unwrap_or_default();
+    format!("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+<meta name=referrer content=no-referrer><title>AIS: Intelligence Link</title><style>{STYLE}</style></head><body>\
+<h1>Intelligence Link</h1><p>{agent} needs a source of intelligence. Choose a provider and paste its key. \
+It goes straight into the sealed vault on the stick; this page works once.</p>{err}\
+<form method=post action=\"/pair/{token}\" autocomplete=off>\
+<label>Provider</label>{opts}\
+<label for=key>API key</label><input id=key type=password name=key autocapitalize=off spellcheck=false placeholder=\"paste here\">\
+<label for=endpoint>Address <span class=hint>(Ollama on your machine, or Custom only)</span></label>\
+<input id=endpoint type=text name=endpoint autocapitalize=off spellcheck=false placeholder=\"e.g. 100.101.102.103 or http://host:1234/v1\">\
+<label for=model>Model <span class=hint>(optional; leave empty to pick from a list on the stick)</span></label>\
+<input id=model type=text name=model autocapitalize=off spellcheck=false>\
+<button type=submit>Establish Intelligence Link</button></form></body></html>",
+        agent = esc(agent), token = esc(token))
+}
+
+/// The page after a good submission.
+pub fn page_done(agent: &str, provider_name: &str) -> String {
+    format!("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+<title>AIS: Link received</title><style>{STYLE}</style></head><body><h1>Received</h1>\
+<p>{} has the {} credentials, sealed in the vault. You can close this page; it no longer works.</p>\
+<p class=hint>Finish on the stick's screen.</p></body></html>", esc(agent), esc(provider_name))
+}
+
+/// A whole HTTP response. Nothing is cached, and the connection closes after it.
+pub fn response(status: &str, html: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{html}",
+        html.len()).into_bytes()
+}
+
+/// What to do with one request.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// Send this and keep waiting.
+    Reply(Vec<u8>),
+    /// Someone without the token: send this and count them.
+    Stranger(Vec<u8>),
+    /// A valid submission: send this, then stop serving.
+    Paired(Vec<u8>, Pairing),
+}
+
+/// Answers one request for the page at /pair/`token`.
+pub fn handle(req: &Request, token: &str, agent: &str) -> Outcome {
+    let want = format!("/pair/{token}");
+    if req.path != want {
+        return Outcome::Stranger(response("404 Not Found", "<!doctype html><title>Not found</title>Not found."));
+    }
+    match req.method.as_str() {
+        "GET" => Outcome::Reply(response("200 OK", &page_form(token, agent, None))),
+        "POST" => match validate(&form(&req.body)) {
+            Ok(p) => {
+                let name = provider::get(p.provider).map(|x| x.name).unwrap_or("");
+                Outcome::Paired(response("200 OK", &page_done(agent, name)), p)
+            }
+            Err(e) => Outcome::Reply(response("200 OK", &page_form(token, agent, Some(&e)))),
+        },
+        _ => Outcome::Reply(response("405 Method Not Allowed", "Method not allowed.")),
+    }
+}

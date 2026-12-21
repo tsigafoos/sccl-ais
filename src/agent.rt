@@ -2,51 +2,23 @@
 //! `ais ask` (ais.rt) sends `Conversation::body()`, hands each reply to `absorb`, runs the
 //! actions it asks for through the discretion gate, and returns the results with `results`.
 //! The model has exactly one tool, `act`, and every use of it goes through `ais act`'s gate.
+//! Two wire formats: Anthropic Messages, and OpenAI-style chat/completions (OpenAI, xAI, Ollama, custom).
 
 use std::collections::BTreeMap;
 
 use crate::json::{self, Json};
+use crate::provider::Wire;
 
-pub const API: &str = "https://api.anthropic.com";
-pub const VERSION: &str = "2026-10-21";
 /// Server-side fallback when a model declines (Opus and Sonnet; Haiku has none).
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const MAX_TOKENS: u64 = 16000;
 /// Rounds of actions in one `ais ask` before the Agent must report back.
 pub const MAX_ROUNDS: usize = 25;
 /// Most bytes of one action's output sent to the model.
 pub const MAX_OUTPUT: usize = 16000;
 
-/// Models offered on screen 08 and `ais link setup`, with a note on each.
-pub const MODELS: &[(&str, &str)] = &[
-    ("claude-opus-5-5", "Opus 5.5: most capable, $4 / $20 per million tokens in / out"),
-    ("claude-sonnet-5-5", "Sonnet 5.5: fast and capable, $2 / $10"),
-    ("claude-haiku-5-5", "Haiku 5.5: quickest and cheapest, $0.10 / $0.50"),
-];
-
 pub fn uses_fallback(model: &str) -> bool {
     model.starts_with("claude-opus") || model.starts_with("claude-sonnet") || model.starts_with("claude-fable")
-}
-
-/// A shape check on a Console API key, so a mistyped paste is caught before it is saved.
-pub fn key_ok(key: &str) -> bool {
-    key.starts_with("sk-ant-") && key.len() >= 20 && key.bytes().all(|c| c.is_ascii_graphic())
-}
-
-/// The key as the Controller may see it: prefix and last four.
-pub fn key_hint(key: &str) -> String {
-    if key.len() < 12 { return "(set)".to_string(); }
-    format!("{}…{}", &key[..7], &key[key.len() - 4..])
-}
-
-/// Header lines for curl's `-H @file` (the key never appears on a command line).
-pub fn headers(key: &str, model: &str) -> String {
-    let mut h = format!("x-api-key: {key}\nanthropic-version: {VERSION}\ncontent-type: application/json\n");
-    if uses_fallback(model) {
-        h.push_str(&format!("anthropic-beta: {FALLBACK_BETA}\n"));
-    }
-    h
 }
 
 /// The one tool. Strict, so its input always matches the schema.
@@ -168,9 +140,12 @@ pub struct Usage {
 impl Usage {
     pub fn add(&mut self, reply: &Json) {
         if let Some(u) = reply.get("usage") {
+            // Anthropic names, then OpenAI-style names (one set is absent, so it adds 0).
             self.input += u.n("input_tokens") + u.n("cache_creation_input_tokens") + u.n("cache_read_input_tokens");
             self.output += u.n("output_tokens");
             self.cache_read += u.n("cache_read_input_tokens");
+            self.input += u.n("prompt_tokens");
+            self.output += u.n("completion_tokens");
         }
     }
     pub fn show(&self) -> String {
@@ -186,19 +161,51 @@ pub struct Conversation {
     pub model: String,
     pub system: String,
     pub messages: Vec<Json>,
+    pub wire: Wire,
+    /// The provider's id; OpenAI itself takes `max_completion_tokens` and a strict tool.
+    pub vendor: String,
+}
+
+/// The `act` tool in OpenAI's function format.
+pub fn act_function(strict: bool) -> Json {
+    let t = act_tool();
+    let mut f = vec![
+        ("name", t.get("name").cloned().unwrap_or(Json::Null)),
+        ("description", t.get("description").cloned().unwrap_or(Json::Null)),
+        ("parameters", t.get("input_schema").cloned().unwrap_or(Json::Null)),
+    ];
+    if strict { f.push(("strict", Json::Bool(true))); }
+    json::obj(vec![("type", json::s("function")), ("function", json::obj(f))])
 }
 
 impl Conversation {
     pub fn new(model: &str, system: &str, task: &str) -> Conversation {
-        Conversation {
-            model: model.to_string(),
-            system: system.to_string(),
-            messages: vec![json::obj(vec![("role", json::s("user")), ("content", json::s(task))])],
-        }
+        Conversation::on(Wire::Anthropic, "anthropic", model, system, task)
     }
 
-    /// The request body for POST /v1/messages.
+    /// A conversation in `wire`'s format with provider `vendor`.
+    pub fn on(wire: Wire, vendor: &str, model: &str, system: &str, task: &str) -> Conversation {
+        let mut messages = Vec::new();
+        if wire == Wire::OpenAi {
+            messages.push(json::obj(vec![("role", json::s("system")), ("content", json::s(system))]));
+        }
+        messages.push(json::obj(vec![("role", json::s("user")), ("content", json::s(task))]));
+        Conversation { model: model.to_string(), system: system.to_string(), messages, wire, vendor: vendor.to_string() }
+    }
+
+    /// The request body: POST /v1/messages, or /chat/completions.
     pub fn body(&self) -> String {
+        if self.wire == Wire::OpenAi {
+            let openai = self.vendor == "openai";
+            return json::obj(vec![
+                ("model", json::s(&self.model)),
+                (if openai { "max_completion_tokens" } else { "max_tokens" }, json::num(MAX_TOKENS)),
+                ("tools", Json::Arr(vec![act_function(openai)])),
+                ("tool_choice", json::s("auto")),
+                ("stream", Json::Bool(false)),
+                ("messages", Json::Arr(self.messages.clone())),
+            ]).text();
+        }
         let mut b = vec![
             ("model", json::s(&self.model)),
             ("max_tokens", json::num(MAX_TOKENS)),
@@ -221,6 +228,9 @@ impl Conversation {
     /// Takes in a 200 reply: keeps the Agent's turn (unchanged, thinking blocks and all) and
     /// says what to do next.
     pub fn absorb(&mut self, reply: &Json) -> Turn {
+        if self.wire == Wire::OpenAi {
+            return self.absorb_openai(reply);
+        }
         let content = reply.get("content").cloned().unwrap_or(Json::Arr(Vec::new()));
         let mut text = String::new();
         let mut actions: Vec<Action> = Vec::new();
@@ -247,8 +257,50 @@ impl Conversation {
         Turn { step, text, model: reply.s("model").to_string() }
     }
 
+    fn absorb_openai(&mut self, reply: &Json) -> Turn {
+        let choice = reply.get("choices").and_then(|c| c.arr().first()).cloned().unwrap_or(Json::Null);
+        let msg = choice.get("message").cloned().unwrap_or(Json::Null);
+        let text = msg.s("content").to_string();
+        let mut actions: Vec<Action> = Vec::new();
+        for call in msg.get("tool_calls").map(|c| c.arr()).unwrap_or(&[]) {
+            let f = call.get("function").cloned().unwrap_or(Json::Null);
+            // Arguments come as a JSON string; reshape the call as an Anthropic tool_use block.
+            let input = json::parse(f.s("arguments")).unwrap_or(Json::Null);
+            let block = json::obj(vec![("id", json::s(call.s("id"))), ("name", json::s(f.s("name"))), ("input", input)]);
+            let mut a = action(&block);
+            if a.problem.is_none() && block.get("input").map(|i| *i == Json::Null).unwrap_or(true) {
+                a.problem = Some("the arguments were not valid JSON".to_string());
+            }
+            actions.push(a);
+        }
+        let step = match choice.s("finish_reason") {
+            "content_filter" => Step::Refused,
+            "length" => Step::Cut,
+            _ if !actions.is_empty() => Step::Act(actions),
+            _ => Step::Done,
+        };
+        if step != Step::Refused {
+            // Send back only what the API accepts in an assistant message.
+            let mut m = vec![("role", json::s("assistant")), ("content", json::s(&text))];
+            if let Some(tc) = msg.get("tool_calls") {
+                if !tc.arr().is_empty() { m.push(("tool_calls", tc.clone())); }
+            }
+            self.messages.push(json::obj(m));
+        }
+        Turn { step, text, model: reply.s("model").to_string() }
+    }
+
     /// Answers every action of the last turn, in one user message: (id, output, is_error).
     pub fn results(&mut self, done: &[(String, String, bool)]) {
+        if self.wire == Wire::OpenAi {
+            for (id, out, err) in done {
+                let body = if *err { format!("ERROR: {}", clip(out, MAX_OUTPUT)) } else { clip(out, MAX_OUTPUT) };
+                self.messages.push(json::obj(vec![
+                    ("role", json::s("tool")), ("tool_call_id", json::s(id)), ("content", json::s(&body)),
+                ]));
+            }
+            return;
+        }
         let blocks: Vec<Json> = done.iter().map(|(id, out, err)| {
             let mut b = vec![
                 ("type", json::s("tool_result")),
@@ -269,6 +321,10 @@ impl Conversation {
     /// After MAX_ROUNDS: tells the Agent to stop and report.
     pub fn wrap_up(&mut self, done: &[(String, String, bool)]) {
         self.results(done);
+        if self.wire == Wire::OpenAi {
+            self.reply("Control: that is enough actions for this request. Report what you have so far, without acting again.");
+            return;
+        }
         if let Some(Json::Obj(m)) = self.messages.last_mut() {
             if let Some((_, Json::Arr(blocks))) = m.iter_mut().find(|(k, _)| k == "content") {
                 blocks.push(json::obj(vec![("type", json::s("text")), ("text", json::s(
@@ -304,8 +360,9 @@ pub fn clip(text: &str, max: usize) -> String {
 
 /// A non-200 reply in the Controller's words.
 pub fn http_error(code: u16, body: &str) -> String {
+    // {"error": {"message": ..}} (Anthropic, OpenAI, xAI) or {"error": "..."} (Ollama).
     let msg = json::parse(body).ok()
-        .and_then(|j| j.get("error").map(|e| e.s("message").to_string()))
+        .and_then(|j| j.get("error").map(|e| e.str().map(|s| s.to_string()).unwrap_or_else(|| e.s("message").to_string())))
         .filter(|m| !m.is_empty());
     let what = match code {
         0 => "no answer from the API (network, DNS or TLS)",
