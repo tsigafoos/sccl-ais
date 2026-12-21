@@ -8,7 +8,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 names=${1:-"seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent link skills pair"}
+# rustc has no #[never_panics] (a Rattle proof attribute): test a copy of src/ without it.
+mkdir -p "$out/src" "$out/tests"
+for f in "$here"/../src/*.rt; do sed '/^#\[never_panics\]$/d' "$f" > "$out/src/$(basename "$f")"; done
+cp "$here"/*_test.rs "$out/tests/"
 for n in $names; do
-  rustc --edition 2024 --test -A dead_code "$here/${n}_test.rs" -o "$out/$n" 
+  rustc --edition 2024 --test -A dead_code "$out/tests/${n}_test.rs" -o "$out/$n" 
   "$out/$n" -q
 done

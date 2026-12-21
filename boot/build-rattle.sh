@@ -21,7 +21,7 @@ export PATH="${RATTLE_PATH:-$HOME/Work/rattle_sample/gnubin:$HOME/.local/bin}:$P
 dest="$tree/samples/rsh"
 rm -rf "$dest"
 mkdir -p "$dest"
-cp -r "$here/src" "$here/c" "$here/BUILD.bazel" "$dest/"
+cp -r "$here/src" "$here/c" "$here/proofs" "$here/BUILD.bazel" "$dest/"
 (cd "$tree" && bazel build //samples/rsh)
 mkdir -p "$(dirname "$out")"
 install -m 0755 "$tree/bazel-bin/samples/rsh/rsh" "$out"
