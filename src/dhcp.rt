@@ -10,7 +10,7 @@ pub const NAK: u8 = 6;
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
 
 /// What a server's reply says.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Drop)]
 pub struct Reply {
     pub kind: u8,
     pub xid: u32,
@@ -23,6 +23,7 @@ pub struct Reply {
     pub domain: String,
 }
 
+#[never_panics]
 fn header(xid: u32, mac: [u8; 6]) -> Vec<u8> {
     let mut p = vec![0u8; 236];
     p[0] = 1; // BOOTREQUEST
@@ -35,6 +36,7 @@ fn header(xid: u32, mac: [u8; 6]) -> Vec<u8> {
     p
 }
 
+#[never_panics]
 fn finish(mut p: Vec<u8>, hostname: &str) -> Vec<u8> {
     if !hostname.is_empty() && hostname.len() < 64 {
         p.push(12);
@@ -51,6 +53,7 @@ fn finish(mut p: Vec<u8>, hostname: &str) -> Vec<u8> {
 }
 
 /// A DHCPDISCOVER from `mac`.
+#[never_panics]
 pub fn discover(xid: u32, mac: [u8; 6], hostname: &str) -> Vec<u8> {
     let mut p = header(xid, mac);
     p.extend_from_slice(&[53, 1, DISCOVER]);
@@ -58,6 +61,7 @@ pub fn discover(xid: u32, mac: [u8; 6], hostname: &str) -> Vec<u8> {
 }
 
 /// A DHCPREQUEST for `ip`, offered by `server`.
+#[never_panics]
 pub fn request(xid: u32, mac: [u8; 6], ip: [u8; 4], server: [u8; 4], hostname: &str) -> Vec<u8> {
     let mut p = header(xid, mac);
     p.extend_from_slice(&[53, 1, REQUEST, 50, 4]);
@@ -67,11 +71,17 @@ pub fn request(xid: u32, mac: [u8; 6], ip: [u8; 4], server: [u8; 4], hostname: &
     finish(p, hostname)
 }
 
+/// The first 4 bytes. Every caller passes at least 4; the fallback only makes that visible to the prover.
+#[never_panics]
 fn ip_at(b: &[u8]) -> [u8; 4] {
-    [b[0], b[1], b[2], b[3]]
+    match b {
+        [a, b1, c, d, ..] => [*a, *b1, *c, *d],
+        _ => [0; 4],
+    }
 }
 
 /// Reads a server reply. None if it isn't a DHCP reply to `xid` for `mac`, or is malformed.
+#[never_panics]
 pub fn parse(p: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
     if p.len() < 240 || p[0] != 2 || p[4..8] != xid.to_be_bytes() || p[28..34] != mac || p[236..240] != MAGIC {
         return None;
@@ -113,24 +123,27 @@ pub fn parse(p: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
 }
 
 /// a.b.c.d
+#[never_panics]
 pub fn show(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
 /// Parses a.b.c.d.
+#[never_panics]
 pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
     let parts: Vec<&str> = s.trim().split('.').collect();
     if parts.len() != 4 {
         return None;
     }
     let mut ip = [0u8; 4];
-    for (k, part) in parts.iter().enumerate() {
-        ip[k] = part.parse().ok()?;
+    for (slot, part) in ip.iter_mut().zip(parts.iter()) {
+        *slot = part.parse().ok()?;
     }
     Some(ip)
 }
 
 /// Prefix length of a netmask (255.255.255.0 -> 24).
+#[never_panics]
 pub fn prefix(mask: [u8; 4]) -> u32 {
     u32::from_be_bytes(mask).count_ones()
 }
