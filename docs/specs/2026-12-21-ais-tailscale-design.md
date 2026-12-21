@@ -4,7 +4,7 @@ Status: built on `feat/tailscale`, host tests pass; QEMU and Surface tests pendi
 Decision (Tim, 2026-12-20): reach Ollama on OMEN over Tailscale ("tailscale please"), not the open LAN.
 
 ## Why
-Ollama has no login. Over Tailscale, AIS reaches OMEN (100.125.182.76:11434) from any network, and Ollama can
+Ollama has no login. Over Tailscale, AIS reaches OMEN (OLLAMA_HOST:11434) from any network, and Ollama can
 be bound to the tailnet only. Tailscale does its own encryption, so AIS still needs no TLS of its own.
 
 ## Pieces
@@ -26,7 +26,7 @@ be bound to the tailnet only. Tailscale does its own encryption, so AIS still ne
 ## Testing
 - Host: net_test (up args keep DNS/firewall ours, words encoding), policy cases.
 - QEMU (laptop): `ais net tailscale up` shows link/QR; after Tim approves, `ais net tailscale` lists OMEN;
-  `ais net tailscale ping 100.125.182.76`; reboot reconnects with no prompt.
+  `ais net tailscale ping OLLAMA_HOST`; reboot reconnects with no prompt.
 - Surface: same over Wi-Fi.
 
 ## Next
