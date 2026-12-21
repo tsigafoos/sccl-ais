@@ -85,7 +85,8 @@ rsh:/# exit
 
 | Part | Status |
 |---|---|
-| `src/*.rt`: the shell, AIS, network, vault, QR, JSON | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable; Drop derives and bounds goals come next. |
+| `src/sntp.rt`: time-server packets | **Proven never to panic** (`#[never_panics]`: every index in bounds, no overflow). Check it: `boot/prove.sh sntp`. Correctness of the time math is not specified. |
+| Other `src/*.rt`: the shell, AIS, network, vault, QR, JSON | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable; module-by-module proofs are under way. |
 | `src/sys.rt`: 28 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
@@ -106,6 +107,7 @@ boot/make-usb-image.sh  one UEFI file (kernel + initramfs + cmdline) on a FAT di
 boot/run-qemu-uefi.sh   boot that image in QEMU with OVMF, like a real PC
 boot/build-standin.sh   build rsh with rustc instead of Rattle, to test now
 boot/build-rattle.sh    build rsh with the real Rattle compiler (on the Rattle build box)
+boot/prove.sh MODULE    prove one pure module (e.g. sntp) with the real Rattle compiler
 standin/                the tested stand-in build: initramfs + USB image (not Rattle-compiled)
 ```
 

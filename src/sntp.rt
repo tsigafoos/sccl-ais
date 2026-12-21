@@ -10,6 +10,7 @@ pub const SANE: u64 = 1_735_689_600;
 
 /// A 48-byte client request (version 4, mode 3). `cookie` goes in the transmit
 /// timestamp; a real reply echoes it back as its originate timestamp.
+#[never_panics]
 pub fn request(cookie: u64) -> Vec<u8> {
     let mut p = vec![0u8; 48];
     p[0] = 0x23; // leap 0, version 4, mode 3 (client)
@@ -17,12 +18,15 @@ pub fn request(cookie: u64) -> Vec<u8> {
     p
 }
 
-fn u32_at(p: &[u8], i: usize) -> u64 {
-    u32::from_be_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]) as u64
+/// A big-endian 32-bit field. Takes the 4 bytes, so the caller's bounds check covers it.
+#[never_panics]
+fn be32(b: [u8; 4]) -> u64 {
+    u32::from_be_bytes(b) as u64
 }
 
 /// The server's time as (Unix seconds, nanoseconds), or None if `p` is not a
 /// believable answer to the request carrying `cookie`.
+#[never_panics]
 pub fn parse(p: &[u8], cookie: u64) -> Option<(u64, u32)> {
     if p.len() < 48 {
         return None;
@@ -36,13 +40,14 @@ pub fn parse(p: &[u8], cookie: u64) -> Option<(u64, u32)> {
     if p[24..32] != cookie.to_be_bytes() {
         return None; // not an answer to our request
     }
-    let secs = u32_at(p, 40);
-    let frac = u32_at(p, 44);
+    let secs = be32([p[40], p[41], p[42], p[43]]);
+    let frac = be32([p[44], p[45], p[46], p[47]]);
     // NTP era 0 ends in 2036; small values mean era 1.
     let unix = if secs >= NTP_TO_UNIX { secs - NTP_TO_UNIX } else { secs + (1u64 << 32) - NTP_TO_UNIX };
     if unix < SANE {
         return None;
     }
-    let nanos = ((frac * 1_000_000_000) >> 32) as u32;
+    // frac < 2^32, so this never overflows and is at most 999_999_999; the checks say so for the prover.
+    let nanos = (frac.checked_mul(1_000_000_000)? >> 32).min(999_999_999) as u32;
     Some((unix, nanos))
 }
