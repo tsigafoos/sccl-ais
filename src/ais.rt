@@ -399,13 +399,19 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             let pick: usize = read_line().trim().parse().map_err(|_| "no such number".to_string())?;
             let net = seen.get(pick.wrapping_sub(1)).ok_or("no such number")?;
             let pass = if net.secured {
-                print!("Password for {}: ", net.ssid);
+                print!("Password for {} (Enter = type it on your phone instead): ", net.ssid);
                 let _ = io::stdout().flush();
                 echo(false);
                 let p = read_line();
                 echo(true);
                 println!();
-                Some(p)
+                if p.is_empty() {
+                    // The phone page needs a network: only if some interface (wired, or another Wi-Fi) has one.
+                    Some(ask_phone(&format!("Wi-Fi password for {}", net.ssid), args.contains(&"--tailscale"))
+                        .map_err(|e| format!("{e} (the phone page needs this machine on a network already; otherwise type the password)"))?)
+                } else {
+                    Some(p)
+                }
             } else {
                 None
             };
@@ -995,11 +1001,87 @@ fn pair_address(tailnet: bool) -> Option<String> {
         .map(|info| dhcp::show(info.ip))
 }
 
-/// `ais link pair`: a QR code on screen; the phone opens a one-time page served by AIS, where the
-/// Controller picks a provider and pastes the key. Then the model is picked here and the link verified.
-fn link_pair(tailnet: bool) -> Result<(), String> {
-    let conf = vault::read_conf().ok_or("AIS is not configured")?;
+pub const SECRETS: &str = "/vault/secrets";
+
+/// Seals `value` as secret `name` in the vault (0600, written then renamed).
+fn save_secret(name: &str, value: &str) -> Result<(), String> {
+    if !pair::name_ok(name) { return Err(format!("{name}: not a valid secret name (letters, digits, - _ .)")); }
+    fs::create_dir_all(SECRETS).map_err(|e| format!("{SECRETS}: {e}"))?;
+    let path = format!("{SECRETS}/{name}");
+    let tmp = format!("{path}.tmp");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+            .map_err(|e| format!("{tmp}: {e}"))?;
+        f.write_all(value.as_bytes()).map_err(|e| format!("{tmp}: {e}"))?;
+        f.sync_all().map_err(|e| format!("{tmp}: {e}"))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// A sealed secret's value, for AIS's own use (never shown).
+pub fn secret(name: &str) -> Option<String> {
+    if !pair::name_ok(name) { return None; }
+    fs::read_to_string(format!("{SECRETS}/{name}")).ok().filter(|v| !v.is_empty())
+}
+
+/// The secret's value from the phone: QR, one-time page, one field. Nothing is stored here.
+fn ask_phone(label: &str, tailnet: bool) -> Result<String, String> {
+    let conf = vault::read_conf().unwrap_or_default();
     let agent = conf.get("agent").cloned().unwrap_or_else(|| "Your Agent".to_string());
+    match phone_serve(tailnet, &|r, t| pair::handle_secret(r, t, &agent, label), &|_| Ok(()))? {
+        Got::Value(v) => Ok(v),
+        Got::Link(_) => Err("unexpected answer".to_string()),
+    }
+}
+
+/// `ais secret`: names only; `add NAME` takes the value from the phone; `forget NAME`.
+fn secret_cmd(args: &[&str]) -> Result<(), String> {
+    let tailnet = args.contains(&"--tailscale");
+    match args.get(1).copied() {
+        None | Some("list") => {
+            let mut names: Vec<String> = fs::read_dir(SECRETS).map(|d| d.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| !n.ends_with(".tmp")).collect()).unwrap_or_default();
+            names.sort();
+            if names.is_empty() { println!("No secrets sealed. Add one from your phone: ais secret add NAME"); }
+            for n in names { println!("{n}"); }
+        }
+        Some("add") => {
+            let name = args.get(2).filter(|a| !a.starts_with("--")).ok_or("usage: ais secret add NAME [--tailscale]")?;
+            if !pair::name_ok(name) { return Err(format!("{name}: use letters, digits, - _ . (up to 64)")); }
+            let replacing = secret(name).is_some();
+            let v = ask_phone(name, tailnet)?;
+            save_secret(name, &v)?;
+            println!("\nSecret {name} {} in the vault. Its value is never shown.", if replacing { "replaced" } else { "sealed" });
+            log("controller", &["ais", "secret", "add", name], "SEALED", "0");
+        }
+        Some("forget") => {
+            let name = args.get(2).ok_or("usage: ais secret forget NAME")?;
+            if !pair::name_ok(name) { return Err(format!("{name}: not a valid secret name")); }
+            let path = format!("{SECRETS}/{name}");
+            if fs::metadata(&path).is_err() { return Err(format!("no secret named {name}")); }
+            let len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+            let _ = fs::write(&path, "0".repeat(len));
+            fs::remove_file(&path).map_err(|e| format!("{path}: {e}"))?;
+            println!("Secret {name} forgotten.");
+            log("controller", &["ais", "secret", "forget", name], "FORGOTTEN", "0");
+        }
+        Some(o) => return Err(format!("unknown: ais secret {o}; try: ais secret | add NAME | forget NAME")),
+    }
+    Ok(())
+}
+
+/// What came back from the phone.
+enum Got {
+    Link(pair::Pairing),
+    Value(String),
+}
+
+/// Shows a QR code for a one-time page on this machine and serves it until the phone sends a good
+/// answer, the page expires, or too many strangers knock. `handle` answers each request; `store`
+/// keeps the answer before the phone is told "Received", so that word means it is in the vault.
+fn phone_serve(tailnet: bool, handle: &dyn Fn(&pair::Request, &str) -> pair::Outcome,
+               store: &dyn Fn(&Got) -> Result<(), String>) -> Result<Got, String> {
     let addr = pair_address(tailnet).ok_or(if tailnet { "not on the tailnet; run: ais net tailscale up" }
                                            else { "no network address yet; join Wi-Fi first: ais net join" })?;
     let token = random_token()?;
@@ -1008,19 +1090,19 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
     if fd < 0 {
         return Err(format!("could not open port {} ({fd})", pair::PORT));
     }
-    let q = qr::encode(url.as_bytes()).ok_or("the link is too long for a QR code")?;
+    let Some(q) = qr::encode(url.as_bytes()) else { sys::close(fd); return Err("the link is too long for a QR code".to_string()) };
     println!("Scan this with your phone (it must be on the same network{}):\n", if tailnet { ": your tailnet" } else { " as this machine" });
     print!("{}", qr::render(&q));
     println!("\nOr open: {url}");
     if !tailnet {
-        println!("The page is plain HTTP on your local network; on a network you don't trust, use: ais link pair --tailscale");
+        println!("The page is plain HTTP on your local network; on a network you don't trust, add --tailscale.");
     }
     println!("Waiting up to {} minutes. Ctrl-C to stop.", pair::LIFETIME / 60);
     let started = SystemTime::now();
     let mut strangers = 0;
     let result = loop {
         let spent = started.elapsed().map(|d| d.as_secs()).unwrap_or(pair::LIFETIME);
-        if spent >= pair::LIFETIME { break Err("the pairing page expired; run ais link pair again".to_string()); }
+        if spent >= pair::LIFETIME { break Err("the page expired; run the command again".to_string()); }
         let Some((c, _from)) = sys::tcp_accept(fd, 1000) else { continue };
         let mut raw: Vec<u8> = Vec::new();
         let req = loop {
@@ -1031,30 +1113,48 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
             if let Some(r) = pair::parse(&raw) { break Some(r); }
         };
         let outcome = match req {
-            Some(Ok(r)) => pair::handle(&r, &token, &agent),
+            Some(Ok(r)) => handle(&r, &token),
             Some(Err(_)) => pair::Outcome::Stranger(pair::response("400 Bad Request", "Bad request.")),
             None => { sys::close(c); continue; }
         };
-        match outcome {
-            pair::Outcome::Reply(bytes) => { let _ = sys::tcp_write(c, &bytes); sys::close(c); }
-            pair::Outcome::Stranger(bytes) => {
-                let _ = sys::tcp_write(c, &bytes);
-                sys::close(c);
+        let (bytes, got) = match outcome {
+            pair::Outcome::Reply(b) => (b, None),
+            pair::Outcome::Stranger(b) => {
                 strangers += 1;
-                if strangers >= pair::MAX_STRANGERS { break Err("closed the pairing page: too many requests without the link's code".to_string()); }
+                (b, None)
             }
-            pair::Outcome::Paired(bytes, p) => {
-                // Store first, then confirm to the phone: "Received" means it is in the vault.
-                let stored = match &p.key { Some(k) => link::save_key(p.provider, k), None => Ok(()) };
-                let bytes = if stored.is_ok() { bytes } else { pair::response("500 Internal Server Error", "Could not store the key; see the stick's screen.") };
+            pair::Outcome::Paired(b, p) => (b, Some(Got::Link(p))),
+            pair::Outcome::Value(b, v) => (b, Some(Got::Value(v))),
+        };
+        match got {
+            None => {
                 let _ = sys::tcp_write(c, &bytes);
                 sys::close(c);
-                break stored.map(|_| p);
+                if strangers >= pair::MAX_STRANGERS { break Err("closed the page: too many requests without the link's code".to_string()); }
+            }
+            Some(g) => {
+                let stored = store(&g);
+                let bytes = if stored.is_ok() { bytes } else { pair::response("500 Internal Server Error", "Could not store it; see the stick's screen.") };
+                let _ = sys::tcp_write(c, &bytes);
+                sys::close(c);
+                break stored.map(|_| g);
             }
         }
     };
     sys::close(fd);
-    let p = result?;
+    result
+}
+
+/// `ais link pair`: the phone picks a provider and pastes the key; then the model is picked here
+/// from the provider's live list and the link verified.
+fn link_pair(tailnet: bool) -> Result<(), String> {
+    let conf = vault::read_conf().ok_or("AIS is not configured")?;
+    let agent = conf.get("agent").cloned().unwrap_or_else(|| "Your Agent".to_string());
+    let got = phone_serve(tailnet, &|r, t| pair::handle(r, t, &agent), &|g| match g {
+        Got::Link(p) => match &p.key { Some(k) => link::save_key(p.provider, k), None => Ok(()) },
+        Got::Value(_) => Err("unexpected answer".to_string()),
+    })?;
+    let Got::Link(p) = got else { return Err("unexpected answer".to_string()) };
     let prov = provider::get(p.provider).ok_or("unknown provider")?;
     println!("\nReceived from your phone: {}{}.", prov.name, if p.key.is_some() { ", key sealed in the vault" } else { "" });
     set_conf("provider", prov.id)?;
@@ -1092,6 +1192,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
         "mission" => mission_cmd(args)?,
         "net" => net_cmd(args)?,
         "link" => link_cmd(args)?,
+        "secret" => secret_cmd(args)?,
         "debrief" => {
             let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
             println!("Mission {id} debriefed and closed.");

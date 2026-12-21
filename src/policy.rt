@@ -123,6 +123,8 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             },
             // The Intelligence Link: looking at it is fine; changing it, or spending on it, is Control's.
             Some("link") if matches!(args.get(1).copied(), None | Some("status")) => Class::Observe,
+            // Listing secret names is fine; adding or forgetting one is Control's.
+            Some("secret") if matches!(args.get(1).copied(), None | Some("list")) => Class::Observe,
             Some("ask") => Class::Unknown, // the Agent does not ask itself
             // Looking at skills is fine; installing, removing or restocking them is Control's.
             Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
