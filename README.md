@@ -22,10 +22,11 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: real Rattle, not yet proven.** The whole shell and AIS (every `src/*.rt` file) compile with the real
-Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface Pro 7. Rattle's verdict is
-honest about the rest: "No theorem covers the executable." The proofs (Drop derives, bounds goals, then a
-whole-program theorem) are the next piece of work.
+**Status: compiled with Rattle; 6 modules proven never to panic.** The whole shell and AIS (every `src/*.rt`
+file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, JSON, providers) are proven never to panic (JSON: 13 of
+its 17 functions); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
+executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
 execve, mount, sockets), which the verdict lists as 28 axioms; the Linux kernel; and the outside tools the image
@@ -62,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` all pass.
-- **Not yet proven:** the verdict says no theorem covers the executable. The proofs are the next step.
+- **Partly proven:** 6 modules are proven never to panic (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -83,13 +84,22 @@ rsh:/# exit
 
 ## What Rattle proves, and what it doesn't
 
+<!-- proof-status:start -->
 | Part | Status |
 |---|---|
-| `src/sntp.rt`: time-server packets | **Proven never to panic** (`#[never_panics]`: every index in bounds, no overflow). Check it: `boot/prove.sh sntp`. Correctness of the time math is not specified. |
-| Other `src/*.rt`: the shell, AIS, network, vault, QR, JSON | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable; module-by-module proofs are under way. |
+| `src/dhcp.rt`: DHCP (RFC 2131), client side | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dhcp`. |
+| `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
+| `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
+| `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 11 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
+| `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
+| `src/sntp.rt`: SNTP (RFC 4330) | **Proven never to panic**: all 3 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sntp`. |
+| Other `src/*.rt` (24 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 28 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
+<!-- proof-status:end -->
+
+No module's results are specified yet: "never panics" is the whole claim. `boot/proof-status.sh` regenerates the rows above.
 
 Next steps up the proof ladder: mark the parser and /proc readers `#[never_panics]` (no crash on any input), then `#[total]` for the parser, then a spec for `lex` and `parse` (for example, words round-trip).
 
@@ -108,6 +118,7 @@ boot/run-qemu-uefi.sh   boot that image in QEMU with OVMF, like a real PC
 boot/build-standin.sh   build rsh with rustc instead of Rattle, to test now
 boot/build-rattle.sh    build rsh with the real Rattle compiler (on the Rattle build box)
 boot/prove.sh MODULE    prove one pure module (e.g. sntp) with the real Rattle compiler
+boot/proof-status.sh    prove every #[never_panics] module and regenerate the README proof table
 standin/                the tested stand-in build: initramfs + USB image (not Rattle-compiled)
 ```
 

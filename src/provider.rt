@@ -51,16 +51,19 @@ pub const ALL: &[Provider] = &[
         key_from: "your server's own settings (often none)", model: "" },
 ];
 
+#[never_panics]
 pub fn get(id: &str) -> Option<&'static Provider> {
     ALL.iter().find(|p| p.id == id)
 }
 
 /// Endpoints are kept without a trailing slash.
+#[never_panics]
 pub fn clean_endpoint(e: &str) -> String {
     e.trim().trim_end_matches('/').to_string()
 }
 
 /// True for an http:// or https:// URL with a host and no spaces or quotes.
+#[never_panics]
 pub fn endpoint_ok(e: &str) -> bool {
     let rest = e.strip_prefix("https://").or_else(|| e.strip_prefix("http://"));
     match rest {
@@ -70,6 +73,7 @@ pub fn endpoint_ok(e: &str) -> bool {
 }
 
 /// An Ollama endpoint for a host given as a bare name or address: http://HOST:11434/v1.
+#[never_panics]
 pub fn ollama_endpoint(host: &str) -> String {
     let h = host.trim();
     if h.starts_with("http://") || h.starts_with("https://") {
@@ -80,6 +84,7 @@ pub fn ollama_endpoint(host: &str) -> String {
 }
 
 /// A shape check, so a mistyped paste is caught before it is saved. Keys are one printable word.
+#[never_panics]
 pub fn key_ok(p: &Provider, key: &str) -> bool {
     key.len() >= 8 && key.len() <= 512 && key.bytes().all(|c| c.is_ascii_graphic())
         && (p.prefix.is_empty() || (key.starts_with(p.prefix) && key.len() >= p.prefix.len() + 12))
@@ -88,6 +93,7 @@ pub fn key_ok(p: &Provider, key: &str) -> bool {
 }
 
 /// Which provider a bare key belongs to, by prefix (None when it can't be told).
+#[never_panics]
 pub fn guess(key: &str) -> Option<&'static Provider> {
     if key.starts_with("sk-ant-") { get("anthropic") }
     else if key.starts_with("xai-") { get("xai") }
@@ -96,6 +102,7 @@ pub fn guess(key: &str) -> Option<&'static Provider> {
 }
 
 /// The key as the Controller may see it: prefix and last four.
+#[never_panics]
 pub fn key_hint(key: &str) -> String {
     if key.len() < 12 { return "(set)".to_string(); }
     let head: String = key.chars().take(7).collect();
@@ -105,6 +112,7 @@ pub fn key_hint(key: &str) -> String {
 
 /// Keys found in a key file's text: `NAME=KEY` lines (an env file; # comments and quotes
 /// allowed) by provider, then any bare key whose prefix names its provider. Gives (provider id, key).
+#[never_panics]
 pub fn keys_in(text: &str) -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = Vec::new();
     for line in text.lines() {
@@ -143,6 +151,7 @@ OLLAMA_API_KEY=
 ";
 
 /// Header lines for curl's `-H @file` (the key never appears on a command line).
+#[never_panics]
 pub fn headers(p: &Provider, key: Option<&str>, beta: Option<&str>) -> String {
     let mut h = String::from("content-type: application/json\n");
     match p.wire {
@@ -159,11 +168,13 @@ pub fn headers(p: &Provider, key: Option<&str>, beta: Option<&str>) -> String {
 }
 
 /// Path of the chat call under the endpoint.
+#[never_panics]
 pub fn chat_path(p: &Provider) -> &'static str {
     match p.wire { Wire::Anthropic => "/v1/messages", Wire::OpenAi => "/chat/completions" }
 }
 
 /// Path of the model list under the endpoint.
+#[never_panics]
 pub fn models_path(p: &Provider) -> &'static str {
     match p.wire { Wire::Anthropic => "/v1/models?limit=100", Wire::OpenAi => "/models" }
 }
