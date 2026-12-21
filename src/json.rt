@@ -232,7 +232,8 @@ fn string(b: &[u8], i: &mut usize) -> Result<String, String> {
                             let lo = hex4(b, *i + 2)?;
                             if (0xDC00..0xE000).contains(&lo) {
                                 *i += 6;
-                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                // Both ranges were just checked, so nothing here wraps.
+                                (hi.wrapping_sub(0xD800) << 10).wrapping_add(lo.wrapping_sub(0xDC00)).wrapping_add(0x10000)
                             } else { 0xFFFD }
                         } else { hi };
                         char::from_u32(code).unwrap_or('\u{FFFD}')

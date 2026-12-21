@@ -41,27 +41,45 @@ pub struct Qr {
 }
 
 impl Qr {
+    #[never_panics]
     pub fn get(&self, x: usize, y: usize) -> bool {
-        self.dark[y * self.size + x]
+        idx(self.size, x, y).and_then(|i| self.dark.get(i)).copied().unwrap_or(false)
     }
 }
 
+/// The index of module (x, y) in a `size` x `size` grid, or None outside it.
+/// Every caller stays inside; the checks let the prover see that nothing can panic.
+#[never_panics]
+fn idx(size: usize, x: usize, y: usize) -> Option<usize> {
+    if x < size && y < size { y.checked_mul(size)?.checked_add(x) } else { None }
+}
+
+/// The level-M block layout of version `v` (1..=10); zeros outside, which no caller asks for.
+#[never_panics]
+fn spec(v: usize) -> (usize, usize, usize, usize) {
+    BLOCKS.get(v.wrapping_sub(1)).copied().unwrap_or((0, 0, 0, 0))
+}
+
+#[never_panics]
 fn data_capacity(v: usize) -> usize {
-    let (_, g1, d1, g2) = BLOCKS[v - 1];
-    g1 * d1 + g2 * (d1 + 1)
+    let (_, g1, d1, g2) = spec(v);
+    g1.saturating_mul(d1).saturating_add(g2.saturating_mul(d1.saturating_add(1)))
 }
 
 /// The smallest version (1..=10) whose level-M capacity holds `n` bytes.
+#[never_panics]
 pub fn version_for(n: usize) -> Option<usize> {
     // Byte mode: 4 mode bits + 8 count bits (versions 1-9) or 16 (10+), then 8 per byte.
     (1..=10).find(|&v| {
         let count_bits = if v < 10 { 8 } else { 16 };
-        4 + count_bits + 8 * n <= 8 * data_capacity(v)
+        n.checked_mul(8).and_then(|b| b.checked_add(4 + count_bits))
+            .is_some_and(|need| need <= data_capacity(v).saturating_mul(8))
     })
 }
 
 // ---- Reed-Solomon over GF(256), polynomial 0x11d ----------------------------------
 
+#[never_panics]
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut r: u8 = 0;
     while b != 0 {
@@ -79,15 +97,19 @@ fn gf_mul(mut a: u8, mut b: u8) -> u8 {
 }
 
 /// The generator polynomial of `degree` (coefficients, highest first, leading 1 dropped).
+#[never_panics]
 fn rs_generator(degree: usize) -> Vec<u8> {
     let mut g = vec![0u8; degree];
-    g[degree - 1] = 1;
+    if let Some(last) = g.last_mut() {
+        *last = 1;
+    }
     let mut root: u8 = 1;
     for _ in 0..degree {
         for j in 0..degree {
-            g[j] = gf_mul(g[j], root);
-            if j + 1 < degree {
-                g[j] ^= g[j + 1];
+            // g[j + 1] is still this round's old value, as in the textbook loop.
+            let next = j.checked_add(1).and_then(|k| g.get(k)).copied().unwrap_or(0);
+            if let Some(c) = g.get_mut(j) {
+                *c = gf_mul(*c, root) ^ next;
             }
         }
         root = gf_mul(root, 2);
@@ -96,15 +118,18 @@ fn rs_generator(degree: usize) -> Vec<u8> {
 }
 
 /// The `degree` error-correction codewords for `data`.
+#[never_panics]
 pub fn rs_remainder(data: &[u8], degree: usize) -> Vec<u8> {
     let g = rs_generator(degree);
     let mut r = vec![0u8; degree];
     for &b in data {
-        let factor = b ^ r[0];
-        r.remove(0);
-        r.push(0);
-        for i in 0..degree {
-            r[i] ^= gf_mul(g[i], factor);
+        let factor = b ^ r.first().copied().unwrap_or(0);
+        if !r.is_empty() {
+            r.remove(0);
+            r.push(0);
+        }
+        for (c, &gc) in r.iter_mut().zip(g.iter()) {
+            *c ^= gf_mul(gc, factor);
         }
     }
     r
@@ -112,23 +137,26 @@ pub fn rs_remainder(data: &[u8], degree: usize) -> Vec<u8> {
 
 // ---- data codewords --------------------------------------------------------------
 
+#[never_panics]
 fn push_bits(bits: &mut Vec<bool>, value: u32, n: usize) {
     for i in (0..n).rev() {
-        bits.push((value >> i) & 1 != 0);
+        let bit = u32::try_from(i).ok().and_then(|sh| value.checked_shr(sh)).unwrap_or(0) & 1;
+        bits.push(bit != 0);
     }
 }
 
 /// Data codewords for `text` at version `v`, padded to capacity.
+#[never_panics]
 fn data_codewords(text: &[u8], v: usize) -> Vec<u8> {
     let cap = data_capacity(v);
     let mut bits: Vec<bool> = Vec::new();
     push_bits(&mut bits, 0b0100, 4);
-    push_bits(&mut bits, text.len() as u32, if v < 10 { 8 } else { 16 });
+    push_bits(&mut bits, u32::try_from(text.len()).unwrap_or(u32::MAX), if v < 10 { 8 } else { 16 });
     for &b in text {
         push_bits(&mut bits, b as u32, 8);
     }
-    let room = cap * 8;
-    let term = (room - bits.len()).min(4);
+    let room = cap.saturating_mul(8);
+    let term = room.saturating_sub(bits.len()).min(4);
     push_bits(&mut bits, 0, term);
     while bits.len() % 8 != 0 {
         bits.push(false);
@@ -143,28 +171,32 @@ fn data_codewords(text: &[u8], v: usize) -> Vec<u8> {
 }
 
 /// Splits data into blocks, adds error correction, and interleaves: the final codewords.
+#[never_panics]
 fn interleave(data: &[u8], v: usize) -> Vec<u8> {
-    let (ec, g1, d1, g2) = BLOCKS[v - 1];
+    let (ec, g1, d1, g2) = spec(v);
     let mut blocks: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut at = 0;
-    for i in 0..g1 + g2 {
-        let len = if i < g1 { d1 } else { d1 + 1 };
-        let d = data[at..at + len].to_vec();
-        at += len;
+    let mut at: usize = 0;
+    for i in 0..g1.saturating_add(g2) {
+        let len = if i < g1 { d1 } else { d1.saturating_add(1) };
+        let end = at.saturating_add(len);
+        let d = data.get(at..end).map(|x| x.to_vec()).unwrap_or_default(); // data_codewords gives exactly enough
+        at = end;
         let e = rs_remainder(&d, ec);
         blocks.push((d, e));
     }
     let mut out = Vec::new();
-    for i in 0..d1 + 1 {
+    for i in 0..d1.saturating_add(1) {
         for (d, _) in &blocks {
-            if i < d.len() {
-                out.push(d[i]);
+            if let Some(&c) = d.get(i) {
+                out.push(c);
             }
         }
     }
     for i in 0..ec {
         for (_, e) in &blocks {
-            out.push(e[i]);
+            if let Some(&c) = e.get(i) {
+                out.push(c);
+            }
         }
     }
     out
@@ -180,89 +212,121 @@ struct Grid {
 }
 
 impl Grid {
+    #[never_panics]
     fn set(&mut self, x: usize, y: usize, d: bool) {
-        let i = y * self.size + x;
-        self.dark[i] = d;
-        self.fixed[i] = true;
+        let Some(i) = idx(self.size, x, y) else { return };
+        if let Some(c) = self.dark.get_mut(i) {
+            *c = d;
+        }
+        if let Some(f) = self.fixed.get_mut(i) {
+            *f = true;
+        }
     }
-}
 
-fn finder(g: &mut Grid, cx: i32, cy: i32) {
-    for dy in -4i32..=4 {
-        for dx in -4i32..=4 {
-            let (x, y) = (cx + dx, cy + dy);
-            if x < 0 || y < 0 || x >= g.size as i32 || y >= g.size as i32 {
-                continue;
-            }
-            let d = dx.abs().max(dy.abs());
-            g.set(x as usize, y as usize, d != 2 && d != 4);
+    #[never_panics]
+    fn dark(&self, x: usize, y: usize) -> bool {
+        idx(self.size, x, y).and_then(|i| self.dark.get(i)).copied().unwrap_or(false)
+    }
+
+    #[never_panics]
+    fn fixed(&self, x: usize, y: usize) -> bool {
+        idx(self.size, x, y).and_then(|i| self.fixed.get(i)).copied().unwrap_or(true)
+    }
+
+    #[never_panics]
+    fn put(&mut self, x: usize, y: usize, d: bool) {
+        if let Some(c) = idx(self.size, x, y).and_then(|i| self.dark.get_mut(i)) {
+            *c = d;
         }
     }
 }
 
+/// The 7x7 finder centred on (cx, cy) with its light ring; parts off the grid are skipped.
+#[never_panics]
+fn finder(g: &mut Grid, cx: usize, cy: usize) {
+    for oy in 0..9usize {
+        for ox in 0..9usize {
+            // (ox, oy) is the offset from the top-left corner, 4 up and 4 left of the centre.
+            let (Some(x), Some(y)) = (cx.saturating_add(ox).checked_sub(4), cy.saturating_add(oy).checked_sub(4)) else { continue };
+            let d = ox.abs_diff(4).max(oy.abs_diff(4));
+            g.set(x, y, d != 2 && d != 4); // set skips x, y past the edge
+        }
+    }
+}
+
+#[never_panics]
 fn alignment(g: &mut Grid, cx: usize, cy: usize) {
-    for dy in -2i32..=2 {
-        for dx in -2i32..=2 {
-            let d = dx.abs().max(dy.abs());
-            g.set((cx as i32 + dx) as usize, (cy as i32 + dy) as usize, d != 1);
+    for oy in 0..5usize {
+        for ox in 0..5usize {
+            let (Some(x), Some(y)) = (cx.saturating_add(ox).checked_sub(2), cy.saturating_add(oy).checked_sub(2)) else { continue };
+            let d = ox.abs_diff(2).max(oy.abs_diff(2));
+            g.set(x, y, d != 1);
         }
     }
 }
 
 /// The 15 format bits for level M and `mask`.
+#[never_panics]
 pub fn format_bits(mask: u32) -> u32 {
     let data = (0b00 << 3) | mask; // level M = 00
     let mut rem = data;
     for _ in 0..10 {
-        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+        rem = (rem << 1) ^ (rem >> 9).wrapping_mul(0x537); // rem >> 9 is 0 or 1 for masks 0..8
     }
     ((data << 10) | (rem & 0x3ff)) ^ 0x5412
 }
 
+#[never_panics]
 fn version_bits(v: usize) -> u32 {
-    let mut rem = v as u32;
+    let v = u32::try_from(v).unwrap_or(0); // v is 7..=10 here
+    let mut rem = v;
     for _ in 0..12 {
-        rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
+        rem = (rem << 1) ^ (rem >> 11).wrapping_mul(0x1f25); // rem >> 11 is 0 or 1
     }
-    ((v as u32) << 12) | (rem & 0xfff)
+    (v << 12) | (rem & 0xfff)
 }
 
+#[never_panics]
 fn draw_format(g: &mut Grid, mask: u32) {
     let bits = format_bits(mask);
-    let bit = |i: u32| (bits >> i) & 1 != 0;
+    let bit = |i: usize| u32::try_from(i).ok().and_then(|sh| bits.checked_shr(sh)).unwrap_or(0) & 1 != 0;
     let n = g.size;
     for i in 0..=5 {
-        g.set(8, i, bit(i as u32));
+        g.set(8, i, bit(i));
     }
     g.set(8, 7, bit(6));
     g.set(8, 8, bit(7));
     g.set(7, 8, bit(8));
     for i in 9..15 {
-        g.set(14 - i, 8, bit(i as u32));
+        g.set(14 - i, 8, bit(i));
     }
+    // n is 21 or more, so none of these subtractions saturates.
     for i in 0..8 {
-        g.set(n - 1 - i, 8, bit(i as u32));
+        g.set(n.saturating_sub(1 + i), 8, bit(i));
     }
     for i in 8..15 {
-        g.set(8, n - 15 + i, bit(i as u32));
+        g.set(8, n.saturating_sub(15 - i), bit(i));
     }
-    g.set(8, n - 8, true); // the dark module
+    g.set(8, n.saturating_sub(8), true); // the dark module
 }
 
+#[never_panics]
 fn function_patterns(v: usize) -> Grid {
-    let size = 17 + 4 * v;
-    let mut g = Grid { size, dark: vec![false; size * size], fixed: vec![false; size * size] };
+    let size = v.saturating_mul(4).saturating_add(17);
+    let cells = size.saturating_mul(size);
+    let mut g = Grid { size, dark: vec![false; cells], fixed: vec![false; cells] };
     for i in 0..size {
         g.set(6, i, i % 2 == 0);
         g.set(i, 6, i % 2 == 0);
     }
     finder(&mut g, 3, 3);
-    finder(&mut g, size as i32 - 4, 3);
-    finder(&mut g, 3, size as i32 - 4);
-    let a = ALIGN[v - 1];
+    finder(&mut g, size.saturating_sub(4), 3);
+    finder(&mut g, 3, size.saturating_sub(4));
+    let a = ALIGN.get(v.wrapping_sub(1)).copied().unwrap_or(&[]);
+    let last = a.len().saturating_sub(1);
     for (i, &x) in a.iter().enumerate() {
         for (j, &y) in a.iter().enumerate() {
-            let corner = (i == 0 && j == 0) || (i == 0 && j == a.len() - 1) || (i == a.len() - 1 && j == 0);
+            let corner = (i == 0 && j == 0) || (i == 0 && j == last) || (i == last && j == 0);
             if !corner {
                 alignment(&mut g, x, y);
             }
@@ -271,9 +335,9 @@ fn function_patterns(v: usize) -> Grid {
     draw_format(&mut g, 0); // reserves the format areas; redrawn with the real mask
     if v >= 7 {
         let bits = version_bits(v);
-        for i in 0..18 {
-            let d = (bits >> i) & 1 != 0;
-            let (a, b) = (size - 11 + i % 3, i / 3);
+        for i in 0..18u32 {
+            let d = bits.checked_shr(i).unwrap_or(0) & 1 != 0;
+            let (a, b) = (size.saturating_sub(11).saturating_add(i as usize % 3), i as usize / 3);
             g.set(a, b, d);
             g.set(b, a, d);
         }
@@ -281,73 +345,85 @@ fn function_patterns(v: usize) -> Grid {
     g
 }
 
+#[never_panics]
 fn place(g: &mut Grid, codewords: &[u8]) {
     let n = g.size;
-    let total = codewords.len() * 8;
-    let mut i = 0;
-    let mut right = n as i32 - 1;
+    let total = codewords.len().saturating_mul(8);
+    let mut i: usize = 0;
+    let mut right = n.saturating_sub(1); // column pairs from the right edge
     while right >= 1 {
         if right == 6 {
             right = 5;
         }
         for vert in 0..n {
             for j in 0..2 {
-                let x = (right - j) as usize;
-                let upward = ((right + 1) & 2) == 0;
-                let y = if upward { n - 1 - vert } else { vert };
-                let k = y * n + x;
-                if !g.fixed[k] && i < total {
-                    g.dark[k] = (codewords[i >> 3] >> (7 - (i & 7))) & 1 != 0;
-                    i += 1;
+                let Some(x) = right.checked_sub(j) else { continue };
+                let upward = (right.wrapping_add(1) & 2) == 0;
+                let y = if upward { n.saturating_sub(1 + vert) } else { vert };
+                if !g.fixed(x, y) && i < total {
+                    let byte = codewords.get(i >> 3).copied().unwrap_or(0);
+                    g.put(x, y, (byte >> (7 - (i & 7))) & 1 != 0);
+                    i = i.saturating_add(1); // i < total, so this never saturates
                 }
             }
         }
-        right -= 2;
+        // As the signed loop did: stop once fewer than 2 columns are left.
+        let Some(r) = right.checked_sub(2) else { break };
+        right = r;
     }
 }
 
+#[never_panics]
 fn mask_hit(mask: u32, x: usize, y: usize) -> bool {
+    // The standard's formulas, reduced modulo 2 and 3 first so no sum or product can overflow.
+    let sum2 = (x % 2 + y % 2) % 2; // (x + y) % 2
+    let sum3 = (x % 3 + y % 3) % 3; // (x + y) % 3
+    let mul2 = (x % 2) * (y % 2); // x * y % 2
+    let mul3 = (x % 3) * (y % 3) % 3; // x * y % 3
     match mask {
-        0 => (x + y) % 2 == 0,
+        0 => sum2 == 0,
         1 => y % 2 == 0,
         2 => x % 3 == 0,
-        3 => (x + y) % 3 == 0,
-        4 => (x / 3 + y / 2) % 2 == 0,
-        5 => x * y % 2 + x * y % 3 == 0,
-        6 => (x * y % 2 + x * y % 3) % 2 == 0,
-        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+        3 => sum3 == 0,
+        4 => ((x / 3) % 2 + (y / 2) % 2) % 2 == 0,
+        5 => mul2 + mul3 == 0,
+        6 => (mul2 + mul3) % 2 == 0,
+        _ => (sum2 + mul3) % 2 == 0,
     }
 }
 
+#[never_panics]
 fn apply_mask(g: &mut Grid, mask: u32) {
     let n = g.size;
     for y in 0..n {
         for x in 0..n {
-            let k = y * n + x;
-            if !g.fixed[k] && mask_hit(mask, x, y) {
-                g.dark[k] = !g.dark[k];
+            if !g.fixed(x, y) && mask_hit(mask, x, y) {
+                let d = g.dark(x, y);
+                g.put(x, y, !d);
             }
         }
     }
 }
 
 /// The standard's penalty score (rules 1-4); lower scans better.
+#[never_panics]
 fn penalty(g: &Grid) -> u32 {
     let n = g.size;
-    let at = |x: usize, y: usize| g.dark[y * n + x];
+    let at = |x: usize, y: usize| g.dark(x, y);
     let mut score = 0u32;
     // Rule 1: runs of 5+ in a row or column. Rule 3: finder-like 1:1:3:1:1 with 4 light.
     for pass in 0..2 {
         for a in 0..n {
             let line: Vec<bool> = (0..n).map(|b| if pass == 0 { at(b, a) } else { at(a, b) }).collect();
-            let mut run = 1;
-            for b in 1..n {
-                if line[b] == line[b - 1] {
-                    run += 1;
+            // The adds below saturate never: a line has at most 57 modules, so score stays small.
+            let mut run: u32 = 1;
+            for pair in line.windows(2) {
+                if pair.first() == pair.last() {
+                    run = run.saturating_add(1);
                     if run == 5 {
-                        score += 3;
+                        score = score.saturating_add(3);
                     } else if run > 5 {
-                        score += 1;
+                        score = score.saturating_add(1);
                     }
                 } else {
                     run = 1;
@@ -355,38 +431,41 @@ fn penalty(g: &Grid) -> u32 {
             }
             let pat = [true, false, true, true, true, false, true];
             for b in 0..n.saturating_sub(6) {
-                if line[b..b + 7] == pat {
-                    let light_before = b >= 4 && line[b - 4..b].iter().all(|d| !d);
-                    let light_after = b + 11 <= n && line[b + 7..b + 11].iter().all(|d| !d);
+                if line.get(b..b.saturating_add(7)) == Some(&pat[..]) {
+                    let light_before = b >= 4 && line.get(b - 4..b).is_some_and(|r| r.iter().all(|d| !d));
+                    let light_after = line.get(b.saturating_add(7)..b.saturating_add(11)).is_some_and(|r| r.iter().all(|d| !d));
                     if light_before || light_after {
-                        score += 40;
+                        score = score.saturating_add(40);
                     }
                 }
             }
         }
     }
     // Rule 2: 2x2 blocks of one colour.
-    for y in 0..n - 1 {
-        for x in 0..n - 1 {
+    for y in 0..n.saturating_sub(1) {
+        for x in 0..n.saturating_sub(1) {
             let c = at(x, y);
             if c == at(x + 1, y) && c == at(x, y + 1) && c == at(x + 1, y + 1) {
-                score += 3;
+                score = score.saturating_add(3);
             }
         }
     }
     // Rule 4: dark share away from 50%.
     let dark = g.dark.iter().filter(|d| **d).count();
-    let total = n * n;
-    let k = ((dark * 20).abs_diff(total * 10) + total - 1) / total;
-    score + 10 * (k as u32).saturating_sub(1)
+    let total = n.saturating_mul(n);
+    let k = dark.saturating_mul(20).abs_diff(total.saturating_mul(10)).saturating_add(total).saturating_sub(1)
+        .checked_div(total).unwrap_or(0);
+    score.saturating_add(u32::try_from(k).unwrap_or(u32::MAX).saturating_sub(1).saturating_mul(10)) // k is 0..=10
 }
 
 /// Encodes `text`. None if it is longer than 213 bytes.
+#[never_panics]
 pub fn encode(text: &[u8]) -> Option<Qr> {
     encode_with(text, None)
 }
 
 /// As `encode`, with the mask fixed (tests) or chosen by penalty (None).
+#[never_panics]
 pub fn encode_with(text: &[u8], force: Option<u32>) -> Option<Qr> {
     let v = version_for(text.len())?;
     let codewords = interleave(&data_codewords(text, v), v);
@@ -412,14 +491,18 @@ pub fn encode_with(text: &[u8], force: Option<u32>) -> Option<Qr> {
 
 /// Text for a dark terminal: light modules as "##", dark as two spaces, with a 2-module
 /// light border (as `tailscale up` prints, which phones scan from a screen).
+#[never_panics]
 pub fn render(q: &Qr) -> String {
     let border = 2;
-    let w = q.size + 2 * border;
+    let w = q.size.saturating_add(2 * border); // size is at most 57
     let mut s = String::new();
     for y in 0..w {
         for x in 0..w {
-            let inside = x >= border && y >= border && x < border + q.size && y < border + q.size;
-            let dark = inside && q.get(x - border, y - border);
+            // Outside the code, get is false, as the border is.
+            let dark = match (x.checked_sub(border), y.checked_sub(border)) {
+                (Some(a), Some(b)) => q.get(a, b),
+                _ => false,
+            };
             s.push_str(if dark { "  " } else { "##" });
         }
         s.push('\n');
