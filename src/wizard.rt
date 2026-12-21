@@ -27,7 +27,7 @@ pub enum Field {
     Endpoint,
     /// Numbered options; stored value is the option's id. `locked` ids are shown, not selectable.
     Choice { label: &'static str, key: &'static str, options: &'static [(&'static str, &'static str)],
-             locked: &'static [&'static str] },
+             locked: &'static [&'static str], enter: Option<usize> },
 }
 
 pub struct Screen {
@@ -104,6 +104,14 @@ pub const SCREENS: &[Screen] = &[
         "Access to the Shell and its privileged operations is restricted to authorized personnel.",
         "Establish a confidential access code to authenticate your identity and exercise your authority as Controller.",
     ], fields: &[Field::Secret { label: "Access code", key: "code" }], button: "Secure Access" },
+    Screen { number: "04b", title: "Secure the Vault", body: &[
+        "Your access code will also seal the vault.",
+        "Sealed, its contents are encrypted on the device itself. Without the code, the device reveals nothing. Not to a thief, not to a curious colleague, and not to you, should you forget it.",
+    ], fields: &[Field::Choice { label: "Vault (Enter = 1)", key: "vault", options: &[
+        ("seal-all", "Seal the vault and claim the whole device. Recommended."),
+        ("seal", "Seal the vault, keep it small."),
+        ("open", "Leave the vault unsealed."),
+    ], locked: &[], enter: Some(0) }], button: "Seal the Vault" },
     Screen { number: "05", title: "Sphere of Influence", body: &[
         "Every Agent requires a theatre of operations.",
         "The Sphere of Influence encompasses the environment in which the Agent resides and the resources, systems, and services over which it may exercise its delegated authority.",
@@ -128,7 +136,7 @@ pub const SCREENS: &[Screen] = &[
         "  * Authenticate: Supply the necessary credentials.",
         "  * Verify Connection: Confirm that intelligence services are operational.",
     ], fields: &[
-        Field::Choice { label: "Intelligence provider", key: "provider", options: PROVIDERS, locked: &[] },
+        Field::Choice { label: "Intelligence provider", key: "provider", options: PROVIDERS, locked: &[], enter: None },
         Field::Model,
         Field::Endpoint,
     ], button: "Establish Intelligence Link" },
@@ -137,12 +145,12 @@ pub const SCREENS: &[Screen] = &[
         "Establish the fundamental instructions, preferences, and Standard Operating Procedures (SOPs) that will govern your Agent's conduct across all operations.",
     ], fields: &[
         Field::Choice { label: "Autonomy", key: "autonomy", options: &[
-            ("ask", "Ask first"), ("report", "Act and report"), ("discretion", "Full discretion")], locked: &[] },
+            ("ask", "Ask first"), ("report", "Act and report"), ("discretion", "Full discretion")], locked: &[], enter: None },
         Field::Choice { label: "Communication style", key: "tone", options: &[
-            ("formal", "Formal"), ("wit", "Dry wit"), ("terse", "Terse")], locked: &[] },
+            ("formal", "Formal"), ("wit", "Dry wit"), ("terse", "Terse")], locked: &[], enter: None },
         Field::Choice { label: "Escalation", key: "escalation", options: &[
             ("destructive", "Always confirm destructive actions"),
-            ("irreversible", "Confirm only irreversible actions")], locked: &[] },
+            ("irreversible", "Confirm only irreversible actions")], locked: &[], enter: None },
     ], button: "Issue Standing Orders" },
     Screen { number: "10", title: "Meet the Quartermaster", body: &[
         "Intelligence alone will only get you so far.",
@@ -170,7 +178,7 @@ pub const SCREENS: &[Screen] = &[
         ("bureau", "The Bureau: A structured desktop workspace."),
         ("situation", "The Situation Room: An operational dashboard."),
         ("safehouse", "The Safe House: A minimal, distraction-free environment."),
-    ], locked: &["bureau", "situation", "safehouse"] }], button: "Select Layout" },
+    ], locked: &["bureau", "situation", "safehouse"], enter: None }], button: "Select Layout" },
 ];
 
 /// Tim's closing lines (italic asides) shown under each screen's body, before the fields.
@@ -178,6 +186,7 @@ pub fn aside(number: &str) -> &'static str {
     match number {
         "03" => "Aliases are perfectly acceptable. In some circles, encouraged.",
         "04" => "Trust is a fundamental component of intelligence work. Verification is another.",
+        "04b" => "There is no recovery. That is rather the point.",
         "05" => "The extent of your influence may change. Ambition is encouraged.",
         "06" => "Choose carefully. You may find yourself saying it quite often.",
         "08" => "The reliability of foreign intelligence is a matter of ongoing debate.",
@@ -243,6 +252,8 @@ pub struct Io<'a, R: BufRead, W: Write> {
     pub type_ms: u64,
     /// Seed for "Let the Agent choose" (the caller passes the clock).
     pub seed: u64,
+    /// Screen numbers to leave out (e.g. "04b" when the vault is already sealed).
+    pub skip: &'a [&'static str],
 }
 
 /// Prints text with the typewriter effect, wrapped to 76 columns. A screen never takes
@@ -426,7 +437,7 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                 answers.insert(key.to_string(), first);
                 break;
             },
-            Field::Choice { label, key, options, locked } => {
+            Field::Choice { label, key, options, locked, enter } => {
                 let _ = writeln!(io.out, "{label}");
                 for (i, (id, text)) in options.iter().enumerate() {
                     let note = if locked.contains(id) { "  [future deployment]" } else { "" };
@@ -436,7 +447,8 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                     let Some(a) = ask(io, "Select") else { return Step::Eof };
                     if a == "back" { return Step::Back; }
                     // Empty answer on a screen with locked options means "Skip for Now": the first option.
-                    let pick = if a.is_empty() && !locked.is_empty() { Some(0) }
+                    let pick = if a.is_empty() && enter.is_some() { *enter }
+                        else if a.is_empty() && !locked.is_empty() { Some(0) }
                         else { a.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= options.len()).map(|n| n - 1) };
                     match pick {
                         Some(i) if !locked.contains(&options[i].0) => {
@@ -474,6 +486,7 @@ pub fn run<R: BufRead, W: Write>(io: &mut Io<R, W>, unix_now: u64) -> Option<BTr
     let mut i = 0;
     while i < SCREENS.len() {
         let s = &SCREENS[i];
+        if io.skip.contains(&s.number) { i += 1; continue; }
         let _ = write!(io.out, "\x1b[2J\x1b[H");
         if s.number == "08" {
             let _ = writeln!(io.out, "AIS · Phase II · Operational Onboarding\n");

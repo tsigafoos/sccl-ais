@@ -54,16 +54,46 @@ fn report_text(conf: &BTreeMap<String, String>) -> String {
 
 /// Runs the wizard, seals the code, writes every vault file. Nothing is written if the
 /// wizard is abandoned; the config goes last, so a failed run starts over next boot.
-fn first_boot() -> Result<BTreeMap<String, String>, String> {
+/// `vault`: where the vault is. A plain one is sealed here if the Controller chose to on 04b;
+/// a sealed one skips 04b and, when `old_code` is given (`ais reset`), is re-keyed to the new code.
+fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMap<String, String>, String> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut out = io::stdout();
+    let sealed = matches!(vault_at, vault::Found::Sealed(_));
+    let skip: &[&'static str] = if sealed || !vault::can_seal() { &["04b"] } else { &[] };
     let answers = {
-        let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now() };
+        let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now(), skip };
         wizard::run(&mut w, now()).ok_or("wizard ended early")?
     };
     let mut conf = answers.clone();
     let code = conf.remove("code").ok_or("no access code")?;
+    match vault_at {
+        vault::Found::Plain(dev) => {
+            let choice = conf.get("vault").cloned().unwrap_or_else(|| "open".to_string());
+            if choice == "seal" || choice == "seal-all" {
+                println!("\nSealing the vault{}. This takes a moment.", if choice == "seal-all" { " and claiming the device" } else { "" });
+                match vault::seal(dev, &code, choice == "seal-all") {
+                    Ok(()) => { println!("Vault sealed."); conf.insert("vault".to_string(), "sealed".to_string()); }
+                    Err(e) => {
+                        // Put the plain vault back so the configuration can still be saved.
+                        println!("Could not seal the vault ({e}). It stays unsealed.");
+                        if !vault::mount_plain(dev) { return Err("the vault is gone; reboot to start over".into()); }
+                        conf.insert("vault".to_string(), "open".to_string());
+                    }
+                }
+            } else {
+                conf.insert("vault".to_string(), "open".to_string());
+            }
+        }
+        vault::Found::Sealed(dev) => {
+            if let Some(old) = old_code {
+                if old != code { vault::rekey(dev, old, &code)?; }
+            }
+            conf.insert("vault".to_string(), "sealed".to_string());
+        }
+        vault::Found::Missing => {}
+    }
     conf.insert("seal".to_string(), seal::seal_with(&code, &vault::salt()?, seal::ROUNDS));
     if conf.get("endpoint").map(|e| e.is_empty()).unwrap_or(true) {
         let p = conf.get("provider").cloned().unwrap_or_default();
@@ -87,28 +117,60 @@ fn first_boot() -> Result<BTreeMap<String, String>, String> {
     Ok(conf)
 }
 
-/// Asks for the access code up to 3 times. Powers off after the third failure when PID 1.
-fn login(conf: &BTreeMap<String, String>, pid1: bool) -> bool {
+fn ask_code() -> String {
+    print!("AIS // Clearance required. Access code: ");
+    let _ = io::stdout().flush();
+    sys::echo(false);
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    sys::echo(true);
+    println!();
+    line.trim().to_string()
+}
+
+/// Asks for the access code up to 3 times; gives it when it checks out. Powers off after the
+/// third failure when PID 1.
+fn login(conf: &BTreeMap<String, String>, pid1: bool) -> Option<String> {
     let seal_text = conf.get("seal").cloned().unwrap_or_default();
     for _ in 0..3 {
-        print!("AIS // Clearance required. Access code: ");
-        let _ = io::stdout().flush();
-        sys::echo(false);
-        let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
-        sys::echo(true);
-        println!();
-        if seal::check(line.trim(), &seal_text) {
-            return true;
+        let code = ask_code();
+        if seal::check(&code, &seal_text) {
+            return Some(code);
         }
         println!("Verification failed.");
     }
+    denied(pid1);
+    None
+}
+
+fn denied(pid1: bool) {
     println!("Clearance denied.");
     if pid1 {
         thread::sleep(Duration::from_secs(5));
         sys::power_off(false);
     }
-    false
+}
+
+/// A sealed vault: the access code opens it and logs in, in one prompt (3 tries).
+fn unseal_login(dev: &str, pid1: bool) -> Option<(BTreeMap<String, String>, String)> {
+    for _ in 0..3 {
+        let code = ask_code();
+        println!("Verifying...");
+        if vault::unlock(dev, &code).is_ok() {
+            match vault::read_conf() {
+                None => return Some((BTreeMap::new(), code)), // opened, but no configuration yet
+                Some(c) if seal::check(&code, c.get("seal").map(|s| s.as_str()).unwrap_or("")) => {
+                    return Some((c, code));
+                }
+                // The vault opened but the code doesn't match the configuration: close it again
+                // rather than treat the vault as unconfigured (which would rerun the wizard).
+                Some(_) => vault::lock(),
+            }
+        }
+        println!("Verification failed.");
+    }
+    denied(pid1);
+    None
 }
 
 /// A Sphere designation as a hostname: lowercase letters, digits and '-', at most 63.
@@ -131,26 +193,47 @@ fn greet(conf: &BTreeMap<String, String>) {
 /// The boot sequence. Gives the session, or an unconfigured one with a warning printed.
 pub fn boot(pid1: bool) -> Session {
     let none = Session { agent: None, sphere: None };
-    if vault::find_and_mount().is_none() {
-        println!("AIS: no vault found, running unconfigured.");
-        return none;
-    }
-    let conf = match vault::read_conf() {
-        Some(c) if c.get("seal").map(|s| seal::is_seal(s)).unwrap_or(false) => {
-            if !login(&c, pid1) {
+    let found = vault::find();
+    let conf = match &found {
+        vault::Found::Missing => {
+            println!("AIS: no vault found, running unconfigured.");
+            return none;
+        }
+        vault::Found::Sealed(dev) => {
+            let Some((c, _code)) = unseal_login(dev, pid1) else { return none };
+            if c.is_empty() {
+                // Sealed but never configured (setup stopped after sealing): run the wizard again.
+                match first_boot(&found, None) {
+                    Ok(c) => c,
+                    Err(e) => { println!("AIS: could not save ({e}). Running unconfigured."); return none; }
+                }
+            } else {
+                c
+            }
+        }
+        vault::Found::Plain(dev) => {
+            if !vault::mount_plain(dev) {
+                println!("AIS: the vault would not mount, running unconfigured.");
                 return none;
             }
-            c
-        }
-        found => {
-            if found.is_some() {
-                let _ = fs::rename(vault::CONF, format!("{}.bad", vault::CONF));
-            }
-            match first_boot() {
-                Ok(c) => c,
-                Err(e) => {
-                    println!("AIS: could not save ({e}). Running unconfigured.");
-                    return none;
+            match vault::read_conf() {
+                Some(c) if c.get("seal").map(|s| seal::is_seal(s)).unwrap_or(false) => {
+                    if login(&c, pid1).is_none() {
+                        return none;
+                    }
+                    c
+                }
+                existing => {
+                    if existing.is_some() {
+                        let _ = fs::rename(vault::CONF, format!("{}.bad", vault::CONF));
+                    }
+                    match first_boot(&found, None) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            println!("AIS: could not save ({e}). Running unconfigured.");
+                            return none;
+                        }
+                    }
                 }
             }
         }
@@ -457,17 +540,17 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
         }
         "resume-ops" => {
             let conf = vault::read_conf().ok_or("AIS is not configured")?;
-            if !login(&conf, false) { return Err("resume refused".to_string()); }
+            if login(&conf, false).is_none() { return Err("resume refused".to_string()); }
             set_conf("standdown", "0")?;
             println!("Operations resumed.");
         }
         "reset" => {
             let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
-            if !login(&conf, false) {
-                return Err("reset refused".to_string());
-            }
+            let Some(old) = login(&conf, false) else { return Err("reset refused".to_string()) };
             fs::rename(vault::CONF, format!("{}.bak", vault::CONF)).map_err(|e| format!("{e}"))?;
-            let fresh = first_boot()?;
+            // Already set up: never re-seal or grow here, only re-key a sealed vault.
+            let at = match vault::find() { vault::Found::Sealed(d) => vault::Found::Sealed(d), _ => vault::Found::Missing };
+            let fresh = first_boot(&at, Some(&old))?;
             greet(&fresh);
             session.agent = fresh.get("agent").cloned();
             session.sphere = fresh.get("sphere").cloned();

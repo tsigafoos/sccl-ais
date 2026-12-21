@@ -93,7 +93,9 @@ static __attribute__((noreturn)) void die(int code) {
 #define PATH_MAX_LEN 512
 
 static const char *const ENVP[] = {"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root",
-                                   "TERM=linux", 0};
+                                   "TERM=linux",
+                                   // No udev under rsh: device-mapper (cryptsetup) makes its own /dev nodes.
+                                   "DM_DISABLE_UDEV=1", 0};
 static const char *const SEARCH[] = {"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", 0};
 
 // In the child: put signals back the way a new program expects them.
@@ -206,10 +208,11 @@ int32_t rsh_run(const uint8_t *words, size_t words_len, const uint8_t *input, si
             }
             if (s + 1 < stages) sc2(SYS_dup2, fds[1], 1);
             else if (has_out) {
-                long flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+                long flags = O_WRONLY | O_CREAT | O_CLOEXEC | ((append & 1) ? O_APPEND : O_TRUNC);
                 long fd = sc4(SYS_openat, AT_FDCWD, out_path, flags, 0644);
                 if (fd < 0) { say("rsh: can't open output\n"); die(1); }
                 sc2(SYS_dup2, fd, 1);
+                if (append & 2) sc2(SYS_dup2, fd, 2);  // bit 2: stderr goes there too
             }
             // dup2 clears O_CLOEXEC on 0 and 1; every other pipe end closes at exec.
             exec_stage(argv[s]);
@@ -360,6 +363,28 @@ int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *targe
         !to_path(f, fstype, fstype_len))
         return -22;  // EINVAL
     return (int32_t)sc5(SYS_mount, s, t, f, MS_NOATIME, 0);
+}
+
+#define SYS_umount2 166
+#define BLKRRPART 0x125F
+
+// Unmounts `target`. Gives 0, or -errno.
+int32_t rsh_umount(const uint8_t *target, size_t target_len) {
+    char t[PATH_MAX_LEN];
+    if (!to_path(t, target, target_len)) return -22;
+    return (int32_t)sc2(SYS_umount2, t, 0);
+}
+
+// Asks the kernel to re-read the partition table of the disk `dev` (after growing a
+// partition). Gives 0, or -errno (-16 EBUSY if a partition of it is still in use).
+int32_t rsh_rereadpt(const uint8_t *dev, size_t dev_len) {
+    char d[PATH_MAX_LEN];
+    if (!to_path(d, dev, dev_len)) return -22;
+    long fd = sc4(SYS_openat, -100 /* AT_FDCWD */, d, 0 /* O_RDONLY */, 0);
+    if (fd < 0) return (int32_t)fd;
+    long r = sc3(SYS_ioctl, fd, BLKRRPART, 0);
+    sc1(SYS_close, fd);
+    return (int32_t)r;
 }
 
 // Turns terminal echo on stdin on (1) or off (0). Gives 0, or -errno.

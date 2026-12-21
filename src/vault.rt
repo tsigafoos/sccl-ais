@@ -1,4 +1,5 @@
-//! The AIS vault: an ext4 partition labelled AIS-VAULT, mounted at /vault.
+//! The AIS vault: a partition labelled AIS-VAULT (plain ext4, or LUKS2-sealed with ext4 inside),
+//! mounted at /vault.
 //! Finding it reads sysfs and block devices; mounting goes through `sys`.
 
 use std::collections::BTreeMap;
@@ -44,21 +45,191 @@ fn partitions() -> Vec<String> {
     out
 }
 
-/// Finds the AIS-VAULT partition and mounts it at /vault. Retries for about 5 s,
-/// because USB disks appear late. Gives the device on success.
-pub fn find_and_mount() -> Option<String> {
-    let _ = fs::create_dir_all(ROOT);
+/// The LUKS2 label of `dev` (48 bytes at offset 24 of the header), if it starts with the LUKS magic.
+pub fn luks_label(dev: &str) -> Option<String> {
+    let mut f = fs::File::open(dev).ok()?;
+    let mut h = [0u8; 72];
+    f.read_exact(&mut h).ok()?;
+    luks_label_of(&h)
+}
+
+/// `luks_label` on header bytes already read: magic "LUKS\xba\xbe", version 2, then the label.
+pub fn luks_label_of(h: &[u8]) -> Option<String> {
+    if h.len() < 72 || &h[..6] != b"LUKS\xba\xbe" || h[6] != 0 || h[7] != 2 {
+        return None;
+    }
+    let name = &h[24..72];
+    let end = name.iter().position(|b| *b == 0).unwrap_or(48);
+    String::from_utf8(name[..end].to_vec()).ok()
+}
+
+/// Where the vault is: a plain ext4 partition, a sealed (LUKS2) one, or nowhere.
+#[derive(Debug, PartialEq)]
+pub enum Found {
+    Plain(String),
+    Sealed(String),
+    Missing,
+}
+
+/// Looks for the vault partition, retrying for about 5 s because USB disks appear late.
+pub fn find() -> Found {
     for _ in 0..20 {
         for dev in partitions() {
             if ext4_label(&dev).as_deref() == Some(LABEL) {
-                if sys::mount(&dev, ROOT, "ext4") == 0 {
-                    return Some(dev);
-                }
+                return Found::Plain(dev);
+            }
+            if luks_label(&dev).as_deref() == Some(LABEL) {
+                return Found::Sealed(dev);
             }
         }
         thread::sleep(Duration::from_millis(250));
     }
-    None
+    Found::Missing
+}
+
+/// Mounts a plain vault partition at /vault.
+pub fn mount_plain(dev: &str) -> bool {
+    let _ = fs::create_dir_all(ROOT);
+    sys::mount(dev, ROOT, "ext4") == 0
+}
+
+// ---- sealing (LUKS2 via cryptsetup, shipped in the image) ------------------------------------
+
+/// The mapped name of the open vault.
+pub const MAPPED: &str = "aisvault";
+const CRYPTSETUP: &str = "/sbin/cryptsetup";
+const MKE2FS: &str = "/sbin/mke2fs";
+const SGDISK: &str = "/sbin/sgdisk";
+/// The key file lives in RAM (the initramfs), only for the length of one command.
+const KEYFILE: &str = "/tmp/.ais-key";
+const NEWKEYFILE: &str = "/tmp/.ais-newkey";
+
+/// Runs one program with `args`, on the terminal. Gives its exit status.
+fn tool(args: &[&str]) -> i32 {
+    sys::run(&words(args), b"", b"", false)
+}
+
+/// As `tool`, with its own messages hidden.
+fn tool_quiet(args: &[&str]) -> i32 {
+    sys::run_quiet(&words(args))
+}
+
+fn words(args: &[&str]) -> Vec<u8> {
+    let mut w = Vec::new();
+    for a in args {
+        w.extend_from_slice(a.as_bytes());
+        w.push(0);
+    }
+    w.push(0);
+    w
+}
+
+/// Writes `code` to a RAM key file readable only by root, runs `f`, then removes the file.
+fn with_key<T>(path: &str, code: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    file.write_all(code.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    drop(file);
+    let r = f();
+    let _ = fs::remove_file(path);
+    Ok(r)
+}
+
+/// True when the tools for sealing are in this image.
+pub fn can_seal() -> bool {
+    [CRYPTSETUP, MKE2FS, SGDISK].iter().all(|t| fs::metadata(t).is_ok())
+}
+
+/// Opens a sealed vault with `code` and mounts it at /vault. Err if the code is wrong (or it fails).
+pub fn unlock(dev: &str, code: &str) -> Result<(), String> {
+    let st = with_key(KEYFILE, code, || tool_quiet(&[CRYPTSETUP, "open", "--disable-locks", "--key-file", KEYFILE, dev, MAPPED]))?;
+    if st != 0 {
+        return Err("the vault did not open".into());
+    }
+    let _ = fs::create_dir_all(ROOT);
+    let mapped = format!("/dev/mapper/{MAPPED}");
+    if sys::mount(&mapped, ROOT, "ext4") != 0 {
+        return Err(format!("{mapped} would not mount"));
+    }
+    Ok(())
+}
+
+/// Unmounts /vault and closes the mapped vault.
+pub fn lock() {
+    let _ = sys::umount(ROOT);
+    let _ = tool_quiet(&[CRYPTSETUP, "close", "--disable-locks", MAPPED]);
+}
+
+/// The disk a partition belongs to, its partition number and first sector, from sysfs.
+pub fn partition_info(dev: &str) -> Option<(String, String, String)> {
+    let name = dev.rsplit('/').next()?;
+    let sys = format!("/sys/class/block/{name}");
+    let number = fs::read_to_string(format!("{sys}/partition")).ok()?.trim().to_string();
+    let start = fs::read_to_string(format!("{sys}/start")).ok()?.trim().to_string();
+    let target = fs::read_link(&sys).ok()?;
+    let parent = target.parent()?.file_name()?.to_string_lossy().to_string();
+    Some((format!("/dev/{parent}"), number, start))
+}
+
+/// Seals the plain vault on `dev` (mounted at /vault, still empty) with `code`:
+/// optionally grows the partition to the end of the disk, then LUKS2-formats it, opens it,
+/// makes ext4 inside, and mounts that at /vault. Everything on the old vault is lost, so
+/// this runs only during first boot, before anything is saved.
+pub fn seal(dev: &str, code: &str, grow: bool) -> Result<(), String> {
+    if !can_seal() {
+        return Err("this image has no vault tools (cryptsetup, mke2fs, sgdisk)".into());
+    }
+    let _ = sys::umount(ROOT);
+    if grow {
+        let (disk, number, start) = partition_info(dev).ok_or(format!("{dev}: not a partition"))?;
+        // Move the backup GPT to the real end of the disk, then recreate the partition from the
+        // same first sector to the last usable one (same type, name and start: nothing moves).
+        if tool(&[SGDISK, "-e", &disk]) != 0 {
+            return Err(format!("{disk}: could not relocate the partition table"));
+        }
+        let new = format!("{number}:{start}:0");
+        let name = format!("{number}:{LABEL}");
+        let kind = format!("{number}:8309");
+        if tool(&[SGDISK, "-d", &number, "-n", &new, "-t", &kind, "-c", &name, &disk]) != 0 {
+            return Err(format!("{disk}: could not grow partition {number}"));
+        }
+        let r = sys::reread_partitions(&disk);
+        if r != 0 {
+            return Err(format!("{disk}: the kernel would not re-read the partitions ({r})"));
+        }
+        // Wait for the partition's device node to come back.
+        for _ in 0..40 {
+            if fs::metadata(dev).is_ok() { break; }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let st = with_key(KEYFILE, code, || tool(&[CRYPTSETUP, "luksFormat", "--type", "luks2", "--batch-mode",
+        "--disable-locks", "--label", LABEL, "--key-file", KEYFILE, dev]))?;
+    if st != 0 {
+        return Err("sealing failed (cryptsetup luksFormat)".into());
+    }
+    let st = with_key(KEYFILE, code, || tool_quiet(&[CRYPTSETUP, "open", "--disable-locks", "--key-file", KEYFILE, dev, MAPPED]))?;
+    if st != 0 {
+        return Err("the new vault did not open".into());
+    }
+    let mapped = format!("/dev/mapper/{MAPPED}");
+    if tool(&[MKE2FS, "-q", "-F", "-t", "ext4", "-L", "AIS-DATA", &mapped]) != 0 {
+        return Err("could not format the sealed vault".into());
+    }
+    let _ = fs::create_dir_all(ROOT);
+    if sys::mount(&mapped, ROOT, "ext4") != 0 {
+        return Err("the sealed vault would not mount".into());
+    }
+    Ok(())
+}
+
+/// Changes the sealed vault's code from `old` to `new` (only the key slot changes; no re-encryption).
+pub fn rekey(dev: &str, old: &str, new: &str) -> Result<(), String> {
+    let st = with_key(KEYFILE, old, || with_key(NEWKEYFILE, new, || tool(&[CRYPTSETUP, "luksChangeKey",
+        "--batch-mode", "--disable-locks", "--key-file", KEYFILE, dev, NEWKEYFILE])))??;
+    if st != 0 { Err("could not change the vault key".into()) } else { Ok(()) }
 }
 
 /// Writes `text` to `path` through a temp file and a rename, so a crash leaves the old file.

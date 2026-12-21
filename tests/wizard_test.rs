@@ -10,15 +10,15 @@ fn run(script: &str) -> (Option<std::collections::BTreeMap<String, String>>, Str
     let mut input = Cursor::new(script.as_bytes().to_vec());
     let mut out = Vec::new();
     let r = {
-        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3 };
+        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &[] };
         wizard::run(&mut io, 1_766_239_200) // 2025-12-20 14:00 UTC
     };
     (r, String::from_utf8(out).unwrap())
 }
 
-// 01, 02 enter; 03 name; 04 code x2; 05 sphere, region 1 (Americas), zone 1 (Pacific); 06 agent; 07 enter;
+// 01, 02 enter; 03 name; 04 code x2; 04b vault (Enter = seal-all); 05 sphere, region 1 (Americas), zone 1 (Pacific); 06 agent; 07 enter;
 // 08 provider 2 (Ollama), model 1, endpoint default; 09 three choices; 10, 11 enter; 12 choice + enter.
-const HAPPY: &str = "\n\nSmith\nhunter2hunter2\nhunter2hunter2\nGliff\n1\n1\nNightjar\n\n2\n1\n\n2\n2\n1\n\n\n\n\n";
+const HAPPY: &str = "\n\nSmith\nhunter2hunter2\nhunter2hunter2\n\nGliff\n1\n1\nNightjar\n\n2\n1\n\n2\n2\n1\n\n\n\n\n";
 
 #[test]
 fn happy_path_collects_everything() {
@@ -130,4 +130,21 @@ fn local_hour_uses_named_zone() {
     // 2026-07-01 13:00 UTC is 06:00 PDT.
     let t = (zones::days_from_civil(2026, 7, 1) * 86400 + 13 * 3600) as u64;
     assert_eq!(wizard::local_hour_for(t, &a), 6);
+}
+
+#[test]
+fn vault_screen_defaults_to_seal_all_and_can_be_skipped() {
+    let (a, out) = run(HAPPY);
+    let a = a.unwrap();
+    assert_eq!(a["vault"], "seal-all");
+    assert!(out.contains("04b / Secure the Vault"));
+    let mut input = Cursor::new(HAPPY.replacen("hunter2hunter2\n\nGliff", "hunter2hunter2\nGliff", 1).into_bytes());
+    let mut out = Vec::new();
+    let r = {
+        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &["04b"] };
+        wizard::run(&mut io, 1_766_239_200)
+    };
+    let r = r.unwrap();
+    assert!(!r.contains_key("vault"));
+    assert_eq!(r["sphere"], "Gliff");
 }
