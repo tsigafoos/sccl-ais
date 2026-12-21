@@ -1,0 +1,166 @@
+#[path = "../src/dhcp.rt"]
+mod dhcp;
+#[path = "../src/dns.rt"]
+mod dns;
+
+const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+
+fn opt<'a>(p: &'a [u8], code: u8) -> Option<&'a [u8]> {
+    let mut i = 240;
+    while i < p.len() && p[i] != 255 {
+        if p[i] == 0 { i += 1; continue; }
+        let len = p[i + 1] as usize;
+        if p[i] == code { return Some(&p[i + 2..i + 2 + len]); }
+        i += 2 + len;
+    }
+    None
+}
+
+#[test]
+fn discover_is_a_broadcast_bootrequest() {
+    let p = dhcp::discover(0xdeadbeef, MAC, "sccl");
+    assert!(p.len() >= 300);
+    assert_eq!(&p[0..3], &[1, 1, 6]);
+    assert_eq!(&p[4..8], &[0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(p[10], 0x80);
+    assert_eq!(&p[28..34], &MAC);
+    assert_eq!(&p[236..240], &[99, 130, 83, 99]);
+    assert_eq!(opt(&p, 53), Some(&[1u8][..]));
+    assert_eq!(opt(&p, 12), Some(&b"sccl"[..]));
+    assert_eq!(opt(&p, 55), Some(&[1u8, 3, 6, 15, 51, 54][..]));
+}
+
+#[test]
+fn request_names_the_offer_and_server() {
+    let p = dhcp::request(7, MAC, [10, 0, 2, 15], [10, 0, 2, 2], "");
+    assert_eq!(opt(&p, 53), Some(&[3u8][..]));
+    assert_eq!(opt(&p, 50), Some(&[10u8, 0, 2, 15][..]));
+    assert_eq!(opt(&p, 54), Some(&[10u8, 0, 2, 2][..]));
+    assert_eq!(opt(&p, 12), None);
+}
+
+fn reply(kind: u8, xid: u32) -> Vec<u8> {
+    let mut p = vec![0u8; 236];
+    p[0] = 2; p[1] = 1; p[2] = 6;
+    p[4..8].copy_from_slice(&xid.to_be_bytes());
+    p[16..20].copy_from_slice(&[10, 0, 2, 15]);
+    p[28..34].copy_from_slice(&MAC);
+    p.extend_from_slice(&[99, 130, 83, 99]);
+    p.extend_from_slice(&[53, 1, kind, 1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 2, 2, 6, 8, 10, 0, 2, 3, 1, 1, 1, 1,
+        51, 4, 0, 0, 0x0e, 0x10, 54, 4, 10, 0, 2, 2, 15, 4, b'l', b'a', b'n', 0, 0, 255]);
+    p
+}
+
+#[test]
+fn offer_is_read_in_full() {
+    let r = dhcp::parse(&reply(dhcp::OFFER, 7), 7, MAC).unwrap();
+    assert_eq!(r.kind, dhcp::OFFER);
+    assert_eq!(r.ip, [10, 0, 2, 15]);
+    assert_eq!(r.mask, [255, 255, 255, 0]);
+    assert_eq!(r.router, Some([10, 0, 2, 2]));
+    assert_eq!(r.dns, vec![[10, 0, 2, 3], [1, 1, 1, 1]]);
+    assert_eq!(r.lease_secs, 3600);
+    assert_eq!(r.server, [10, 0, 2, 2]);
+    assert_eq!(r.domain, "lan");
+    assert_eq!(dhcp::prefix(r.mask), 24);
+}
+
+#[test]
+fn replies_for_someone_else_are_ignored() {
+    assert!(dhcp::parse(&reply(dhcp::ACK, 7), 8, MAC).is_none());
+    assert!(dhcp::parse(&reply(dhcp::ACK, 7), 7, [0; 6]).is_none());
+    let mut bad = reply(dhcp::ACK, 7);
+    bad.truncate(250); // option runs past the end
+    assert!(dhcp::parse(&bad, 7, MAC).is_none());
+    assert!(dhcp::parse(&[0u8; 100], 7, MAC).is_none());
+}
+
+#[test]
+fn ips_show_and_parse() {
+    assert_eq!(dhcp::show([192, 168, 1, 20]), "192.168.1.20");
+    assert_eq!(dhcp::parse_ip("8.8.4.4"), Some([8, 8, 4, 4]));
+    assert_eq!(dhcp::parse_ip("1.2.3"), None);
+    assert_eq!(dhcp::parse_ip("1.2.3.300"), None);
+}
+
+#[test]
+fn dns_query_encodes_labels() {
+    let q = dns::query(0x1234, "example.com.").unwrap();
+    assert_eq!(&q[0..4], &[0x12, 0x34, 0x01, 0x00]);
+    assert_eq!(&q[12..], &[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+    assert!(dns::query(1, "bad..name").is_none());
+    assert!(dns::query(1, "semi;colon.com").is_none());
+}
+
+#[test]
+fn dns_answer_follows_cname_and_compression() {
+    let q = dns::query(9, "www.example.com").unwrap();
+    let mut r = q.clone();
+    r[2] = 0x81; r[3] = 0x80; // response, no error
+    r[7] = 2; // two answers
+    // CNAME www -> example.com (pointer to offset 16), then A example.com 93.184.216.34
+    r.extend_from_slice(&[0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 16]);
+    r.extend_from_slice(&[0xC0, 16, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+    assert_eq!(dns::parse(&r, 9), Some(dns::Answer::Found(vec![[93, 184, 216, 34]])));
+    assert_eq!(dns::parse(&r, 10), None);
+    let mut nx = q.clone();
+    nx[2] = 0x81; nx[3] = 0x83;
+    assert_eq!(dns::parse(&nx, 9), Some(dns::Answer::NoSuchName));
+    let mut cut = r.clone();
+    cut.truncate(r.len() - 2);
+    assert_eq!(dns::parse(&cut, 9), None);
+}
+
+#[path = "../src/wifi.rt"]
+mod wifi;
+mod sys {
+    pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
+    pub fn run_quiet(_: &[u8]) -> i32 { -1 }
+    pub fn if_up(_: &str, _: bool) -> i32 { -1 }
+}
+mod net {
+    pub fn carrier(_: &str) -> bool { false }
+}
+
+#[test]
+fn scan_keeps_strongest_per_ssid() {
+    let text = "bssid / frequency / signal level / flags / ssid\n\
+        aa:bb:cc:00:00:01\t2437\t-70\t[WPA2-PSK-CCMP][ESS]\tHome\n\
+        aa:bb:cc:00:00:02\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tHome\n\
+        aa:bb:cc:00:00:03\t2412\t-80\t[ESS]\tCafe Guest\n\
+        aa:bb:cc:00:00:04\t2412\t-60\t[WPA2-PSK-CCMP][ESS]\t\n\
+        aa:bb:cc:00:00:05\t2412\t-75\t[RSN-SAE-CCMP][ESS]\tCaf\\xc3\\xa9\n";
+    let s = wifi::parse_scan(text);
+    assert_eq!(s.len(), 3);
+    assert_eq!(s[0], wifi::Seen { ssid: "Home".into(), signal: -52, secured: true, freq: 5180 });
+    assert_eq!(s[1].ssid, "Café");
+    assert!(s[1].secured);
+    assert!(!s[2].secured);
+    assert_eq!(wifi::bars(-52), "||||");
+    assert_eq!(wifi::bars(-90), "....");
+}
+
+#[test]
+fn passphrase_rules() {
+    assert!(wifi::check_passphrase("short").is_err());
+    assert!(wifi::check_passphrase("good \"pass\" 1").is_ok());
+    assert!(wifi::check_passphrase("line\nbreak!").is_err());
+    assert!(wifi::check_passphrase(&"x".repeat(64)).is_err());
+}
+
+#[test]
+fn network_blocks_are_hex_and_replace_on_rejoin() {
+    let a = wifi::network_block("Home", Some("password1"));
+    assert!(a.contains("ssid=486f6d65\n"));
+    assert!(a.contains("psk=\"password1\""));
+    let open = wifi::network_block("x\"}\nnetwork={", None);
+    assert!(!open.contains("\"}"), "SSID text never lands raw in the config");
+    let conf = wifi::save_into("", "Home", &a);
+    let conf = wifi::save_into(&conf, "Cafe", &wifi::network_block("Cafe", None));
+    let conf = wifi::save_into(&conf, "Home", &wifi::network_block("Home", Some("password2")));
+    let blocks = wifi::saved_blocks(&conf);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].0, "486f6d65");
+    assert!(blocks[0].1.contains("password2"));
+    assert!(!conf.contains("password1"));
+}

@@ -12,6 +12,9 @@ use crate::format;
 use crate::transform;
 use crate::intel::{self, Facts};
 use crate::missions;
+use crate::net;
+use crate::dhcp;
+use crate::wifi;
 use crate::policy::{self, Disposition};
 use crate::report::{self, VaultFacts};
 use crate::trail::{self, Entry};
@@ -242,7 +245,137 @@ pub fn boot(pid1: bool) -> Session {
         let _ = sys::set_hostname(&hostname(s));
     }
     greet(&conf);
+    net_auto(&hostname(conf.get("sphere").map(|s| s.as_str()).unwrap_or("")));
     Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
+}
+
+/// At boot: loopback, then a lease on the first wired link with a cable in, else on Wi-Fi when a
+/// network is saved. Quiet when there is nothing to connect.
+fn net_auto(host: &str) {
+    net::loopback();
+    let all = net::interfaces();
+    if all.is_empty() {
+        return;
+    }
+    for i in &all {
+        let _ = sys::if_up(&i.name, true);
+    }
+    thread::sleep(Duration::from_millis(1500));
+    let wired = all.iter().find(|i| !i.wireless && net::carrier(&i.name));
+    let pick = match wired {
+        Some(i) => Some(i.name.clone()),
+        None => match all.iter().find(|i| i.wireless) {
+            Some(w) if !wifi::saved().is_empty() && wifi::start(&w.name).is_ok() => {
+                for _ in 0..40 {
+                    if net::carrier(&w.name) { break; }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                if net::carrier(&w.name) { Some(w.name.clone()) } else { None }
+            }
+            _ => None,
+        },
+    };
+    let Some(name) = pick else { return };
+    match net::lease(&name, host) {
+        Ok(r) => println!("Network: {name} {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default()),
+        Err(e) => println!("Network: {e}"),
+    }
+}
+
+fn read_line() -> String {
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    line.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn wireless_iface(args: &[&str]) -> Result<String, String> {
+    if let Some(n) = args.get(2).filter(|a| !a.starts_with("--")) {
+        return Ok(n.to_string());
+    }
+    net::interfaces().into_iter().find(|i| i.wireless).map(|i| i.name)
+        .ok_or("no Wi-Fi interface (no driver for this machine's Wi-Fi, or none fitted)".to_string())
+}
+
+fn net_cmd(args: &[&str]) -> Result<(), String> {
+    let host = hostname(&vault::read_conf().and_then(|c| c.get("sphere").cloned()).unwrap_or_default());
+    match args.get(1).copied() {
+        None | Some("status") => {
+            print!("{}", net::status());
+            let saved = wifi::saved();
+            if !saved.is_empty() {
+                println!("saved wifi   {}", saved.join(", "));
+            }
+        }
+        Some("up") => {
+            let name = match args.get(2) {
+                Some(n) => n.to_string(),
+                None => {
+                    let all = net::interfaces();
+                    all.iter().find(|i| !i.wireless && net::carrier(&i.name))
+                        .or(all.iter().find(|i| net::carrier(&i.name)))
+                        .or(all.first())
+                        .map(|i| i.name.clone()).ok_or("no network interfaces")?
+                }
+            };
+            println!("Requesting an address on {name}...");
+            let r = net::lease(&name, &host)?;
+            println!("{name}: {}/{}{}, dns {}", dhcp::show(r.ip), dhcp::prefix(r.mask),
+                r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default(),
+                r.dns.iter().map(|d| dhcp::show(*d)).collect::<Vec<_>>().join(", "));
+        }
+        Some("resolve") => {
+            let name = args.get(2).ok_or("usage: ais net resolve HOST")?;
+            let ips = net::resolve(name)?;
+            println!("{name}: {}", ips.iter().map(|i| dhcp::show(*i)).collect::<Vec<_>>().join(", "));
+        }
+        Some("scan") => {
+            let iface = wireless_iface(args)?;
+            println!("Scanning on {iface}...");
+            for (n, s) in wifi::scan(&iface)?.iter().enumerate() {
+                println!("{:>3}) {} {} {}", n + 1, wifi::bars(s.signal), if s.secured { "secured" } else { "open   " }, s.ssid);
+            }
+        }
+        Some("join") => {
+            let iface = wireless_iface(args)?;
+            println!("Scanning on {iface}...");
+            let seen = wifi::scan(&iface)?;
+            if seen.is_empty() {
+                return Err("no Wi-Fi networks in range".to_string());
+            }
+            for (n, s) in seen.iter().enumerate() {
+                println!("{:>3}) {} {} {}", n + 1, wifi::bars(s.signal), if s.secured { "secured" } else { "open   " }, s.ssid);
+            }
+            print!("Network (number): ");
+            let _ = io::stdout().flush();
+            let pick: usize = read_line().trim().parse().map_err(|_| "no such number".to_string())?;
+            let net = seen.get(pick.wrapping_sub(1)).ok_or("no such number")?;
+            let pass = if net.secured {
+                print!("Password for {}: ", net.ssid);
+                let _ = io::stdout().flush();
+                echo(false);
+                let p = read_line();
+                echo(true);
+                println!();
+                Some(p)
+            } else {
+                None
+            };
+            println!("Joining {}...", net.ssid);
+            wifi::join(&iface, &net.ssid, pass.as_deref())?;
+            println!("Joined {}. Saved in the vault. Requesting an address...", net.ssid);
+            let r = net::lease(&iface, &host)?;
+            println!("{iface}: {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default());
+        }
+        Some("forget") => {
+            let ssid = args[2..].join(" ");
+            if ssid.is_empty() {
+                return Err("usage: ais net forget NETWORK".to_string());
+            }
+            if wifi::forget(&ssid) { println!("Forgot {ssid}."); } else { return Err(format!("{ssid} is not saved")); }
+        }
+        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | scan | join | forget NAME | resolve HOST")),
+    }
+    Ok(())
 }
 
 fn trail_path() -> String {
@@ -505,6 +638,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             print!("{}", intel::skills(&gather()?, q));
         }
         "mission" => mission_cmd(args)?,
+        "net" => net_cmd(args)?,
         "debrief" => {
             let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
             println!("Mission {id} debriefed and closed.");
@@ -555,7 +689,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             session.agent = fresh.get("agent").cloned();
             session.sphere = fresh.get("sphere").cloned();
         }
-        other => return Err(format!("unknown subcommand {other}; try: ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills | mission | debrief | papertrail | discretion | act | standdown | resume-ops | status | sitrep | reset")),
+        other => return Err(format!("unknown subcommand {other}; try: ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills | mission | debrief | papertrail | discretion | act | standdown | resume-ops | status | sitrep | net | reset")),
     }
     Ok(())
 }

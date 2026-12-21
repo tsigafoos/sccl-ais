@@ -1,0 +1,136 @@
+//! DHCP (RFC 2131), client side: builds DISCOVER and REQUEST, reads OFFER, ACK and NAK.
+//! Pure byte work; sockets and interface setup live in net.rt and the C edge.
+
+pub const DISCOVER: u8 = 1;
+pub const OFFER: u8 = 2;
+pub const REQUEST: u8 = 3;
+pub const ACK: u8 = 5;
+pub const NAK: u8 = 6;
+
+const MAGIC: [u8; 4] = [99, 130, 83, 99];
+
+/// What a server's reply says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub kind: u8,
+    pub xid: u32,
+    pub ip: [u8; 4],
+    pub server: [u8; 4],
+    pub mask: [u8; 4],
+    pub router: Option<[u8; 4]>,
+    pub dns: Vec<[u8; 4]>,
+    pub lease_secs: u32,
+    pub domain: String,
+}
+
+fn header(xid: u32, mac: [u8; 6]) -> Vec<u8> {
+    let mut p = vec![0u8; 236];
+    p[0] = 1; // BOOTREQUEST
+    p[1] = 1; // Ethernet
+    p[2] = 6;
+    p[4..8].copy_from_slice(&xid.to_be_bytes());
+    p[10] = 0x80; // broadcast flag: answer by broadcast, we have no address yet
+    p[28..34].copy_from_slice(&mac);
+    p.extend_from_slice(&MAGIC);
+    p
+}
+
+fn finish(mut p: Vec<u8>, hostname: &str) -> Vec<u8> {
+    if !hostname.is_empty() && hostname.len() < 64 {
+        p.push(12);
+        p.push(hostname.len() as u8);
+        p.extend_from_slice(hostname.as_bytes());
+    }
+    // Ask for: netmask, router, DNS, domain, lease time, server id.
+    p.extend_from_slice(&[55, 6, 1, 3, 6, 15, 51, 54]);
+    p.push(255);
+    while p.len() < 300 {
+        p.push(0);
+    }
+    p
+}
+
+/// A DHCPDISCOVER from `mac`.
+pub fn discover(xid: u32, mac: [u8; 6], hostname: &str) -> Vec<u8> {
+    let mut p = header(xid, mac);
+    p.extend_from_slice(&[53, 1, DISCOVER]);
+    finish(p, hostname)
+}
+
+/// A DHCPREQUEST for `ip`, offered by `server`.
+pub fn request(xid: u32, mac: [u8; 6], ip: [u8; 4], server: [u8; 4], hostname: &str) -> Vec<u8> {
+    let mut p = header(xid, mac);
+    p.extend_from_slice(&[53, 1, REQUEST, 50, 4]);
+    p.extend_from_slice(&ip);
+    p.extend_from_slice(&[54, 4]);
+    p.extend_from_slice(&server);
+    finish(p, hostname)
+}
+
+fn ip_at(b: &[u8]) -> [u8; 4] {
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// Reads a server reply. None if it isn't a DHCP reply to `xid` for `mac`, or is malformed.
+pub fn parse(p: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
+    if p.len() < 240 || p[0] != 2 || p[4..8] != xid.to_be_bytes() || p[28..34] != mac || p[236..240] != MAGIC {
+        return None;
+    }
+    let mut r = Reply { kind: 0, xid, ip: ip_at(&p[16..20]), server: ip_at(&p[20..24]), mask: [0; 4],
+        router: None, dns: Vec::new(), lease_secs: 0, domain: String::new() };
+    let mut i = 240;
+    while i < p.len() {
+        let code = p[i];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= p.len() {
+            return None;
+        }
+        let len = p[i + 1] as usize;
+        let start = i + 2;
+        if start + len > p.len() {
+            return None;
+        }
+        let v = &p[start..start + len];
+        match code {
+            53 if len == 1 => r.kind = v[0],
+            1 if len == 4 => r.mask = ip_at(v),
+            3 if len >= 4 => r.router = Some(ip_at(v)),
+            6 => r.dns = v.chunks_exact(4).map(ip_at).collect(),
+            15 => r.domain = String::from_utf8_lossy(v).trim_end_matches('\0').to_string(),
+            51 if len == 4 => r.lease_secs = u32::from_be_bytes([v[0], v[1], v[2], v[3]]),
+            54 if len == 4 => r.server = ip_at(v),
+            _ => {}
+        }
+        i = start + len;
+    }
+    if r.kind == 0 { None } else { Some(r) }
+}
+
+/// a.b.c.d
+pub fn show(ip: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+/// Parses a.b.c.d.
+pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut ip = [0u8; 4];
+    for (k, part) in parts.iter().enumerate() {
+        ip[k] = part.parse().ok()?;
+    }
+    Some(ip)
+}
+
+/// Prefix length of a netmask (255.255.255.0 -> 24).
+pub fn prefix(mask: [u8; 4]) -> u32 {
+    u32::from_be_bytes(mask).count_ones()
+}

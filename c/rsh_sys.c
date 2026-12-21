@@ -419,3 +419,212 @@ int32_t rsh_sethostname(const uint8_t *name, size_t name_len) {
     if (name_len == 0 || name_len > 64) return -22;
     return (int32_t)sc2(SYS_sethostname, name, name_len);
 }
+
+// ---- AIS: network (interfaces, IPv4 address and route, UDP) -----------------
+//
+// The protocols themselves (DHCP, DNS) are Rattle code in src/dhcp.rt and src/dns.rt.
+// This is only what Rattle can't do: sockets and interface ioctls. IPv4 addresses
+// travel as 4 bytes in network order (a.b.c.d as [a, b, c, d]).
+
+#define SYS_poll 7
+#define SYS_socket 41
+#define SYS_sendto 44
+#define SYS_recvfrom 45
+#define SYS_bind 49
+#define SYS_setsockopt 54
+#define AF_INET 2
+#define SOCK_DGRAM 2
+#define SOCK_CLOEXEC 02000000
+#define SOL_SOCKET 1
+#define SO_REUSEADDR 2
+#define SO_BROADCAST 6
+#define SO_BINDTODEVICE 25
+#define SIOCADDRT 0x890B
+#define SIOCDELRT 0x890C
+#define SIOCGIFFLAGS 0x8913
+#define SIOCSIFFLAGS 0x8914
+#define SIOCGIFADDR 0x8915
+#define SIOCSIFADDR 0x8916
+#define SIOCGIFNETMASK 0x891b
+#define SIOCSIFNETMASK 0x891c
+#define SIOCGIFHWADDR 0x8927
+#define IFF_UP 0x1
+#define IFF_RUNNING 0x40
+#define RTF_UP 0x1
+#define RTF_GATEWAY 0x2
+
+struct in4 {  // struct sockaddr_in
+    uint16_t family;
+    uint16_t port;  // network order
+    uint8_t addr[4];
+    uint8_t zero[8];
+};
+
+struct ifr {  // struct ifreq
+    char name[16];
+    union {
+        struct in4 addr;
+        struct { uint16_t family; uint8_t data[14]; } hw;
+        int16_t flags;
+        uint8_t pad[24];
+    } u;
+};
+
+struct rt {  // struct rtentry
+    unsigned long pad1;
+    struct in4 dst, gateway, genmask;
+    uint16_t flags;
+    int16_t pad2;
+    unsigned long pad3;
+    void *pad4;
+    int16_t metric;
+    char *dev;
+    unsigned long mtu, window;
+    uint16_t irtt;
+};
+
+static void zero(void *p, size_t n) {
+    uint8_t *b = p;
+    while (n--) *b++ = 0;
+}
+
+static int set_name(struct ifr *r, const uint8_t *name, size_t len) {
+    zero(r, sizeof *r);
+    if (len == 0 || len > 15) return 0;
+    for (size_t i = 0; i < len; i++) r->name[i] = (char)name[i];
+    return 1;
+}
+
+static long ctl_socket(void) { return sc3(SYS_socket, AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0); }
+
+static long ifr_call(unsigned long req, struct ifr *r) {
+    long s = ctl_socket();
+    if (s < 0) return s;
+    long ret = sc3(SYS_ioctl, s, req, r);
+    sc1(SYS_close, s);
+    return ret;
+}
+
+// Interface state into out[0..18]: flags (u16, little end), MAC (6), IPv4 (4), netmask (4),
+// then 2 spare. A missing address leaves zeros. Gives 0, or -errno (no such interface).
+int32_t rsh_if_info(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {
+    struct ifr r;
+    if (out_len < 18 || !set_name(&r, name, name_len)) return -22;
+    zero(out, out_len);
+    long ret = ifr_call(SIOCGIFFLAGS, &r);
+    if (ret < 0) return (int32_t)ret;
+    out[0] = (uint8_t)(r.u.flags & 0xff);
+    out[1] = (uint8_t)((r.u.flags >> 8) & 0xff);
+    set_name(&r, name, name_len);
+    if (ifr_call(SIOCGIFHWADDR, &r) == 0)
+        for (int i = 0; i < 6; i++) out[2 + i] = r.u.hw.data[i];
+    set_name(&r, name, name_len);
+    if (ifr_call(SIOCGIFADDR, &r) == 0)
+        for (int i = 0; i < 4; i++) out[8 + i] = r.u.addr.addr[i];
+    set_name(&r, name, name_len);
+    if (ifr_call(SIOCGIFNETMASK, &r) == 0)
+        for (int i = 0; i < 4; i++) out[12 + i] = r.u.addr.addr[i];
+    return 0;
+}
+
+// Brings an interface up (1) or down (0). Gives 0, or -errno.
+int32_t rsh_if_up(const uint8_t *name, size_t name_len, uint32_t up) {
+    struct ifr r;
+    if (!set_name(&r, name, name_len)) return -22;
+    long ret = ifr_call(SIOCGIFFLAGS, &r);
+    if (ret < 0) return (int32_t)ret;
+    if (up) r.u.flags |= IFF_UP; else r.u.flags &= ~IFF_UP;
+    return (int32_t)ifr_call(SIOCSIFFLAGS, &r);
+}
+
+// Sets an interface's IPv4 address and netmask (4 bytes each). Gives 0, or -errno.
+int32_t rsh_if_addr(const uint8_t *name, size_t name_len, const uint8_t *ip, size_t ip_len,
+                    const uint8_t *mask, size_t mask_len) {
+    struct ifr r;
+    if (ip_len != 4 || mask_len != 4 || !set_name(&r, name, name_len)) return -22;
+    r.u.addr.family = AF_INET;
+    for (int i = 0; i < 4; i++) r.u.addr.addr[i] = ip[i];
+    long ret = ifr_call(SIOCSIFADDR, &r);
+    if (ret < 0) return (int32_t)ret;
+    set_name(&r, name, name_len);
+    r.u.addr.family = AF_INET;
+    for (int i = 0; i < 4; i++) r.u.addr.addr[i] = mask[i];
+    return (int32_t)ifr_call(SIOCSIFNETMASK, &r);
+}
+
+// Replaces the default route with one via `gw` (4 bytes) on interface `name`. Gives 0, or -errno.
+int32_t rsh_route_default(const uint8_t *name, size_t name_len, const uint8_t *gw, size_t gw_len) {
+    char dev[16];
+    if (gw_len != 4 || name_len == 0 || name_len > 15) return -22;
+    for (size_t i = 0; i < name_len; i++) dev[i] = (char)name[i];
+    dev[name_len] = 0;
+    struct rt r;
+    zero(&r, sizeof r);
+    r.dst.family = r.gateway.family = r.genmask.family = AF_INET;
+    long s = ctl_socket();
+    if (s < 0) return (int32_t)s;
+    while (sc3(SYS_ioctl, s, SIOCDELRT, &r) == 0) {}  // drop any old default routes
+    for (int i = 0; i < 4; i++) r.gateway.addr[i] = gw[i];
+    r.flags = RTF_UP | RTF_GATEWAY;
+    r.dev = dev;
+    long ret = sc3(SYS_ioctl, s, SIOCADDRT, &r);
+    sc1(SYS_close, s);
+    return (int32_t)ret;
+}
+
+// Opens a UDP socket bound to local `port` (0 = any), able to broadcast, tied to interface
+// `name` if it isn't empty (so DHCP works before the interface has an address).
+// Gives the socket, or -errno.
+int32_t rsh_udp_open(const uint8_t *name, size_t name_len, uint32_t port) {
+    long s = ctl_socket();
+    if (s < 0) return (int32_t)s;
+    int one = 1;
+    sc5(SYS_setsockopt, s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sc5(SYS_setsockopt, s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    if (name_len) {
+        char dev[16];
+        if (name_len > 15) { sc1(SYS_close, s); return -22; }
+        for (size_t i = 0; i < name_len; i++) dev[i] = (char)name[i];
+        dev[name_len] = 0;
+        long r = sc5(SYS_setsockopt, s, SOL_SOCKET, SO_BINDTODEVICE, dev, name_len + 1);
+        if (r < 0) { sc1(SYS_close, s); return (int32_t)r; }
+    }
+    struct in4 a;
+    zero(&a, sizeof a);
+    a.family = AF_INET;
+    a.port = (uint16_t)(((port & 0xff) << 8) | ((port >> 8) & 0xff));
+    long r = sc3(SYS_bind, s, &a, sizeof a);
+    if (r < 0) { sc1(SYS_close, s); return (int32_t)r; }
+    return (int32_t)s;
+}
+
+// Sends `data` to ip:port (ip = 4 bytes). Gives the bytes sent, or -errno.
+int32_t rsh_udp_send(int32_t fd, const uint8_t *ip, size_t ip_len, uint32_t port,
+                     const uint8_t *data, size_t data_len) {
+    if (ip_len != 4) return -22;
+    struct in4 a;
+    zero(&a, sizeof a);
+    a.family = AF_INET;
+    a.port = (uint16_t)(((port & 0xff) << 8) | ((port >> 8) & 0xff));
+    for (int i = 0; i < 4; i++) a.addr[i] = ip[i];
+    return (int32_t)sc6(SYS_sendto, fd, (long)data, (long)data_len, 0, (long)&a, sizeof a);
+}
+
+// Waits up to `ms` for one datagram into `buf`; its sender's IPv4 goes to from[0..4].
+// Gives its length, 0 on timeout, or -errno.
+int32_t rsh_udp_recv(int32_t fd, uint8_t *buf, size_t buf_len, uint8_t *from, size_t from_len,
+                     uint32_t ms) {
+    struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
+    long n = sc3(SYS_poll, &p, 1, (long)ms);
+    if (n <= 0) return (int32_t)n;
+    struct in4 a;
+    zero(&a, sizeof a);
+    uint32_t alen = sizeof a;
+    long got = sc6(SYS_recvfrom, fd, (long)buf, (long)buf_len, 0, (long)&a, (long)&alen);
+    if (got >= 0 && from_len >= 4)
+        for (int i = 0; i < 4; i++) from[i] = a.addr[i];
+    return (int32_t)got;
+}
+
+// Closes a socket or file descriptor.
+void rsh_close(int32_t fd) { sc1(SYS_close, fd); }

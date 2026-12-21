@@ -111,6 +111,13 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
                 match args.get(i + 1) { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown }
             }
             Some("receipts") => Class::Observe,
+            // Network: looking is fine; reaching out stays NOT YET ISSUED to the Agent, and joining or
+            // changing a network needs the Controller.
+            Some("net") => match args.get(1).copied() {
+                None | Some("status") => Class::Observe,
+                Some("scan") | Some("resolve") => Class::Unissued,
+                Some(_) => Class::Irreversible,
+            },
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting

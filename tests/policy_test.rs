@@ -54,6 +54,9 @@ fn classify_commands() {
     assert_eq!(classify(&["ls", "/"], no, no), Class::Observe);
     assert_eq!(classify(&["mkdir", "x"], no, no), Class::Reversible);
     assert_eq!(classify(&["cp", "a", "b"], no, no), Class::Reversible);
+    assert_eq!(classify(&["ais", "net"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "net", "resolve", "example.com"], no, no), Class::Unissued);
+    assert_eq!(classify(&["ais", "net", "join"], no, no), Class::Irreversible);
     assert_eq!(classify(&["cp", "a", "b"], yes, no), Class::Overwrite);
     assert_eq!(classify(&["touch", "a"], yes, no), Class::Observe);
     assert_eq!(classify(&["forget", "k"], no, no), Class::Irreversible);
