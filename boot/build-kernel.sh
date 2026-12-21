@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the AIS kernel: a pinned longterm (LTS) kernel from kernel.org, x86_64_defconfig plus
-# boot/kernel/ais.config, everything built in (no modules). Run on the build box (OMEN).
+# boot/kernel/ais.config, everything built in (no modules). Run on the build box.
 #
 #   boot/build-kernel.sh [VERSION]      default: the newest release of the LTS series below that
 #                                       kernel.org's checksum list covers

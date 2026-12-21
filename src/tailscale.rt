@@ -1,4 +1,4 @@
-//! Tailscale: joins the Controller's tailnet so AIS can reach machines on it (Ollama on OMEN)
+//! Tailscale: joins the Controller's tailnet so AIS can reach machines on it (e.g. Ollama on your own machine)
 //! from any network. Uses the official tailscaled/tailscale, shipped with
 //! build-initramfs.sh --tailscale. Its machine state lives in the vault (sealed with it), so a
 //! stick stays signed in across reboots and a copy without the access code can't impersonate it.
