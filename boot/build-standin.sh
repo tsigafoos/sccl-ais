@@ -16,7 +16,7 @@ cp "$here/standin/sys_rustc.rs" "$work/src/sys.rs"
 # The other modules (AIS: ais, conf, report, seal, vault, wizard) compile as they are.
 for f in "$here"/src/*.rt; do
   # rustc has no #[never_panics] or derive(Drop); drop the Rattle-only attributes.
-  case $(basename "$f") in main.rt|sys.rt) ;; *) sed -e '/^#\[never_panics\]$/d' -e '/^#\[derive(Drop)\]$/d' -e 's/, Drop)\]/)]/' "$f" > "$work/src/$(basename "$f" .rt).rs" ;; esac
+  case $(basename "$f") in main.rt|sys.rt) ;; *) sed -e '/^ *#\[never_panics\]$/d' -e '/^#\[derive(Drop)\]$/d' -e 's/, Drop)\]/)]/' "$f" > "$work/src/$(basename "$f" .rt).rs" ;; esac
 done
 gcc -O2 -fno-stack-protector -c "$here/c/rsh_sys.c" -o "$work/rsh_sys.o"
 ar rcs "$work/librsh_sys.a" "$work/rsh_sys.o"
