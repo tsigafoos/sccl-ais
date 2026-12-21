@@ -1,4 +1,37 @@
-# rsh: a Rattle shell that boots on Linux
+# AIS: Agent in Shell
+
+**An operating system whose only program is a shell, with a Claude agent living inside it.**
+
+AIS boots from a USB stick straight into `rsh`, a shell written in [Rattle](https://github.com/anthropics/rattle),
+running as PID 1. There is no distro, no systemd and no desktop: a Linux LTS kernel, the shell, and a handful of
+tools. On first boot a spy-themed wizard sets up the Controller (you), an access code, and an Agent with a codename.
+From then on the Agent works for you inside the shell:
+
+```
+al@sccl:/# ais ask make me a list of 10 fruits
+```
+
+What makes it different:
+
+- **The discretion gate.** Every action the Agent takes goes through one gate in the shell's dispatcher. Looking
+  is allowed, changes are journaled and undoable, anything irreversible waits for your y/N, and everything is written
+  to a paper trail. The Agent cannot run a command the gate has not seen.
+- **A sealed vault.** Settings, Wi-Fi passwords, the API key and the Agent's memory live in a LUKS2 partition that
+  your access code unlocks at boot. Three wrong codes power the machine off.
+- **Bare metal.** Tested on a Surface Pro 7: Wi-Fi (its own DHCP, DNS and SNTP code in Rattle), Tailscale, and the
+  Claude API, all from the stick.
+- **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
+
+**Honest status.** The source is Rattle, but today it is compiled with a rustc stand-in (`boot/build-standin.sh`),
+because the Rattle toolchain is still a research preview. Lines marked `GUESS` are where a real Rattle compile is
+expected to need fixes. The C edge (`c/rsh_sys.c`) holds the system calls Rattle leaves out on purpose
+(fork, execve, mount).
+
+Details of each piece follow. The original rsh notes are below.
+
+---
+
+## rsh: a Rattle shell that boots on Linux
 
 A stock Linux kernel boots straight into `rsh`, a shell written in Rattle, running as PID 1. There's no other init and no other userland. It runs in QEMU and from a UEFI USB stick.
 
@@ -227,3 +260,7 @@ Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspe
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
 
 Host tests: `tests/run.sh` (rustc; vault test needs mkfs.ext4). Design: docs/specs/.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

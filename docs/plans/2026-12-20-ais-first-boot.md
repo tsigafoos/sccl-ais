@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rattle (Rust dialect), with the rustc stand-in build for tests and boot. Also C (raw syscalls), bash, sgdisk, e2fsprogs, QEMU with OVMF.
 
-**Working tree:** `/mnt/project-files/rattle_samples/shell-ais/`, a copy of `shell/` with the AIS changes. `shell/` is left untouched until Tim accepts AIS, so the build on his laptop keeps working.
+**Working tree:** `shell-ais/` (a working copy), a copy of `shell/` with the AIS changes. `shell/` is left untouched until Tim accepts AIS, so the build on his laptop keeps working.
 
 ## Global Constraints
 - Screen copy is Tim's, verbatim (spec Appendix A). Additions limited to: UTC offset (05), `?` codename (06), choices on 08/09/12.
@@ -59,7 +59,7 @@
 - [ ] Not yet run end to end (no sgdisk/ukify/QEMU in the cloud container). Covered by Task 4.
 
 ### Task 4: QEMU boot test on the laptop (Remote Control)
-Run in `~/Work/rattle_sample/shell-ais` after copying `/mnt/project-files/rattle_samples/shell-ais/` there.
+Run in the build machine's `shell-ais` after copying `shell-ais/` (a working copy) there.
 
 - [ ] **Step 1: Check ext4 is built into the kernel**
   Run: `grep -E '^CONFIG_EXT4_FS=' /boot/config-$KVER` (KVER = the Ubuntu 6.8 kernel used by `build-initramfs.sh`)
