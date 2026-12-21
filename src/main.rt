@@ -27,6 +27,7 @@ mod net;
 mod policy;
 mod report;
 mod seal;
+mod skills;
 mod sys;
 mod tailscale;
 mod transform;
@@ -1170,7 +1171,7 @@ fn ask(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     let model = conf.get("model").cloned().filter(|m| m.starts_with("claude-")).unwrap_or_else(|| agent::DEFAULT_MODEL.to_string());
     let name = conf.get("agent").cloned().unwrap_or_else(|| "Agent".to_string());
     let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
-    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &ais::local_now());
+    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &skills::briefing(&ais::skill_list()), &ais::local_now());
     let mut convo = agent::Conversation::new(&model, &system, &task);
     let mut usage = agent::Usage::default();
     let mut round = 0;
@@ -1242,7 +1243,8 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("system:   uptime mem ps [-a] [--json] health [--json]");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
-            println!("agent:    ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills");
+            println!("agent:    ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster");
+            println!("          ais skills [--search W] | --restock | install PATH|--stick [--replace] | remove NAME");
             println!("          ais mission new NAME --objective TEXT | status | list | resume ID | abort");
             println!("          ais debrief [--outcome T] [--lessons T]   ais papertrail [--last N]");
             println!("          ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]");

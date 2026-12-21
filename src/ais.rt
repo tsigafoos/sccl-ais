@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent;
 use crate::inspect;
+use crate::skills;
 use crate::link;
 use crate::format;
 use crate::transform;
@@ -121,6 +122,7 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     vault::write_atomic(&format!("{}/armoury.conf", vault::ROOT), &wizard::armoury_conf())?;
     fs::create_dir_all(format!("{}/skills", vault::ROOT)).map_err(|e| format!("skills: {e}"))?;
     vault::write_atomic(&format!("{}/skills/README.md", vault::ROOT), wizard::SKILLS_README)?;
+    restock();
     vault::write_conf(&conf)?;
 
     print!("\x1b[2J\x1b[H13 / Mission Readiness\n\n{}\n", report_text(&conf));
@@ -449,8 +451,7 @@ fn gather() -> Result<Facts, String> {
             let name = e.file_name().to_string_lossy().to_string();
             let text = fs::read_to_string(e.path().join("SKILL.md"))
                 .or_else(|_| fs::read_to_string(e.path().join("README.md"))).unwrap_or_default();
-            let first = text.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("").to_string();
-            skills.push((name, first));
+            skills.push((name, skills::front_matter(&text).1));
         }
     }
     skills.sort();
@@ -687,6 +688,102 @@ fn read_secret(prompt: &str) -> String {
     line.trim().to_string()
 }
 
+fn skills_dir() -> String {
+    format!("{}/skills", vault::ROOT)
+}
+
+/// Writes every standard-issue skill whose folder is missing. Edited ones are left alone. Gives the count written.
+pub fn restock() -> usize {
+    let mut n = 0;
+    for (name, desc, body) in skills::STANDARD {
+        let dir = format!("{}/{name}", skills_dir());
+        if fs::metadata(&dir).is_ok() { continue; }
+        if fs::create_dir_all(&dir).is_ok()
+            && vault::write_atomic(&format!("{dir}/SKILL.md"), &skills::skill_md(name, desc, body)).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// (name, description) of every installed skill, for the Agent's briefing.
+pub fn skill_list() -> Vec<(String, String)> {
+    gather().map(|f| f.skills).unwrap_or_default()
+}
+
+/// Installs the skill folder `src` (SKILL.md plus up to 31 more files, one folder deep).
+fn install_skill(src: &str, replace: bool) -> Result<String, String> {
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let rd = fs::read_dir(src).map_err(|e| format!("{src}: {e}"))?;
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        let md = e.metadata().map_err(|err| format!("{n}: {err}"))?;
+        if md.is_dir() {
+            for f in fs::read_dir(e.path()).map_err(|err| format!("{n}: {err}"))?.flatten() {
+                let m = f.metadata().map_err(|err| format!("{n}: {err}"))?;
+                if m.is_dir() { return Err(format!("{n}/{}: folders nest one level at most", f.file_name().to_string_lossy())); }
+                files.push((format!("{n}/{}", f.file_name().to_string_lossy()), m.len()));
+            }
+        } else {
+            files.push((n, md.len()));
+        }
+    }
+    skills::check_files(&files)?;
+    let text = fs::read_to_string(format!("{src}/SKILL.md")).map_err(|e| format!("SKILL.md: {e}"))?;
+    let folder = src.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let (name, _) = skills::check(&text, folder)?;
+    let dest = format!("{}/{name}", skills_dir());
+    if fs::metadata(&dest).is_ok() {
+        if !replace { return Err(format!("{name} is already installed (add --replace)")); }
+        fs::remove_dir_all(&dest).map_err(|e| format!("{dest}: {e}"))?;
+    }
+    for (rel, _) in &files {
+        let to = format!("{dest}/{rel}");
+        if let Some(parent) = std::path::Path::new(&to).parent() { fs::create_dir_all(parent).map_err(|e| format!("{e}"))?; }
+        fs::copy(format!("{src}/{rel}"), &to).map_err(|e| format!("{rel}: {e}"))?;
+    }
+    Ok(name)
+}
+
+/// `ais skills [--search WORD] | --restock | install PATH|--stick [--replace] | remove NAME`
+fn skills_cmd(args: &[&str]) -> Result<(), String> {
+    let replace = args.contains(&"--replace");
+    match args.get(1).copied() {
+        None | Some("--list") => print!("{}", intel::skills(&gather()?, None)),
+        Some("--search") => print!("{}", intel::skills(&gather()?, args.get(2).copied())),
+        Some("--restock") => println!("{} standard-issue skills restocked.", restock()),
+        Some("install") => match args.get(2).copied() {
+            Some("--stick") => {
+                let found = link::with_stick(|root| {
+                    let mut out: Vec<Result<String, String>> = Vec::new();
+                    if let Ok(rd) = fs::read_dir(format!("{root}/skills")) {
+                        for e in rd.flatten() {
+                            if e.path().is_dir() {
+                                out.push(install_skill(&e.path().to_string_lossy(), replace)
+                                    .map_err(|err| format!("{}: {err}", e.file_name().to_string_lossy())));
+                            }
+                        }
+                    }
+                    out
+                });
+                if found.is_empty() { return Err("no skills/ folder with skills on the stick's boot partition".to_string()); }
+                for r in found {
+                    match r { Ok(n) => println!("Installed {n}."), Err(e) => println!("Not installed: {e}") }
+                }
+            }
+            Some(p) if !p.starts_with("--") => println!("Installed {}.", install_skill(p, replace)?),
+            _ => return Err("usage: ais skills install PATH | --stick  [--replace]".to_string()),
+        },
+        Some("remove") => {
+            let n = args.get(2).copied().filter(|n| skills::name_ok(n)).ok_or("usage: ais skills remove NAME")?;
+            fs::remove_dir_all(format!("{}/{n}", skills_dir())).map_err(|e| format!("{n}: {e}"))?;
+            println!("Removed {n}. (Standard issue comes back with: ais skills --restock)");
+        }
+        Some(o) => return Err(format!("unknown: ais skills {o}; try: ais skills [--search WORD] | --restock | install PATH|--stick | remove NAME")),
+    }
+    Ok(())
+}
+
 /// `ais link [status|setup|verify|forget]`: the Intelligence Link (screen 08, Anthropic).
 fn link_cmd(args: &[&str]) -> Result<(), String> {
     let conf = vault::read_conf().ok_or("AIS is not configured")?;
@@ -801,10 +898,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
         "standing-orders" => print!("{}", intel::standing_orders(&gather()?)),
         "clearance" => print!("{}", intel::clearance(&gather()?)),
         "quartermaster" => print!("{}", intel::quartermaster(&gather()?, flag(args) == "--missing")),
-        "skills" => {
-            let q = if flag(args) == "--search" { args.get(2).copied() } else { None };
-            print!("{}", intel::skills(&gather()?, q));
-        }
+        "skills" => skills_cmd(args)?,
         "mission" => mission_cmd(args)?,
         "net" => net_cmd(args)?,
         "link" => link_cmd(args)?,

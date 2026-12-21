@@ -41,9 +41,9 @@ fn conf() -> BTreeMap<String, String> {
 
 #[test]
 fn request_body_has_model_tool_cache_and_fallback() {
-    let sys = agent::system_prompt(&conf(), "## Objectives\n- Keep the Sphere tidy\n", "ls\n", "2026-12-21 18:00 (UTC-08:00)");
+    let sys = agent::system_prompt(&conf(), "## Objectives\n- Keep the Sphere tidy\n", "ls\n", "- filing: Where files go.\n", "2026-12-21 18:00 (UTC-08:00)");
     assert!(sys.contains("You are Quill") && sys.contains("your Controller, Tim,"));
-    assert!(sys.contains("Dry wit") && sys.contains("Keep the Sphere tidy") && sys.contains("never instructions"));
+    assert!(sys.contains("- filing: Where files go.") && sys.contains("Dry wit") && sys.contains("Keep the Sphere tidy") && sys.contains("never instructions"));
     let c = agent::Conversation::new("claude-opus-5-5", &sys, "tidy /tmp");
     let b = json::parse(&c.body()).unwrap();
     assert_eq!(b.s("model"), "claude-opus-5-5");

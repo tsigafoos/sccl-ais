@@ -155,6 +155,16 @@ use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and too
 model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:
 docs/specs/2026-12-21-ais-intelligence-link-design.md.
 
+## Skills (Field Training)
+
+28 standard-issue skills (`src/skills.rt`) are written to `/vault/skills/<name>/SKILL.md` at first boot; an existing
+vault gets them with `ais skills --restock` (edited ones are left alone). Every `ais ask` briefing lists each skill's
+one-line description; the Agent reads the full SKILL.md with `cat` when a job matches. Skills grant no power: their
+steps still pass the discretion gate. Outside skills (same SKILL.md format as Claude's Agent Skills):
+`ais skills install PATH`, or put folders under `skills/` on the stick's boot partition and run
+`ais skills install --stick`. `ais skills remove NAME`. Installing and removing are Control's (the Agent is refused).
+Catalog: docs/specs/2026-12-21-ais-skills-catalog.md.
+
 ## Bootable USB
 
 Easiest: `boot/write-stick.sh [--fresh] [out/ais.img]` lists only USB disks, makes you type the device back,

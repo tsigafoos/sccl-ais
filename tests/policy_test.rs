@@ -67,6 +67,8 @@ fn classify_commands() {
     assert_eq!(classify(&["write", "/tmp/new.txt", "hi"], no, no), Class::Reversible);
     assert_eq!(classify(&["write", "/tmp/old.txt", "hi"], |_| true, no), Class::Overwrite);
     assert_eq!(classify(&["cat", "/etc/hostname"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "skills", "--search", "data"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "skills", "install", "--stick"], no, no), Class::Irreversible);
     assert_eq!(classify(&["cp", "a", "b"], yes, no), Class::Overwrite);
     assert_eq!(classify(&["touch", "a"], yes, no), Class::Observe);
     assert_eq!(classify(&["forget", "k"], no, no), Class::Irreversible);

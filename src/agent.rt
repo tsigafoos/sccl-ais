@@ -79,7 +79,7 @@ pub fn act_tool() -> Json {
 }
 
 /// The Agent's briefing: who it serves, its standing orders, and how the Shell works.
-pub fn system_prompt(conf: &BTreeMap<String, String>, orders: &str, commands: &str, now: &str) -> String {
+pub fn system_prompt(conf: &BTreeMap<String, String>, orders: &str, commands: &str, skills: &str, now: &str) -> String {
     let get = |k: &str| conf.get(k).map(|s| s.as_str()).unwrap_or("");
     let tone = match get("tone") {
         "wit" => "Dry wit, briefly.",
@@ -116,11 +116,13 @@ How you report:
 
 Shell commands:
 {commands}
+Skills (Field Training): when a job matches one, read it first with `cat /vault/skills/NAME/SKILL.md` and follow it.
+{skills}
 Standing orders from Control:
 {orders}",
         agent = if get("agent").is_empty() { "the Agent" } else { get("agent") },
         sphere = get("sphere"), controller = get("controller"), now = now, tone = tone,
-        commands = commands, orders = orders)
+        commands = commands, skills = skills, orders = orders)
 }
 
 /// One action the model asked for.

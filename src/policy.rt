@@ -124,6 +124,9 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             // The Intelligence Link: looking at it is fine; changing it, or spending on it, is Control's.
             Some("link") if matches!(args.get(1).copied(), None | Some("status")) => Class::Observe,
             Some("ask") => Class::Unknown, // the Agent does not ask itself
+            // Looking at skills is fine; installing, removing or restocking them is Control's.
+            Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
+            Some("skills") => Class::Irreversible,
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting

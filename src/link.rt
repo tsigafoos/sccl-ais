@@ -85,6 +85,18 @@ fn stick_partitions() -> Vec<String> {
         .collect()
 }
 
+/// Runs `f` on each of the stick's FAT partitions, mounted in turn, and collects what it gives.
+pub fn with_stick<T>(f: impl Fn(&str) -> Vec<T>) -> Vec<T> {
+    let _ = fs::create_dir_all(DROP_MNT);
+    let mut out = Vec::new();
+    for dev in stick_partitions() {
+        if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
+        out.extend(f(DROP_MNT));
+        let _ = sys::umount(DROP_MNT);
+    }
+    out
+}
+
 /// True if the stick's FAT partition holds a key file (read only; nothing is moved).
 pub fn dropped_present() -> bool {
     let _ = fs::create_dir_all(DROP_MNT);
