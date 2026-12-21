@@ -25,6 +25,7 @@ mod policy;
 mod report;
 mod seal;
 mod sys;
+mod tailscale;
 mod transform;
 mod trail;
 mod vault;

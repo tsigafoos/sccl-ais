@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn rsh_udp_send(fd: i32, i: *const u8, il: usize, port: u32, d: *const u8, dl: usize) -> i32;
     fn rsh_udp_recv(fd: i32, b: *mut u8, bl: usize, f: *mut u8, fl: usize, ms: u32) -> i32;
     fn rsh_close(fd: i32);
+    fn rsh_spawn(w: *const u8, wl: usize, l: *const u8, ll: usize) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -52,3 +53,4 @@ pub fn udp_recv(fd: i32, ms: u32) -> Option<(Vec<u8>, [u8; 4])> {
     if n <= 0 { return None; } buf.truncate(n as usize); Some((buf, from))
 }
 pub fn close(fd: i32) { unsafe { rsh_close(fd) } }
+pub fn spawn(w: &[u8], log: &str) -> i32 { unsafe { rsh_spawn(w.as_ptr(), w.len(), log.as_ptr(), log.len()) } }

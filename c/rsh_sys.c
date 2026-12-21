@@ -628,3 +628,36 @@ int32_t rsh_udp_recv(int32_t fd, uint8_t *buf, size_t buf_len, uint8_t *from, si
 
 // Closes a socket or file descriptor.
 void rsh_close(int32_t fd) { sc1(SYS_close, fd); }
+
+// Starts one program in the background (a daemon such as tailscaled) and does not wait.
+// `words`: as for rsh_run, one stage. Its stdin is /dev/null; stdout and stderr go to
+// `log` (appended). It gets its own session, so it outlives the command that started it;
+// PID 1's reaper collects it if it exits. Gives its pid, or -errno / -1.
+int32_t rsh_spawn(const uint8_t *words, size_t words_len, const uint8_t *log, size_t log_len) {
+    if (words_len < 2 || words[words_len - 1] != 0 || words[words_len - 2] != 0) return -1;
+    char *argv[MAX_ARGS + 1];
+    int argc = 0;
+    size_t i = 0;
+    while (i < words_len && words[i] != 0) {
+        if (argc >= MAX_ARGS) return -1;
+        argv[argc++] = (char *)&words[i];
+        while (i < words_len && words[i] != 0) i++;
+        i++;
+    }
+    if (argc == 0 || i != words_len - 1) return -1;  // exactly one stage
+    argv[argc] = 0;
+    char log_path[PATH_MAX_LEN];
+    if (!to_path(log_path, log, log_len)) return -22;
+    long pid = sc0(SYS_fork);
+    if (pid != 0) return (int32_t)pid;
+    reset_signals();
+    sc0(SYS_setsid);
+    long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    if (null >= 0) sc2(SYS_dup2, null, 0);
+    long fd = sc4(SYS_openat, AT_FDCWD, log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        sc2(SYS_dup2, fd, 1);
+        sc2(SYS_dup2, fd, 2);
+    }
+    exec_stage(argv);
+}

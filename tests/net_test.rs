@@ -117,6 +117,7 @@ mod sys {
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
     pub fn if_up(_: &str, _: bool) -> i32 { -1 }
+    pub fn spawn(_: &[u8], _: &str) -> i32 { -1 }
 }
 mod net {
     pub fn carrier(_: &str) -> bool { false }
@@ -163,4 +164,17 @@ fn network_blocks_are_hex_and_replace_on_rejoin() {
     assert_eq!(blocks[0].0, "486f6d65");
     assert!(blocks[0].1.contains("password2"));
     assert!(!conf.contains("password1"));
+}
+
+#[path = "../src/tailscale.rt"]
+mod tailscale;
+
+#[test]
+fn tailscale_keeps_our_dns_and_firewall() {
+    let a = tailscale::up_args("sccl", true);
+    assert!(a.contains(&"--accept-dns=false"));
+    assert!(a.contains(&"--netfilter-mode=off"));
+    assert!(a.contains(&"--qr"));
+    assert_eq!(a[a.iter().position(|x| *x == "--hostname").unwrap() + 1], "sccl");
+    assert_eq!(tailscale::words(&["a", "bc"]), b"a\0bc\0\0".to_vec());
 }

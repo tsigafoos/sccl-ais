@@ -122,6 +122,11 @@ boot/build-initramfs.sh out/rsh-standin out/net.cpio.gz --vault-tools --net-tool
   --firmware /usr/lib/firmware/regulatory.db --firmware /usr/lib/firmware/regulatory.db.p7s
 ```
 
+Tailscale: build with `--tailscale` (ships the host's tailscaled/tailscale and CA bundle). `ais net tailscale up`
+prints a login link and QR code; approve it from a signed-in device. The machine key lives in `/vault/tailscale`
+(sealed with the vault), so later boots reconnect on their own. `ais net tailscale` shows status; also `ip`,
+`ping HOST`, `down`, `logout`. AIS keeps its own DNS (`--accept-dns=false`) and has no firewall (`--netfilter-mode=off`).
+
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
 
 ## Bootable USB

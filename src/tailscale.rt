@@ -1,0 +1,103 @@
+//! Tailscale: joins the Controller's tailnet so AIS can reach machines on it (Ollama on OMEN)
+//! from any network. Uses the official tailscaled/tailscale, shipped with
+//! build-initramfs.sh --tailscale. Its machine state lives in the vault (sealed with it), so a
+//! stick stays signed in across reboots and a copy without the access code can't impersonate it.
+
+use crate::sys;
+use std::fs;
+use std::thread;
+use std::time::Duration;
+
+const DAEMON: &str = "/sbin/tailscaled";
+const CLI: &str = "/sbin/tailscale";
+/// State (keys) in the vault.
+pub const STATE_DIR: &str = "/vault/tailscale";
+const SOCKET: &str = "/run/tailscale/tailscaled.sock";
+const LOG: &str = "/tmp/tailscaled.log";
+
+/// Words for `sys::run`/`sys::spawn`: each ends in NUL, one more NUL ends the stage.
+pub fn words(args: &[&str]) -> Vec<u8> {
+    let mut w = Vec::new();
+    for a in args {
+        w.extend_from_slice(a.as_bytes());
+        w.push(0);
+    }
+    w.push(0);
+    w
+}
+
+/// The `tailscale up` arguments. AIS keeps its own DNS and has no firewall to manage.
+pub fn up_args<'a>(hostname: &'a str, qr: bool) -> Vec<&'a str> {
+    let mut a = vec![CLI, "--socket", SOCKET, "up", "--hostname", hostname, "--accept-dns=false",
+        "--netfilter-mode=off", "--timeout=10m"];
+    if qr {
+        a.push("--qr");
+    }
+    a
+}
+
+/// True if this image carries Tailscale.
+pub fn available() -> bool {
+    fs::metadata(DAEMON).is_ok() && fs::metadata(CLI).is_ok()
+}
+
+/// True once this machine has signed in at least once (state saved in the vault).
+pub fn enrolled() -> bool {
+    fs::metadata(format!("{STATE_DIR}/tailscaled.state")).is_ok()
+}
+
+fn running() -> bool {
+    fs::metadata(SOCKET).is_ok()
+}
+
+/// Starts tailscaled if it isn't running. Gives an error text if it won't.
+pub fn start() -> Result<(), String> {
+    if !available() {
+        return Err("this image has no Tailscale (build with --tailscale)".to_string());
+    }
+    if running() {
+        return Ok(());
+    }
+    let _ = fs::create_dir_all("/run/tailscale");
+    let _ = fs::create_dir_all(STATE_DIR);
+    let state = format!("{STATE_DIR}/tailscaled.state");
+    let pid = sys::spawn(&words(&[DAEMON, "--state", &state, "--statedir", STATE_DIR, "--socket", SOCKET,
+        "--tun", "tailscale0"]), LOG);
+    if pid <= 0 {
+        return Err("tailscaled would not start".to_string());
+    }
+    for _ in 0..40 {
+        if running() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("tailscaled did not come up; see {LOG}"))
+}
+
+/// Signs in (first time: prints a login link and QR code to approve from another device),
+/// or reconnects. Output goes to the terminal. Gives the exit status.
+pub fn up(hostname: &str, qr: bool) -> Result<i32, String> {
+    start()?;
+    Ok(sys::run(&words(&up_args(hostname, qr)), b"", b"", false))
+}
+
+/// Runs a tailscale subcommand on the terminal (status, ip, ping HOST, down, logout).
+pub fn cli(args: &[&str]) -> Result<i32, String> {
+    start()?;
+    let mut a = vec![CLI, "--socket", SOCKET];
+    a.extend_from_slice(args);
+    Ok(sys::run(&words(&a), b"", b"", false))
+}
+
+/// This machine's tailnet IPv4, if connected.
+pub fn ip() -> Option<String> {
+    if !running() {
+        return None;
+    }
+    let out = "/tmp/.ais-tsip";
+    let st = sys::run(&words(&[CLI, "--socket", SOCKET, "ip", "-4"]), b"", out.as_bytes(), false);
+    let text = fs::read_to_string(out).unwrap_or_default();
+    let _ = fs::remove_file(out);
+    if st != 0 { None } else { text.lines().next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty()) }
+}

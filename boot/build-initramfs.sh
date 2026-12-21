@@ -16,6 +16,7 @@
 #               libraries and loader) in /sbin, so the wizard can grow and seal
 #               the vault (LUKS2). Taken from the build host.
 #   --net-tools     ship wpa_supplicant and wpa_cli (Wi-Fi), from the build host.
+#   --tailscale     ship tailscaled and tailscale (from the build host) and its CA bundle.
 #   --firmware FILE put FILE in /lib/firmware (repeatable; .zst/.xz are unpacked),
 #               e.g. /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst for a Surface Pro 7,
 #               plus /usr/lib/firmware/regulatory.db and regulatory.db.p7s (Wi-Fi country rules).
@@ -33,6 +34,7 @@ extra=""
 kver=""
 vtools=0
 ntools=0
+tscale=0
 firmware=()
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --modules) kver=${2:?--modules needs a kernel version}; shift ;;
     --vault-tools) vtools=1 ;;
     --net-tools) ntools=1 ;;
+    --tailscale) tscale=1 ;;
     --firmware) firmware+=("${2:?--firmware needs a file}"); shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -141,6 +144,20 @@ if [[ $ntools == 1 ]]; then
   done
   mkdir -p "$root/run/wpa_supplicant"
   echo "net tools: wpa_supplicant wpa_cli"
+fi
+
+if [[ $tscale == 1 ]]; then
+  for t in tailscaled tailscale; do
+    p=$(host_tool "$t")
+    [[ -n $p ]] || { echo "$t not found (Arch: pacman -S tailscale)" >&2; exit 1; }
+    ship "$p" "/sbin/$t"
+  done
+  # Root certificates for reaching Tailscale's coordination server over HTTPS.
+  for ca in /etc/ssl/certs/ca-certificates.crt /etc/ca-certificates/extracted/tls-ca-bundle.pem; do
+    if [[ -f $ca ]]; then install -D -m 0644 "$(readlink -f "$ca")" "$root/etc/ssl/certs/ca-certificates.crt"; break; fi
+  done
+  mkdir -p "$root/run/tailscale"
+  echo "tailscale: tailscaled tailscale"
 fi
 
 for f in "${firmware[@]}"; do
