@@ -60,6 +60,7 @@ boot/run-qemu.sh        boot kernel + initramfs on this terminal
 boot/make-usb-image.sh  one UEFI file (kernel + initramfs + cmdline) on a FAT disk image
 boot/run-qemu-uefi.sh   boot that image in QEMU with OVMF, like a real PC
 boot/build-standin.sh   build rsh with rustc instead of Rattle, to test now
+boot/build-rattle.sh    build rsh with the real Rattle compiler (on the Rattle build box)
 standin/                the tested stand-in build: initramfs + USB image (not Rattle-compiled)
 ```
 
@@ -75,20 +76,22 @@ standin/                the tested stand-in build: initramfs + USB image (not Ra
 ```sh
 sudo apt install qemu-system-x86 cpio ovmf systemd-ukify systemd-boot-efi gdisk mtools dosfstools busybox-static
 
-# 1. Build. GUESS: run from a Bazel module that depends on @rattle (rattle/tests/outside).
-bazel build //shell:rsh
+# 1. Build with the real Rattle compiler (writes out/rsh-rattle)
+boot/build-rattle.sh
 
 # 2. Kernel: Ubuntu's own works. It's root-only, so copy it.
 sudo cp /boot/vmlinuz-$(uname -r) out/vmlinuz && sudo chown $USER out/vmlinuz
 
 # 3. QEMU on this terminal
-boot/build-initramfs.sh bazel-bin/shell/rsh out/initramfs.cpio.gz
+boot/build-initramfs.sh out/rsh-rattle out/initramfs.cpio.gz --net-tools
 boot/run-qemu.sh out/vmlinuz out/initramfs.cpio.gz           # Ctrl-A X quits
 ```
 
 Add `--busybox` to get grep, vi and the rest as programs to run. Leave it out for an all-Rattle userland.
 
 To test today without Rattle, use `boot/build-standin.sh` in step 1, or boot `standin/rsh-usb-standin.img` directly with `boot/run-qemu-uefi.sh`.
+
+With Rattle bootstrapped on an x86-64 build box, `boot/build-rattle.sh` builds the real binary (out/rsh-rattle). It boots as PID 1 and passes the same QEMU steps as the stand-in: wizard, sealed vault, network, clock, QR pairing and `ais ask`. It compiles but is not yet proven.
 
 ## AIS kernel
 
