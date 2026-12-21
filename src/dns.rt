@@ -1,0 +1,82 @@
+//! DNS (RFC 1035) stub resolver: builds an A query, reads the answer's IPv4 addresses.
+//! Pure byte work; the UDP exchange lives in net.rt.
+
+/// An A-record query for `name`, recursion desired. None if the name isn't a valid host name.
+pub fn query(id: u16, name: &str) -> Option<Vec<u8>> {
+    let name = name.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    let mut p = Vec::new();
+    p.extend_from_slice(&id.to_be_bytes());
+    p.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return None;
+        }
+        p.push(label.len() as u8);
+        p.extend_from_slice(label.as_bytes());
+    }
+    p.extend_from_slice(&[0, 0, 1, 0, 1]);
+    Some(p)
+}
+
+/// What came back.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Found(Vec<[u8; 4]>),
+    NoSuchName,
+    Failed(u8),
+}
+
+/// Skips a (possibly compressed) name at `i`. Gives the index after it.
+fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = *p.get(i)? as usize;
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            p.get(i + 1)?;
+            return Some(i + 2);
+        }
+        i += 1 + len;
+    }
+}
+
+fn u16_at(p: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?]))
+}
+
+/// Reads a reply to query `id`. None if it isn't one, or is malformed.
+pub fn parse(p: &[u8], id: u16) -> Option<Answer> {
+    if p.len() < 12 || u16_at(p, 0)? != id || p[2] & 0x80 == 0 {
+        return None;
+    }
+    let rcode = p[3] & 0x0F;
+    if rcode == 3 {
+        return Some(Answer::NoSuchName);
+    }
+    if rcode != 0 {
+        return Some(Answer::Failed(rcode));
+    }
+    let qd = u16_at(p, 4)?;
+    let an = u16_at(p, 6)?;
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_name(p, i)? + 4;
+    }
+    let mut ips = Vec::new();
+    for _ in 0..an {
+        i = skip_name(p, i)?;
+        let kind = u16_at(p, i)?;
+        let class = u16_at(p, i + 2)?;
+        let len = u16_at(p, i + 8)? as usize;
+        let data = p.get(i + 10..i + 10 + len)?;
+        if kind == 1 && class == 1 && len == 4 {
+            ips.push([data[0], data[1], data[2], data[3]]);
+        }
+        i += 10 + len;
+    }
+    Some(Answer::Found(ips))
+}

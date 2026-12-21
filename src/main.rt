@@ -13,11 +13,14 @@
 
 mod ais;
 mod conf;
+mod dhcp;
+mod dns;
 mod format;
 mod inspect;
 mod intel;
 mod lineedit;
 mod missions;
+mod net;
 mod policy;
 mod report;
 mod seal;
@@ -25,6 +28,7 @@ mod sys;
 mod transform;
 mod trail;
 mod vault;
+mod wifi;
 mod wizard;
 mod zones;
 

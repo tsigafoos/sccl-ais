@@ -15,6 +15,9 @@
 #   --vault-tools   ship cryptsetup, mke2fs and sgdisk (with their shared
 #               libraries and loader) in /sbin, so the wizard can grow and seal
 #               the vault (LUKS2). Taken from the build host.
+#   --net-tools     ship wpa_supplicant and wpa_cli (Wi-Fi), from the build host.
+#   --firmware FILE put FILE in /lib/firmware (repeatable; .zst/.xz are unpacked),
+#               e.g. /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst for a Surface Pro 7.
 #
 # Needs: cpio, gzip. No root: /dev/console comes from the kernel's built-in
 # initramfs, and rsh mounts devtmpfs on /dev at start.
@@ -28,12 +31,16 @@ busybox=0
 extra=""
 kver=""
 vtools=0
+ntools=0
+firmware=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --busybox) busybox=1 ;;
     --extra) extra=${2:?--extra needs a folder}; shift ;;
     --modules) kver=${2:?--modules needs a kernel version}; shift ;;
     --vault-tools) vtools=1 ;;
+    --net-tools) ntools=1 ;;
+    --firmware) firmware+=("${2:?--firmware needs a file}"); shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -97,26 +104,56 @@ if [[ -n $kver ]]; then
   echo "modules: $(wc -l < "$root/lib/rsh-modules/order") of ${#mods[@]} found for $kver"
 fi
 
+# Copies a binary and every library ldd lists for it (with the loader) to the
+# same path in the image, so dynamic tools run from the initramfs.
+ship() {
+  local bin=$1 dest=$2 lib
+  install -D -m 0755 "$bin" "$root$dest"
+  for lib in $(ldd "$bin" | grep -o '/[^ ]*' | sort -u); do
+    [[ -e $root$lib ]] || install -D -m 0755 "$(readlink -f "$lib")" "$root$lib"
+  done
+}
+# Finds a host tool in PATH or the sbin folders.
+host_tool() {
+  local p
+  p=$(command -v "$1" || true)
+  [[ -z $p && -x /sbin/$1 ]] && p=/sbin/$1
+  [[ -z $p && -x /usr/sbin/$1 ]] && p=/usr/sbin/$1
+  echo "$p"
+}
+
 if [[ $vtools == 1 ]]; then
-  # Copies a binary and every library ldd lists for it (with the loader) to the
-  # same path in the image, so dynamic tools run from the initramfs.
-  ship() {
-    local bin=$1 dest=$2 lib
-    install -D -m 0755 "$bin" "$root$dest"
-    for lib in $(ldd "$bin" | grep -o '/[^ ]*' | sort -u); do
-      [[ -e $root$lib ]] || install -D -m 0755 "$(readlink -f "$lib")" "$root$lib"
-    done
-  }
   for t in cryptsetup mke2fs sgdisk; do
-    p=$(command -v "$t" || true)
-    [[ -z $p && -x /sbin/$t ]] && p=/sbin/$t
-    [[ -z $p && -x /usr/sbin/$t ]] && p=/usr/sbin/$t
+    p=$(host_tool "$t")
     [[ -n $p ]] || { echo "$t not found (Arch: pacman -S cryptsetup e2fsprogs gptfdisk)" >&2; exit 1; }
     ship "$p" "/sbin/$t"
   done
   mkdir -p "$root/run/cryptsetup" "$root/dev/mapper"
   echo "vault tools: cryptsetup mke2fs sgdisk ($(du -sh "$root" | cut -f1) so far)"
 fi
+
+if [[ $ntools == 1 ]]; then
+  for t in wpa_supplicant wpa_cli; do
+    p=$(host_tool "$t")
+    [[ -n $p ]] || { echo "$t not found (Arch: pacman -S wpa_supplicant)" >&2; exit 1; }
+    ship "$p" "/sbin/$t"
+  done
+  mkdir -p "$root/run/wpa_supplicant"
+  echo "net tools: wpa_supplicant wpa_cli"
+fi
+
+for f in "${firmware[@]}"; do
+  [[ -f $f ]] || { echo "no firmware file $f" >&2; exit 1; }
+  mkdir -p "$root/lib/firmware"
+  base=$(basename "$f")
+  name=${base%.zst}; name=${name%.xz}
+  case $f in
+    *.zst) zstd -qdc "$f" > "$root/lib/firmware/$name" ;;
+    *.xz) xz -dc "$f" > "$root/lib/firmware/$name" ;;
+    *) cp "$f" "$root/lib/firmware/$name" ;;
+  esac
+  echo "firmware: $name"
+done
 
 # Sample files for `ais inspect` (read-only demo data).
 here=$(cd "$(dirname "$0")/.." && pwd)

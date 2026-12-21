@@ -12,6 +12,14 @@ unsafe extern "C" {
     fn rsh_umount(t: *const u8, tl: usize) -> i32;
     fn rsh_rereadpt(d: *const u8, dl: usize) -> i32;
     fn rsh_sethostname(n: *const u8, nl: usize) -> i32;
+    fn rsh_if_info(n: *const u8, nl: usize, o: *mut u8, ol: usize) -> i32;
+    fn rsh_if_up(n: *const u8, nl: usize, up: u32) -> i32;
+    fn rsh_if_addr(n: *const u8, nl: usize, i: *const u8, il: usize, m: *const u8, ml: usize) -> i32;
+    fn rsh_route_default(n: *const u8, nl: usize, g: *const u8, gl: usize) -> i32;
+    fn rsh_udp_open(n: *const u8, nl: usize, port: u32) -> i32;
+    fn rsh_udp_send(fd: i32, i: *const u8, il: usize, port: u32, d: *const u8, dl: usize) -> i32;
+    fn rsh_udp_recv(fd: i32, b: *mut u8, bl: usize, f: *mut u8, fl: usize, ms: u32) -> i32;
+    fn rsh_close(fd: i32);
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -26,3 +34,21 @@ pub fn raw(on: bool) -> bool { unsafe { rsh_raw(on as u32) == 0 } }
 pub fn umount(t: &str) -> i32 { unsafe { rsh_umount(t.as_ptr(), t.len()) } }
 pub fn reread_partitions(d: &str) -> i32 { unsafe { rsh_rereadpt(d.as_ptr(), d.len()) } }
 pub fn set_hostname(n: &str) -> i32 { unsafe { rsh_sethostname(n.as_ptr(), n.len()) } }
+pub struct IfInfo { pub up: bool, pub mac: [u8; 6], pub ip: [u8; 4], pub mask: [u8; 4] }
+pub fn if_info(name: &str) -> Option<IfInfo> {
+    let mut o = [0u8; 18];
+    if unsafe { rsh_if_info(name.as_ptr(), name.len(), o.as_mut_ptr(), o.len()) } != 0 { return None; }
+    let flags = o[0] as u16 | (o[1] as u16) << 8;
+    Some(IfInfo { up: flags & 1 != 0, mac: [o[2], o[3], o[4], o[5], o[6], o[7]], ip: [o[8], o[9], o[10], o[11]], mask: [o[12], o[13], o[14], o[15]] })
+}
+pub fn if_up(name: &str, up: bool) -> i32 { unsafe { rsh_if_up(name.as_ptr(), name.len(), up as u32) } }
+pub fn if_addr(name: &str, ip: [u8; 4], mask: [u8; 4]) -> i32 { unsafe { rsh_if_addr(name.as_ptr(), name.len(), ip.as_ptr(), 4, mask.as_ptr(), 4) } }
+pub fn route_default(name: &str, gw: [u8; 4]) -> i32 { unsafe { rsh_route_default(name.as_ptr(), name.len(), gw.as_ptr(), 4) } }
+pub fn udp_open(name: &str, port: u16) -> i32 { unsafe { rsh_udp_open(name.as_ptr(), name.len(), port as u32) } }
+pub fn udp_send(fd: i32, ip: [u8; 4], port: u16, data: &[u8]) -> i32 { unsafe { rsh_udp_send(fd, ip.as_ptr(), 4, port as u32, data.as_ptr(), data.len()) } }
+pub fn udp_recv(fd: i32, ms: u32) -> Option<(Vec<u8>, [u8; 4])> {
+    let mut buf = vec![0u8; 1500]; let mut from = [0u8; 4];
+    let n = unsafe { rsh_udp_recv(fd, buf.as_mut_ptr(), buf.len(), from.as_mut_ptr(), 4, ms) };
+    if n <= 0 { return None; } buf.truncate(n as usize); Some((buf, from))
+}
+pub fn close(fd: i32) { unsafe { rsh_close(fd) } }

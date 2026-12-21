@@ -29,4 +29,5 @@ qemu-system-x86_64 "${accel[@]}" "${display[@]}" -m 512M -machine q35 \
   -drive if=pflash,format=raw,file="$vars" \
   -drive if=none,id=stick,format=raw,file="$img" \
   -device qemu-xhci -device usb-storage,drive=stick -device usb-kbd \
+  -nic "${QEMU_NIC:-user,model=virtio-net-pci}" \
   -no-reboot

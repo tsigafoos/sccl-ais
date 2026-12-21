@@ -1,0 +1,244 @@
+//! Wi-Fi via wpa_supplicant (shipped in the image with build-initramfs.sh --net-tools).
+//! AIS writes the wpa_supplicant config itself; saved networks live in the sealed vault.
+//! Pure parts (scan parsing, config text, passphrase rules) are host-tested.
+
+use crate::sys;
+use std::fs;
+use std::thread;
+use std::time::Duration;
+
+const SUPPLICANT: &str = "/sbin/wpa_supplicant";
+const CLI: &str = "/sbin/wpa_cli";
+const CTRL: &str = "/run/wpa_supplicant";
+/// Running config (RAM).
+const RUN_CONF: &str = "/run/ais-wpa.conf";
+/// Saved networks (in the vault: sealed when the vault is).
+pub const SAVED: &str = "/vault/net/wifi.conf";
+const SCAN_OUT: &str = "/tmp/.ais-scan";
+
+/// A network seen in a scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub ssid: String,
+    pub signal: i32,
+    pub secured: bool,
+    pub freq: u32,
+}
+
+/// Reads `wpa_cli scan_results`: one network per SSID (strongest), strongest first. Hidden ones are left out.
+pub fn parse_scan(text: &str) -> Vec<Seen> {
+    let mut out: Vec<Seen> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.splitn(5, '\t').collect();
+        if f.len() < 5 || f[4].is_empty() {
+            continue;
+        }
+        let (Ok(freq), Ok(signal)) = (f[1].parse(), f[2].parse()) else { continue };
+        let ssid = unescape(f[4]);
+        let secured = f[3].contains("WPA") || f[3].contains("RSN") || f[3].contains("WEP") || f[3].contains("SAE");
+        match out.iter_mut().find(|s| s.ssid == ssid) {
+            Some(s) if s.signal >= signal => {}
+            Some(s) => { s.signal = signal; s.freq = freq; s.secured = secured; }
+            None => out.push(Seen { ssid, signal, secured, freq }),
+        }
+    }
+    out.sort_by(|a, b| b.signal.cmp(&a.signal));
+    out
+}
+
+/// wpa_cli prints SSID bytes outside printable ASCII as \xNN; turn them back into text.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
+            if let Ok(v) = u8::from_str_radix(&s[i + 2..i + 4], 16) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        if b[i] == b'\\' && i + 1 < b.len() {
+            out.push(b[i + 1]);
+            i += 2;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Signal as 0-4 bars.
+pub fn bars(dbm: i32) -> &'static str {
+    match dbm {
+        d if d >= -55 => "||||",
+        d if d >= -67 => "|||.",
+        d if d >= -75 => "||..",
+        d if d >= -85 => "|...",
+        _ => "....",
+    }
+}
+
+/// A WPA passphrase must be 8 to 63 printable ASCII characters. Gives why not, if it isn't.
+pub fn check_passphrase(p: &str) -> Result<(), String> {
+    if p.len() < 8 || p.len() > 63 {
+        return Err("a Wi-Fi password is 8 to 63 characters".to_string());
+    }
+    if !p.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err("the password has characters Wi-Fi passwords can't hold".to_string());
+    }
+    Ok(())
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The network block for `ssid` (hex, so any SSID is safe) with `pass` (None = open network).
+pub fn network_block(ssid: &str, pass: Option<&str>) -> String {
+    match pass {
+        // wpa_supplicant reads psk="..." up to the LAST quote, so quotes inside are fine;
+        // check_passphrase has already ruled out newlines and control characters.
+        Some(p) => format!("network={{\n\tssid={}\n\tpsk=\"{}\"\n\tkey_mgmt=WPA-PSK SAE\n\tieee80211w=1\n}}\n", hex(ssid), p),
+        None => format!("network={{\n\tssid={}\n\tkey_mgmt=NONE\n}}\n", hex(ssid)),
+    }
+}
+
+/// The SSIDs (hex) already in a saved config, so a re-join replaces rather than duplicates.
+pub fn saved_blocks(conf: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut ssid = String::new();
+    for line in conf.lines() {
+        if line.starts_with("network={") {
+            cur = format!("{line}\n");
+            ssid.clear();
+        } else if !cur.is_empty() {
+            cur.push_str(line);
+            cur.push('\n');
+            if let Some(v) = line.trim().strip_prefix("ssid=") {
+                ssid = v.to_string();
+            }
+            if line.trim() == "}" {
+                out.push((ssid.clone(), cur.clone()));
+                cur.clear();
+            }
+        }
+    }
+    out
+}
+
+/// The saved config with `ssid`'s block replaced (or added) by `block`, newest first.
+pub fn save_into(conf: &str, ssid: &str, block: &str) -> String {
+    let mut text = String::from(block);
+    for (h, b) in saved_blocks(conf) {
+        if h != hex(ssid) {
+            text.push_str(&b);
+        }
+    }
+    text
+}
+
+fn header() -> String {
+    format!("ctrl_interface={CTRL}\nupdate_config=0\nap_scan=1\n\n")
+}
+
+fn tool(args: &[&str], output: &str) -> i32 {
+    let mut w = Vec::new();
+    for a in args {
+        w.extend_from_slice(a.as_bytes());
+        w.push(0);
+    }
+    w.push(0);
+    if output.is_empty() { sys::run_quiet(&w) } else { sys::run(&w, b"", output.as_bytes(), false) }
+}
+
+/// True if this image carries wpa_supplicant.
+pub fn available() -> bool {
+    fs::metadata(SUPPLICANT).is_ok() && fs::metadata(CLI).is_ok()
+}
+
+/// (Re)starts wpa_supplicant on `iface` with the saved networks. Gives an error text on failure.
+pub fn start(iface: &str) -> Result<(), String> {
+    if !available() {
+        return Err("this image has no Wi-Fi tools (build with --net-tools)".to_string());
+    }
+    let _ = tool(&[CLI, "-p", CTRL, "-i", iface, "terminate"], "");
+    thread::sleep(Duration::from_millis(300));
+    let _ = fs::create_dir_all(CTRL);
+    let saved = fs::read_to_string(SAVED).unwrap_or_default();
+    write_private(RUN_CONF, &format!("{}{}", header(), saved))?;
+    let _ = sys::if_up(iface, true);
+    if tool(&[SUPPLICANT, "-B", "-q", "-D", "nl80211", "-i", iface, "-c", RUN_CONF], "") != 0 {
+        return Err(format!("wpa_supplicant would not start on {iface}"));
+    }
+    Ok(())
+}
+
+fn write_private(path: &str, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Scans on `iface` (starting wpa_supplicant if needed) and gives what it saw.
+pub fn scan(iface: &str) -> Result<Vec<Seen>, String> {
+    if fs::metadata(format!("{CTRL}/{iface}")).is_err() {
+        start(iface)?;
+    }
+    let _ = tool(&[CLI, "-p", CTRL, "-i", iface, "scan"], "");
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(1000));
+        let _ = tool(&[CLI, "-p", CTRL, "-i", iface, "scan_results"], SCAN_OUT);
+        seen = parse_scan(&fs::read_to_string(SCAN_OUT).unwrap_or_default());
+        if seen.len() >= 3 {
+            break;
+        }
+    }
+    let _ = fs::remove_file(SCAN_OUT);
+    Ok(seen)
+}
+
+/// Saves `ssid` (with `pass`, or open) to the vault, restarts wpa_supplicant and waits up to 20 s
+/// for it to associate. Gives an error text if it doesn't.
+pub fn join(iface: &str, ssid: &str, pass: Option<&str>) -> Result<(), String> {
+    if let Some(p) = pass {
+        check_passphrase(p)?;
+    }
+    let _ = fs::create_dir_all("/vault/net");
+    let old = fs::read_to_string(SAVED).unwrap_or_default();
+    write_private(SAVED, &save_into(&old, ssid, &network_block(ssid, pass)))?;
+    start(iface)?;
+    for _ in 0..80 {
+        if crate::net::carrier(iface) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("could not join {ssid} (wrong password, or out of range)"))
+}
+
+/// Removes `ssid` from the saved networks. Gives true if it was there.
+pub fn forget(ssid: &str) -> bool {
+    let old = fs::read_to_string(SAVED).unwrap_or_default();
+    let blocks = saved_blocks(&old);
+    if !blocks.iter().any(|(h, _)| *h == hex(ssid)) {
+        return false;
+    }
+    let text: String = blocks.into_iter().filter(|(h, _)| *h != hex(ssid)).map(|(_, b)| b).collect();
+    write_private(SAVED, &text).is_ok()
+}
+
+/// Names of the saved networks.
+pub fn saved() -> Vec<String> {
+    let conf = fs::read_to_string(SAVED).unwrap_or_default();
+    saved_blocks(&conf).into_iter().map(|(h, _)| {
+        let bytes: Vec<u8> = (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
+        String::from_utf8_lossy(&bytes).to_string()
+    }).collect()
+}

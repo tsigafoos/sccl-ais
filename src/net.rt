@@ -1,0 +1,214 @@
+//! Network: interfaces, DHCP lease, DNS lookups. Protocol bytes are in dhcp.rt and dns.rt;
+//! sockets and ioctls are the C edge (sys.rt). Wi-Fi joins via wpa_supplicant (wifi.rt).
+
+use crate::dhcp::{self, Reply};
+use crate::dns::{self, Answer};
+use crate::sys;
+use std::fs;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Where the nameservers from the lease go (RAM; also read by any shipped tool).
+pub const RESOLV: &str = "/etc/resolv.conf";
+
+/// One network interface.
+pub struct Iface {
+    pub name: String,
+    pub wireless: bool,
+}
+
+/// Every interface except loopback, wired first, by name.
+pub fn interfaces() -> Vec<Iface> {
+    let mut out = Vec::new();
+    if let Ok(dir) = fs::read_dir("/sys/class/net") {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "lo" {
+                continue;
+            }
+            let wireless = fs::metadata(format!("/sys/class/net/{name}/wireless")).is_ok()
+                || fs::metadata(format!("/sys/class/net/{name}/phy80211")).is_ok();
+            out.push(Iface { name, wireless });
+        }
+    }
+    out.sort_by(|a, b| (a.wireless, &a.name).cmp(&(b.wireless, &b.name)));
+    out
+}
+
+/// True when the link has a carrier (cable in, or Wi-Fi associated).
+pub fn carrier(name: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{name}/carrier")).map(|s| s.trim() == "1").unwrap_or(false)
+}
+
+/// Loopback up at 127.0.0.1/8.
+pub fn loopback() {
+    let _ = sys::if_up("lo", true);
+    let _ = sys::if_addr("lo", [127, 0, 0, 1], [255, 0, 0, 0]);
+}
+
+fn xid() -> u32 {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    (t as u32) ^ ((t >> 32) as u32) ^ std::process::id()
+}
+
+/// Sends `packet` (broadcast) up to 3 times and waits for a reply of one of `kinds`.
+fn exchange(fd: i32, packet: &[u8], id: u32, mac: [u8; 6], kinds: &[u8]) -> Option<Reply> {
+    for attempt in 0..3u32 {
+        if sys::udp_send(fd, [255, 255, 255, 255], 67, packet) < 0 {
+            return None;
+        }
+        let waited = SystemTime::now();
+        let budget = 2000 + attempt * 1000;
+        loop {
+            let spent = waited.elapsed().map(|d| d.as_millis() as u32).unwrap_or(budget);
+            if spent >= budget {
+                break;
+            }
+            if let Some((bytes, _)) = sys::udp_recv(fd, budget - spent) {
+                if let Some(r) = dhcp::parse(&bytes, id, mac) {
+                    if kinds.contains(&r.kind) {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Brings `name` up, gets a DHCP lease and applies it (address, default route, nameservers).
+pub fn lease(name: &str, hostname: &str) -> Result<Reply, String> {
+    let info = sys::if_info(name).ok_or(format!("no interface {name}"))?;
+    if sys::if_up(name, true) != 0 {
+        return Err(format!("{name} would not come up"));
+    }
+    for _ in 0..20 {
+        if carrier(name) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    if !carrier(name) {
+        return Err(format!("{name}: no link (cable unplugged, or Wi-Fi not joined)"));
+    }
+    let fd = sys::udp_open(name, 68);
+    if fd < 0 {
+        return Err(format!("{name}: no DHCP socket ({fd})"));
+    }
+    let id = xid();
+    let result = (|| {
+        let offer = exchange(fd, &dhcp::discover(id, info.mac, hostname), id, info.mac, &[dhcp::OFFER])
+            .ok_or("no DHCP offer (is there a router on this network?)".to_string())?;
+        let ack = exchange(fd, &dhcp::request(id, info.mac, offer.ip, offer.server, hostname), id, info.mac,
+            &[dhcp::ACK, dhcp::NAK]).ok_or("the DHCP server stopped answering".to_string())?;
+        if ack.kind == dhcp::NAK {
+            return Err("the DHCP server refused the address".to_string());
+        }
+        Ok(ack)
+    })();
+    sys::close(fd);
+    let ack = result?;
+    let mask = if ack.mask == [0; 4] { [255, 255, 255, 0] } else { ack.mask };
+    if sys::if_addr(name, ack.ip, mask) != 0 {
+        return Err(format!("{name}: could not set {}", dhcp::show(ack.ip)));
+    }
+    if let Some(gw) = ack.router {
+        if sys::route_default(name, gw) != 0 {
+            return Err(format!("{name}: could not route via {}", dhcp::show(gw)));
+        }
+    }
+    let mut resolv = String::new();
+    for ns in &ack.dns {
+        resolv.push_str(&format!("nameserver {}\n", dhcp::show(*ns)));
+    }
+    if !ack.domain.is_empty() {
+        resolv.push_str(&format!("search {}\n", ack.domain));
+    }
+    let _ = fs::write(RESOLV, resolv);
+    Ok(ack)
+}
+
+/// The nameservers in RESOLV.
+pub fn nameservers() -> Vec<[u8; 4]> {
+    fs::read_to_string(RESOLV).unwrap_or_default().lines()
+        .filter_map(|l| l.strip_prefix("nameserver ")).filter_map(dhcp::parse_ip).collect()
+}
+
+/// IPv4 addresses of `host`, asking each nameserver in turn.
+pub fn resolve(host: &str) -> Result<Vec<[u8; 4]>, String> {
+    if let Some(ip) = dhcp::parse_ip(host) {
+        return Ok(vec![ip]);
+    }
+    let servers = nameservers();
+    if servers.is_empty() {
+        return Err("no nameserver yet; run: ais net up".to_string());
+    }
+    let id = (xid() & 0xffff) as u16;
+    let q = dns::query(id, host).ok_or(format!("{host} is not a valid host name"))?;
+    let fd = sys::udp_open("", 0);
+    if fd < 0 {
+        return Err(format!("no DNS socket ({fd})"));
+    }
+    let mut outcome = Err(format!("no answer for {host}"));
+    'servers: for ns in servers {
+        if sys::udp_send(fd, ns, 53, &q) < 0 {
+            continue;
+        }
+        let waited = SystemTime::now();
+        while waited.elapsed().map(|d| d.as_millis()).unwrap_or(3000) < 3000 {
+            let Some((bytes, from)) = sys::udp_recv(fd, 1000) else { continue };
+            if from != ns {
+                continue;
+            }
+            match dns::parse(&bytes, id) {
+                Some(Answer::Found(ips)) if !ips.is_empty() => { outcome = Ok(ips); break 'servers; }
+                Some(Answer::Found(_)) => { outcome = Err(format!("{host} has no IPv4 address")); break 'servers; }
+                Some(Answer::NoSuchName) => { outcome = Err(format!("{host}: no such name")); break 'servers; }
+                Some(Answer::Failed(code)) => { outcome = Err(format!("{host}: nameserver error {code}")); continue 'servers; }
+                None => {}
+            }
+        }
+    }
+    sys::close(fd);
+    outcome
+}
+
+/// The default gateway, from /proc/net/route.
+pub fn gateway() -> Option<(String, [u8; 4])> {
+    let text = fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() > 2 && f[1] == "00000000" {
+            let g = u32::from_str_radix(f[2], 16).ok()?.to_le_bytes();
+            return Some((f[0].to_string(), g));
+        }
+    }
+    None
+}
+
+fn mac_text(m: [u8; 6]) -> String {
+    m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+/// `ais net` status, one line per interface, then route and DNS.
+pub fn status() -> String {
+    let mut s = String::new();
+    let all = interfaces();
+    if all.is_empty() {
+        s.push_str("No network interfaces. The kernel found no network hardware it has a driver for.\n");
+    }
+    for i in &all {
+        let Some(info) = sys::if_info(&i.name) else { continue };
+        let kind = if i.wireless { "wifi " } else { "wired" };
+        let link = if !info.up { "down" } else if carrier(&i.name) { "link" } else { "no link" };
+        let addr = if info.ip == [0; 4] { "-".to_string() } else { format!("{}/{}", dhcp::show(info.ip), dhcp::prefix(info.mask)) };
+        s.push_str(&format!("{:<12} {kind}  {:<8} {:<18} {}\n", i.name, link, addr, mac_text(info.mac)));
+    }
+    match gateway() {
+        Some((dev, gw)) => s.push_str(&format!("route        default via {} on {dev}\n", dhcp::show(gw))),
+        None => s.push_str("route        none\n"),
+    }
+    let ns: Vec<String> = nameservers().into_iter().map(dhcp::show).collect();
+    s.push_str(&format!("dns          {}\n", if ns.is_empty() { "none".to_string() } else { ns.join(", ") }));
+    s
+}

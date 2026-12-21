@@ -107,6 +107,22 @@ At boot one prompt both unlocks the vault and logs in; three wrong codes power o
 when the code changes. There is no recovery: a forgotten code means a lost vault. Spec:
 docs/specs/2026-12-20-ais-sealed-vault-design.md.
 
+## Network
+
+`ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net scan` and
+`ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`.
+DHCP and DNS are AIS's own code (src/dhcp.rt, src/dns.rt); Wi-Fi login is wpa_supplicant. Saved Wi-Fi networks
+live in `/vault/net/wifi.conf`, so they are sealed with the vault. At boot AIS leases on a wired link with a cable
+in, else joins a saved Wi-Fi network. Build the image with `--net-tools` (wpa_supplicant) and the machine's Wi-Fi
+firmware, e.g. for a Surface Pro 7 (Intel AX201):
+
+```sh
+boot/build-initramfs.sh out/rsh-standin out/net.cpio.gz --vault-tools --net-tools \
+  --firmware /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst
+```
+
+QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
+
 ## Bootable USB
 
 ```sh
