@@ -156,6 +156,12 @@ pub fn unlock(dev: &str, code: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Unmounts /vault and closes the mapped vault.
+pub fn lock() {
+    let _ = sys::umount(ROOT);
+    let _ = tool_quiet(&[CRYPTSETUP, "close", "--disable-locks", MAPPED]);
+}
+
 /// The disk a partition belongs to, its partition number and first sector, from sysfs.
 pub fn partition_info(dev: &str) -> Option<(String, String, String)> {
     let name = dev.rsplit('/').next()?;

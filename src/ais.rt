@@ -157,12 +157,15 @@ fn unseal_login(dev: &str, pid1: bool) -> Option<(BTreeMap<String, String>, Stri
         let code = ask_code();
         println!("Verifying...");
         if vault::unlock(dev, &code).is_ok() {
-            if let Some(c) = vault::read_conf() {
-                if seal::check(&code, c.get("seal").map(|s| s.as_str()).unwrap_or("")) {
+            match vault::read_conf() {
+                None => return Some((BTreeMap::new(), code)), // opened, but no configuration yet
+                Some(c) if seal::check(&code, c.get("seal").map(|s| s.as_str()).unwrap_or("")) => {
                     return Some((c, code));
                 }
+                // The vault opened but the code doesn't match the configuration: close it again
+                // rather than treat the vault as unconfigured (which would rerun the wizard).
+                Some(_) => vault::lock(),
             }
-            return Some((BTreeMap::new(), code)); // opened, but no configuration yet
         }
         println!("Verification failed.");
     }
