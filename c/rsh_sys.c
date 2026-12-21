@@ -25,6 +25,7 @@
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigprocmask 14
 #define SYS_ioctl 16
+#define SYS_dup 32
 #define SYS_dup2 33
 #define SYS_fork 57
 #define SYS_execve 59
@@ -40,6 +41,7 @@
 #define SYS_pipe2 293
 #define SYS_finit_module 313
 #define SYS_statfs 137
+#define SYS_clock_settime 227
 
 static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     long ret;
@@ -660,4 +662,41 @@ int32_t rsh_spawn(const uint8_t *words, size_t words_len, const uint8_t *log, si
         sc2(SYS_dup2, fd, 2);
     }
     exec_stage(argv);
+}
+
+// ---- capture (AIS: `ais ask` sends an action's output to the model) ----------
+
+static long saved_out = -1, saved_err = -1;
+
+// Sends this process's stdout and stderr (and so any program it starts) to `path`
+// (created 0600, truncated) until rsh_uncapture. Returns 0, or -errno.
+int32_t rsh_capture(const uint8_t *path, size_t path_len) {
+    char p[PATH_MAX_LEN];
+    if (!to_path(p, path, path_len) || saved_out >= 0) return -22;
+    long fd = sc4(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return (int32_t)fd;
+    saved_out = sc1(SYS_dup, 1);
+    saved_err = sc1(SYS_dup, 2);
+    sc2(SYS_dup2, fd, 1);
+    sc2(SYS_dup2, fd, 2);
+    sc1(SYS_close, fd);
+    return 0;
+}
+
+// Puts stdout and stderr back.
+void rsh_uncapture(void) {
+    if (saved_out < 0) return;
+    sc2(SYS_dup2, saved_out, 1);
+    sc2(SYS_dup2, saved_err, 2);
+    sc1(SYS_close, saved_out);
+    sc1(SYS_close, saved_err);
+    saved_out = saved_err = -1;
+}
+
+// Sets the system clock (CLOCK_REALTIME) to t[0] seconds + t[1] nanoseconds since 1970.
+// Returns 0, or -errno.
+int32_t rsh_set_clock(const uint64_t *t, size_t len) {
+    if (len < 2 || t[1] >= 1000000000ULL) return -22;
+    struct { long sec; long nsec; } ts = { (long)t[0], (long)t[1] };
+    return (int32_t)sc2(SYS_clock_settime, 0 /* CLOCK_REALTIME */, &ts);
 }

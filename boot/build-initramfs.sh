@@ -17,6 +17,8 @@
 #               the vault (LUKS2). Taken from the build host.
 #   --net-tools     ship wpa_supplicant and wpa_cli (Wi-Fi), from the build host.
 #   --tailscale     ship tailscaled and tailscale (from the build host) and its CA bundle.
+#   --curl          ship curl and the CA bundle, for the Intelligence Link (HTTPS to
+#               api.anthropic.com). The API key is never in the image: it lives in the vault.
 #   --firmware FILE put FILE in /lib/firmware (repeatable; .zst/.xz are unpacked),
 #               e.g. /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst for a Surface Pro 7,
 #               plus /usr/lib/firmware/regulatory.db and regulatory.db.p7s (Wi-Fi country rules).
@@ -35,6 +37,7 @@ kver=""
 vtools=0
 ntools=0
 tscale=0
+curl=0
 firmware=()
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -44,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --vault-tools) vtools=1 ;;
     --net-tools) ntools=1 ;;
     --tailscale) tscale=1 ;;
+    --curl) curl=1 ;;
     --firmware) firmware+=("${2:?--firmware needs a file}"); shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -117,6 +121,16 @@ ship() {
     [[ -e $root$lib ]] || install -D -m 0755 "$(readlink -f "$lib")" "$root$lib"
   done
 }
+# Root certificates for HTTPS (Tailscale's coordination server, the Claude API).
+ship_ca() {
+  local ca
+  [[ -f $root/etc/ssl/certs/ca-certificates.crt ]] && return 0
+  for ca in /etc/ssl/certs/ca-certificates.crt /etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/pki/tls/certs/ca-bundle.crt; do
+    if [[ -f $ca ]]; then install -D -m 0644 "$(readlink -f "$ca")" "$root/etc/ssl/certs/ca-certificates.crt"; return 0; fi
+  done
+  echo "no CA bundle found on this host (Arch: pacman -S ca-certificates)" >&2
+  exit 1
+}
 # Finds a host tool in PATH or the sbin folders.
 host_tool() {
   local p
@@ -152,12 +166,17 @@ if [[ $tscale == 1 ]]; then
     [[ -n $p ]] || { echo "$t not found (Arch: pacman -S tailscale)" >&2; exit 1; }
     ship "$p" "/sbin/$t"
   done
-  # Root certificates for reaching Tailscale's coordination server over HTTPS.
-  for ca in /etc/ssl/certs/ca-certificates.crt /etc/ca-certificates/extracted/tls-ca-bundle.pem; do
-    if [[ -f $ca ]]; then install -D -m 0644 "$(readlink -f "$ca")" "$root/etc/ssl/certs/ca-certificates.crt"; break; fi
-  done
+  ship_ca
   mkdir -p "$root/run/tailscale"
   echo "tailscale: tailscaled tailscale"
+fi
+
+if [[ $curl == 1 ]]; then
+  p=$(host_tool curl)
+  [[ -n $p ]] || { echo "curl not found (Arch: pacman -S curl)" >&2; exit 1; }
+  ship "$p" /bin/curl
+  ship_ca
+  echo "curl: $(curl --version | head -1 | cut -d' ' -f1-2) + CA bundle"
 fi
 
 for f in "${firmware[@]}"; do

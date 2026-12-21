@@ -51,6 +51,12 @@ unsafe extern "C" {
     safe fn rsh_close(fd: i32);
     #[unconfined]
     safe fn rsh_spawn(words: &[u8], log: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_capture(path: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_uncapture();
+    #[unconfined]
+    safe fn rsh_set_clock(t: &[u64]) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -63,6 +69,11 @@ pub fn run(words: &[u8], input: &[u8], output: &[u8], append: bool) -> i32 {
 /// Runs `words` with stdout and stderr sent to /dev/null (for tools whose messages AIS words itself).
 pub fn run_quiet(words: &[u8]) -> i32 {
     rsh_run(words, b"", b"/dev/null", 2)
+}
+
+/// Runs `words` with stdout and stderr written to the file `output` (for tools whose output AIS reads).
+pub fn run_to(words: &[u8], output: &str) -> i32 {
+    rsh_run(words, b"", output.as_bytes(), 2)
 }
 
 /// As PID 1: mounts /proc, /sys, /dev, /tmp and takes the console. Gives true if PID 1.
@@ -192,4 +203,19 @@ pub fn close(fd: i32) {
 /// Starts one program in the background (a daemon), output appended to `log`. Gives its pid, or < 0.
 pub fn spawn(words: &[u8], log: &str) -> i32 {
     rsh_spawn(words, log.as_bytes())
+}
+
+/// Sends stdout and stderr (and programs started meanwhile) to `path` until `uncapture`. Gives 0, or -errno.
+pub fn capture(path: &str) -> i32 {
+    rsh_capture(path.as_bytes())
+}
+
+/// Ends `capture`.
+pub fn uncapture() {
+    rsh_uncapture()
+}
+
+/// Sets the system clock to `secs` + `nanos` since 1970 (UTC). Gives 0, or -errno.
+pub fn set_clock(secs: u64, nanos: u32) -> i32 {
+    rsh_set_clock(&[secs, nanos as u64])
 }

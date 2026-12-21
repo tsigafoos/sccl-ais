@@ -1,0 +1,48 @@
+//! SNTP (RFC 4330): ask a time server for the time, so TLS certificates check out.
+//! Some machines (Surface Pro 7) give the kernel no readable hardware clock, so AIS
+//! would think it is 1970. Bytes only; the socket is net.rt's.
+
+/// Seconds from 1900 (NTP's epoch) to 1970 (Unix's).
+const NTP_TO_UNIX: u64 = 2_208_988_800;
+
+/// Earliest believable time: 2025-01-01 UTC. A clock before this is surely unset.
+pub const SANE: u64 = 1_735_689_600;
+
+/// A 48-byte client request (version 4, mode 3). `cookie` goes in the transmit
+/// timestamp; a real reply echoes it back as its originate timestamp.
+pub fn request(cookie: u64) -> Vec<u8> {
+    let mut p = vec![0u8; 48];
+    p[0] = 0x23; // leap 0, version 4, mode 3 (client)
+    p[40..48].copy_from_slice(&cookie.to_be_bytes());
+    p
+}
+
+fn u32_at(p: &[u8], i: usize) -> u64 {
+    u32::from_be_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]) as u64
+}
+
+/// The server's time as (Unix seconds, nanoseconds), or None if `p` is not a
+/// believable answer to the request carrying `cookie`.
+pub fn parse(p: &[u8], cookie: u64) -> Option<(u64, u32)> {
+    if p.len() < 48 {
+        return None;
+    }
+    let mode = p[0] & 7;
+    let leap = p[0] >> 6;
+    let stratum = p[1];
+    if mode != 4 || leap == 3 || stratum == 0 || stratum > 15 {
+        return None; // not a server reply, unsynchronised, or a kiss-of-death
+    }
+    if p[24..32] != cookie.to_be_bytes() {
+        return None; // not an answer to our request
+    }
+    let secs = u32_at(p, 40);
+    let frac = u32_at(p, 44);
+    // NTP era 0 ends in 2036; small values mean era 1.
+    let unix = if secs >= NTP_TO_UNIX { secs - NTP_TO_UNIX } else { secs + (1u64 << 32) - NTP_TO_UNIX };
+    if unix < SANE {
+        return None;
+    }
+    let nanos = ((frac * 1_000_000_000) >> 32) as u32;
+    Some((unix, nanos))
+}

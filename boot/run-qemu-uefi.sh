@@ -5,6 +5,8 @@
 #
 # Opens a window, since rsh talks on the screen (tty0). Add NOGRAPHIC=1 to see only
 # the serial port (kernel messages) on this terminal.
+# If ~/Documents/ais-key.txt exists (or AIS_KEY_FILE names a file), its Anthropic API key is put on
+# the image's boot partition first; AIS moves it into the vault (first boot or `ais link import`).
 # Needs OVMF: Ubuntu `sudo apt install ovmf`, Arch `sudo pacman -S edk2-ovmf`.
 set -euo pipefail
 img=${1:-out/rsh-usb.img}
@@ -18,6 +20,10 @@ done
 vars=$(mktemp)
 cp "$vars_src" "$vars"
 trap 'rm -f "$vars"' EXIT
+keyfile=${AIS_KEY_FILE:-$HOME/Documents/ais-key.txt}
+if [[ -f $keyfile ]]; then
+  bash "$(dirname "$0")/put-key.sh" "$img" < "$keyfile"
+fi
 accel=()
 if [[ -w /dev/kvm ]]; then accel=(-enable-kvm -cpu host); fi
 # Crisp text: show the guest screen 1:1 instead of stretching it to the window,

@@ -21,9 +21,15 @@ unsafe extern "C" {
     fn rsh_udp_recv(fd: i32, b: *mut u8, bl: usize, f: *mut u8, fl: usize, ms: u32) -> i32;
     fn rsh_close(fd: i32);
     fn rsh_spawn(w: *const u8, wl: usize, l: *const u8, ll: usize) -> i32;
+    fn rsh_capture(p: *const u8, pl: usize) -> i32;
+    fn rsh_uncapture();
+    fn rsh_set_clock(t: *const u64, tl: usize) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
+pub fn run_to(w: &[u8], o: &str) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
+pub fn capture(p: &str) -> i32 { unsafe { rsh_capture(p.as_ptr(), p.len()) } }
+pub fn uncapture() { unsafe { rsh_uncapture() } }
 pub fn init() -> bool { unsafe { rsh_init() == 1 } }
 pub fn reap() { unsafe { rsh_reap() } }
 pub fn power_off(r: bool) -> ! { unsafe { rsh_poweroff(r as u32) } }
@@ -54,3 +60,4 @@ pub fn udp_recv(fd: i32, ms: u32) -> Option<(Vec<u8>, [u8; 4])> {
 }
 pub fn close(fd: i32) { unsafe { rsh_close(fd) } }
 pub fn spawn(w: &[u8], log: &str) -> i32 { unsafe { rsh_spawn(w.as_ptr(), w.len(), log.as_ptr(), log.len()) } }
+pub fn set_clock(secs: u64, nanos: u32) -> i32 { let t = [secs, nanos as u64]; unsafe { rsh_set_clock(t.as_ptr(), 2) } }

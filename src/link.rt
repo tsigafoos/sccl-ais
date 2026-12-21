@@ -1,0 +1,207 @@
+//! The Intelligence Link's I/O: the API key in the vault, and HTTPS calls through curl.
+//! The key goes to curl in a 0600 header file in RAM (/tmp), removed after each call,
+//! so it is never on a command line. The request and reply also stay in /tmp.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+use crate::agent;
+use crate::json::{self, Json};
+use crate::net;
+use crate::sys;
+use crate::vault;
+
+pub const KEY_DIR: &str = "/vault/intel";
+pub const KEY: &str = "/vault/intel/anthropic.key";
+const HDR: &str = "/tmp/.ais-hdr";
+const REQ: &str = "/tmp/.ais-req.json";
+const RESP: &str = "/tmp/.ais-resp";
+const CA: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+fn write_private(path: &str, text: &str) -> Result<(), String> {
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    f.write_all(text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    f.sync_all().map_err(|e| format!("{path}: {e}"))
+}
+
+/// The saved API key, if any.
+pub fn key() -> Option<String> {
+    fs::read_to_string(KEY).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+/// Saves the key in the vault (0600).
+pub fn save_key(key: &str) -> Result<(), String> {
+    if !fs::metadata(vault::ROOT).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err("no vault to keep the key in".to_string());
+    }
+    fs::create_dir_all(KEY_DIR).map_err(|e| format!("{KEY_DIR}: {e}"))?;
+    let tmp = format!("{KEY}.tmp");
+    write_private(&tmp, key)?;
+    fs::rename(&tmp, KEY).map_err(|e| format!("{KEY}: {e}"))
+}
+
+pub fn forget_key() -> bool {
+    fs::remove_file(KEY).is_ok()
+}
+
+/// The key file the Controller can drop on a FAT partition (the stick's boot partition).
+pub const DROP: &str = "ais-key.txt";
+const DROP_MNT: &str = "/run/ais-drop";
+
+/// The first key in the top folder of a mounted drop partition: `ais-key.txt` first, else any small
+/// `.txt` file whose text holds an Anthropic key. Gives (file, key).
+pub fn find_key_in(dir: &str) -> Option<(String, String)> {
+    let mut names: Vec<String> = fs::read_dir(dir).ok()?.flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.to_lowercase().ends_with(".txt"))
+        .collect();
+    names.sort_by_key(|n| (n.to_lowercase() != DROP, n.clone()));
+    for n in names {
+        let path = format!("{dir}/{n}");
+        if fs::metadata(&path).map(|m| m.len() > 4096).unwrap_or(true) { continue; }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        if let Some(k) = text.split_whitespace().find(|w| agent::key_ok(w)) {
+            return Some((path, k.to_string()));
+        }
+    }
+    None
+}
+
+/// The disk a partition belongs to, by name: /dev/sda2 -> /dev/sda, /dev/nvme0n1p2 -> /dev/nvme0n1p.
+pub fn disk_prefix(part: &str) -> &str {
+    part.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+/// The other partitions of the vault's own disk (the stick): never the machine's internal disks.
+fn stick_partitions() -> Vec<String> {
+    let vdev = match vault::find() {
+        vault::Found::Plain(d) | vault::Found::Sealed(d) => d,
+        vault::Found::Missing => return Vec::new(),
+    };
+    let prefix = disk_prefix(&vdev).to_string();
+    vault::partitions().into_iter()
+        .filter(|p| *p != vdev && p.starts_with(&prefix) && p[prefix.len()..].chars().all(|c| c.is_ascii_digit()))
+        .collect()
+}
+
+/// Runs `f` on each of the stick's FAT partitions, mounted in turn, and collects what it gives.
+pub fn with_stick<T>(f: impl Fn(&str) -> Vec<T>) -> Vec<T> {
+    let _ = fs::create_dir_all(DROP_MNT);
+    let mut out = Vec::new();
+    for dev in stick_partitions() {
+        if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
+        out.extend(f(DROP_MNT));
+        let _ = sys::umount(DROP_MNT);
+    }
+    out
+}
+
+/// True if the stick's FAT partition holds a key file (read only; nothing is moved).
+pub fn dropped_present() -> bool {
+    let _ = fs::create_dir_all(DROP_MNT);
+    for dev in stick_partitions() {
+        if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
+        let found = find_key_in(DROP_MNT).is_some();
+        let _ = sys::umount(DROP_MNT);
+        if found { return true; }
+    }
+    false
+}
+
+/// Looks for a key file (see `find_key_in`) on the stick's FAT partition(s). If one is found, stores the key in
+/// the vault, overwrites and deletes the file, and gives Some(Ok("FILE on PARTITION")). None if none.
+pub fn import_dropped() -> Option<Result<String, String>> {
+    let _ = fs::create_dir_all(DROP_MNT);
+    for dev in stick_partitions() {
+        if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
+        let r = find_key_in(DROP_MNT).map(|(path, key)| {
+            save_key(&key)?;
+            // Overwrite before deleting, so the key does not linger in the FAT's free space.
+            let len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(key.len());
+            let _ = write_private(&path, &"0".repeat(len));
+            let _ = fs::remove_file(&path);
+            Ok(format!("{} on {dev}", path.rsplit('/').next().unwrap_or("")))
+        });
+        let _ = sys::umount(DROP_MNT);
+        if r.is_some() { return r; }
+    }
+    None
+}
+
+fn curl() -> Option<&'static str> {
+    ["/bin/curl", "/sbin/curl", "/usr/bin/curl"].into_iter().find(|p| fs::metadata(p).is_ok())
+}
+
+/// One HTTPS call to the API: GET when `body` is None, else POST. Gives (status, body).
+/// Status 0 means no HTTP answer; the error then says why.
+pub fn call(path: &str, body: Option<&str>, model: &str) -> Result<(u16, String), String> {
+    let key = key().ok_or("no API key yet; run: ais link setup")?;
+    let curl = curl().ok_or("curl is not in this image (build-initramfs.sh --curl)")?;
+    // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.
+    if net::clock_unset() {
+        let _ = net::sync_clock();
+    }
+    let url = format!("{}{path}", agent::API);
+    let mut args: Vec<&str> = vec![curl, "-sS", "--connect-timeout", "20", "--max-time", "600", "-H", "@/tmp/.ais-hdr",
+                                   "-w", agent::CURL_WRITE_OUT];
+    if fs::metadata(CA).is_ok() {
+        args.push("--cacert");
+        args.push(CA);
+    }
+    if body.is_some() {
+        args.extend_from_slice(&["-X", "POST", "--data-binary", "@/tmp/.ais-req.json"]);
+    }
+    args.push(&url);
+    let mut words: Vec<u8> = Vec::new();
+    for a in &args {
+        words.extend_from_slice(a.as_bytes());
+        words.push(0);
+    }
+    words.push(0);
+
+    write_private(HDR, &agent::headers(&key, model))?;
+    if let Some(b) = body {
+        if let Err(e) = write_private(REQ, b) {
+            let _ = fs::remove_file(HDR);
+            return Err(e);
+        }
+    }
+    let _ = std::io::stdout().flush();
+    let st = sys::run_to(&words, RESP);
+    let _ = fs::remove_file(HDR);
+    let _ = fs::remove_file(REQ);
+    let out = fs::read_to_string(RESP).unwrap_or_default();
+    let _ = fs::remove_file(RESP);
+    let (code, text, errs) = agent::split_curl(&out);
+    if code == 0 {
+        if net::clock_unset() {
+            return Err("the clock is not set (it thinks it is 1970), so the API's certificate can't be checked. \
+                        Connect to the internet and run: ais net time".to_string());
+        }
+        let why = if !errs.is_empty() { errs } else { format!("curl ended with status {st}") };
+        return Err(format!("no answer from the API: {why}"));
+    }
+    Ok((code, text))
+}
+
+/// Checks the key and model with GET /v1/models/{model} (no tokens spent). Gives the model's display name.
+pub fn verify(model: &str) -> Result<String, String> {
+    let (code, body) = call(&format!("/v1/models/{model}"), None, model)?;
+    if code != 200 {
+        return Err(agent::http_error(code, &body));
+    }
+    let j = json::parse(&body).unwrap_or(Json::Null);
+    let name = j.s("display_name");
+    Ok(if name.is_empty() { model.to_string() } else { name.to_string() })
+}
+
+/// One Messages API round: the reply as JSON, or the error in the Controller's words.
+pub fn messages(body: &str, model: &str) -> Result<Json, String> {
+    let (code, text) = call("/v1/messages", Some(body), model)?;
+    if code != 200 {
+        return Err(agent::http_error(code, &text));
+    }
+    json::parse(&text).map_err(|e| format!("unreadable reply from the API ({e})"))
+}

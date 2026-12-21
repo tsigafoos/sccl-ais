@@ -111,6 +111,9 @@ docs/specs/2026-12-20-ais-sealed-vault-design.md.
 
 `ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net scan` and
 `ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`.
+After every lease the clock is set by SNTP (time.cloudflare.com, time.google.com, pool.ntp.org, then the
+gateway); `ais net time` does it by hand. Machines whose hardware clock the kernel can't read (Surface Pro 7)
+would otherwise boot in 1970, and TLS (the Claude link) would refuse every certificate.
 DHCP and DNS are AIS's own code (src/dhcp.rt, src/dns.rt); Wi-Fi login is wpa_supplicant. Saved Wi-Fi networks
 live in `/vault/net/wifi.conf`, so they are sealed with the vault. At boot AIS leases on a wired link with a cable
 in, else joins a saved Wi-Fi network. Build the image with `--net-tools` (wpa_supplicant) and the machine's Wi-Fi
@@ -128,6 +131,42 @@ prints a login link and QR code; approve it from a signed-in device. The machine
 `ping HOST`, `down`, `logout`. AIS keeps its own DNS (`--accept-dns=false`) and has no firewall (`--netfilter-mode=off`).
 
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
+
+## Intelligence Link (Claude)
+
+The Agent thinks with the Claude API. Screen 08 offers Anthropic first: pick a model (Opus 5.5 by default, Sonnet 5.5,
+Haiku 5.5) and paste an API key from platform.claude.com (Settings, API keys; billed apart from any claude.ai plan).
+No typing (Tim's pick): plug the stick into any computer, drop a text file holding the key (best named
+`ais-key.txt`; any small `.txt` with the key in it works) onto its RSH drive, eject, boot. At every boot AIS looks on
+the stick's own boot partition (never the machine's internal disks), moves the key into the vault, and overwrites and
+deletes the file. For development: save the key in `~/Documents/ais-key.txt` on the build machine. `boot/run-qemu-uefi.sh` and
+`boot/write-stick.sh` put it on the image's boot partition by themselves (`AIS_KEY_FILE` names another file;
+`boot/put-key.sh IMAGE [FILE]` does it by hand). Or copy a file named `ais-key.txt` onto the stick's RSH partition. At first boot, or with `ais link import`, AIS
+moves it into the vault and overwrites and deletes the file. Typing or pasting it hidden on screen 08 also works.
+The key lives only in the vault (`/vault/intel/anthropic.key`, 0600), never in `ais.conf` or the image. Later:
+`ais link` (status), `ais link setup`, `ais link import`, `ais link verify` (checks the key and model, no tokens
+spent), `ais link forget`.
+
+`ais ask WHAT YOU NEED` hands the request to the Agent. It has one tool, `act`: each command it proposes is shown with
+its reason and goes through the same discretion gate as `ais act` (PROCEED runs, ESCALATE asks you y/N, the rest are
+refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
+25 rounds of actions at most per request.
+
+HTTPS goes through curl for now (own TLS later): build with `--curl`, which ships the host's curl and CA bundle. The
+key reaches curl through a 0600 header file in RAM, removed after each call, so it is never on a command line. Requests
+use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a
+model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:
+docs/specs/2026-12-21-ais-intelligence-link-design.md.
+
+## Skills (Field Training)
+
+28 standard-issue skills (`src/skills.rt`) are written to `/vault/skills/<name>/SKILL.md` at first boot; an existing
+vault gets them with `ais skills --restock` (edited ones are left alone). Every `ais ask` briefing lists each skill's
+one-line description; the Agent reads the full SKILL.md with `cat` when a job matches. Skills grant no power: their
+steps still pass the discretion gate. Outside skills (same SKILL.md format as Claude's Agent Skills):
+`ais skills install PATH`, or put folders under `skills/` on the stick's boot partition and run
+`ais skills install --stick`. `ais skills remove NAME`. Installing and removing are Control's (the Agent is refused).
+Catalog: docs/specs/2026-12-21-ais-skills-catalog.md.
 
 ## Bootable USB
 

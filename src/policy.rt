@@ -74,7 +74,7 @@ const NETWORK: &[&str] = &["curl", "wget", "ssh", "scp", "sftp", "nc", "ping", "
 
 /// Builtins that only read.
 const OBSERVE: &[&str] = &[
-    "hello", "echo", "ls", "find", "pwd", "cd", "plan", "uptime", "mem", "ps", "health", "schema", "why",
+    "hello", "echo", "ls", "find", "cat", "pwd", "cd", "plan", "uptime", "mem", "ps", "health", "schema", "why",
     "recall", "help", "watch",
 ];
 
@@ -95,6 +95,8 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             if c == "watch" && !args.is_empty() && args[0] != "--list" { Class::Irreversible } else { Class::Observe }
         }
         "mkdir" => Class::Reversible,
+        // write: journaled like cp; a new file is reversible, replacing one is an overwrite.
+        "write" => match args.first() { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown },
         "touch" => if args.first().map(|p| exists(p)).unwrap_or(false) { Class::Observe } else { Class::Reversible },
         "cp" | "mv" => {
             if args.len() < 2 { return Class::Unknown; }
@@ -119,6 +121,12 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
                 Some("scan") | Some("resolve") => Class::Unissued,
                 Some(_) => Class::Irreversible,
             },
+            // The Intelligence Link: looking at it is fine; changing it, or spending on it, is Control's.
+            Some("link") if matches!(args.get(1).copied(), None | Some("status")) => Class::Observe,
+            Some("ask") => Class::Unknown, // the Agent does not ask itself
+            // Looking at skills is fine; installing, removing or restocking them is Control's.
+            Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
+            Some("skills") => Class::Irreversible,
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting
