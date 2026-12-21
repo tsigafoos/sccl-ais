@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-names=${1:-"seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent"}
+names=${1:-"seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent link"}
 for n in $names; do
   rustc --edition 2024 --test -A dead_code "$here/${n}_test.rs" -o "$out/$n" 
   "$out/$n" -q

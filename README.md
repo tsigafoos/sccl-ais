@@ -133,7 +133,10 @@ QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/spe
 
 The Agent thinks with the Claude API. Screen 08 offers Anthropic first: pick a model (Opus 5.5 by default, Sonnet 5.5,
 Haiku 5.5) and paste an API key from platform.claude.com (Settings, API keys; billed apart from any claude.ai plan).
-No typing: save the key in `~/Documents/ais-key.txt` on the build machine. `boot/run-qemu-uefi.sh` and
+No typing (Tim's pick): plug the stick into any computer, drop a text file holding the key (best named
+`ais-key.txt`; any small `.txt` with the key in it works) onto its RSH drive, eject, boot. At every boot AIS looks on
+the stick's own boot partition (never the machine's internal disks), moves the key into the vault, and overwrites and
+deletes the file. For development: save the key in `~/Documents/ais-key.txt` on the build machine. `boot/run-qemu-uefi.sh` and
 `boot/write-stick.sh` put it on the image's boot partition by themselves (`AIS_KEY_FILE` names another file;
 `boot/put-key.sh IMAGE [FILE]` does it by hand). Or copy a file named `ais-key.txt` onto the stick's RSH partition. At first boot, or with `ais link import`, AIS
 moves it into the vault and overwrites and deletes the file. Typing or pasting it hidden on screen 08 also works.

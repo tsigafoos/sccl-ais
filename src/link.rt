@@ -49,36 +49,67 @@ pub fn forget_key() -> bool {
 pub const DROP: &str = "ais-key.txt";
 const DROP_MNT: &str = "/run/ais-drop";
 
-/// True if some FAT partition holds an `ais-key.txt` (read only; nothing is moved).
+/// The first key in the top folder of a mounted drop partition: `ais-key.txt` first, else any small
+/// `.txt` file whose text holds an Anthropic key. Gives (file, key).
+pub fn find_key_in(dir: &str) -> Option<(String, String)> {
+    let mut names: Vec<String> = fs::read_dir(dir).ok()?.flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.to_lowercase().ends_with(".txt"))
+        .collect();
+    names.sort_by_key(|n| (n.to_lowercase() != DROP, n.clone()));
+    for n in names {
+        let path = format!("{dir}/{n}");
+        if fs::metadata(&path).map(|m| m.len() > 4096).unwrap_or(true) { continue; }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        if let Some(k) = text.split_whitespace().find(|w| agent::key_ok(w)) {
+            return Some((path, k.to_string()));
+        }
+    }
+    None
+}
+
+/// The disk a partition belongs to, by name: /dev/sda2 -> /dev/sda, /dev/nvme0n1p2 -> /dev/nvme0n1p.
+pub fn disk_prefix(part: &str) -> &str {
+    part.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+/// The other partitions of the vault's own disk (the stick): never the machine's internal disks.
+fn stick_partitions() -> Vec<String> {
+    let vdev = match vault::find() {
+        vault::Found::Plain(d) | vault::Found::Sealed(d) => d,
+        vault::Found::Missing => return Vec::new(),
+    };
+    let prefix = disk_prefix(&vdev).to_string();
+    vault::partitions().into_iter()
+        .filter(|p| *p != vdev && p.starts_with(&prefix) && p[prefix.len()..].chars().all(|c| c.is_ascii_digit()))
+        .collect()
+}
+
+/// True if the stick's FAT partition holds a key file (read only; nothing is moved).
 pub fn dropped_present() -> bool {
     let _ = fs::create_dir_all(DROP_MNT);
-    for dev in vault::partitions() {
+    for dev in stick_partitions() {
         if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
-        let found = fs::metadata(format!("{DROP_MNT}/{DROP}")).is_ok();
+        let found = find_key_in(DROP_MNT).is_some();
         let _ = sys::umount(DROP_MNT);
         if found { return true; }
     }
     false
 }
 
-/// Looks for `ais-key.txt` on every FAT partition. If one holds a valid key, stores it in the vault,
-/// overwrites and deletes the file, and gives Some(Ok(partition)). None when no file was found.
+/// Looks for a key file (see `find_key_in`) on the stick's FAT partition(s). If one is found, stores the key in
+/// the vault, overwrites and deletes the file, and gives Some(Ok("FILE on PARTITION")). None if none.
 pub fn import_dropped() -> Option<Result<String, String>> {
     let _ = fs::create_dir_all(DROP_MNT);
-    for dev in vault::partitions() {
+    for dev in stick_partitions() {
         if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
-        let path = format!("{DROP_MNT}/{DROP}");
-        let found = fs::read_to_string(&path).ok();
-        let r = found.map(|text| {
-            let key = text.trim().to_string();
-            if !agent::key_ok(&key) {
-                return Err(format!("{dev}: {DROP} does not hold an Anthropic key (sk-ant-...); left as it is"));
-            }
+        let r = find_key_in(DROP_MNT).map(|(path, key)| {
             save_key(&key)?;
             // Overwrite before deleting, so the key does not linger in the FAT's free space.
-            let _ = write_private(&path, &"0".repeat(text.len()));
+            let len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(key.len());
+            let _ = write_private(&path, &"0".repeat(len));
             let _ = fs::remove_file(&path);
-            Ok(dev.clone())
+            Ok(format!("{} on {dev}", path.rsplit('/').next().unwrap_or("")))
         });
         let _ = sys::umount(DROP_MNT);
         if r.is_some() { return r; }

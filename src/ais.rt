@@ -258,6 +258,12 @@ pub fn boot(pid1: bool) -> Session {
         let _ = sys::set_hostname(&hostname(s));
     }
     greet(&conf);
+    // A key file dropped on the stick since the last boot is taken in now, with no command.
+    if report_import(link::import_dropped()) && conf.get("provider").map(|p| p.as_str()) != Some("anthropic") {
+        let _ = set_conf("provider", "anthropic");
+        let _ = set_conf("endpoint", agent::API);
+        if !conf.get("model").map(|m| m.starts_with("claude-")).unwrap_or(false) { let _ = set_conf("model", agent::DEFAULT_MODEL); }
+    }
     net_auto(&hostname(conf.get("sphere").map(|s| s.as_str()).unwrap_or("")));
     Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
 }
@@ -762,7 +768,7 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
 
 fn report_import(r: Option<Result<String, String>>) -> bool {
     match r {
-        Some(Ok(dev)) => { println!("API key taken from {} on {dev}: stored in the vault, file erased.", link::DROP); true }
+        Some(Ok(from)) => { println!("API key taken from {from}: stored in the vault, file erased."); true }
         Some(Err(e)) => { println!("{e}"); false }
         None => false,
     }
