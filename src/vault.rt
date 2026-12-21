@@ -31,7 +31,7 @@ pub fn ext4_label(dev: &str) -> Option<String> {
 }
 
 /// Partitions the kernel knows: /sys/class/block entries that have a `partition` file.
-fn partitions() -> Vec<String> {
+pub fn partitions() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(dir) = fs::read_dir("/sys/class/block") {
         for e in dir.flatten() {

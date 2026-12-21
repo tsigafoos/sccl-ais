@@ -133,9 +133,12 @@ QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/spe
 
 The Agent thinks with the Claude API. Screen 08 offers Anthropic first: pick a model (Opus 5.5 by default, Sonnet 5.5,
 Haiku 5.5) and paste an API key from platform.claude.com (Settings, API keys; billed apart from any claude.ai plan).
-The key is typed hidden and stored only in the vault (`/vault/intel/anthropic.key`, 0600), never in `ais.conf` or the
-image. Later: `ais link` (status), `ais link setup`, `ais link verify` (checks the key and model, no tokens spent),
-`ais link forget`.
+No typing: put the key in a file named `ais-key.txt` on the stick's boot partition (RSH), or for an image run
+`boot/put-key.sh out/claude-qemu.img` (takes it from the clipboard). At first boot, or with `ais link import`, AIS
+moves it into the vault and overwrites and deletes the file. Typing or pasting it hidden on screen 08 also works.
+The key lives only in the vault (`/vault/intel/anthropic.key`, 0600), never in `ais.conf` or the image. Later:
+`ais link` (status), `ais link setup`, `ais link import`, `ais link verify` (checks the key and model, no tokens
+spent), `ais link forget`.
 
 `ais ask WHAT YOU NEED` hands the request to the Agent. It has one tool, `act`: each command it proposes is shown with
 its reason and goes through the same discretion gate as `ais act` (PROCEED runs, ESCALATE asks you y/N, the rest are

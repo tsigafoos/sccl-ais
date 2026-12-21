@@ -45,6 +45,35 @@ pub fn forget_key() -> bool {
     fs::remove_file(KEY).is_ok()
 }
 
+/// The key file the Controller can drop on a FAT partition (the stick's boot partition).
+pub const DROP: &str = "ais-key.txt";
+const DROP_MNT: &str = "/run/ais-drop";
+
+/// Looks for `ais-key.txt` on every FAT partition. If one holds a valid key, stores it in the vault,
+/// overwrites and deletes the file, and gives Some(Ok(partition)). None when no file was found.
+pub fn import_dropped() -> Option<Result<String, String>> {
+    let _ = fs::create_dir_all(DROP_MNT);
+    for dev in vault::partitions() {
+        if sys::mount(&dev, DROP_MNT, "vfat") != 0 { continue; }
+        let path = format!("{DROP_MNT}/{DROP}");
+        let found = fs::read_to_string(&path).ok();
+        let r = found.map(|text| {
+            let key = text.trim().to_string();
+            if !agent::key_ok(&key) {
+                return Err(format!("{dev}: {DROP} does not hold an Anthropic key (sk-ant-...); left as it is"));
+            }
+            save_key(&key)?;
+            // Overwrite before deleting, so the key does not linger in the FAT's free space.
+            let _ = write_private(&path, &"0".repeat(text.len()));
+            let _ = fs::remove_file(&path);
+            Ok(dev.clone())
+        });
+        let _ = sys::umount(DROP_MNT);
+        if r.is_some() { return r; }
+    }
+    None
+}
+
 fn curl() -> Option<&'static str> {
     ["/bin/curl", "/sbin/curl", "/usr/bin/curl"].into_iter().find(|p| fs::metadata(p).is_ok())
 }

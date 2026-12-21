@@ -423,7 +423,8 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                 let provider = answers.get("provider").cloned().unwrap_or_default();
                 answers.remove("api_key");
                 if provider != "anthropic" { continue; }
-                let _ = writeln!(io.out, "API key: from platform.claude.com, Settings, API keys. Typed hidden; stored only in the vault.");
+                let _ = writeln!(io.out, "API key: from platform.claude.com, Settings, API keys. Stored only in the vault.");
+                let _ = writeln!(io.out, "Easiest: leave this empty and put the key in a file named ais-key.txt on the stick's boot partition; AIS moves it into the vault and erases the file.");
                 loop {
                     (io.echo)(false);
                     let a = ask(io, "API key (Enter = later, with ais link setup)");

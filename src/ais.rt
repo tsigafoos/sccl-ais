@@ -114,6 +114,8 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
             Ok(()) => println!("API key stored in the vault."),
             Err(e) => println!("Could not store the API key ({e}). Add it later with: ais link setup"),
         }
+    } else if conf.get("provider").map(|p| p.as_str()) == Some("anthropic") {
+        report_import(link::import_dropped());
     }
     vault::write_atomic(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&conf))?;
     vault::write_atomic(&format!("{}/armoury.conf", vault::ROOT), &wizard::armoury_conf())?;
@@ -713,6 +715,8 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
                 _ => a,
             };
             println!("\nAPI key: from platform.claude.com, Settings, API keys. Billed by Anthropic, apart from any claude.ai plan.");
+            println!("No typing needed: a file named {} on the stick's boot partition is picked up now.", link::DROP);
+            report_import(link::import_dropped());
             let have = link::key();
             let prompt = match &have {
                 Some(k) => format!("API key (hidden; Enter = keep {})", agent::key_hint(k)),
@@ -742,13 +746,26 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
             if get("provider") != "anthropic" || model.is_empty() { return Err("not set up; run: ais link setup".to_string()); }
             link_verify(&model)?;
         }
+        Some("import") => {
+            if !report_import(link::import_dropped()) {
+                return Err(format!("no {} found on any FAT partition", link::DROP));
+            }
+        }
         Some("forget") => {
             if link::forget_key() { println!("API key removed from the vault."); } else { println!("No API key was stored."); }
             let _ = set_conf("link_verified", "");
         }
-        Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | setup | verify | forget")),
+        Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | setup | import | verify | forget")),
     }
     Ok(())
+}
+
+fn report_import(r: Option<Result<String, String>>) -> bool {
+    match r {
+        Some(Ok(dev)) => { println!("API key taken from {} on {dev}: stored in the vault, file erased.", link::DROP); true }
+        Some(Err(e)) => { println!("{e}"); false }
+        None => false,
+    }
 }
 
 fn link_verify(model: &str) -> Result<(), String> {
