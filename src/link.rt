@@ -1,7 +1,7 @@
 //! The Intelligence Link's I/O: provider keys in the vault, and HTTP(S) calls.
-//! http:// endpoints use the native client (net::fetch): the key stays in memory.
-//! https:// still goes through curl: the key goes to curl in a 0600 header file in RAM (/tmp),
-//! removed after each call, so it is never on a command line. The request and reply also stay in /tmp.
+//! Model calls use the native client (net::fetch, TLS 1.3/1.2 for https://): the key stays in memory.
+//! Fallback (`ais link curl`, link_transport = curl): the key goes to curl in a 0600 header file in
+//! RAM (/tmp), removed after each call, so it is never on a command line. The request and reply also stay in /tmp.
 
 use std::fs;
 use std::io::Write;
@@ -14,6 +14,7 @@ use crate::provider::{self, Provider};
 use crate::json::{self, Json};
 use crate::net;
 use crate::sys;
+use crate::tls;
 use crate::vault;
 
 pub const KEY_DIR: &str = "/vault/intel";
@@ -61,6 +62,13 @@ pub struct Link {
     pub endpoint: String,
     pub model: String,
     pub key: Option<String>,
+    /// The curl fallback (link_transport = curl) instead of the native client.
+    pub curl: bool,
+}
+
+/// Whether ais.conf picks the curl fallback (`ais link curl`); native otherwise.
+pub fn wants_curl(conf: &BTreeMap<String, String>) -> bool {
+    conf.get("link_transport").map(|t| t == "curl").unwrap_or(false)
 }
 
 /// The link from ais.conf, or what is missing.
@@ -79,7 +87,7 @@ pub fn from_conf(conf: &BTreeMap<String, String>) -> Result<Link, String> {
     if p.key_needed && key.is_none() {
         return Err(format!("no {} key yet; run: ais link pair (phone) or ais link setup", p.name));
     }
-    Ok(Link { p, endpoint, model, key })
+    Ok(Link { p, endpoint, model, key, curl: wants_curl(conf) })
 }
 
 /// The key file the Controller can drop on a FAT partition (the stick's boot partition).
@@ -177,22 +185,29 @@ fn curl() -> Option<&'static str> {
     ["/bin/curl", "/sbin/curl", "/usr/bin/curl"].into_iter().find(|p| fs::metadata(p).is_ok())
 }
 
+pub const NO_CURL: &str = "curl is not in this image (build-initramfs.sh --curl)";
+
+/// Whether the curl fallback can run here.
+pub fn has_curl() -> bool {
+    curl().is_some()
+}
+
 /// One HTTP(S) call: GET when `body` is None, else POST. Gives (status, body).
 /// Status 0 means no HTTP answer; the error then says why.
 pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
     let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
     let headers = provider::headers(link.p, link.key.as_deref(), beta);
-    if link.endpoint.starts_with("http://") {
+    if !link.curl {
         let url = format!("{}{path}", link.endpoint);
         let method = if body.is_some() { "POST" } else { "GET" };
         let (code, bytes) = net::fetch(method, &url, &headers, body.map(|b| b.as_bytes()))
             .map_err(|e| format!("no answer from {}: {e}", link.endpoint))?;
         return Ok((code, String::from_utf8_lossy(&bytes).into_owned()));
     }
-    let curl = curl().ok_or("curl is not in this image (build-initramfs.sh --curl)")?;
+    let curl = curl().ok_or(NO_CURL)?;
     let https = link.endpoint.starts_with("https://");
     // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.
-    if https && net::clock_unset() {
+    if https && net::now_secs() < tls::TIME_FLOOR as u64 {
         let _ = net::sync_clock();
     }
     let url = format!("{}{path}", link.endpoint);
@@ -228,7 +243,7 @@ pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String)
     let _ = fs::remove_file(RESP);
     let (code, text, errs) = agent::split_curl(&out);
     if code == 0 {
-        if https && net::clock_unset() {
+        if https && net::now_secs() < tls::TIME_FLOOR as u64 {
             return Err("the clock is not set (it thinks it is 1970), so the certificate can't be checked. \
                         Connect to the internet and run: ais net time".to_string());
         }

@@ -11,6 +11,7 @@ mod sys {
 mod net {
     pub fn clock_unset() -> bool { false }
     pub fn sync_clock() -> Result<(String, i64), String> { Err("stand-in".into()) }
+    pub fn now_secs() -> u64 { 1_900_000_000 }
     thread_local! {
         /// (method, url, headers) of each fetch, for the test to check.
         pub static SEEN: std::cell::RefCell<Vec<(String, String, String)>> = std::cell::RefCell::new(Vec::new());
@@ -19,6 +20,9 @@ mod net {
         SEEN.with(|s| s.borrow_mut().push((m.to_string(), u.to_string(), h.to_string())));
         Ok((401, br#"{"error":"x"}"#.to_vec()))
     }
+}
+mod tls {
+    pub const TIME_FLOOR: i64 = 1_797_897_600;
 }
 mod vault {
     pub const ROOT: &str = "/nonexistent-vault";
@@ -80,7 +84,7 @@ fn http_endpoints_use_the_native_client_and_write_no_files() {
     let files = ["/tmp/.ais-hdr", "/tmp/.ais-req.json"];
     assert!(files.iter().all(|f| fs::metadata(f).is_err()), "left over from an earlier run");
     let link = link::Link { p: provider::get("openai").unwrap(), endpoint: "http://h:11434/v1".into(),
-                            model: "m".into(), key: Some("sk-test".into()) };
+                            model: "m".into(), key: Some("sk-test".into()), curl: false };
     let post = link::call(&link, "/chat/completions", Some("{}")).unwrap();
     assert_eq!(post, (401, r#"{"error":"x"}"#.to_string()));
     let get = link::call(&link, "/models", None).unwrap();
@@ -91,4 +95,28 @@ fn http_endpoints_use_the_native_client_and_write_no_files() {
     assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("GET", "http://h:11434/v1/models"));
     assert!(seen.iter().all(|(_, _, h)| h.lines().any(|l| l == "authorization: Bearer sk-test")));
     assert!(files.iter().all(|f| fs::metadata(f).is_err()));
+}
+
+#[test]
+fn https_endpoints_use_the_native_client_too() {
+    let link = link::Link { p: provider::get("anthropic").unwrap(), endpoint: "https://api.anthropic.com".into(),
+                            model: "m".into(), key: None, curl: false };
+    assert_eq!(link::call(&link, "/v1/models", None).unwrap().0, 401);
+    let seen = net::SEEN.with(|s| s.borrow().clone());
+    assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("GET", "https://api.anthropic.com/v1/models"));
+}
+
+#[test]
+fn from_conf_reads_the_transport() {
+    let mut conf = std::collections::BTreeMap::new();
+    conf.insert("provider".to_string(), "ollama".to_string());
+    conf.insert("endpoint".to_string(), "http://h:11434/v1".to_string());
+    conf.insert("model".to_string(), "m".to_string());
+    assert!(!link::from_conf(&conf).unwrap().curl, "missing means native");
+    conf.insert("link_transport".to_string(), "native".to_string());
+    assert!(!link::from_conf(&conf).unwrap().curl);
+    conf.insert("link_transport".to_string(), "".to_string());
+    assert!(!link::from_conf(&conf).unwrap().curl);
+    conf.insert("link_transport".to_string(), "curl".to_string());
+    assert!(link::from_conf(&conf).unwrap().curl);
 }

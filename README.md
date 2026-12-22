@@ -30,7 +30,7 @@ executable." The other modules, then a whole-program theorem, are the next piece
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
 execve, mount, sockets), which the verdict lists as 30 axioms; the Linux kernel; and the outside tools the image
-carries (curl for model calls over HTTPS, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
+carries (curl as a one-release fallback for model calls, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
 **How it was built.** The author directed the design and tested every piece on real hardware; much of
@@ -62,7 +62,7 @@ rsh:/# exit
 
 ## Status
 
-- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (over curl; native http:// not yet run on the device) all pass.
+- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (over curl; native model calls not yet run on the device) all pass.
 - **Partly proven:** 18 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
@@ -239,11 +239,13 @@ its reason and goes through the same discretion gate as `ais act` (PROCEED runs,
 refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
 25 rounds of actions at most per request.
 
-Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3 and 1.2, `src/tls.rt`).
-A native http:// call can't be stopped with Ctrl-C; it gives up after 600 s. Use an IP address or a full host name for http:// endpoints.
+Model calls use AIS's own HTTP client, written in Rattle: plain `http://` (Ollama on your network) and `https://`
+(TLS 1.3 and 1.2, `src/tls.rt`) alike, so the key stays in memory. A native call can't be stopped with Ctrl-C; it gives
+up after 600 s. Use an IP address or a full host name for http:// endpoints. `ais link status` shows the transport.
 
-Model calls over HTTPS still go through curl; `ais net get` and plain-HTTP calls use the native client. For the curl path, build with `--curl`, which ships the host's curl and CA bundle. The
-key reaches curl through a 0600 header file in RAM, removed after each call, so it is never on a command line. Requests
+For one release, `ais link curl` switches model calls back to curl (`ais link native` returns); it needs an image built
+with `--curl`, which ships the host's curl and CA bundle. On that path the key reaches curl through a 0600 header file
+in RAM, removed after each call, so it is never on a command line. Requests
 use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a
 model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:
 docs/specs/2026-12-21-ais-intelligence-link-design.md.
