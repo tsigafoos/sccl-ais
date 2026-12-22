@@ -1,0 +1,62 @@
+//! ChaCha20-Poly1305 AEAD (RFC 8439).
+//! Pure: no I/O. Constant time: no branch or table lookup depends on secret bytes.
+
+#[never_panics]
+fn le32(b: &[u8], i: usize) -> u32 {
+    let j = i.saturating_mul(4);
+    let g = |k: usize| *b.get(j.saturating_add(k)).unwrap_or(&0) as u32;
+    g(0) | (g(1) << 8) | (g(2) << 16) | (g(3) << 24)
+}
+
+#[never_panics]
+fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    let (mut va, mut vb, mut vc, mut vd) = (s[a & 15], s[b & 15], s[c & 15], s[d & 15]);
+    va = va.wrapping_add(vb); vd ^= va; vd = vd.rotate_left(16);
+    vc = vc.wrapping_add(vd); vb ^= vc; vb = vb.rotate_left(12);
+    va = va.wrapping_add(vb); vd ^= va; vd = vd.rotate_left(8);
+    vc = vc.wrapping_add(vd); vb ^= vc; vb = vb.rotate_left(7);
+    s[a & 15] = va; s[b & 15] = vb; s[c & 15] = vc; s[d & 15] = vd;
+}
+
+/// One 64-byte keystream block (RFC 8439 2.3).
+#[never_panics]
+pub fn block(key: &[u8], counter: u32, nonce: &[u8]) -> Vec<u8> {
+    let mut init = [0u32; 16];
+    init[0] = 0x61707865; init[1] = 0x3320646e; init[2] = 0x79622d32; init[3] = 0x6b206574;
+    let mut i = 0usize;
+    while i < 8 {
+        init[(4 + i) & 15] = le32(key, i);
+        i = i.saturating_add(1);
+    }
+    init[12] = counter;
+    init[13] = le32(nonce, 0); init[14] = le32(nonce, 1); init[15] = le32(nonce, 2);
+    let mut s = init;
+    let mut r = 0usize;
+    while r < 10 {
+        qr(&mut s, 0, 4, 8, 12); qr(&mut s, 1, 5, 9, 13); qr(&mut s, 2, 6, 10, 14); qr(&mut s, 3, 7, 11, 15);
+        qr(&mut s, 0, 5, 10, 15); qr(&mut s, 1, 6, 11, 12); qr(&mut s, 2, 7, 8, 13); qr(&mut s, 3, 4, 9, 14);
+        r = r.saturating_add(1);
+    }
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k < 16 {
+        out.extend_from_slice(&s[k & 15].wrapping_add(init[k & 15]).to_le_bytes());
+        k = k.saturating_add(1);
+    }
+    out
+}
+
+/// `data` XOR the keystream that starts at block `counter` (RFC 8439 2.4).
+#[never_panics]
+pub fn xor(key: &[u8], counter: u32, nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ctr = counter;
+    for chunk in data.chunks(64) {
+        let ks = block(key, ctr, nonce);
+        for (x, k) in chunk.iter().zip(ks.iter()) {
+            out.push(x ^ k);
+        }
+        ctr = ctr.wrapping_add(1);
+    }
+    out
+}
