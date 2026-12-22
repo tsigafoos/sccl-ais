@@ -122,14 +122,20 @@ ship() {
   done
 }
 # Root certificates for HTTPS (Tailscale's coordination server, the Claude API).
-ship_ca() {
+# The host's CA bundle: the first that exists.
+ca_bundle() {
   local ca
-  [[ -f $root/etc/ssl/certs/ca-certificates.crt ]] && return 0
   for ca in /etc/ssl/certs/ca-certificates.crt /etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/pki/tls/certs/ca-bundle.crt; do
-    if [[ -f $ca ]]; then install -D -m 0644 "$(readlink -f "$ca")" "$root/etc/ssl/certs/ca-certificates.crt"; return 0; fi
+    if [[ -f $ca ]]; then echo "$ca"; return 0; fi
   done
   echo "no CA bundle found on this host (Arch: pacman -S ca-certificates)" >&2
   exit 1
+}
+ship_ca() {
+  local ca
+  [[ -f $root/etc/ssl/certs/ca-certificates.crt ]] && return 0
+  ca=$(ca_bundle)
+  install -D -m 0644 "$(readlink -f "$ca")" "$root/etc/ssl/certs/ca-certificates.crt"
 }
 # Finds a host tool in PATH or the sbin folders.
 host_tool() {
@@ -197,6 +203,11 @@ done
 
 # Sample files for `ais inspect` (read-only demo data).
 here=$(cd "$(dirname "$0")/.." && pwd)
+
+# Root certificates for native https:// (net.rt), as concatenated DER. Always shipped.
+ca=$(ca_bundle)
+mkdir -p "$root/etc/ais"
+bash "$here/boot/roots-der.sh" "$ca" "$root/etc/ais/roots.der"
 if [ -d "$here/samples" ]; then
   mkdir -p "$root/samples" && cp "$here"/samples/*.csv "$root/samples/"
 fi

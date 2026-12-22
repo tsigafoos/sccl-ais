@@ -752,6 +752,21 @@ int32_t rsh_tcp_read(int32_t fd, uint8_t *buf, size_t buf_len, uint32_t ms) {
     return (int32_t)sc3(SYS_read, fd, buf, buf_len);
 }
 
+#define SYS_getrandom 318
+
+// Fills buf completely from the kernel's CSPRNG (blocks until it is seeded).
+// Gives 0, or -errno. Never returns a partial fill.
+int32_t rsh_getrandom(uint8_t *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        long n = sc3(SYS_getrandom, buf + got, len - got, 0);
+        if (n == -EINTR) continue;
+        if (n <= 0) return n < 0 ? (int32_t)n : -5; // 0 never happens for len > 0; fail closed
+        got += (size_t)n;
+    }
+    return 0;
+}
+
 // Writes all of `data`. Gives 0, or -errno.
 int32_t rsh_tcp_write(int32_t fd, const uint8_t *data, size_t len) {
     size_t done = 0;

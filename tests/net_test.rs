@@ -117,6 +117,26 @@ mod wifi;
 mod net;
 #[path = "../src/http.rt"]
 mod http;
+#[path = "../src/tls.rt"]
+mod tls;
+#[path = "../src/tls13.rt"]
+mod tls13;
+#[path = "../src/x509.rt"]
+mod x509;
+#[path = "../src/sha2.rt"]
+mod sha2;
+#[path = "../src/aesgcm.rt"]
+mod aesgcm;
+#[path = "../src/chacha.rt"]
+mod chacha;
+#[path = "../src/x25519.rt"]
+mod x25519;
+#[path = "../src/bignum.rt"]
+mod bignum;
+#[path = "../src/p256.rt"]
+mod p256;
+#[path = "../src/rsa.rt"]
+mod rsa;
 // Stand-in for sys.rt: every call fails, so nothing touches the host's network.
 mod sys {
     pub struct IfInfo { pub up: bool, pub mac: [u8; 6], pub ip: [u8; 4], pub mask: [u8; 4] }
@@ -135,6 +155,7 @@ mod sys {
     pub fn tcp_connect(_: [u8; 4], _: u16, _: u32) -> i32 { -1 }
     pub fn tcp_write(_: i32, _: &[u8]) -> i32 { -1 }
     pub fn tcp_recv(_: i32, _: u32) -> Result<Vec<u8>, i32> { Err(-1) }
+    pub fn random(_: usize) -> Option<Vec<u8>> { None }
 }
 
 #[test]
@@ -152,7 +173,14 @@ fn errno_text_names_the_common_failures() {
 fn fetch_refuses_bad_input_and_names_the_failed_connect() {
     let err = |m: &str, u: &str| net::fetch(m, u, "", None).unwrap_err();
     assert!(err("GET", "ftp://x").contains("not a valid URL"));
-    assert!(err("GET", "https://x/").contains("not handled natively"));
+    let tls_err = |roots: &str| net::fetch_with("GET", "https://x/", "", None, roots).unwrap_err();
+    assert_eq!(tls_err("/nonexistent/roots.der"), "no root certificates in /nonexistent/roots.der");
+    // Roots present but no randomness: fail closed, never a weak ClientHello.
+    let roots = std::env::temp_dir().join(format!("net_test_roots_{}.der", std::process::id()));
+    std::fs::write(&roots, include_bytes!("data/tls/root.der")).unwrap();
+    let e = tls_err(roots.to_str().unwrap());
+    let _ = std::fs::remove_file(&roots);
+    assert!(e.contains("no randomness"), "{e}");
     assert!(err("get", "http://x/").contains("bad HTTP method"));
     let e = err("GET", "http://1.2.3.4/");
     assert!(e.starts_with("could not connect to 1.2.3.4:80"), "{e}");

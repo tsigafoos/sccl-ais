@@ -29,7 +29,7 @@ partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. R
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 29 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 30 axioms; the Linux kernel; and the outside tools the image
 carries (curl for HTTPS, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -106,7 +106,7 @@ rsh:/# exit
 | `src/tls13.rt`: TLS 1.3 client (RFC 8446) | **Proven never to panic**: all 64 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against the RFC 8448 trace, a synthetic server, live OpenSSL (all three suites, EC and RSA certificates) and a recorded trace. |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
 | Other `src/*.rt` (25 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 29 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 30 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -124,7 +124,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 29 C imports, as axioms
+src/sys.rt              the 30 C imports, as axioms
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
@@ -187,7 +187,7 @@ docs/specs/2026-12-20-ais-sealed-vault-design.md.
 ## Network
 
 `ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net scan` and
-`ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`.
+`ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`; `ais net get URL` (an http:// or https:// GET, native TLS 1.3, roots from `/etc/ais/roots.der`).
 After every lease the clock is set by SNTP (time.cloudflare.com, time.google.com, pool.ntp.org, then the
 gateway); `ais net time` does it by hand. Machines whose hardware clock the kernel can't read (Surface Pro 7)
 would otherwise boot in 1970, and TLS (the Claude link) would refuse every certificate.
@@ -237,7 +237,7 @@ its reason and goes through the same discretion gate as `ais act` (PROCEED runs,
 refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
 25 rounds of actions at most per request.
 
-Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle; `https://` still goes through curl until native TLS lands.
+Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3, `src/tls.rt`), but model calls over https:// still go through curl until stage 5.
 A native http:// call can't be stopped with Ctrl-C; it gives up after 600 s. Use an IP address or a full host name for http:// endpoints.
 
 HTTPS goes through curl for now (own TLS later): build with `--curl`, which ships the host's curl and CA bundle. The
