@@ -66,3 +66,45 @@ fn chacha20_counter_wraps() {
     let out = chacha::xor(&key, u32::MAX, &nonce, &[0u8; 65]);
     assert_eq!(out[64], chacha::block(&key, 0, &nonce)[0]);
 }
+
+const PY_EMPTY_TAG: &str = "a0784d7a4716f3feb4f64e7f4b39bf04";
+const AEAD: &str = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691";
+
+fn aead_inputs() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    ((0x80u8..0xa0).collect(), unhex("070000004041424344454647"), unhex("50515253c0c1c2c3c4c5c6c7"))
+}
+
+#[test]
+fn aead_rfc8439_2_8_2() {
+    let (k, n, aad) = aead_inputs();
+    let sealed = chacha::seal(&k, &n, &aad, SUNSCREEN);
+    assert_eq!(hex(&sealed), AEAD);
+    assert_eq!(chacha::open(&k, &n, &aad, &sealed).as_deref(), Some(SUNSCREEN));
+}
+
+#[test]
+fn aead_rejects_any_change() {
+    let (k, n, aad) = aead_inputs();
+    let sealed = unhex(AEAD);
+    for i in [0, 50, sealed.len() - 17, sealed.len() - 16, sealed.len() - 1] {
+        let mut bad = sealed.clone();
+        bad[i] ^= 1;
+        assert_eq!(chacha::open(&k, &n, &aad, &bad), None, "byte {i}");
+    }
+    let mut aad2 = aad.clone();
+    aad2[0] ^= 1;
+    assert_eq!(chacha::open(&k, &n, &aad2, &sealed), None);
+    assert_eq!(chacha::open(&k, &n, &aad, &sealed[..15]), None);
+}
+
+#[test]
+fn aead_bad_lengths_and_empty() {
+    let (k, n, aad) = aead_inputs();
+    assert!(chacha::seal(&k[..31], &n, &aad, b"x").is_empty());
+    assert!(chacha::seal(&k, &n[..11], &aad, b"x").is_empty());
+    assert_eq!(chacha::open(&k[..31], &n, &aad, &unhex(AEAD)), None);
+    let e = chacha::seal(&k, &n, b"", b"");
+    assert_eq!(e.len(), 16);
+    assert_eq!(chacha::open(&k, &n, b"", &e), Some(Vec::new()));
+    assert_eq!(hex(&e), PY_EMPTY_TAG);
+}

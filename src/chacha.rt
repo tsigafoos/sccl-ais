@@ -149,3 +149,74 @@ pub fn poly1305(key: &[u8], msg: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Append `d` zero-padded to a multiple of 16 bytes.
+#[never_panics]
+fn pad16(out: &mut Vec<u8>, d: &[u8]) {
+    out.extend_from_slice(d);
+    let rem = d.len() % 16;
+    let mut n = if rem == 0 { 0usize } else { 16usize.saturating_sub(rem) };
+    while n > 0 {
+        out.push(0);
+        n = n.saturating_sub(1);
+    }
+}
+
+/// Poly1305 input of RFC 8439 2.8: aad, pad, ciphertext, pad, both lengths as u64 LE.
+#[never_panics]
+fn mac_data(aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let mut m = Vec::new();
+    pad16(&mut m, aad);
+    pad16(&mut m, ct);
+    m.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    m.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+    m
+}
+
+/// Tag over `ct` with the one-time key from block 0.
+#[never_panics]
+fn tag_for(key: &[u8], nonce: &[u8], aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let otk = block(key, 0, nonce);
+    let k = otk.get(..32).unwrap_or(&[]);
+    poly1305(k, &mac_data(aad, ct))
+}
+
+/// Constant-time equality: OR of XORs, one decision at the end.
+#[never_panics]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
+/// ChaCha20-Poly1305 seal: ciphertext || 16-byte tag. Empty on bad key or nonce length.
+#[never_panics]
+pub fn seal(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    if key.len() != 32 || nonce.len() != 12 {
+        return Vec::new();
+    }
+    let mut out = xor(key, 1, nonce, plaintext);
+    let tag = tag_for(key, nonce, aad, &out);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// Verify the tag, then decrypt. None on bad lengths or tag mismatch.
+#[never_panics]
+pub fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    if key.len() != 32 || nonce.len() != 12 || sealed.len() < 16 {
+        return None;
+    }
+    let split = sealed.len().saturating_sub(16);
+    let ct = sealed.get(..split)?;
+    let tag = sealed.get(split..)?;
+    if !ct_eq(&tag_for(key, nonce, aad, ct), tag) {
+        return None;
+    }
+    Some(xor(key, 1, nonce, ct))
+}
