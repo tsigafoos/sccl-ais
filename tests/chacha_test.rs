@@ -25,3 +25,44 @@ fn chacha20_encrypt_rfc8439_2_4_2() {
     assert_eq!(chacha::xor(&key, 1, &nonce, &ct), SUNSCREEN);
     assert!(chacha::xor(&key, 1, &nonce, b"").is_empty());
 }
+
+#[test]
+fn poly1305_vectors() {
+    let k = unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
+    assert_eq!(hex(&chacha::poly1305(&k, b"Cryptographic Forum Research Group")), "a8061dc1305136c6c22b8baf0c0127a9");
+    assert_eq!(hex(&chacha::poly1305(&k, b"")), "0103808afb0db2fd4abff6af4149f51b");
+    assert_eq!(hex(&chacha::poly1305(&[0xffu8; 32], &[0xffu8; 100])), "b99c030d7ce939bb6607393e68656f22");
+}
+
+// Generated with Python cryptography: Poly1305.generate_tag(key, msg).hex()
+const POLY_EDGES: &[(&str, &str, &str)] = &[
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "", "ffffffffffffffffffffffffffffffff"),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffff", "fbff27e6030028e6030028e6030028ee"),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffff", "fbffff17faffff17faffff17faffff17"),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffffff", "7cfe7ff768f81f2763f8bf565df85f86"),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "de9406b10e7023bcd692ff687f4cbc7f"),
+    ("00000000000000000000000000000000ffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffff"),
+    ("0100000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "03000000000000000000000000000000"),
+    ("0200000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffffffffffffffffffff00000000000000000000000000000000", "06000000000000000000000000000000"),
+];
+
+#[test]
+fn poly1305_carry_edges() {
+    // Expected values from Python (see the plan's helper): Poly1305.generate_tag(key, msg).hex()
+    for (key, msg, want) in POLY_EDGES {
+        assert_eq!(hex(&chacha::poly1305(&unhex(key), &unhex(msg))), *want, "key={key} msg={msg}");
+    }
+}
+
+#[test]
+fn chacha20_short_key_nonce_no_panic() {
+    assert_eq!(chacha::block(b"", 0, b"").len(), 64);
+}
+
+#[test]
+fn chacha20_counter_wraps() {
+    let key: Vec<u8> = (0u8..32).collect();
+    let nonce = unhex("000000000000004a00000000");
+    let out = chacha::xor(&key, u32::MAX, &nonce, &[0u8; 65]);
+    assert_eq!(out[64], chacha::block(&key, 0, &nonce)[0]);
+}
