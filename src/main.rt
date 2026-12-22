@@ -50,6 +50,7 @@ mod vault;
 mod wifi;
 mod wizard;
 mod x25519;
+mod x509;
 mod zones;
 
 use std::collections::BTreeMap;

@@ -1,0 +1,1140 @@
+//! X.509 certificate parsing and TLS chain verification (RFC 5280).
+//! Pure: no I/O. No revocation checking. Variable time: public values only.
+
+// The DER reader works on offsets: `tlv` returns (tag, content start, content end) inside a bound,
+// so nothing borrows and every slice is taken with get(). OIDs stay raw content bytes.
+
+use crate::p256::{self, Curve};
+use crate::rsa::{self, Hash};
+use crate::sha2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Error {
+    Malformed,
+    UnsupportedAlgorithm,
+    UnknownCriticalExtension,
+    Expired,
+    NotYetValid,
+    HostnameMismatch,
+    UnknownIssuer,
+    BadSignature,
+    NotCa,
+    PathLength,
+    KeyUsage,
+    ExtKeyUsage,
+    ChainTooLong,
+}
+
+impl Error {
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self {
+            Error::Malformed => "malformed certificate",
+            Error::UnsupportedAlgorithm => "unsupported certificate algorithm",
+            Error::UnknownCriticalExtension => "unknown critical extension",
+            Error::Expired => "certificate expired",
+            Error::NotYetValid => "certificate not yet valid",
+            Error::HostnameMismatch => "hostname mismatch",
+            Error::UnknownIssuer => "unknown root",
+            Error::BadSignature => "bad certificate signature",
+            Error::NotCa => "issuer is not a CA",
+            Error::PathLength => "path length constraint exceeded",
+            Error::KeyUsage => "key usage not permitted",
+            Error::ExtKeyUsage => "not valid for server authentication",
+            Error::ChainTooLong => "certificate chain too long",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SigAlg {
+    EcdsaSha256,
+    EcdsaSha384,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
+    RsaPssSha256,
+    RsaPssSha384,
+    RsaPssSha512,
+    Other,
+}
+
+/// EC point 04||x||y; RSA (n, e) big-endian without leading zeros.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum PublicKey {
+    Ec(Curve, Vec<u8>),
+    Rsa(Vec<u8>, Vec<u8>),
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Cert {
+    pub tbs: Vec<u8>,
+    pub sig_alg: SigAlg,
+    pub sig: Vec<u8>,
+    pub version: u8,
+    pub issuer: Vec<u8>,
+    pub subject: Vec<u8>,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub key: PublicKey,
+    pub is_ca: bool,
+    pub path_len: Option<u32>,
+    pub key_usage: Option<u16>,
+    pub eku: Option<Vec<Vec<u8>>>,
+    pub dns_names: Vec<Vec<u8>>,
+    pub unknown_critical: bool,
+}
+
+const SEQUENCE: u8 = 0x30;
+const INTEGER: u8 = 0x02;
+const BIT_STRING: u8 = 0x03;
+const OCTET_STRING: u8 = 0x04;
+const NULL: u8 = 0x05;
+const OID: u8 = 0x06;
+const BOOLEAN: u8 = 0x01;
+const UTC_TIME: u8 = 0x17;
+const GENERALIZED_TIME: u8 = 0x18;
+
+const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_RSA_SHA256: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_RSA_SHA384: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const OID_RSA_SHA512: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const OID_RSA_PSS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const OID_MGF1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+const OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_RSA_ENCRYPTION: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13];
+const OID_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f];
+const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x25];
+const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11];
+const OID_NAME_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x1e];
+const OID_POLICY_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x24];
+const OID_SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_ANY_EKU: [u8; 4] = [0x55, 0x1d, 0x25, 0x00];
+
+/// The DER element at `pos`, which must end by `end`: (tag, content start, content end).
+/// Single-byte tags only; lengths definite, minimal, at most 3 bytes.
+#[never_panics]
+fn tlv(der: &[u8], pos: usize, end: usize) -> Option<(u8, usize, usize)> {
+    let end = if end > der.len() { der.len() } else { end };
+    let tag = *der.get(pos)?;
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let mut p = pos.checked_add(1)?;
+    let b = *der.get(p)?;
+    p = p.checked_add(1)?;
+    let len = if b < 0x80 {
+        b as usize
+    } else {
+        let k = (b & 0x7f) as usize;
+        if k == 0 || k > 3 || *der.get(p)? == 0 {
+            return None;
+        }
+        let mut v = 0usize;
+        let mut i = 0usize;
+        while i < k {
+            v = v.wrapping_shl(8) | *der.get(p)? as usize;
+            p = p.checked_add(1)?;
+            i = i.saturating_add(1);
+        }
+        if v < 0x80 {
+            return None;
+        }
+        v
+    };
+    let stop = p.checked_add(len)?;
+    if stop > end {
+        return None;
+    }
+    Some((tag, p, stop))
+}
+
+/// Like `tlv`, but the tag must be `want`; returns (content start, content end).
+#[never_panics]
+fn expect(der: &[u8], pos: usize, end: usize, want: u8) -> Option<(usize, usize)> {
+    let (tag, s, e) = tlv(der, pos, end)?;
+    if tag != want {
+        return None;
+    }
+    Some((s, e))
+}
+
+/// Bytes `s..e` of `der`.
+#[never_panics]
+fn bytes(der: &[u8], s: usize, e: usize) -> Option<&[u8]> {
+    der.get(s..e)
+}
+
+/// A minimally encoded INTEGER at `s..e` (content); negative allowed when `signed`.
+/// Returns the magnitude without a leading zero byte.
+#[never_panics]
+fn integer(der: &[u8], s: usize, e: usize, signed: bool) -> Option<Vec<u8>> {
+    let v = bytes(der, s, e)?;
+    let first = *v.first()?;
+    if let Some(&second) = v.get(1) {
+        if (first == 0 && second & 0x80 == 0) || (first == 0xff && second & 0x80 != 0) {
+            return None;
+        }
+    }
+    if first & 0x80 != 0 {
+        return if signed { Some(v.to_vec()) } else { None };
+    }
+    if first == 0 && v.len() > 1 {
+        return Some(v.get(1..)?.to_vec());
+    }
+    Some(v.to_vec())
+}
+
+/// A non-negative INTEGER that fits in u32.
+#[never_panics]
+fn small_uint(der: &[u8], s: usize, e: usize) -> Option<u32> {
+    let v = integer(der, s, e, false)?;
+    if v.len() > 4 {
+        return None;
+    }
+    let mut n = 0u32;
+    let mut i = 0usize;
+    while i < v.len() {
+        n = n.wrapping_shl(8) | *v.get(i)? as u32;
+        i = i.saturating_add(1);
+    }
+    Some(n)
+}
+
+/// BIT STRING content at `s..e` with zero unused bits: the bits as bytes.
+#[never_panics]
+fn bit_string_bytes(der: &[u8], s: usize, e: usize) -> Option<&[u8]> {
+    let v = bytes(der, s, e)?;
+    if *v.first()? != 0 {
+        return None;
+    }
+    v.get(1..)
+}
+
+/// DER BOOLEAN content at `s..e`: 0xff is TRUE, 0x00 is FALSE.
+#[never_panics]
+fn boolean(der: &[u8], s: usize, e: usize) -> Option<bool> {
+    let v = bytes(der, s, e)?;
+    if v.len() != 1 {
+        return None;
+    }
+    match *v.first()? {
+        0xff => Some(true),
+        0x00 => Some(false),
+        _ => None,
+    }
+}
+
+/// The hash OID in a PSS `AlgorithmIdentifier` at `pos`, which must fill `pos..end`; parameters NULL or absent.
+#[never_panics]
+fn hash_alg(der: &[u8], pos: usize, end: usize) -> Option<&[u8]> {
+    let (s, e) = expect(der, pos, end, SEQUENCE)?;
+    if e != end {
+        return None;
+    }
+    let (os, oe) = expect(der, s, e, OID)?;
+    if oe != e {
+        let (ns, ne) = expect(der, oe, e, NULL)?;
+        if ns != ne || ne != e {
+            return None;
+        }
+    }
+    bytes(der, os, oe)
+}
+
+/// RSASSA-PSS-params at `s..e` (the SEQUENCE content). Supported only with one hash throughout and salt = hash length.
+#[never_panics]
+fn pss_params(der: &[u8], s: usize, e: usize) -> Option<SigAlg> {
+    // [0] hashAlgorithm
+    let (hs, he) = expect(der, s, e, 0xa0)?;
+    let hash = hash_alg(der, hs, he)?;
+    // [1] maskGenAlgorithm: SEQUENCE { mgf1, hash AlgorithmIdentifier }
+    let (ms, me) = expect(der, he, e, 0xa1)?;
+    let (ss, se) = expect(der, ms, me, SEQUENCE)?;
+    if se != me {
+        return None;
+    }
+    let (os, oe) = expect(der, ss, se, OID)?;
+    if bytes(der, os, oe)? != &OID_MGF1[..] || hash_alg(der, oe, se)? != hash {
+        return None;
+    }
+    // [2] saltLength
+    let (ls, le) = expect(der, me, e, 0xa2)?;
+    let (is, ie) = expect(der, ls, le, INTEGER)?;
+    if ie != le {
+        return None;
+    }
+    let salt = small_uint(der, is, ie)?;
+    // [3] trailerField: DER omits the default 1, so anything here is unsupported.
+    if le != e {
+        return None;
+    }
+    let (alg, hlen) = if hash == &OID_SHA256[..] {
+        (SigAlg::RsaPssSha256, 32u32)
+    } else if hash == &OID_SHA384[..] {
+        (SigAlg::RsaPssSha384, 48u32)
+    } else if hash == &OID_SHA512[..] {
+        (SigAlg::RsaPssSha512, 64u32)
+    } else {
+        return None;
+    };
+    if salt != hlen {
+        return None;
+    }
+    Some(alg)
+}
+
+/// A signature `AlgorithmIdentifier` with content `s..e`. Err(Malformed) only for broken structure.
+#[never_panics]
+fn sig_alg(der: &[u8], s: usize, e: usize) -> Result<SigAlg, Error> {
+    let (os, oe) = expect(der, s, e, OID).ok_or(Error::Malformed)?;
+    let oid = bytes(der, os, oe).ok_or(Error::Malformed)?;
+    let params = if oe == e { None } else { Some(tlv(der, oe, e).ok_or(Error::Malformed)?) };
+    if let Some((_, _, pe)) = params {
+        if pe != e {
+            return Err(Error::Malformed);
+        }
+    }
+    let null_or_absent = match params {
+        None => true,
+        Some((tag, ps, pe)) => tag == NULL && ps == pe,
+    };
+    if oid == &OID_ECDSA_SHA256[..] && params.is_none() {
+        Ok(SigAlg::EcdsaSha256)
+    } else if oid == &OID_ECDSA_SHA384[..] && params.is_none() {
+        Ok(SigAlg::EcdsaSha384)
+    } else if oid == &OID_RSA_SHA256[..] && null_or_absent {
+        Ok(SigAlg::RsaPkcs1Sha256)
+    } else if oid == &OID_RSA_SHA384[..] && null_or_absent {
+        Ok(SigAlg::RsaPkcs1Sha384)
+    } else if oid == &OID_RSA_SHA512[..] && null_or_absent {
+        Ok(SigAlg::RsaPkcs1Sha512)
+    } else if oid == &OID_RSA_PSS[..] {
+        match params {
+            Some((SEQUENCE, ps, pe)) => Ok(pss_params(der, ps, pe).unwrap_or(SigAlg::Other)),
+            _ => Ok(SigAlg::Other),
+        }
+    } else {
+        Ok(SigAlg::Other)
+    }
+}
+
+/// SubjectPublicKeyInfo with content `s..e`.
+#[never_panics]
+fn public_key(der: &[u8], s: usize, e: usize) -> Result<PublicKey, Error> {
+    let m = Error::Malformed;
+    let (as_, ae) = expect(der, s, e, SEQUENCE).ok_or(m)?;
+    let (bs, be) = expect(der, ae, e, BIT_STRING).ok_or(m)?;
+    if be != e {
+        return Err(m);
+    }
+    let key = bit_string_bytes(der, bs, be).ok_or(m)?;
+    let (os, oe) = expect(der, as_, ae, OID).ok_or(m)?;
+    let oid = bytes(der, os, oe).ok_or(m)?;
+    if oid == &OID_EC_PUBLIC_KEY[..] {
+        let (cs, ce) = expect(der, oe, ae, OID).ok_or(m)?;
+        if ce != ae {
+            return Err(m);
+        }
+        let curve_oid = bytes(der, cs, ce).ok_or(m)?;
+        let (curve, len) = if curve_oid == &OID_P256[..] {
+            (Curve::P256, 65usize)
+        } else if curve_oid == &OID_P384[..] {
+            (Curve::P384, 97usize)
+        } else {
+            return Err(Error::UnsupportedAlgorithm);
+        };
+        if key.first() != Some(&0x04) {
+            return Err(Error::UnsupportedAlgorithm);
+        }
+        if key.len() != len {
+            return Err(m);
+        }
+        return Ok(PublicKey::Ec(curve, key.to_vec()));
+    }
+    if oid == &OID_RSA_ENCRYPTION[..] {
+        if oe != ae {
+            let (ns, ne) = expect(der, oe, ae, NULL).ok_or(m)?;
+            if ns != ne || ne != ae {
+                return Err(m);
+            }
+        }
+        // RSAPublicKey inside the BIT STRING; offsets are relative to `key`.
+        let k = key;
+        let (ss, se) = expect(k, 0, k.len(), SEQUENCE).ok_or(m)?;
+        if se != k.len() {
+            return Err(m);
+        }
+        let (ns, ne) = expect(k, ss, se, INTEGER).ok_or(m)?;
+        let (es, ee) = expect(k, ne, se, INTEGER).ok_or(m)?;
+        if ee != se {
+            return Err(m);
+        }
+        let n = integer(k, ns, ne, false).ok_or(m)?;
+        let ex = integer(k, es, ee, false).ok_or(m)?;
+        return Ok(PublicKey::Rsa(n, ex));
+    }
+    Err(Error::UnsupportedAlgorithm)
+}
+
+/// The Time (UTCTime or GeneralizedTime) at `pos`, ending by `end`: (seconds, element end).
+#[never_panics]
+fn time_at(der: &[u8], pos: usize, end: usize) -> Option<(i64, usize)> {
+    let (tag, s, e) = tlv(der, pos, end)?;
+    let generalized = match tag {
+        UTC_TIME => false,
+        GENERALIZED_TIME => true,
+        _ => return None,
+    };
+    Some((time(bytes(der, s, e)?, generalized)?, e))
+}
+
+/// Parsed extension values, filled by `extensions`.
+#[derive(Drop)]
+struct Ext {
+    is_ca: bool,
+    path_len: Option<u32>,
+    key_usage: Option<u16>,
+    eku: Option<Vec<Vec<u8>>>,
+    dns_names: Vec<Vec<u8>>,
+    unknown_critical: bool,
+}
+
+impl Ext {
+    #[never_panics]
+    fn default() -> Ext {
+        Ext { is_ca: false, path_len: None, key_usage: None, eku: None, dns_names: Vec::new(), unknown_critical: false }
+    }
+}
+
+/// The Extensions SEQUENCE content `s..e`. Each known extension may appear once.
+#[never_panics]
+fn extensions(der: &[u8], s: usize, e: usize) -> Option<Ext> {
+    let mut x = Ext::default();
+    let (mut seen_bc, mut seen_san) = (false, false);
+    let mut pos = s;
+    while pos < e {
+        let (xs, xe) = expect(der, pos, e, SEQUENCE)?;
+        pos = xe;
+        let (os, oe) = expect(der, xs, xe, OID)?;
+        let oid = bytes(der, os, oe)?;
+        let (tag, mut vs, mut ve) = tlv(der, oe, xe)?;
+        let mut critical = false;
+        if tag == BOOLEAN {
+            critical = boolean(der, vs, ve)?;
+            let (vs2, ve2) = expect(der, ve, xe, OCTET_STRING)?;
+            vs = vs2;
+            ve = ve2;
+        } else if tag != OCTET_STRING {
+            return None;
+        }
+        if ve != xe {
+            return None;
+        }
+        if oid == &OID_BASIC_CONSTRAINTS[..] {
+            if seen_bc {
+                return None;
+            }
+            seen_bc = true;
+            let (ss, se) = expect(der, vs, ve, SEQUENCE)?;
+            if se != ve {
+                return None;
+            }
+            let mut p = ss;
+            if p < se {
+                let (t, cs, ce) = tlv(der, p, se)?;
+                if t == BOOLEAN {
+                    x.is_ca = boolean(der, cs, ce)?;
+                    p = ce;
+                }
+            }
+            if p < se {
+                let (is, ie) = expect(der, p, se, INTEGER)?;
+                x.path_len = Some(small_uint(der, is, ie)?);
+                p = ie;
+            }
+            if p != se {
+                return None;
+            }
+        } else if oid == &OID_KEY_USAGE[..] {
+            if x.key_usage.is_some() {
+                return None;
+            }
+            let (bs, be) = expect(der, vs, ve, BIT_STRING)?;
+            if be != ve {
+                return None;
+            }
+            let v = bytes(der, bs, be)?;
+            let unused = *v.first()?;
+            if unused > 7 || v.len() > 3 || (v.len() == 1 && unused != 0) {
+                return None;
+            }
+            // Padding bits must be zero, or a padding bit would read as a usage.
+            if v.len() > 1 && *v.last()? & (1u8 << (unused & 7)).wrapping_sub(1) != 0 {
+                return None;
+            }
+            let mut ku = 0u16;
+            let mut i = 0u32;
+            while i < 16 {
+                let byte = *v.get(((i >> 3) as usize).saturating_add(1)).unwrap_or(&0);
+                if byte & (0x80u8 >> (i & 7)) != 0 {
+                    ku |= 1u16 << (i & 15);
+                }
+                i = i.saturating_add(1);
+            }
+            x.key_usage = Some(ku);
+        } else if oid == &OID_EXT_KEY_USAGE[..] {
+            if x.eku.is_some() {
+                return None;
+            }
+            let (ss, se) = expect(der, vs, ve, SEQUENCE)?;
+            if se != ve || ss == se {
+                return None;
+            }
+            let mut list = Vec::new();
+            let mut p = ss;
+            while p < se {
+                let (is, ie) = expect(der, p, se, OID)?;
+                if is == ie {
+                    return None;
+                }
+                list.push(bytes(der, is, ie)?.to_vec());
+                p = ie;
+            }
+            x.eku = Some(list);
+        } else if oid == &OID_SUBJECT_ALT_NAME[..] {
+            if seen_san {
+                return None;
+            }
+            seen_san = true;
+            let (ss, se) = expect(der, vs, ve, SEQUENCE)?;
+            if se != ve {
+                return None;
+            }
+            let mut p = ss;
+            while p < se {
+                let (t, ns, ne) = tlv(der, p, se)?;
+                if t == 0x82 {
+                    x.dns_names.push(bytes(der, ns, ne)?.to_vec());
+                }
+                p = ne;
+            }
+        } else if critical || oid == &OID_NAME_CONSTRAINTS[..] || oid == &OID_POLICY_CONSTRAINTS[..] {
+            // No name-constraints engine, so these fail closed even when marked non-critical.
+            x.unknown_critical = true;
+        }
+    }
+    Some(x)
+}
+
+/// Parses one DER certificate, which must fill `der` exactly.
+#[never_panics]
+pub fn parse(der: &[u8]) -> Result<Cert, Error> {
+    let m = Error::Malformed;
+    let (cs, ce) = expect(der, 0, der.len(), SEQUENCE).ok_or(m)?;
+    if ce != der.len() {
+        return Err(m);
+    }
+    let (ts, te) = expect(der, cs, ce, SEQUENCE).ok_or(m)?;
+    let (_, oe) = expect(der, te, ce, SEQUENCE).ok_or(m)?;
+    let (ss, se) = expect(der, oe, ce, BIT_STRING).ok_or(m)?;
+    if se != ce {
+        return Err(m);
+    }
+    let sig = bit_string_bytes(der, ss, se).ok_or(m)?.to_vec();
+    let tbs = bytes(der, cs, te).ok_or(m)?.to_vec();
+
+    // TBSCertificate
+    let mut p = ts;
+    let mut version = 0u8;
+    let (tag, vs, ve) = tlv(der, p, te).ok_or(m)?;
+    if tag == 0xa0 {
+        let (is, ie) = expect(der, vs, ve, INTEGER).ok_or(m)?;
+        if ie != ve {
+            return Err(m);
+        }
+        let v = small_uint(der, is, ie).ok_or(m)?;
+        if v > 2 {
+            return Err(m);
+        }
+        version = (v & 0xff) as u8;
+        p = ve;
+    }
+    let (ns, ne) = expect(der, p, te, INTEGER).ok_or(m)?;
+    integer(der, ns, ne, true).ok_or(m)?;
+    let (as_, ae) = expect(der, ne, te, SEQUENCE).ok_or(m)?;
+    let inner_alg = bytes(der, ne, ae).ok_or(m)?;
+    if inner_alg != bytes(der, te, oe).ok_or(m)? {
+        return Err(m);
+    }
+    let alg = sig_alg(der, as_, ae)?;
+    let (_, ie) = expect(der, ae, te, SEQUENCE).ok_or(m)?;
+    let issuer = bytes(der, ae, ie).ok_or(m)?.to_vec();
+    let (vas, vae) = expect(der, ie, te, SEQUENCE).ok_or(m)?;
+    let (not_before, nb_end) = time_at(der, vas, vae).ok_or(m)?;
+    let (not_after, na_end) = time_at(der, nb_end, vae).ok_or(m)?;
+    if na_end != vae {
+        return Err(m);
+    }
+    let (_, sue) = expect(der, vae, te, SEQUENCE).ok_or(m)?;
+    let subject = bytes(der, vae, sue).ok_or(m)?.to_vec();
+    let (ks, ke) = expect(der, sue, te, SEQUENCE).ok_or(m)?;
+    let key = public_key(der, ks, ke)?;
+    p = ke;
+    // issuerUniqueID [1], subjectUniqueID [2]: skipped.
+    let mut last = 0u8;
+    let mut ext = Ext::default();
+    while p < te {
+        let (t, xs, xe) = tlv(der, p, te).ok_or(m)?;
+        if t <= last {
+            return Err(m);
+        }
+        last = t;
+        match t {
+            0x81 | 0x82 => {}
+            0xa3 => {
+                if version != 2 {
+                    return Err(m);
+                }
+                let (ls, le) = expect(der, xs, xe, SEQUENCE).ok_or(m)?;
+                if le != xe || ls == le {
+                    return Err(m);
+                }
+                ext = extensions(der, ls, le).ok_or(m)?;
+            }
+            _ => return Err(m),
+        }
+        p = xe;
+    }
+    Ok(Cert {
+        tbs,
+        sig_alg: alg,
+        sig,
+        version,
+        issuer,
+        subject,
+        not_before,
+        not_after,
+        key,
+        is_ca: ext.is_ca,
+        path_len: ext.path_len,
+        key_usage: ext.key_usage,
+        eku: ext.eku,
+        dns_names: ext.dns_names,
+        unknown_critical: ext.unknown_critical,
+    })
+}
+
+/// Concatenated DER certificates; any that fail `parse` are skipped. Stops at the first broken element.
+#[never_panics]
+pub fn parse_roots(blob: &[u8]) -> Vec<Cert> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < blob.len() {
+        let end = match tlv(blob, pos, blob.len()) {
+            Some((_, _, e)) => e,
+            None => break,
+        };
+        if let Some(der) = blob.get(pos..end) {
+            if let Ok(c) = parse(der) {
+                out.push(c);
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
+const KU_KEY_CERT_SIGN: u16 = 1 << 5;
+/// Longest path, anchor included.
+const MAX_PATH: usize = 6;
+/// Most signature checks one `verify_chain` may do.
+const MAX_SIGNATURES: u32 = 32;
+
+/// True if `sig` over `data` verifies under `key` with `alg`. False for `Other` or a key of the wrong type.
+#[never_panics]
+pub fn verify_signed(alg: SigAlg, key: &PublicKey, data: &[u8], sig: &[u8]) -> bool {
+    match key {
+        PublicKey::Ec(curve, point) => {
+            let digest = match alg {
+                SigAlg::EcdsaSha256 => sha2::sha256(data),
+                SigAlg::EcdsaSha384 => sha2::sha384(data),
+                _ => return false,
+            };
+            p256::verify_der(*curve, point, &digest, sig)
+        }
+        PublicKey::Rsa(n, e) => {
+            let (hash, digest, pss) = match alg {
+                SigAlg::RsaPkcs1Sha256 => (Hash::Sha256, sha2::sha256(data), false),
+                SigAlg::RsaPkcs1Sha384 => (Hash::Sha384, sha2::sha384(data), false),
+                SigAlg::RsaPkcs1Sha512 => (Hash::Sha512, sha2::sha512(data), false),
+                SigAlg::RsaPssSha256 => (Hash::Sha256, sha2::sha256(data), true),
+                SigAlg::RsaPssSha384 => (Hash::Sha384, sha2::sha384(data), true),
+                SigAlg::RsaPssSha512 => (Hash::Sha512, sha2::sha512(data), true),
+                _ => return false,
+            };
+            if pss {
+                rsa::verify_pss(n, e, hash, &digest, sig, digest.len())
+            } else {
+                rsa::verify_pkcs1(n, e, hash, &digest, sig)
+            }
+        }
+    }
+}
+
+/// A DNS label byte: ASCII letter, digit, '-' or '_'.
+#[never_panics]
+fn label_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_'
+}
+
+/// True if `name` is one or more non-empty labels of `label_byte`s separated by single dots.
+/// Rejects empty names, empty labels, '*', NUL and non-ASCII bytes.
+#[never_panics]
+fn dns_ok(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut after_dot = true;
+    let mut i = 0usize;
+    while i < name.len() {
+        let b = match name.get(i) {
+            Some(&b) => b,
+            None => return false,
+        };
+        if b == b'.' {
+            if after_dot {
+                return false;
+            }
+            after_dot = true;
+        } else if label_byte(b) {
+            after_dot = false;
+        } else {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    !after_dot
+}
+
+/// ASCII case-insensitive equality.
+#[never_panics]
+fn eq_fold(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        match (a.get(i), b.get(i)) {
+            (Some(&x), Some(&y)) => {
+                if x.to_ascii_lowercase() != y.to_ascii_lowercase() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Index of the first '.' in `s`.
+#[never_panics]
+fn first_dot(s: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s.get(i) == Some(&b'.') {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// True if the last label of `s` is all digits (an IPv4 literal; no TLD is numeric).
+#[never_panics]
+fn numeric_tail(s: &[u8]) -> bool {
+    let mut i = s.len();
+    while i > 0 {
+        i = i.saturating_sub(1);
+        match s.get(i) {
+            Some(&b'.') => return true,
+            Some(&b) if b >= b'0' && b <= b'9' => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// One SAN dNSName against a validated host. A wildcard is only the whole leftmost label,
+/// stands for exactly one label, and needs at least two labels after it.
+#[never_panics]
+fn name_matches(name: &[u8], host: &[u8]) -> bool {
+    if name.get(..2) == Some(&b"*."[..]) {
+        let rest = match name.get(2..) {
+            Some(r) => r,
+            None => return false,
+        };
+        if !dns_ok(rest) || first_dot(rest).is_none() {
+            return false;
+        }
+        match first_dot(host) {
+            Some(d) => match host.get(d.saturating_add(1)..) {
+                Some(h) => eq_fold(rest, h),
+                None => false,
+            },
+            None => false,
+        }
+    } else {
+        dns_ok(name) && eq_fold(name, host)
+    }
+}
+
+/// True if a SAN dNSName of `cert` matches `host` (subject CN ignored). One trailing '.' on the host is dropped;
+/// IP literals never match.
+#[never_panics]
+pub fn host_matches(cert: &Cert, host: &str) -> bool {
+    let h = host.as_bytes();
+    let h = match h.split_last() {
+        Some((&b'.', rest)) => rest,
+        _ => h,
+    };
+    // dns_ok rejects ':' and '[' (IPv6); numeric_tail catches IPv4.
+    if !dns_ok(h) || numeric_tail(h) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < cert.dns_names.len() {
+        if let Some(n) = cert.dns_names.get(i) {
+            if name_matches(n, h) {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// `not_before <= now <= not_after`.
+#[never_panics]
+fn validity(c: &Cert, now: i64) -> Result<(), Error> {
+    if now < c.not_before {
+        Err(Error::NotYetValid)
+    } else if now > c.not_after {
+        Err(Error::Expired)
+    } else {
+        Ok(())
+    }
+}
+
+/// True if ExtendedKeyUsage is absent or allows server authentication.
+#[never_panics]
+fn eku_server(eku: &Option<Vec<Vec<u8>>>) -> bool {
+    let list = match eku {
+        Some(l) => l,
+        None => return true,
+    };
+    let mut i = 0usize;
+    while i < list.len() {
+        if let Some(o) = list.get(i) {
+            if o.as_slice() == &OID_SERVER_AUTH[..] || o.as_slice() == &OID_ANY_EKU[..] {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Rules for an issuer that is not an anchor, with `below` intermediates under it on the path.
+/// Version 1 and 2 certificates cannot carry extensions (parse enforces it), so they fail as `NotCa`.
+#[never_panics]
+fn issuer_rules(c: &Cert, below: usize, now: i64) -> Result<(), Error> {
+    if c.unknown_critical {
+        return Err(Error::UnknownCriticalExtension);
+    }
+    if !c.is_ca {
+        return Err(Error::NotCa);
+    }
+    if let Some(n) = c.path_len {
+        if below > n as usize {
+            return Err(Error::PathLength);
+        }
+    }
+    if let Some(ku) = c.key_usage {
+        if ku & KU_KEY_CERT_SIGN == 0 {
+            return Err(Error::KeyUsage);
+        }
+    }
+    if !eku_server(&c.eku) {
+        return Err(Error::ExtKeyUsage);
+    }
+    validity(c, now)
+}
+
+/// Keeps the error from the deepest failed step of the path search.
+#[never_panics]
+fn note(best: &mut Option<(usize, Error)>, depth: usize, e: Error) {
+    let deeper = match *best {
+        Some((d, _)) => depth > d,
+        None => true,
+    };
+    if deeper {
+        *best = Some((depth, e));
+    }
+}
+
+/// One non-anchor certificate on the path: its index in the chain, and the next candidate issuer to try
+/// (roots first, then chain certificates).
+#[derive(Clone, Copy)]
+struct Frame {
+    cert: usize,
+    next: usize,
+}
+
+/// Key equality; the derived `PartialEq` of `PublicKey` and `Curve` is not proven never to panic.
+#[never_panics]
+fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
+    match a {
+        PublicKey::Ec(ca, pa) => match b {
+            PublicKey::Ec(cb, pb) => {
+                let same_curve = match ca {
+                    Curve::P256 => matches_p256(*cb),
+                    Curve::P384 => !matches_p256(*cb),
+                };
+                same_curve && pa == pb
+            }
+            PublicKey::Rsa(_, _) => false,
+        },
+        PublicKey::Rsa(na, ea) => match b {
+            PublicKey::Rsa(nb, eb) => na == nb && ea == eb,
+            PublicKey::Ec(_, _) => false,
+        },
+    }
+}
+
+#[never_panics]
+fn matches_p256(c: Curve) -> bool {
+    match c {
+        Curve::P256 => true,
+        Curve::P384 => false,
+    }
+}
+
+/// True if a certificate with `c`'s subject and key is already on the path (loop guard).
+#[never_panics]
+fn on_path(certs: &[Option<Cert>], stack: &[Frame], c: &Cert) -> bool {
+    let mut i = 0usize;
+    while i < stack.len() {
+        if let Some(f) = stack.get(i) {
+            if let Some(Some(p)) = certs.get(f.cert) {
+                if p.subject == c.subject && same_key(&p.key, &c.key) {
+                    return true;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Verifies a TLS Certificate list (leaf first) for `host` at `now` against `roots`; returns the leaf's key.
+/// Depth-first path search with an explicit stack, anchors preferred at every step, backtracking on failure,
+/// bounded by MAX_PATH certificates and MAX_SIGNATURES signature checks.
+#[never_panics]
+pub fn verify_chain(chain: &[Vec<u8>], roots: &[Cert], host: &str, now: i64) -> Result<PublicKey, Error> {
+    // An extra certificate that fails to parse is never used; a bad leaf fails the whole chain.
+    let mut certs: Vec<Option<Cert>> = Vec::new();
+    let mut i = 0usize;
+    while i < chain.len() {
+        if let Some(d) = chain.get(i) {
+            match parse(d) {
+                Ok(c) => certs.push(Some(c)),
+                Err(e) => {
+                    if i == 0 {
+                        return Err(e);
+                    }
+                    certs.push(None);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let leaf = match certs.first() {
+        Some(Some(c)) => c,
+        _ => return Err(Error::Malformed),
+    };
+    validity(leaf, now)?;
+    if !host_matches(leaf, host) {
+        return Err(Error::HostnameMismatch);
+    }
+    if leaf.unknown_critical {
+        return Err(Error::UnknownCriticalExtension);
+    }
+    if let Some(ku) = leaf.key_usage {
+        if ku & KU_DIGITAL_SIGNATURE == 0 {
+            return Err(Error::KeyUsage);
+        }
+    }
+    if !eku_server(&leaf.eku) {
+        return Err(Error::ExtKeyUsage);
+    }
+
+    let total = roots.len().saturating_add(certs.len());
+    let mut stack: Vec<Frame> = Vec::new();
+    stack.push(Frame { cert: 0, next: 0 });
+    let mut best: Option<(usize, Error)> = None;
+    let mut sigs = 0u32;
+    loop {
+        let depth = stack.len();
+        let top = match stack.last() {
+            Some(f) => *f,
+            None => break,
+        };
+        if top.next >= total {
+            stack.pop();
+            continue;
+        }
+        if let Some(f) = stack.last_mut() {
+            f.next = top.next.saturating_add(1);
+        }
+        let child = match certs.get(top.cert) {
+            Some(Some(c)) => c,
+            _ => {
+                stack.pop();
+                continue;
+            }
+        };
+        if top.next < roots.len() {
+            let a = match roots.get(top.next) {
+                Some(a) => a,
+                None => continue,
+            };
+            if a.subject != child.issuer {
+                continue;
+            }
+            if let SigAlg::Other = child.sig_alg {
+                note(&mut best, depth, Error::UnsupportedAlgorithm);
+                continue;
+            }
+            if sigs >= MAX_SIGNATURES {
+                break;
+            }
+            sigs = sigs.saturating_add(1);
+            // A root whose key does not verify the certificate is not its anchor: no error of its own.
+            if !verify_signed(child.sig_alg, &a.key, &child.tbs, &child.sig) {
+                continue;
+            }
+            match validity(a, now) {
+                Ok(()) => return Ok(leaf.key.clone()),
+                Err(e) => {
+                    note(&mut best, depth, e);
+                    continue;
+                }
+            }
+        } else {
+            let j = top.next.saturating_sub(roots.len());
+            let cand = match certs.get(j) {
+                Some(Some(c)) => c,
+                _ => continue,
+            };
+            if cand.subject != child.issuer || on_path(&certs, &stack, cand) {
+                continue;
+            }
+            // The path would be the stack, this certificate, then an anchor.
+            if depth.saturating_add(2) > MAX_PATH {
+                note(&mut best, depth, Error::ChainTooLong);
+                continue;
+            }
+            if let Err(e) = issuer_rules(cand, depth.saturating_sub(1), now) {
+                note(&mut best, depth, e);
+                continue;
+            }
+            if let SigAlg::Other = child.sig_alg {
+                note(&mut best, depth, Error::UnsupportedAlgorithm);
+                continue;
+            }
+            if sigs >= MAX_SIGNATURES {
+                break;
+            }
+            sigs = sigs.saturating_add(1);
+            if !verify_signed(child.sig_alg, &cand.key, &child.tbs, &child.sig) {
+                note(&mut best, depth, Error::BadSignature);
+                continue;
+            }
+            stack.push(Frame { cert: j, next: 0 });
+        }
+    }
+    Err(match best {
+        Some((_, e)) => e,
+        None => Error::UnknownIssuer,
+    })
+}
+
+/// `n` ASCII digits of `s` from `i`.
+#[never_panics]
+fn digits(s: &[u8], i: usize, n: usize) -> Option<i64> {
+    let mut v = 0i64;
+    let mut k = 0usize;
+    while k < n {
+        let c = *s.get(i.checked_add(k)?)?;
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.wrapping_mul(10).wrapping_add(c.wrapping_sub(b'0') as i64);
+        k = k.saturating_add(1);
+    }
+    Some(v)
+}
+
+/// UTCTime `YYMMDDHHMMSSZ` (YY < 50 is 20YY) or GeneralizedTime `YYYYMMDDHHMMSSZ` to Unix seconds.
+#[never_panics]
+pub fn time(s: &[u8], generalized: bool) -> Option<i64> {
+    let yl = if generalized { 4usize } else { 2usize };
+    if s.len() != yl.saturating_add(11) || s.last() != Some(&b'Z') {
+        return None;
+    }
+    let mut y = digits(s, 0, yl)?;
+    if !generalized {
+        y = if y < 50 { y.wrapping_add(2000) } else { y.wrapping_add(1900) };
+    }
+    let mo = digits(s, yl, 2)?;
+    let d = digits(s, yl.saturating_add(2), 2)?;
+    let h = digits(s, yl.saturating_add(4), 2)?;
+    let mi = digits(s, yl.saturating_add(6), 2)?;
+    let sec = digits(s, yl.saturating_add(8), 2)?;
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mdays = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d < 1 || d > mdays || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    // days_from_civil (H. Hinnant), with 400 years added so every term stays non-negative.
+    let yy = if mo <= 2 { y.wrapping_add(399) } else { y.wrapping_add(400) };
+    let era = yy / 400;
+    let yoe = yy.wrapping_sub(era.wrapping_mul(400));
+    let mp = if mo > 2 { mo.wrapping_sub(3) } else { mo.wrapping_add(9) };
+    let doy = (mp.wrapping_mul(153).wrapping_add(2)) / 5;
+    let doy = doy.wrapping_add(d).wrapping_sub(1);
+    let doe = yoe.wrapping_mul(365).wrapping_add(yoe / 4).wrapping_sub(yoe / 100).wrapping_add(doy);
+    let days = era.wrapping_mul(146097).wrapping_add(doe).wrapping_sub(719468).wrapping_sub(146097);
+    Some(days.wrapping_mul(86400).wrapping_add(h.wrapping_mul(3600)).wrapping_add(mi.wrapping_mul(60)).wrapping_add(sec))
+}
