@@ -150,8 +150,8 @@ fn bitslice_sbox(q: &mut [u32; 8]) {
 fn swapn(q: &mut [u32; 8], cl: u32, s: u32, i: usize, j: usize) {
     let ch = !cl;
     let (a, b) = (q[i & 7], q[j & 7]);
-    q[i & 7] = (a & cl) | ((b & cl) << s);
-    q[j & 7] = ((a & ch) >> s) | (b & ch);
+    q[i & 7] = (a & cl) | ((b & cl) << (s & 31));
+    q[j & 7] = ((a & ch) >> (s & 31)) | (b & ch);
 }
 
 /// Convert between natural and bitsliced representation (br_aes_ct_ortho); its own inverse.
@@ -341,7 +341,7 @@ fn gf_mul(x: (u64, u64), h: (u64, u64)) -> (u64, u64) {
         zl ^= vl & m;
         let r = 0u64.wrapping_sub(vl & 1);
         vl = (vl >> 1) | (vh << 63);
-        vh = (vh >> 1) ^ (0xe1u64 << 56 & r);
+        vh = (vh >> 1) ^ ((0xe1u64 << 56) & r);
         i = i.saturating_add(1);
     }
     (zh, zl)
