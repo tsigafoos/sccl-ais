@@ -1,0 +1,118 @@
+#[path = "../src/conf.rt"]
+mod conf;
+#[path = "../src/inspect.rt"]
+mod inspect;
+#[path = "../src/transform.rt"]
+mod transform;
+#[path = "../src/decimal.rt"]
+mod decimal;
+#[path = "../src/query.rt"]
+mod query;
+use query::*;
+
+/// Typed rows as `transform` gives them. 000731 and 731 are different identifiers.
+fn table(extra: &[[&str; 6]]) -> (Vec<String>, Vec<&'static str>, Vec<Vec<String>>) {
+    let header = ["sku", "price", "price_currency", "qty", "valid_from", "name"];
+    let types = vec!["string", "decimal", "string", "integer", "date", "string"];
+    let mut rows = vec![
+        ["000731", "1.25", "EUR", "10", "2026-05-04", "bolt"],
+        ["000732", "1.00", "EUR", "6", "2026-05-01", "nut"],
+        ["000733", "0.26", "EUR", "", "2026-05-13", "washer"],
+        ["731", "12.5", "EUR", "3", "2026-04-30", "big bolt"],
+    ];
+    rows.extend_from_slice(extra);
+    let rows = rows.iter().map(|r| r.iter().map(|v| v.to_string()).collect()).collect();
+    (header.iter().map(|h| h.to_string()).collect(), types, rows)
+}
+const USD: [&str; 6] = ["000900", "3.00", "USD", "1", "2026-05-02", "pin"];
+
+fn try_q(extra: &[[&str; 6]], private: &[&str], args: &[&str]) -> Result<Answer, String> {
+    let (h, t, r) = table(extra);
+    let private: Vec<String> = private.iter().map(|p| p.to_string()).collect();
+    run(&h, &t, &r, &private, &Query::from_args(args)?)
+}
+fn q(args: &[&str]) -> Answer { try_q(&[], &[], args).unwrap() }
+fn err(args: &[&str]) -> String { try_q(&[], &[], args).unwrap_err() }
+fn col(a: &Answer, name: &str) -> Vec<String> {
+    let i = a.header.iter().position(|h| h == name).unwrap();
+    a.rows.iter().map(|r| r[i].clone()).collect()
+}
+
+#[test]
+fn decimals_compare_by_value() {
+    assert_eq!(col(&q(&["--where", "price", ">", "1.0"]), "sku"), ["000731", "731"]);
+    assert_eq!(col(&q(&["--where", "price>=1"]), "sku"), ["000731", "000732", "731"]);
+}
+
+#[test]
+fn identifiers_stay_text() {
+    assert_eq!(col(&q(&["--where", "sku", "=", "731"]), "sku"), ["731"]);
+}
+
+#[test]
+fn dates_compare_in_iso_order() {
+    let a = q(&["--where", "valid_from", ">=", "2026-05-01", "and", "valid_from", "<", "2026-05-10"]);
+    assert_eq!(col(&a, "sku"), ["000731", "000732"]);
+    assert!(err(&["--where", "valid_from", ">", "05/01/26"]).contains("YYYY-MM-DD"));
+}
+
+#[test]
+fn empty_cells_match_only_is_empty() {
+    assert_eq!(q(&["--where", "qty", "<", "100"]).matched, 3);
+    assert_eq!(col(&q(&["--where", "qty", "is", "empty"]), "sku"), ["000733"]);
+    assert_eq!(q(&["--where", "qty", "is", "not", "empty"]).matched, 3);
+}
+
+#[test]
+fn not_or_parentheses_text_and_quotes() {
+    assert_eq!(q(&["--where", "name", "contains", "bolt"]).matched, 2);
+    let a = q(&["--where", "not", "(", "name", "starts-with", "big", ")", "and", "name", "contains", "bolt"]);
+    assert_eq!(col(&a, "sku"), ["000731"]);
+    assert_eq!(col(&q(&["--where", "name", "=", "'big", "bolt'"]), "sku"), ["731"]);
+    assert_eq!(q(&["--where", "sku", "=", "731", "or", "sku", "=", "000732"]).matched, 2);
+}
+
+#[test]
+fn repeated_where_narrows_in_order() {
+    let a = q(&["--where", "price", ">", "1", "--where", "qty", ">", "5"]);
+    assert_eq!((a.read, a.matched), (4, 1));
+    assert_eq!(col(&a, "sku"), ["000731"]);
+}
+
+#[test]
+fn mistakes_get_clear_errors() {
+    assert!(err(&["--where", "prce", ">", "1"]).contains("columns:"));
+    assert!(err(&["--where", "name", "=", "'bolt"]).contains("unclosed quote"));
+    assert!(err(&["--where", "price", "1"]).contains("operator"));
+    assert!(err(&["--where", "price", ">", "abc"]).contains("not a number"));
+    assert!(err(&["--where", "name", ">", "price"]).contains("cannot compare"));
+    assert!(err(&["--frobnicate"]).contains("unknown option"));
+    assert!(err(&["--where"]).contains("needs a value"));
+    assert!(err(&["--limit", "x"]).contains("--limit takes a number"));
+}
+
+#[test]
+fn money_in_two_currencies_never_compares() {
+    let e = try_q(&[USD], &[], &["--where", "price", ">", "1"]).unwrap_err();
+    assert!(e.starts_with("CURRENCY_MIX"), "{e}");
+    let a = try_q(&[USD], &[], &["--where", "price_currency", "=", "EUR", "--where", "price", ">", "1"]).unwrap();
+    assert_eq!(col(&a, "sku"), ["000731", "731"]);
+}
+
+#[test]
+fn private_columns_cannot_be_queried_and_print_withheld() {
+    let e = try_q(&[], &["name"], &["--where", "name", "contains", "bolt"]).unwrap_err();
+    assert!(e.starts_with("RESTRICTED"), "{e}");
+    let a = try_q(&[], &["name"], &["--where", "sku", "=", "731"]).unwrap();
+    assert_eq!(col(&a, "name"), ["(withheld)"]);
+}
+
+#[test]
+fn through_transform() {
+    let csv = "sku;price;pack\n000731;12,50 EUR;10 pcs/box\n000732;8,00 EUR;6 pcs/box\n";
+    let o = transform::transform(csv.as_bytes(), &transform::Recipe::default()).unwrap();
+    let rows: Vec<Vec<String>> = o.rows.iter().map(|(_, c)| c.clone()).collect();
+    let a = run(&o.header, &o.types, &rows, &o.restricted, &Query::from_args(&["--where", "price", ">", "10"]).unwrap()).unwrap();
+    assert_eq!(col(&a, "sku"), ["000731"]);
+    assert_eq!(col(&a, "price_currency"), ["EUR"]);
+}
