@@ -139,8 +139,21 @@ mod bignum;
 mod p256;
 #[path = "../src/rsa.rt"]
 mod rsa;
-// Stand-in for sys.rt: every call fails, so nothing touches the host's network.
+// Stand-in for sys.rt: a thread-local script. With nothing queued every call fails,
+// so nothing touches the host's network; tests queue randomness and server chunks to replay a session.
 mod sys {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    #[derive(Default)]
+    pub struct Script {
+        pub random: Option<Vec<u8>>,
+        pub recv: VecDeque<Result<Vec<u8>, i32>>,
+        pub connected: Vec<([u8; 4], u16)>,
+        pub written: Vec<Vec<u8>>,
+        pub closed: bool,
+        pub random_calls: usize,
+    }
+    thread_local! { pub static SCRIPT: RefCell<Script> = RefCell::new(Script::default()); }
     pub struct IfInfo { pub up: bool, pub mac: [u8; 6], pub ip: [u8; 4], pub mask: [u8; 4] }
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
@@ -153,11 +166,25 @@ mod sys {
     pub fn udp_send(_: i32, _: [u8; 4], _: u16, _: &[u8]) -> i32 { -1 }
     pub fn udp_recv(_: i32, _: u32) -> Option<(Vec<u8>, [u8; 4])> { None }
     pub fn set_clock(_: u64, _: u32) -> i32 { -1 }
-    pub fn close(_: i32) {}
-    pub fn tcp_connect(_: [u8; 4], _: u16, _: u32) -> i32 { -1 }
-    pub fn tcp_write(_: i32, _: &[u8]) -> i32 { -1 }
-    pub fn tcp_recv(_: i32, _: u32) -> Result<Vec<u8>, i32> { Err(-1) }
-    pub fn random(_: usize) -> Option<Vec<u8>> { None }
+    pub fn close(fd: i32) { if fd == 7 { SCRIPT.with(|s| s.borrow_mut().closed = true); } }
+    pub fn tcp_connect(ip: [u8; 4], port: u16, _: u32) -> i32 {
+        // Only the replay (127.0.0.1) connects; any other address still fails.
+        if ip != [127, 0, 0, 1] { return -1; }
+        SCRIPT.with(|s| s.borrow_mut().connected.push((ip, port)));
+        7
+    }
+    pub fn tcp_write(fd: i32, d: &[u8]) -> i32 {
+        if fd != 7 { return -1; }
+        if !d.is_empty() { SCRIPT.with(|s| s.borrow_mut().written.push(d.to_vec())); }
+        0
+    }
+    pub fn tcp_recv(fd: i32, _: u32) -> Result<Vec<u8>, i32> {
+        if fd != 7 { return Err(-1); }
+        SCRIPT.with(|s| s.borrow_mut().recv.pop_front().unwrap_or(Ok(vec![])))
+    }
+    pub fn random(_: usize) -> Option<Vec<u8>> {
+        SCRIPT.with(|s| { let mut s = s.borrow_mut(); s.random_calls += 1; s.random.take() })
+    }
 }
 
 #[test]
@@ -291,4 +318,168 @@ fn sntp_handles_era_one() {
     // NTP seconds wrap in Feb 2036; 100 means just after the wrap.
     let p = sntp_reply(7, 100, 0);
     assert_eq!(sntp::parse(&p, 7), Some(((1u64 << 32) + 100 - 2_208_988_800, 0)));
+}
+
+// ---- fetch_with replayed against recorded openssl sessions ----
+
+struct Trace { random: Vec<u8>, s: Vec<Vec<u8>>, c: Vec<Vec<u8>>, r: Vec<u8> }
+
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+fn trace(text: &str) -> Trace {
+    let mut t = Trace { random: vec![], s: vec![], c: vec![], r: vec![] };
+    for l in text.lines().filter(|l| !l.starts_with('#')) {
+        let (k, v) = l.split_once(' ').unwrap();
+        match k {
+            "random" | "session_id" | "private" => t.random.extend(unhex(v)),
+            "s" => t.s.push(unhex(v)),
+            "c" => t.c.push(unhex(v)),
+            "r" => t.r = unhex(v),
+            _ => {}
+        }
+    }
+    assert_eq!(t.random.len(), 96);
+    t
+}
+
+fn tls13() -> Trace { trace(include_str!("data/tls/trace_ec_aes128.txt")) }
+fn tls12() -> Trace { trace(include_str!("data/tls/trace12_ecdsa_chacha.txt")) }
+
+/// (start, end) of each TLS record in a byte stream.
+fn records(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut v = vec![];
+    let mut i = 0;
+    while i < d.len() {
+        let n = 5 + ((d[i + 3] as usize) << 8 | d[i + 4] as usize);
+        v.push((i, i + n));
+        i += n;
+    }
+    assert_eq!(i, d.len());
+    v
+}
+
+fn run_fetch(t: &Trace, chunks: Vec<Vec<u8>>, url: &str) -> Result<(u16, Vec<u8>), String> {
+    let roots = std::env::temp_dir().join(format!("net_test_roots_{}_{:?}.der", std::process::id(), std::thread::current().id()));
+    std::fs::write(&roots, include_bytes!("data/tls/root.der")).unwrap();
+    sys::SCRIPT.with(|s| {
+        let mut s = s.borrow_mut();
+        *s = sys::Script::default();
+        s.random = Some(t.random.clone());
+        s.recv = chunks.into_iter().map(Ok).collect();
+    });
+    let r = net::fetch_with("GET", url, "", None, roots.to_str().unwrap());
+    let _ = std::fs::remove_file(&roots);
+    r
+}
+
+fn written() -> Vec<Vec<u8>> { sys::SCRIPT.with(|s| s.borrow().written.clone()) }
+fn closed() -> bool { sys::SCRIPT.with(|s| s.borrow().closed) }
+
+fn body_of(r: &[u8]) -> Vec<u8> {
+    let i = r.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    r[i..].to_vec()
+}
+
+const URL: &str = "https://localhost:4433/";
+
+fn check_full(t: &Trace, chunks: Vec<Vec<u8>>, close_type: u8) {
+    let (code, body) = run_fetch(t, chunks, URL).unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(body, body_of(&t.r));
+    let w = written();
+    assert_eq!(w[0], t.c[0], "first write is the ClientHello");
+    // Our close_notify, encrypted, written last (1.3 hides the alert in type 23; 1.2 sends type 21), then the socket closed.
+    assert!(w.len() > 2 && w.last().unwrap()[0] == close_type, "close_notify record last: {:?}", w.last().map(|x| x[0]));
+    assert!(closed());
+    sys::SCRIPT.with(|s| assert_eq!(s.borrow().connected, vec![([127, 0, 0, 1], 4433)]));
+}
+
+/// The server stream minus its last record (close_notify), re-chunked on the original line sizes.
+fn cut(t: &Trace) -> Vec<Vec<u8>> {
+    let all: Vec<u8> = t.s.concat();
+    let last = records(&all).last().unwrap().0;
+    let mut rest = all[..last].to_vec();
+    let mut out = vec![];
+    for c in &t.s {
+        let n = c.len().min(rest.len());
+        if n > 0 { out.push(rest.drain(..n).collect()); }
+    }
+    out
+}
+
+/// The server stream with one byte flipped inside the body of the last record before close_notify.
+fn bad(t: &Trace) -> Vec<Vec<u8>> {
+    let all: Vec<u8> = t.s.concat();
+    let rs = records(&all);
+    let (a, b) = rs[rs.len() - 2];
+    assert_eq!(all[a], 23);
+    let mut all = all;
+    all[(a + b) / 2] ^= 1;
+    let mut out = vec![];
+    let mut off = 0;
+    for c in &t.s { out.push(all[off..off + c.len()].to_vec()); off += c.len(); }
+    out
+}
+
+fn check_bad(t: &Trace) {
+    let e = run_fetch(t, bad(t), URL).unwrap_err();
+    assert!(e.starts_with("TLS with localhost: ") && e.contains("failed authentication"), "{e}");
+    let w = written();
+    assert!(w.len() > 2 && matches!(w.last().unwrap()[0], 21 | 23), "alert record written");
+    assert!(closed());
+}
+
+fn check_cut(t: &Trace) {
+    let e = run_fetch(t, cut(t), URL).unwrap_err();
+    assert!(e.contains(tls::CUT), "{e}");
+    assert!(closed());
+}
+
+#[test]
+fn localhost_resolves_without_dns() {
+    assert_eq!(net::resolve("localhost"), Ok(vec![[127, 0, 0, 1]]));
+    assert_eq!(net::resolve("LOCALHOST"), Ok(vec![[127, 0, 0, 1]]));
+}
+
+#[test]
+fn https_tls13_trace() {
+    let t = tls13();
+    check_full(&t, t.s.clone(), 23);
+}
+
+#[test]
+fn https_tls12_trace() {
+    let t = tls12();
+    // Split the first flight at an odd offset inside the ServerHello record.
+    let mut chunks = t.s.clone();
+    let first = chunks.remove(0);
+    let (a, b) = first.split_at(7);
+    chunks.insert(0, b.to_vec());
+    chunks.insert(0, a.to_vec());
+    check_full(&t, chunks, 21);
+}
+
+#[test]
+fn https_cut_before_close() { check_cut(&tls13()); }
+
+#[test]
+fn https_bad_record() { check_bad(&tls13()); }
+
+#[test]
+fn https_tls12_cut() { check_cut(&tls12()); }
+
+#[test]
+fn https_tls12_bad_record() { check_bad(&tls12()); }
+
+#[test]
+fn http_plain_unchanged() {
+    let t = tls13();
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec();
+    let r = run_fetch(&t, vec![resp], "http://localhost:8080/x").unwrap();
+    assert_eq!(r, (200, b"hi".to_vec()));
+    let u = http::parse_url("http://localhost:8080/x").unwrap();
+    assert_eq!(written()[0], http::request("GET", &u, "", None));
+    sys::SCRIPT.with(|s| assert_eq!(s.borrow().random_calls, 0));
 }
