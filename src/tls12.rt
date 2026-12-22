@@ -1,0 +1,239 @@
+//! TLS 1.2 crypto core (RFC 5246, RFC 7627, RFC 5288, RFC 7905): PRF, extended master secret,
+//! key block, Finished verify_data and AEAD record protection.
+//! Pure: no I/O; the caller supplies every input.
+
+use crate::aesgcm;
+use crate::chacha;
+use crate::sha2::{self, Alg};
+
+/// Largest plaintext (RFC 5246 6.2.1) and protected record body (6.2.3: 2^14 + 2048).
+const MAX_PLAIN: usize = 16384;
+const MAX_BODY: usize = 16384 + 2048;
+const TAG: usize = 16;
+/// The PRF output is never longer than a key block; the cap keeps the loop bounded.
+const MAX_PRF: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Suite12 {
+    EcdsaAes128,
+    EcdsaAes256,
+    EcdsaChacha,
+    RsaAes128,
+    RsaAes256,
+    RsaChacha,
+}
+
+impl Suite12 {
+    #[never_panics]
+    pub fn from_id(id: u16) -> Option<Suite12> {
+        match id {
+            0xc02b => Some(Suite12::EcdsaAes128),
+            0xc02c => Some(Suite12::EcdsaAes256),
+            0xcca9 => Some(Suite12::EcdsaChacha),
+            0xc02f => Some(Suite12::RsaAes128),
+            0xc030 => Some(Suite12::RsaAes256),
+            0xcca8 => Some(Suite12::RsaChacha),
+            _ => None,
+        }
+    }
+
+    /// The PRF and transcript hash.
+    #[never_panics]
+    pub fn alg(self) -> Alg {
+        match self {
+            Suite12::EcdsaAes256 | Suite12::RsaAes256 => Alg::Sha384,
+            _ => Alg::Sha256,
+        }
+    }
+
+    /// RSA certificate and signature (else ECDSA).
+    #[never_panics]
+    pub fn rsa(self) -> bool {
+        match self {
+            Suite12::RsaAes128 | Suite12::RsaAes256 | Suite12::RsaChacha => true,
+            _ => false,
+        }
+    }
+
+    #[never_panics]
+    pub fn key_len(self) -> usize {
+        match self {
+            Suite12::EcdsaAes128 | Suite12::RsaAes128 => 16,
+            _ => 32,
+        }
+    }
+
+    /// Implicit nonce length: 4 for GCM (RFC 5288), 12 for ChaCha (RFC 7905).
+    #[never_panics]
+    pub fn iv_len(self) -> usize {
+        match self {
+            Suite12::EcdsaChacha | Suite12::RsaChacha => 12,
+            _ => 4,
+        }
+    }
+
+    #[never_panics]
+    fn chacha(self) -> bool {
+        self.iv_len() == 12
+    }
+}
+
+/// PRF(secret, label, seed) = P_hash(secret, label || seed), n bytes (RFC 5246 5).
+/// Empty when n is over 1024.
+#[never_panics]
+pub fn prf(alg: Alg, secret: &[u8], label: &[u8], seed: &[u8], n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if n > MAX_PRF {
+        return out;
+    }
+    let mut ls = label.to_vec();
+    ls.extend_from_slice(seed);
+    let mut a = sha2::hmac(alg, secret, &ls);
+    while out.len() < n {
+        let mut m = a.clone();
+        m.extend_from_slice(&ls);
+        out.extend_from_slice(&sha2::hmac(alg, secret, &m));
+        a = sha2::hmac(alg, secret, &a);
+    }
+    out.truncate(n);
+    out
+}
+
+/// master_secret = PRF(pms, "extended master secret", session_hash, 48) (RFC 7627 4).
+#[never_panics]
+pub fn master_secret(alg: Alg, pms: &[u8], session_hash: &[u8]) -> Vec<u8> {
+    prf(alg, pms, b"extended master secret", session_hash, 48)
+}
+
+/// Finished.verify_data, 12 bytes; `label` is "client finished" or "server finished" (RFC 5246 7.4.9).
+#[never_panics]
+pub fn verify_data(alg: Alg, master: &[u8], label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+    prf(alg, master, label, transcript_hash, 12)
+}
+
+/// One direction's record protection (RFC 5246 6.2.3.3, RFC 5288 3, RFC 7905 2).
+#[derive(Clone, Drop)]
+pub struct Keys12 {
+    pub suite: Suite12,
+    pub key: Vec<u8>,
+    pub iv: Vec<u8>,
+    pub seq: u64,
+}
+
+/// (client keys, server keys) from the key block (RFC 5246 6.3).
+#[never_panics]
+pub fn key_block(suite: Suite12, master: &[u8], client_random: &[u8], server_random: &[u8]) -> (Keys12, Keys12) {
+    let (kl, il) = (suite.key_len(), suite.iv_len());
+    let mut seed = server_random.to_vec();
+    seed.extend_from_slice(client_random);
+    let kb = prf(suite.alg(), master, b"key expansion", &seed, kl.saturating_mul(2).saturating_add(il.saturating_mul(2)));
+    let at = |from: usize, len: usize| -> Vec<u8> {
+        match kb.get(from..from.saturating_add(len)) {
+            Some(s) => s.to_vec(),
+            None => Vec::new(),
+        }
+    };
+    let c = Keys12 { suite, key: at(0, kl), iv: at(kl.saturating_mul(2), il), seq: 0 };
+    let s = Keys12 { suite, key: at(kl, kl), iv: at(kl.saturating_mul(2).saturating_add(il), il), seq: 0 };
+    (c, s)
+}
+
+#[never_panics]
+fn be8(v: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 {
+        let shift = (56usize.wrapping_sub(i.wrapping_mul(8)) & 63) as u32;
+        out.push((v.wrapping_shr(shift) & 0xff) as u8);
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+impl Keys12 {
+    /// seq(8) || type || 03 03 || plaintext_len(2)
+    #[never_panics]
+    fn aad(&self, ty: u8, plain_len: usize) -> Vec<u8> {
+        let mut a = be8(self.seq);
+        a.push(ty);
+        a.push(3);
+        a.push(3);
+        a.push(((plain_len >> 8) & 0xff) as u8);
+        a.push((plain_len & 0xff) as u8);
+        a
+    }
+
+    /// GCM: iv || explicit. ChaCha: iv XOR (0^4 || seq). Empty when the iv has the wrong length.
+    #[never_panics]
+    fn nonce(&self, explicit: &[u8]) -> Vec<u8> {
+        if self.suite.chacha() {
+            let mut n = self.iv.clone();
+            let mut i: usize = 0;
+            while i < 8 {
+                if let Some(b) = explicit.get(i).copied() {
+                    if let Some(x) = n.get_mut(i.wrapping_add(4)) {
+                        *x ^= b;
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+            n
+        } else {
+            let mut n = self.iv.clone();
+            n.extend_from_slice(explicit);
+            n
+        }
+    }
+
+    /// A full record (5-byte header, body) carrying `plain`. None for more than 2^14 bytes or an
+    /// exhausted sequence number (never wraps); seq advances only on success.
+    #[never_panics]
+    pub fn seal(&mut self, ty: u8, plain: &[u8]) -> Option<Vec<u8>> {
+        if plain.len() > MAX_PLAIN || self.seq == u64::MAX {
+            return None;
+        }
+        let explicit = be8(self.seq);
+        let aad = self.aad(ty, plain.len());
+        let nonce = self.nonce(&explicit);
+        let sealed = if self.suite.chacha() {
+            chacha::seal(&self.key, &nonce, &aad, plain)
+        } else {
+            aesgcm::seal(&self.key, &nonce, &aad, plain)
+        };
+        if sealed.len() != plain.len().saturating_add(TAG) {
+            return None;
+        }
+        let lead = if self.suite.chacha() { 0usize } else { 8 };
+        let n = sealed.len().saturating_add(lead);
+        let mut out: Vec<u8> = vec![ty, 3, 3, ((n >> 8) & 0xff) as u8, (n & 0xff) as u8];
+        if lead == 8 {
+            out.extend_from_slice(&explicit);
+        }
+        out.extend_from_slice(&sealed);
+        self.seq = self.seq.wrapping_add(1);
+        Some(out)
+    }
+
+    /// The plaintext of one record body (header stripped). None for an oversized or short body,
+    /// an AEAD failure or an exhausted sequence number; seq advances only on success.
+    #[never_panics]
+    pub fn open(&mut self, ty: u8, body: &[u8]) -> Option<Vec<u8>> {
+        if body.len() > MAX_BODY || self.seq == u64::MAX {
+            return None;
+        }
+        let lead = if self.suite.chacha() { 0usize } else { 8 };
+        let plain_len = body.len().checked_sub(lead.saturating_add(TAG))?;
+        let sealed = body.get(lead..)?;
+        // GCM uses the explicit nonce the peer sent (RFC 5288 3); ChaCha derives it from seq.
+        let used = if lead == 8 { body.get(..8)?.to_vec() } else { be8(self.seq) };
+        let aad = self.aad(ty, plain_len);
+        let nonce = self.nonce(&used);
+        let plain = if self.suite.chacha() {
+            chacha::open(&self.key, &nonce, &aad, sealed)?
+        } else {
+            aesgcm::open(&self.key, &nonce, &aad, sealed)?
+        };
+        self.seq = self.seq.wrapping_add(1);
+        Some(plain)
+    }
+}
