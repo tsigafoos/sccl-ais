@@ -63,10 +63,10 @@ fn sha384_vectors() {
 fn sha512_and_384_stream_like_one_shot() {
     let data: Vec<u8> = (0..400u32).map(|i| (i * 13) as u8).collect();
     for n in [0usize, 111, 112, 127, 128, 129, 239, 240, 256, 400] {
-        let (d, b) = (&data[..n], &data[..n]);
+        let d = &data[..n];
         let mut s = sha2::Sha512::default();
         let mut t = sha2::Sha512::sha384();
-        for x in b {
+        for x in d {
             s.update(&[*x]);
             t.update(&[*x]);
         }

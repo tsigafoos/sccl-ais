@@ -95,7 +95,7 @@ rsh:/# exit
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 11 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
 | `src/query.rt`: `ais query` | **Proven memory safe; 27 of 32 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 5 have no no-panic contract yet. Check it: `boot/prove.sh query decimal`. |
-| `src/sha2.rt`: SHA-256, SHA-384 and SHA-512 (FIPS 180-4). Pure | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sha2`. |
+| `src/sha2.rt`: SHA-256, SHA-384 and SHA-512 (FIPS 180-4) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sha2`. |
 | `src/sntp.rt`: SNTP (RFC 4330) | **Proven never to panic**: all 3 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sntp`. |
 | Other `src/*.rt` (25 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 29 C imports | **Axioms.** The verdict prints them as assumptions. |

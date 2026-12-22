@@ -20,6 +20,12 @@ fn sha256_448_bits() {
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 }
 #[test]
+fn seal_known_answer() {
+    // Computed with the pre-sha2 seal.rt (723195a).
+    assert_eq!(seal::seal_with("correct horse", b"0123456789abcdef", 1000),
+        "sha256i$1000$30313233343536373839616263646566$ee4e2b6bc343a71702b0ba2112c02029998806740b72dcc1f7e009290e58eaa3");
+}
+#[test]
 fn seal_round_trip() {
     let s = seal::seal_with("correct horse", b"0123456789abcdef", 1000);
     assert!(s.starts_with("sha256i$1000$"));

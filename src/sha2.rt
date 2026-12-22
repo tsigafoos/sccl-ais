@@ -1,4 +1,5 @@
-//! SHA-256, SHA-384 and SHA-512 (FIPS 180-4). Pure: no I/O.
+//! SHA-256, SHA-384 and SHA-512 (FIPS 180-4).
+//! Pure: no I/O.
 //! Streaming: `update` takes bytes, `finish` returns the digest and leaves the state usable,
 //! so TLS can hash a transcript and read "the hash so far" at any point.
 
