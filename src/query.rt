@@ -50,6 +50,7 @@ enum Tok {
     Quoted(String),
 }
 
+const MAX_DEPTH: usize = 64;
 const OPS: &[&str] = &["=", "!=", "<", "<=", ">", ">=", "contains", "starts-with"];
 /// Options `ais query` reads elsewhere (file typing and output), passed over here.
 const ELSEWHERE: &[&str] = &["--json", "--format", "--dates", "--locale"];
@@ -208,39 +209,45 @@ fn shown(t: Option<&Tok>) -> String {
 fn parse_expr(s: &str, header: &[String]) -> Result<Expr, String> {
     let t = tokens(s)?;
     let mut i = 0usize;
-    let e = or_expr(&t, &mut i, header)?;
+    let e = or_expr(&t, &mut i, header, 0)?;
     if i < t.len() {
         return Err(format!("--where {s}: unexpected {}", shown(t.get(i))));
     }
     Ok(e)
 }
 
-fn or_expr(t: &[Tok], i: &mut usize, h: &[String]) -> Result<Expr, String> {
-    let mut parts = vec![and_expr(t, i, h)?];
+/// `d` is the nesting depth so far: each `not` and `(` is one level, at most MAX_DEPTH
+/// (rsh is PID 1, so a deep --where must not overflow the stack).
+fn or_expr(t: &[Tok], i: &mut usize, h: &[String], d: usize) -> Result<Expr, String> {
+    let mut parts = vec![and_expr(t, i, h, d)?];
     while is_word(t.get(*i), "or") {
         *i = i.saturating_add(1);
-        parts.push(and_expr(t, i, h)?);
+        parts.push(and_expr(t, i, h, d)?);
     }
     Ok(Expr::Or(parts))
 }
 
-fn and_expr(t: &[Tok], i: &mut usize, h: &[String]) -> Result<Expr, String> {
-    let mut parts = vec![factor(t, i, h)?];
+fn and_expr(t: &[Tok], i: &mut usize, h: &[String], d: usize) -> Result<Expr, String> {
+    let mut parts = vec![factor(t, i, h, d)?];
     while is_word(t.get(*i), "and") {
         *i = i.saturating_add(1);
-        parts.push(factor(t, i, h)?);
+        parts.push(factor(t, i, h, d)?);
     }
     Ok(Expr::And(parts))
 }
 
-fn factor(t: &[Tok], i: &mut usize, h: &[String]) -> Result<Expr, String> {
+fn factor(t: &[Tok], i: &mut usize, h: &[String], d: usize) -> Result<Expr, String> {
+    let opens = is_word(t.get(*i), "not") || is_word(t.get(*i), "(");
+    if opens && d >= MAX_DEPTH {
+        return Err(format!("--where nests too deeply (more than {MAX_DEPTH} levels)"));
+    }
     if is_word(t.get(*i), "not") {
         *i = i.saturating_add(1);
-        return Ok(Expr::Not(vec![factor(t, i, h)?]));
+        return Ok(Expr::Not(vec![factor(t, i, h, d.saturating_add(1))?]));
     }
     if is_word(t.get(*i), "(") {
         *i = i.saturating_add(1);
-        let e = or_expr(t, i, h)?;
+        let e = or_expr(t, i, h, d.saturating_add(1))?;
         if !is_word(t.get(*i), ")") {
             return Err(format!("expected ) but found {}", shown(t.get(*i))));
         }
@@ -464,24 +471,66 @@ fn find(header: &[String], restricted: &[String], name: &str) -> Result<usize, S
     Ok(c)
 }
 
-/// Money is column X plus X_currency. More than one currency among `rows` for X is an error.
+/// Money is column X plus X_currency. More than one currency among `rows` for the columns `cs`
+/// together is an error. Checks nothing unless every column in `cs` has its X_currency sibling.
 #[never_panics]
-fn one_currency(rows: &[&Vec<String>], header: &[String], c: usize) -> Result<(), String> {
-    let Some(name) = header.get(c) else { return Ok(()) };
-    let cur_name = format!("{name}_currency");
-    let Some(k) = header.iter().position(|h| *h == cur_name) else { return Ok(()) };
+fn one_currency(rows: &[&Vec<String>], header: &[String], cs: &[usize]) -> Result<(), String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut cur_names: Vec<String> = Vec::new();
+    let mut ks: Vec<usize> = Vec::new();
+    for &c in cs {
+        let Some(name) = header.get(c) else { return Ok(()) };
+        let cur_name = format!("{name}_currency");
+        let Some(k) = header.iter().position(|h| *h == cur_name) else { return Ok(()) };
+        names.push(name.clone());
+        cur_names.push(cur_name);
+        ks.push(k);
+    }
     let mut seen: Vec<String> = Vec::new();
     for r in rows {
-        if let Some(v) = r.get(k) {
-            if !v.is_empty() && !seen.contains(v) {
-                seen.push(v.clone());
+        for &k in &ks {
+            if let Some(v) = r.get(k) {
+                if !v.is_empty() && !seen.contains(v) {
+                    seen.push(v.clone());
+                }
             }
         }
     }
     if seen.len() > 1 {
-        return Err(format!("CURRENCY_MIX: {name} has {}; filter on {cur_name} first (put that --where first)", seen.join(", ")));
+        let has = if names.len() > 1 { "have" } else { "has" };
+        return Err(format!("CURRENCY_MIX: {} {has} {}; filter on {} first (put that --where first)", names.join(" and "), seen.join(", "), cur_names.join(" and ")));
     }
     Ok(())
+}
+
+/// Every comparison of two numeric columns in `e`, as (left, right).
+#[never_panics]
+fn num_pairs(e: &Expr, types: &[&'static str], out: &mut Vec<(usize, usize)>) {
+    match e {
+        Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
+            for x in v {
+                num_pairs(x, types, out);
+            }
+        }
+        Expr::Cmp(Operand::Col(a), _, Operand::Col(b)) => {
+            if types.get(*a).map_or(false, |t| num(t)) && types.get(*b).map_or(false, |t| num(t)) {
+                out.push((*a, *b));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The numeric column X behind an aggregate output column `sum_X`, `avg_X`, `min_X` or `max_X`.
+#[never_panics]
+fn agg_source(header: &[String], types: &[&'static str], name: &str) -> Option<usize> {
+    for f in ["sum_", "avg_", "min_", "max_"] {
+        if let Some(x) = name.strip_prefix(f) {
+            let c = header.iter().position(|h| h == x)?;
+            return if types.get(c).map_or(false, |t| num(t)) { Some(c) } else { None };
+        }
+    }
+    None
 }
 
 pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], restricted: &[String], q: &Query) -> Result<Answer, String> {
@@ -497,14 +546,26 @@ pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], rest
                 return Err(format!("RESTRICTED: {} is private; it cannot be queried", header.get(c).cloned().unwrap_or_default()));
             }
             if types.get(c).map_or(false, |t| num(t)) {
-                one_currency(&cur, header, c)?;
+                one_currency(&cur, header, &[c])?;
             }
         }
+        let mut pairs = Vec::new();
+        num_pairs(&e, types, &mut pairs);
+        for (a, b) in pairs {
+            one_currency(&cur, header, &[a, b])?;
+        }
         let mut next = Vec::new();
+        let mut unknown = 0usize;
         for r in cur {
-            if holds(&e, r, types)? == Some(true) {
-                next.push(r);
+            match holds(&e, r, types)? {
+                Some(true) => next.push(r),
+                Some(false) => {}
+                None => unknown = unknown.saturating_add(1),
             }
+        }
+        if unknown > 0 {
+            let n = if unknown == 1 { "1 row".to_string() } else { format!("{unknown} rows") };
+            push_note(&mut notes, format!("--where {w}: {n} with an empty cell left out"));
         }
         cur = next;
     }
@@ -515,7 +576,13 @@ pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], rest
                 return Err(format!("RESTRICTED: {name} is private; it cannot be queried"));
             }
             if q.aggs.is_empty() && types.get(c).map_or(false, |t| num(t)) {
-                one_currency(&cur, header, c)?;
+                one_currency(&cur, header, &[c])?;
+            }
+        } else if !q.aggs.is_empty() {
+            // Sorting groups on an aggregate of money ranks their totals against each other:
+            // one currency among the matched rows, or the ranking mixes currencies.
+            if let Some(c) = agg_source(header, types, name) {
+                one_currency(&cur, header, &[c])?;
             }
         }
     }
@@ -645,7 +712,7 @@ fn aggregate(header: &[String], types: &[&'static str], cur: &[&Vec<String>], q:
             }
             let t = types.get(k).copied().unwrap_or("string");
             if num(t) {
-                one_currency(members, header, k)?;
+                one_currency(members, header, &[k])?;
             }
             let cell = match f.as_str() {
                 "sum" | "avg" => {

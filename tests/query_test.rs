@@ -6,9 +6,16 @@ mod inspect;
 mod transform;
 #[path = "../src/decimal.rt"]
 mod decimal;
+#[path = "../src/format.rt"]
+mod format;
+#[path = "../src/json.rt"]
+mod json;
 #[path = "../src/query.rt"]
 mod query;
+#[path = "../src/query_out.rt"]
+mod query_out;
 use query::*;
+use query_out::*;
 
 /// Typed rows as `transform` gives them. 000731 and 731 are different identifiers.
 fn table(extra: &[[&str; 6]]) -> (Vec<String>, Vec<&'static str>, Vec<Vec<String>>) {
@@ -58,7 +65,14 @@ fn dates_compare_in_iso_order() {
 
 #[test]
 fn empty_cells_match_only_is_empty() {
-    assert_eq!(q(&["--where", "qty", "<", "100"]).matched, 3);
+    let a = q(&["--where", "qty", "<", "100"]);
+    assert_eq!(a.matched, 3);
+    assert_eq!(a.notes, ["--where qty < 100: 1 row with an empty cell left out"]);
+    assert!(q(&["--where", "qty", "is", "empty"]).notes.is_empty());
+    let (h, t, mut r) = table(&[]);
+    r[0][3].clear();
+    let a = run(&h, &t, &r, &[], &Query::from_args(&["--where", "qty", ">", "0"]).unwrap()).unwrap();
+    assert_eq!(a.notes, ["--where qty > 0: 2 rows with an empty cell left out"]);
     assert_eq!(col(&q(&["--where", "qty", "is", "empty"]), "sku"), ["000733"]);
     assert_eq!(q(&["--where", "qty", "is", "not", "empty"]).matched, 3);
 }
@@ -115,6 +129,93 @@ fn through_transform() {
     let a = run(&o.header, &o.types, &rows, &o.restricted, &Query::from_args(&["--where", "price", ">", "10"]).unwrap()).unwrap();
     assert_eq!(col(&a, "sku"), ["000731"]);
     assert_eq!(col(&a, "price_currency"), ["EUR"]);
+}
+
+/// The words rsh gives `ais query`: it splits on spaces and keeps quote characters.
+#[test]
+fn shell_words_as_rsh_passes_them() {
+    assert_eq!(col(&q(&["--where", "price", ">", "10"]), "sku"), ["731"]);
+    let e = err(&["--where", "'price", ">", "10'"]);
+    assert!(e.contains("expected an operator"), "{e}");
+}
+
+/// A table with a second money column, `cost` in `cost_currency`.
+fn costs(cost_currency: &str) -> (Vec<String>, Vec<&'static str>, Vec<Vec<String>>) {
+    let h = ["sku", "price", "price_currency", "cost", "cost_currency"].map(String::from).to_vec();
+    let t = vec!["string", "decimal", "string", "decimal", "string"];
+    let r = vec![
+        ["1", "5.00", "EUR", "3.00", cost_currency].map(String::from).to_vec(),
+        ["2", "2.00", "EUR", "4.00", cost_currency].map(String::from).to_vec(),
+    ];
+    (h, t, r)
+}
+
+#[test]
+fn comparing_two_money_columns_needs_one_currency() {
+    let args = Query::from_args(&["--where", "price", ">", "cost"]).unwrap();
+    let (h, t, r) = costs("USD");
+    let e = run(&h, &t, &r, &[], &args).unwrap_err();
+    assert!(e.starts_with("CURRENCY_MIX: price and cost have EUR, USD"), "{e}");
+    let (h, t, r) = costs("EUR");
+    let a = run(&h, &t, &r, &[], &args).unwrap();
+    assert_eq!(col(&a, "sku"), ["1"]);
+    let not = Query::from_args(&["--where", "not", "(", "price", "<", "cost", ")"]).unwrap();
+    let (h, t, r) = costs("USD");
+    assert!(run(&h, &t, &r, &[], &not).unwrap_err().starts_with("CURRENCY_MIX"));
+}
+
+#[test]
+fn held_rows_stay_out_of_the_answer() {
+    let csv = "sku;price;when\n000731;12,50 EUR;2026-05-04\n000732;8,00 EUR;03/04/2026\n000733;3,10 EUR;2026-05-13\n";
+    let o = transform::transform(csv.as_bytes(), &transform::Recipe::default()).unwrap();
+    assert!(o.blockers.is_empty(), "{:?}", o.blockers);
+    let held = o.input - o.rows.len();
+    assert_eq!(held, 1);
+    let rows: Vec<Vec<String>> = o.rows.iter().map(|(_, c)| c.clone()).collect();
+    let a = run(&o.header, &o.types, &rows, &o.restricted, &Query::from_args(&["--where", "price", ">", "0"]).unwrap()).unwrap();
+    assert_eq!((a.read, a.matched), (2, 2));
+    assert_eq!(col(&a, "sku"), ["000731", "000733"]);
+}
+
+#[test]
+fn query_json_has_its_keys_in_order() {
+    let args = ["ais", "query", "f.csv", "--where", "qty", "<", "100", "--select", "sku,qty", "--limit", "1"];
+    let a = q(&args[3..]);
+    let text = query_json(&a, &args, 2);
+    let j = json::parse(&text).unwrap();
+    let json::Json::Obj(top) = &j else { panic!("{text}") };
+    let keys: Vec<&str> = top.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["query", "rows", "columns", "results", "notes"]);
+    assert_eq!(j.s("query"), "ais query f.csv --where qty < 100 --select sku,qty --limit 1");
+    let rows = j.get("rows").unwrap();
+    let json::Json::Obj(rk) = rows else { panic!("{text}") };
+    assert_eq!(rk.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["read", "matched", "held"]);
+    assert_eq!((rows.n("read"), rows.n("matched"), rows.n("held")), (4, 3, 2));
+    assert_eq!(j.get("columns").unwrap().arr()[1].s("type"), "integer");
+    let res = j.get("results").unwrap().arr();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].s("sku"), "000731");
+    assert_eq!(res[0].get("qty"), Some(&json::Json::Num("10".to_string())));
+    assert_eq!(j.get("notes").unwrap().arr()[0].str(), Some("--where qty < 100: 1 row with an empty cell left out"));
+}
+
+#[test]
+fn answer_outcome_writes_csv_as_format_does() {
+    let a = q(&["--where", "price", ">", "1", "--select", "sku,name"]);
+    assert_eq!(format::render(&answer_outcome(&a), "csv"), "sku,name\n000731,bolt\n731,big bolt\n");
+}
+
+#[test]
+fn where_nesting_is_capped() {
+    let deep = |n: usize| { let mut w = vec!["--where"]; w.extend(std::iter::repeat("not").take(n)); w.extend(["qty", ">", "5"]); w };
+    assert_eq!(err(&deep(65)), "--where nests too deeply (more than 64 levels)");
+    assert_eq!(col(&q(&deep(10)), "sku"), ["000731", "000732"]);
+    assert_eq!(q(&deep(64)).matched, 2);
+    let mut w = vec!["--where"];
+    w.extend(std::iter::repeat("(").take(65));
+    w.extend(["qty", ">", "5"]);
+    w.extend(std::iter::repeat(")").take(65));
+    assert_eq!(err(&w), "--where nests too deeply (more than 64 levels)");
 }
 
 #[test]
@@ -197,6 +298,14 @@ fn group_by_keeps_currencies_apart() {
     assert_eq!(a.rows, [["EUR", "15.01", "4"], ["USD", "3.00", "1"]]);
     let a = try_q(&[USD], &[], &["--group-by", "price_currency", "--sort", "count:desc"]).unwrap();
     assert_eq!(col(&a, "price_currency"), ["EUR", "USD"]);
+    let a = try_q(&[USD], &[], &["--group-by", "price_currency", "--agg", "sum:price,count", "--sort", "count", "--limit", "1"]).unwrap();
+    assert_eq!(a.rows, [["USD", "3.00", "1"]]);
+    let e = try_q(&[USD], &[], &["--group-by", "price_currency", "--agg", "sum:price", "--sort", "sum_price:desc", "--limit", "1"]).unwrap_err();
+    assert!(e.starts_with("CURRENCY_MIX"), "{e}");
+    let e = try_q(&[USD], &[], &["--group-by", "name", "--agg", "max:price", "--sort", "max_price"]).unwrap_err();
+    assert!(e.starts_with("CURRENCY_MIX"), "{e}");
+    let a = try_q(&[USD], &[], &["--where", "price_currency", "=", "EUR", "--group-by", "price_currency", "--agg", "sum:price", "--sort", "sum_price:desc"]).unwrap();
+    assert_eq!(a.rows, [["EUR", "15.01"]]);
 }
 
 #[test]

@@ -30,6 +30,7 @@ mod policy;
 mod provider;
 mod qr;
 mod query;
+mod query_out;
 mod report;
 mod seal;
 mod skills;
