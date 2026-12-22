@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 12 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 13 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic) are proven never to panic, and 2 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384) are proven never to panic, and 2 more
 partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (over curl; native http:// not yet run on the device) all pass.
-- **Partly proven:** 12 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 13 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -92,6 +92,7 @@ rsh:/# exit
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
+| `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 11 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
 | `src/query.rt`: `ais query` | **Proven memory safe; 27 of 32 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 5 have no no-panic contract yet. Check it: `boot/prove.sh query decimal`. |
@@ -107,9 +108,11 @@ rsh:/# exit
 | Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
+Wycheproof test vectors: C2SP/wycheproof, Apache-2.0.
+
 AES is a port of BearSSL's constant-time `aes_ct` (MIT, Thomas Pornin).
 
-No module's results are specified yet: "never panics" is the whole claim. `boot/proof-status.sh` regenerates the rows above. The crypto modules (SHA-2, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519) avoid secret-dependent branches and table lookups, but they are not side-channel audited, and correctness is tested against published vectors, not proven. `bignum.rt` is variable time and handles only public values.
+No module's results are specified yet: "never panics" is the whole claim. `boot/proof-status.sh` regenerates the rows above. The crypto modules (SHA-2, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519) avoid secret-dependent branches and table lookups, but they are not side-channel audited, and correctness is tested against published vectors, not proven. `bignum.rt` and `p256.rt` are variable time and handle only public values.
 
 Next steps up the proof ladder: mark the parser and /proc readers `#[never_panics]` (no crash on any input), then `#[total]` for the parser, then a spec for `lex` and `parse` (for example, words round-trip).
 

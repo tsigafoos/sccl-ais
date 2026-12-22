@@ -115,6 +115,30 @@ fn python_signed() {
 const N256: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
 const P256: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
 
+// Python cryptography 50.0.2: fixed key, SHA-512 digest signed on P-256 (Prehashed).
+const SHA512_KEY: &str = "04471c3e758c4904285bba7e53118ed0f524adeb0757d25bd2f8e7b0d76dfa714cdd520f7aca8a8b917acc37f51de8f0c9bbe3ad858382e702dc25a12d09f7a858";
+const SHA512_HASH: &str = "853ae2af95a3b6c8e208266a9ec64c9def49abd69788a448c86d912ae54e8759565f39c9c9e71e94be273db0c392274362728a5f4d0e8d4aa4fe94e78b66045e";
+const SHA512_SIG: &str = "304402204ea707deaee35e933aa980e29ba5c2d809ad178d295b4ddead08bb4f1d9820c00220375791c4ab664e2698a35928e3d7e67b266f0b9c22c3ca8dde7883fd4be25c57";
+// Another valid P-256 public key (private key 0xfedcba0987654321).
+const OTHER_KEY: &str = "0452c6ff5b71de65d83c75d393e249ec03894370515d0b229b1c6224681f2a5030b6f323c20c20d021d611e087cf482f5297e6135cbee6d3994832164e479e6e96";
+
+#[test]
+fn long_hash_and_wrong_key() {
+    let c = Curve::P256;
+    let (key, sig) = (unhex(SHA512_KEY), unhex(SHA512_SIG));
+    let mut hash = unhex(SHA512_HASH);
+    assert!(p256::verify_der(c, &key, &hash, &sig));
+    // Bytes past the 256-bit truncation do not matter; the first byte does.
+    hash[63] ^= 1;
+    assert!(p256::verify_der(c, &key, &hash, &sig));
+    hash[63] ^= 1;
+    hash[0] ^= 1;
+    assert!(!p256::verify_der(c, &key, &hash, &sig));
+    hash[0] ^= 1;
+    // A valid signature against a different valid key fails.
+    assert!(!p256::verify_der(c, &unhex(OTHER_KEY), &hash, &sig));
+}
+
 #[test]
 fn edges() {
     let key = unhex(P256_KEY);
