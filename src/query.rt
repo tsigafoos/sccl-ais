@@ -548,10 +548,110 @@ pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], rest
     Ok(Answer { header: out_header, types: out_types, rows: out_rows, read: rows.len(), matched, notes })
 }
 
-/// Task 3 replaces this body with grouping and aggregates.
-fn aggregate(_header: &[String], _types: &[&'static str], _cur: &[&Vec<String>], _q: &Query, _restricted: &[String], _notes: &mut Vec<String>)
+fn push_note(notes: &mut Vec<String>, n: String) {
+    if !notes.contains(&n) {
+        notes.push(n);
+    }
+}
+
+/// The most decimal places any value in column `c` has.
+fn scale_of(rows: &[&Vec<String>], c: usize) -> usize {
+    rows.iter().filter_map(|r| r.get(c)).filter_map(|v| decimal::parse(v)).map(|d| d.scale).max().unwrap_or(0)
+}
+
+/// Groups `cur` by the --group-by columns (in first-seen order) and computes each --agg per group.
+/// With no --group-by there is one group, even when no row matched.
+fn aggregate(header: &[String], types: &[&'static str], cur: &[&Vec<String>], q: &Query, restricted: &[String], notes: &mut Vec<String>)
     -> Result<(Vec<String>, Vec<&'static str>, Vec<Vec<String>>), String> {
-    Err("--agg comes in the next step".to_string())
+    let mut gcols: Vec<usize> = Vec::new();
+    for g in &q.group_by {
+        gcols.push(find(header, restricted, g)?);
+    }
+    let mut acols: Vec<Option<usize>> = Vec::new();
+    for (f, c) in &q.aggs {
+        acols.push(if f == "count" { None } else { Some(find(header, restricted, c)?) });
+    }
+    let mut out_h: Vec<String> = q.group_by.clone();
+    let mut out_t: Vec<&'static str> = gcols.iter().map(|&c| types.get(c).copied().unwrap_or("string")).collect();
+    for ((f, c), ac) in q.aggs.iter().zip(&acols) {
+        out_h.push(if f == "count" { "count".to_string() } else { format!("{f}_{c}") });
+        let t = ac.and_then(|k| types.get(k).copied()).unwrap_or("string");
+        out_t.push(match f.as_str() {
+            "count" => "integer",
+            "sum" | "avg" => {
+                if !num(t) {
+                    return Err(format!("{f} needs a number column; {c} is {t}"));
+                }
+                "decimal"
+            }
+            _ => t,
+        });
+    }
+    let mut groups: Vec<(Vec<String>, Vec<&Vec<String>>)> = Vec::new();
+    for &r in cur {
+        let key: Vec<String> = gcols.iter().map(|&c| r.get(c).cloned().unwrap_or_default()).collect();
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(r),
+            None => groups.push((key, vec![r])),
+        }
+    }
+    if groups.is_empty() && gcols.is_empty() {
+        groups.push((Vec::new(), Vec::new()));
+    }
+    let mut rows = Vec::new();
+    for (key, members) in &groups {
+        let mut row = key.clone();
+        for ((f, c), ac) in q.aggs.iter().zip(&acols) {
+            let Some(k) = *ac else {
+                row.push(members.len().to_string());
+                continue;
+            };
+            let vals: Vec<String> = members.iter().filter_map(|r| r.get(k)).filter(|v| !v.is_empty()).cloned().collect();
+            let skipped = members.len().saturating_sub(vals.len());
+            if skipped > 0 {
+                push_note(notes, format!("{f}:{c} skipped {skipped} empty cell{}", if skipped == 1 { "" } else { "s" }));
+            }
+            let t = types.get(k).copied().unwrap_or("string");
+            if num(t) {
+                one_currency(members, header, k)?;
+            }
+            let cell = match f.as_str() {
+                "sum" | "avg" => {
+                    let mut total = decimal::zero();
+                    for v in &vals {
+                        let d = decimal::parse(v).ok_or(format!("{c}: {v} is not a number"))?;
+                        total = decimal::add(&total, &d);
+                    }
+                    if vals.is_empty() {
+                        String::new()
+                    } else if f == "sum" {
+                        decimal::to_string(&total)
+                    } else {
+                        let scale = scale_of(cur, k).saturating_add(2);
+                        push_note(notes, format!("avg_{c} rounded half-even to {scale} decimal places"));
+                        decimal::div_count(&total, vals.len(), scale).map(|d| decimal::to_string(&d)).unwrap_or_default()
+                    }
+                }
+                _ => {
+                    let mut best: Option<String> = None;
+                    for v in vals {
+                        best = Some(match best {
+                            None => v,
+                            Some(b) => {
+                                let o = order(t, &v, &b)?;
+                                let better = if f == "min" { o == Ordering::Less } else { o == Ordering::Greater };
+                                if better { v } else { b }
+                            }
+                        });
+                    }
+                    best.unwrap_or_default()
+                }
+            };
+            row.push(cell);
+        }
+        rows.push(row);
+    }
+    Ok((out_h, out_t, rows))
 }
 
 fn pad(v: &str, width: usize, right: bool) -> String {

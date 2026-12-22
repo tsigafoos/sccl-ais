@@ -159,3 +159,59 @@ fn precedence_and_syntax_errors() {
 fn group_by_with_select_is_rejected() {
     assert!(Query::from_args(&["--group-by", "sku", "--select", "name"]).unwrap_err().contains("--select works without --agg"));
 }
+
+#[test]
+fn select_sort_and_limit() {
+    let a = q(&["--select", "sku,qty", "--sort", "qty"]);
+    assert_eq!(a.header, ["sku", "qty"]);
+    assert_eq!(col(&a, "qty"), ["3", "6", "10", ""]); // by value, empty last
+    let a = q(&["--select", "sku,price", "--sort", "price:desc", "--limit", "2"]);
+    assert_eq!(col(&a, "price"), ["12.5", "1.25"]);
+    assert!(err(&["--sort", "qty:up"]).contains("COL:desc"));
+}
+
+#[test]
+fn aggregates_are_exact() {
+    let a = q(&["--agg", "count,sum:price,avg:price,min:valid_from,max:qty,avg:qty"]);
+    assert_eq!(a.header, ["count", "sum_price", "avg_price", "min_valid_from", "max_qty", "avg_qty"]);
+    assert_eq!(a.rows, [["4", "15.01", "3.7525", "2026-04-30", "10", "6.33"]]);
+    assert!(a.notes.contains(&"avg_price rounded half-even to 4 decimal places".to_string()), "{:?}", a.notes);
+    assert!(a.notes.contains(&"max:qty skipped 1 empty cell".to_string()), "{:?}", a.notes);
+    assert_eq!(a.types, ["integer", "decimal", "decimal", "date", "integer", "decimal"]);
+}
+
+#[test]
+fn nothing_matched_still_answers() {
+    let a = q(&["--where", "price", ">", "100", "--agg", "count,sum:price"]);
+    assert_eq!(a.rows, [["0", ""]]);
+    let a = q(&["--where", "price", ">", "100", "--group-by", "name"]);
+    assert!(a.rows.is_empty());
+}
+
+#[test]
+fn group_by_keeps_currencies_apart() {
+    let e = try_q(&[USD], &[], &["--agg", "sum:price"]).unwrap_err();
+    assert!(e.starts_with("CURRENCY_MIX"), "{e}");
+    let a = try_q(&[USD], &[], &["--group-by", "price_currency", "--agg", "sum:price,count"]).unwrap();
+    assert_eq!(a.header, ["price_currency", "sum_price", "count"]);
+    assert_eq!(a.rows, [["EUR", "15.01", "4"], ["USD", "3.00", "1"]]);
+    let a = try_q(&[USD], &[], &["--group-by", "price_currency", "--sort", "count:desc"]).unwrap();
+    assert_eq!(col(&a, "price_currency"), ["EUR", "USD"]);
+}
+
+#[test]
+fn aggregate_mistakes() {
+    assert!(err(&["--agg", "sum:name"]).contains("sum needs a number column"));
+    assert!(err(&["--agg", "median:price"]).contains("unknown function"));
+    assert!(err(&["--agg", "sum"]).contains("needs a column"));
+    assert!(err(&["--select", "sku", "--agg", "count"]).contains("--select works without --agg"));
+    let e = try_q(&[], &["name"], &["--group-by", "name"]).unwrap_err();
+    assert!(e.starts_with("RESTRICTED"), "{e}");
+}
+
+#[test]
+fn renders_an_aligned_table() {
+    let a = q(&["--select", "sku,qty", "--sort", "qty"]);
+    assert_eq!(render(&a), "sku     qty\n731       3\n000732    6\n000731   10\n000733\n");
+    assert_eq!(render(&q(&["--where", "sku", "=", "nope"])).lines().last(), Some("(no rows)"));
+}
