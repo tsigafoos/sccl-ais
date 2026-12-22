@@ -63,6 +63,7 @@ pub fn clean_endpoint(e: &str) -> String {
 }
 
 /// Refuses plain http:// where the provider's own default is https:// (the key would travel in the clear).
+#[never_panics]
 pub fn https_only(p: &Provider, endpoint: &str) -> Result<(), String> {
     if p.endpoint.starts_with("https://") && endpoint.starts_with("http://") {
         return Err(format!("{} must use https:// (an http:// endpoint would send the key in plain text); run: ais link setup", p.name));
