@@ -1,3 +1,6 @@
+#[path = "../src/sha2.rt"]
+mod sha2;
+
 #[path = "../src/seal.rt"]
 mod seal;
 

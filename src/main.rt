@@ -34,6 +34,7 @@ mod query;
 mod query_out;
 mod report;
 mod seal;
+mod sha2;
 mod skills;
 mod sntp;
 mod sys;
