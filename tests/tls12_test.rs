@@ -800,6 +800,70 @@ fn hello_request_when_connected() {
 }
 
 #[test]
+fn second_server_hello() {
+    let sh = sh12(0xc02f, &ok_exts());
+    let (mut c, _) = hand_off(&plain(22, &sh));
+    assert_eq!(c.state(), S12::WaitCertificate);
+    let got = c.recv(&plain(22, &sh), &roots());
+    plain_fail(&mut c, got, Error::Unexpected, Some(10));
+}
+
+#[test]
+fn certificate_twice() {
+    let (mut c, mut s) = at_ske(0xc02f, "rsa");
+    let got = c.recv(&plain(22, &s.cert("rsa")), &roots());
+    plain_fail(&mut c, got, Error::Unexpected, Some(10));
+}
+
+#[test]
+fn ske_all_zero_point() {
+    // Correctly signed, so the point itself is refused (x25519 gives an all-zero secret).
+    let (mut c, mut s) = at_ske(0xc02f, "rsa");
+    let mut params = vec![3, 0, 0x1d, 32];
+    params.extend_from_slice(&[0; 32]);
+    let sig = Srv12::rsa_sig(&params);
+    let got = c.recv(&plain(22, &[s.ske(&params, 0x0804, &sig), s.shd()].concat()), &roots());
+    plain_fail(&mut c, got, Error::IllegalParameter, Some(47));
+}
+
+#[test]
+fn encrypted_alert_after_ccs() {
+    let (mut c, mut s) = at_ccs(0xc02f);
+    let got = c.recv(&[plain(20, &[1]), s.seal(21, &[2, 40])].concat(), &roots());
+    assert_eq!(got, Err(Error::Alert(40)));
+    assert_eq!(c.state(), S12::Failed);
+    assert!(c.take_output().is_empty());
+    assert_eq!(c.recv(&[], &roots()), Err(Error::Alert(40)));
+    assert_eq!(c.send(b"x"), Err(Error::Alert(40)));
+    assert!(c.take_output().is_empty());
+}
+
+#[test]
+fn unknown_record_type() {
+    let (mut c, _) = at_ske(0xc02f, "rsa");
+    let got = c.recv(&plain(24, &[1]), &roots());
+    plain_fail(&mut c, got, Error::Unexpected, Some(10));
+}
+
+#[test]
+fn ccs_body_not_one() {
+    for body in [&[2u8][..], &[1, 1], &[]] {
+        let (mut c, mut s) = at_ccs(0xc02f);
+        let got = c.recv(&plain(20, body), &roots());
+        enc_fail(&mut c, &mut s, got, Error::Unexpected, 10);
+    }
+}
+
+#[test]
+fn ccs_mid_handshake_fragment() {
+    let (mut c, mut s) = at_ccs(0xc02f);
+    let fin = s.fin();
+    assert_eq!(c.recv(&plain(22, &fin[..2]), &roots()), Ok(()));
+    let got = c.recv(&plain(20, &[1]), &roots());
+    enc_fail(&mut c, &mut s, got, Error::Unexpected, 10);
+}
+
+#[test]
 fn split_anywhere() {
     // The whole server side, fed one byte at a time.
     let id = 0xc030;
@@ -1084,6 +1148,7 @@ fn trace12_replay() {
     assert_eq!(lines[0], ('c', c.output()));
     let mut app = Vec::new();
     let mut sent = false;
+    let mut matched = 1;
     for (i, (d, b)) in lines.iter().enumerate().skip(1) {
         if *d == 's' {
             c.recv(b, &roots).unwrap();
@@ -1097,9 +1162,12 @@ fn trace12_replay() {
             let out = c.output();
             if !out.is_empty() {
                 assert_eq!(lines[i + 1], ('c', out), "line {}", i + 1);
+                matched += 1;
             }
         }
     }
+    // Every client line in the trace was produced, none skipped.
+    assert_eq!(matched, lines.iter().filter(|(d, _)| *d == 'c').count());
     let c12 = c.v12().unwrap();
     assert!(c12.closed());
     assert_eq!(c12.suite(), Some(Suite12::EcdsaChacha));

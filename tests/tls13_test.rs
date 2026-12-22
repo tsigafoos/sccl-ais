@@ -943,7 +943,7 @@ fn downgrade_sentinel_fails() {
     // Any other final byte is no sentinel.
     let mut random = [0x33u8; 32];
     random[24..32].copy_from_slice(b"DOWNGRD\x02");
-    let (mut c, r) = after_sh(&sh12([3, 3], &random));
+    let (c, r) = after_sh(&sh12([3, 3], &random));
     assert_eq!(r, Ok(()));
     assert_eq!(c.state(), State::Tls12);
 }

@@ -27,6 +27,8 @@ pub struct Session {
     client: Conn,
     request: Vec<u8>,
     sent: bool,
+    /// Latched when the handoff fails, so later feeds never reach tls13 again.
+    error: Option<Error>,
 }
 
 /// The SNI name for `host`: lowercase, one trailing dot dropped. Same rule as x509 host
@@ -68,7 +70,7 @@ pub fn start(host: &str, random: &[u8], now: i64, request: Vec<u8>) -> Result<Se
                 if let State::Failed = client.state() {
                     return Err("bad randomness from the kernel".to_string());
                 }
-                return Ok(Session { client: Conn::V13(client), request, sent: false });
+                return Ok(Session { client: Conn::V13(client), request, sent: false, error: None });
             }
         }
     }
@@ -117,6 +119,9 @@ impl Session {
     /// once (tls13 buffers without limit in that state) and tls12 continues from it.
     #[never_panics]
     fn recv(&mut self, data: &[u8], roots: &[Cert]) -> Result<(), Error> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
         let mut next: Option<tls12::Client> = None;
         match &mut self.client {
             Conn::V13(c) => {
@@ -125,7 +130,10 @@ impl Session {
                     // The ClientHello was already written: the server answered it.
                     match c.take_handoff() {
                         Some(h) => next = Some(tls12::Client::from_handoff(h, roots)),
-                        None => return Err(Error::Unexpected),
+                        None => {
+                            self.error = Some(Error::Unexpected);
+                            return Err(Error::Unexpected);
+                        }
                     }
                 }
             }

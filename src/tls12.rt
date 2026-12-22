@@ -844,6 +844,7 @@ impl Client {
                 return;
             }
         };
+        // TLS 1.2 ties the ECDSA hash to the scheme, not the curve: either hash with either curve is accepted (p256 verify truncates the digest).
         let alg = match &self.leaf {
             Some(key) => ske_alg(scheme, key),
             None => None,

@@ -728,6 +728,8 @@ impl Client {
             return None;
         }
         self.handed_off = true;
+        // From here recv is a terminal no-op that returns this error.
+        self.error = Some(Error::Unexpected);
         // In Tls12 the transcript holds only our ClientHello (the ServerHello was not added).
         let h = Handoff {
             hello: self.transcript.msgs.clone(),
@@ -764,10 +766,7 @@ impl Client {
             return Ok(());
         }
         if self.tls12() {
-            // Kept for the handoff; after it, this client takes no more input.
-            if self.handed_off {
-                return Err(Error::Unexpected);
-            }
+            // Kept for the handoff; after it, error is set and recv returns above.
             self.inbuf.extend_from_slice(data);
             return Ok(());
         }
