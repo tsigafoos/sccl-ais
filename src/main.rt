@@ -44,6 +44,7 @@ mod skills;
 mod sntp;
 mod sys;
 mod tailscale;
+mod tls;
 mod tls13;
 mod transform;
 mod trail;
