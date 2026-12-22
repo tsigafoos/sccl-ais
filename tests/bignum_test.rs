@@ -108,3 +108,39 @@ fn edges() {
     assert!(bignum::is_zero(&bignum::from_be(&[])));
     assert!(bignum::is_zero(&bignum::from_be(&[0, 0])));
 }
+
+#[test]
+fn pow_exp_cap() {
+    let m = Mont::new(&[0xffff_fffb]).unwrap();
+    let mut e = vec![0u32; 128];
+    e.push(1);
+    assert!(bignum::is_zero(&m.pow(&[3], &e)));
+    e.truncate(128); // 128 limbs of zero: exp is zero, gives 1
+    assert!(same(&m.pow(&[3], &e), &[1]));
+}
+
+#[test]
+fn unreduced_operands() {
+    for (i, r) in ROWS.iter().enumerate() {
+        let f: Vec<Vec<u32>> = r.iter().map(|s| hex_to_limbs(s)).collect();
+        let m = Mont::new(&f[0]).unwrap();
+        let n = &f[0];
+        // a + n, a + 5n (via repeated add of n in plain limbs), and zero-padded copies.
+        let plus = |x: &[u32], k: u32| -> Vec<u32> {
+            let mut v = x.to_vec();
+            v.resize(n.len() + 2, 0);
+            let mut c = 0u64;
+            for j in 0..v.len() {
+                let s = v[j] as u64 + (*n.get(j).unwrap_or(&0) as u64) * k as u64 + c;
+                v[j] = s as u32;
+                c = s >> 32;
+            }
+            v
+        };
+        for (a, b) in [(plus(&f[1], 1), plus(&f[2], 5)), (plus(&f[1], 5), f[2].clone()), (f[1].clone(), plus(&f[2], 1))] {
+            assert!(same(&m.mul(&a, &b), &f[5]), "mul row {i}");
+            assert!(same(&m.add(&a, &b), &f[6]), "add row {i}");
+            assert!(same(&m.sub(&a, &b), &f[7]), "sub row {i}");
+        }
+    }
+}

@@ -261,12 +261,14 @@ impl Mont {
     }
 
     /// `a*b mod n`; inputs are reduced first.
+    /// An input longer than 256 limbs counts as zero (see `reduce`); callers range-check.
     #[never_panics]
     pub fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
         self.from_mont(&self.mont_mul(&self.to_mont(a), &self.to_mont(b)))
     }
 
     /// `(a+b) mod n`; inputs are reduced first.
+    /// An input longer than 256 limbs counts as zero (see `reduce`); callers range-check.
     #[never_panics]
     pub fn add(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
         let mut x = padded(&self.reduce(a), self.k());
@@ -278,6 +280,7 @@ impl Mont {
     }
 
     /// `(a-b) mod n`; inputs are reduced first.
+    /// An input longer than 256 limbs counts as zero (see `reduce`); callers range-check.
     #[never_panics]
     pub fn sub(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
         let mut x = padded(&self.reduce(a), self.k());
@@ -288,8 +291,15 @@ impl Mont {
     }
 
     /// `base^exp mod n`, left-to-right square-and-multiply in Montgomery form. `exp` zero gives 1.
+    /// An `exp` longer than 128 limbs returns zero (callers range-check; same rule as `reduce`).
     #[never_panics]
     pub fn pow(&self, base: &[u32], exp: &[u32]) -> Vec<u32> {
+        if sig_len(exp) > MAX_LIMBS {
+            return Vec::new();
+        }
+        if sig_len(exp) == 0 {
+            return vec![1u32];
+        }
         let bm = self.to_mont(base);
         let mut acc = self.to_mont(&[1]);
         let mut i = sig_len(exp).saturating_mul(32);
