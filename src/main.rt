@@ -29,6 +29,7 @@ mod lineedit;
 mod link;
 mod missions;
 mod net;
+mod p256;
 mod pair;
 mod policy;
 mod provider;

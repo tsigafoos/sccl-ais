@@ -1,0 +1,304 @@
+//! ECDSA signature verification on P-256 and P-384 (FIPS 186-5).
+//! Pure: no I/O. Variable time: verification of public values only.
+
+// Field elements and scalars are `crate::bignum` limbs, always reduced. Points are Jacobian
+// (X, Y, Z) with x = X/Z^2, y = Y/Z^3; Z = 0 is the point at infinity. Both curves have a = -3.
+
+use crate::bignum::{cmp, from_be, is_zero, Mont};
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Curve {
+    P256,
+    P384,
+}
+
+const P256_P: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+const P256_N: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+const P256_B: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
+const P256_GX: &str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+const P256_GY: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+const P384_P: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff";
+const P384_N: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
+const P384_B: &str = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef";
+const P384_GX: &str = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7";
+const P384_GY: &str = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
+
+/// Hex constant to limbs; non-hex characters read as 0.
+#[never_panics]
+fn hex(s: &str) -> Vec<u32> {
+    let mut b = Vec::new();
+    let mut hi = 0u8;
+    let mut odd = false;
+    for c in s.bytes() {
+        let v = match c {
+            b'0'..=b'9' => c.wrapping_sub(b'0'),
+            b'a'..=b'f' => c.wrapping_sub(b'a').wrapping_add(10),
+            _ => 0,
+        };
+        if odd {
+            b.push(hi.wrapping_shl(4) | v);
+        } else {
+            hi = v;
+        }
+        odd = !odd;
+    }
+    from_be(&b)
+}
+
+#[derive(Clone, Drop)]
+struct Point {
+    x: Vec<u32>,
+    y: Vec<u32>,
+    z: Vec<u32>,
+}
+
+#[derive(Drop)]
+struct Ctx {
+    p: Mont,
+    n: Mont,
+    b: Vec<u32>,
+    g: Point,
+    len: usize,
+}
+
+#[never_panics]
+fn ctx(curve: Curve) -> Option<Ctx> {
+    let (p, n, b, gx, gy, len) = match curve {
+        Curve::P256 => (P256_P, P256_N, P256_B, P256_GX, P256_GY, 32usize),
+        Curve::P384 => (P384_P, P384_N, P384_B, P384_GX, P384_GY, 48usize),
+    };
+    Some(Ctx {
+        p: Mont::new(&hex(p))?,
+        n: Mont::new(&hex(n))?,
+        b: hex(b),
+        g: Point { x: hex(gx), y: hex(gy), z: vec![1u32] },
+        len,
+    })
+}
+
+impl Ctx {
+    #[never_panics]
+    fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        self.p.mul(a, b)
+    }
+
+    #[never_panics]
+    fn add(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        self.p.add(a, b)
+    }
+
+    #[never_panics]
+    fn sub(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        self.p.sub(a, b)
+    }
+
+    /// dbl-2001-b (a = -3). Infinity and points with y = 0 give Z3 = 0.
+    #[never_panics]
+    fn double(&self, q: &Point) -> Point {
+        let delta = self.mul(&q.z, &q.z);
+        let gamma = self.mul(&q.y, &q.y);
+        let beta = self.mul(&q.x, &gamma);
+        let t = self.mul(&self.sub(&q.x, &delta), &self.add(&q.x, &delta));
+        let alpha = self.add(&self.add(&t, &t), &t);
+        let beta2 = self.add(&beta, &beta);
+        let beta4 = self.add(&beta2, &beta2);
+        let beta8 = self.add(&beta4, &beta4);
+        let x3 = self.sub(&self.mul(&alpha, &alpha), &beta8);
+        let yz = self.add(&q.y, &q.z);
+        let z3 = self.sub(&self.sub(&self.mul(&yz, &yz), &gamma), &delta);
+        let gg = self.mul(&gamma, &gamma);
+        let gg2 = self.add(&gg, &gg);
+        let gg4 = self.add(&gg2, &gg2);
+        let gg8 = self.add(&gg4, &gg4);
+        let y3 = self.sub(&self.mul(&alpha, &self.sub(&beta4, &x3)), &gg8);
+        Point { x: x3, y: y3, z: z3 }
+    }
+
+    /// add-2007-bl, with infinity, P = Q and P = -Q handled.
+    #[never_panics]
+    fn add_pt(&self, a: &Point, b: &Point) -> Point {
+        if is_zero(&a.z) {
+            return b.clone();
+        }
+        if is_zero(&b.z) {
+            return a.clone();
+        }
+        let z1z1 = self.mul(&a.z, &a.z);
+        let z2z2 = self.mul(&b.z, &b.z);
+        let u1 = self.mul(&a.x, &z2z2);
+        let u2 = self.mul(&b.x, &z1z1);
+        let s1 = self.mul(&self.mul(&a.y, &b.z), &z2z2);
+        let s2 = self.mul(&self.mul(&b.y, &a.z), &z1z1);
+        let h = self.sub(&u2, &u1);
+        let sd = self.sub(&s2, &s1);
+        if is_zero(&h) {
+            if is_zero(&sd) {
+                return self.double(a);
+            }
+            return Point { x: vec![1u32], y: vec![1u32], z: Vec::new() };
+        }
+        let h2 = self.add(&h, &h);
+        let i = self.mul(&h2, &h2);
+        let j = self.mul(&h, &i);
+        let r = self.add(&sd, &sd);
+        let v = self.mul(&u1, &i);
+        let x3 = self.sub(&self.sub(&self.mul(&r, &r), &j), &self.add(&v, &v));
+        let s1j = self.mul(&s1, &j);
+        let y3 = self.sub(&self.mul(&r, &self.sub(&v, &x3)), &self.add(&s1j, &s1j));
+        let zz = self.add(&a.z, &b.z);
+        let z3 = self.mul(&self.sub(&self.sub(&self.mul(&zz, &zz), &z1z1), &z2z2), &h);
+        Point { x: x3, y: y3, z: z3 }
+    }
+
+    /// `u1*G + u2*Q` by Shamir's trick.
+    #[never_panics]
+    fn mul2(&self, u1: &[u32], u2: &[u32], q: &Point) -> Point {
+        let gq = self.add_pt(&self.g, q);
+        let mut acc = Point { x: vec![1u32], y: vec![1u32], z: Vec::new() };
+        let mut i = self.len.saturating_mul(8);
+        while i > 0 {
+            i = i.saturating_sub(1);
+            acc = self.double(&acc);
+            let b1 = bit(u1, i);
+            let b2 = bit(u2, i);
+            if b1 && b2 {
+                acc = self.add_pt(&acc, &gq);
+            } else if b1 {
+                acc = self.add_pt(&acc, &self.g);
+            } else if b2 {
+                acc = self.add_pt(&acc, q);
+            }
+        }
+        acc
+    }
+}
+
+#[never_panics]
+fn bit(a: &[u32], i: usize) -> bool {
+    a.get(i.wrapping_shr(5)).unwrap_or(&0).wrapping_shr((i & 31) as u32) & 1 == 1
+}
+
+/// Verifies an ECDSA signature (r, s as big-endian unsigned integers) over `hash`.
+/// `public_key` is the SEC1 uncompressed point `04 || x || y`.
+#[never_panics]
+pub fn verify(curve: Curve, public_key: &[u8], hash: &[u8], r: &[u8], s: &[u8]) -> bool {
+    let c = match ctx(curve) {
+        Some(c) => c,
+        None => return false,
+    };
+    let len = c.len;
+    // Public key: 04 || x || y, coordinates below p, point on the curve (so not infinity).
+    if public_key.len() != len.saturating_mul(2).saturating_add(1) || public_key.first() != Some(&4) {
+        return false;
+    }
+    let x = from_be(public_key.get(1..len.saturating_add(1)).unwrap_or(&[]));
+    let y = from_be(public_key.get(len.saturating_add(1)..).unwrap_or(&[]));
+    if cmp(&x, &c.p.n) != Ordering::Less || cmp(&y, &c.p.n) != Ordering::Less {
+        return false;
+    }
+    let rhs = c.add(&c.sub(&c.mul(&c.mul(&x, &x), &x), &c.add(&c.add(&x, &x), &x)), &c.b);
+    if cmp(&c.mul(&y, &y), &rhs) != Ordering::Equal {
+        return false;
+    }
+    // 0 < r, s < n.
+    if r.len() > len.saturating_mul(2) || s.len() > len.saturating_mul(2) {
+        return false;
+    }
+    let (r, s) = (from_be(r), from_be(s));
+    if is_zero(&r) || is_zero(&s) || cmp(&r, &c.n.n) != Ordering::Less || cmp(&s, &c.n.n) != Ordering::Less {
+        return false;
+    }
+    // bits(n) is 8*len on both curves: keep the leftmost len bytes of the hash.
+    let e = c.n.reduce(&from_be(hash.get(..len).unwrap_or(hash)));
+    let w = c.n.inv_prime(&s);
+    let u1 = c.n.mul(&e, &w);
+    let u2 = c.n.mul(&r, &w);
+    let q = Point { x, y, z: vec![1u32] };
+    let pt = c.mul2(&u1, &u2, &q);
+    if is_zero(&pt.z) {
+        return false;
+    }
+    let zi = c.p.inv_prime(&pt.z);
+    let ax = c.mul(&pt.x, &c.mul(&zi, &zi));
+    cmp(&c.n.reduce(&ax), &r) == Ordering::Equal
+}
+
+/// A DER length at `*pos`, advancing past it. Long form only when minimal (value >= 128).
+#[never_panics]
+fn der_len(der: &[u8], pos: &mut usize) -> Option<usize> {
+    let b = *der.get(*pos)?;
+    *pos = pos.saturating_add(1);
+    if b < 0x80 {
+        return Some(b as usize);
+    }
+    let k = (b & 0x7f) as usize;
+    if k == 0 || k > 2 {
+        return None;
+    }
+    let mut v = 0usize;
+    let mut i = 0usize;
+    while i < k {
+        v = v.wrapping_shl(8) | *der.get(*pos)? as usize;
+        *pos = pos.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+    if v < 0x80 || (k == 2 && v < 0x100) {
+        return None;
+    }
+    Some(v)
+}
+
+/// A non-negative, minimally encoded DER INTEGER at `*pos`; returns its magnitude.
+#[never_panics]
+fn der_int(der: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    if *der.get(*pos)? != 0x02 {
+        return None;
+    }
+    *pos = pos.saturating_add(1);
+    let l = der_len(der, pos)?;
+    let end = pos.checked_add(l)?;
+    let v = der.get(*pos..end)?;
+    *pos = end;
+    let first = *v.first()?;
+    if first & 0x80 != 0 {
+        return None;
+    }
+    if first == 0 {
+        if let Some(second) = v.get(1) {
+            if second & 0x80 == 0 {
+                return None;
+            }
+        }
+        return Some(v.get(1..).unwrap_or(&[]).to_vec());
+    }
+    Some(v.to_vec())
+}
+
+/// Strict DER `SEQUENCE { INTEGER r, INTEGER s }`; returns the magnitudes of r and s.
+#[never_panics]
+pub fn parse_der_sig(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if *der.first()? != 0x30 {
+        return None;
+    }
+    let mut pos = 1usize;
+    let l = der_len(der, &mut pos)?;
+    if pos.checked_add(l)? != der.len() {
+        return None;
+    }
+    let r = der_int(der, &mut pos)?;
+    let s = der_int(der, &mut pos)?;
+    if pos != der.len() {
+        return None;
+    }
+    Some((r, s))
+}
+
+/// `verify` with a DER-encoded signature.
+#[never_panics]
+pub fn verify_der(curve: Curve, public_key: &[u8], hash: &[u8], sig_der: &[u8]) -> bool {
+    match parse_der_sig(sig_der) {
+        Some((r, s)) => verify(curve, public_key, hash, &r, &s),
+        None => false,
+    }
+}
