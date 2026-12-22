@@ -82,6 +82,10 @@ impl Session {
         if let Err(e) = self.client.recv(data, roots) {
             return Err(e.name().to_string());
         }
+        // shortcut: TLS 1.2 is refused until the tls12 module takes the handoff (stage 4 Task 3).
+        if matches!(self.client.state(), State::Tls12) {
+            return Err("the server chose TLS 1.2, which is not supported yet".to_string());
+        }
         if !self.sent && self.closed() {
             return Err("the server closed the connection before the request was sent".to_string());
         }

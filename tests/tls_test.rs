@@ -157,16 +157,23 @@ fn cut_before_close_is_not_closed() {
     let (mut s, lines, _) = load();
     let roots = roots();
     let _ = s.output();
-    for (d, b) in lines.iter().skip(1) {
-        if *d != 's' {
-            continue;
-        }
-        let app = s.feed(b, &roots).unwrap();
+    // One record at a time: how the recorded TCP reads split records is timing, and the last
+    // read may carry the response and the close_notify together.
+    let stream: Vec<u8> = lines.iter().skip(1).filter(|(d, _)| *d == 's').flat_map(|(_, b)| b.clone()).collect();
+    let mut p = 0;
+    let mut got = false;
+    while p < stream.len() {
+        let end = p + 5 + u16::from_be_bytes([stream[p + 3], stream[p + 4]]) as usize;
+        let app = s.feed(&stream[p..end], &roots).unwrap();
         let _ = s.output();
+        p = end;
         if !app.is_empty() {
+            got = true;
             break;
         }
     }
+    assert!(got);
+    assert!(p < stream.len(), "the close_notify is still unread");
     assert!(!s.closed());
 }
 
@@ -179,4 +186,23 @@ fn bad_server_bytes_give_named_error() {
     assert!(e.contains("handshake_failure"), "{e}");
     let _ = s.output(); // the alert, if any; must not panic
     assert_eq!(s.feed(&[1, 2, 3], &[]).err().unwrap(), e); // latched: the same error again
+}
+
+/// Until tls12 takes the handoff (stage 4 Task 3), a TLS 1.2 ServerHello is an error and the request is never sent.
+#[test]
+fn tls12_server_hello_is_refused_for_now() {
+    let mut s = tls::start("example.com", &[7u8; 96], tls::TIME_FLOOR, b"secret".to_vec()).unwrap();
+    let _ = s.output();
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&[0x33; 32]);
+    body.push(32);
+    body.extend_from_slice(&[7; 32]); // the session id: random[32..64]
+    body.extend_from_slice(&[0xc0, 0x2f, 0, 0, 4, 0, 23, 0, 0]);
+    let msg = [vec![2, 0, 0, body.len() as u8], body].concat();
+    let rec = [vec![22, 3, 3, 0, msg.len() as u8], msg].concat();
+    let e = s.feed(&rec, &[]).err().unwrap();
+    assert!(e.contains("TLS 1.2"), "{e}");
+    assert_eq!(s.output(), Vec::<u8>::new());
+    assert!(s.feed(&[], &[]).is_err());
+    assert_eq!(s.output(), Vec::<u8>::new());
 }
