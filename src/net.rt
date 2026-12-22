@@ -145,6 +145,8 @@ pub fn resolve(host: &str) -> Result<Vec<[u8; 4]>, String> {
     if let Some(ip) = dhcp::parse_ip(host) {
         return Ok(vec![ip]);
     }
+    // No DNS for the loopback name: it works before the network is up, and tests rely on it.
+    if host.eq_ignore_ascii_case("localhost") { return Ok(vec![[127, 0, 0, 1]]); }
     let servers = nameservers();
     if servers.is_empty() {
         return Err("no nameserver yet; run: ais net up".to_string());
