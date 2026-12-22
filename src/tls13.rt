@@ -116,7 +116,7 @@ pub fn finished_verify_data(alg: Alg, base_secret: &[u8], transcript_hash: &[u8]
 }
 
 /// One direction's record protection (RFC 8446 5.2, 5.3).
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Drop)]
 pub struct Keys {
     pub suite: Suite,
     pub key: Vec<u8>,
@@ -580,13 +580,19 @@ pub struct Client {
 impl Client {
     /// A client for `host`, with the ClientHello record queued. `random` and `session_id` are 32
     /// fresh random bytes each; `x25519_private` is 32 more; `now` is Unix time for certificate checks.
+    /// Inputs of the wrong length, or an all-zero key, give a Client already Failed(IllegalParameter).
     #[never_panics]
     pub fn new(host: &str, random: &[u8], session_id: &[u8], x25519_private: &[u8], now: i64) -> Client {
         let hello = client_hello(host, random, session_id, &x25519::public_key(x25519_private));
-        Client::with_hello(&hello, x25519_private, host, now)
+        let mut c = Client::with_hello(&hello, x25519_private, host, now);
+        if random.len() != 32 || session_id.len() != 32 {
+            c.reject_input();
+        }
+        c
     }
 
     /// A client that sends this exact ClientHello message (for replaying recorded handshakes).
+    /// A key that is not 32 bytes, or is all zero, gives a Client already Failed(IllegalParameter).
     #[never_panics]
     pub fn with_hello(hello_msg: &[u8], x25519_private: &[u8], host: &str, now: i64) -> Client {
         let (session_id, offered) = match hello_fields(hello_msg) {
@@ -597,7 +603,7 @@ impl Client {
         transcript.update(hello_msg);
         let mut out: Vec<u8> = vec![22, 3, 1];
         put_vec(&mut out, hello_msg, 2);
-        Client {
+        let mut c = Client {
             state: State::WaitServerHello,
             error: None,
             host: host.to_string(),
@@ -619,7 +625,23 @@ impl Client {
             leaf: None,
             ccs_seen: false,
             close_sent: false,
+        };
+        // x25519 reads a short or zero scalar as a fixed public key: anyone could decrypt.
+        let mut any = 0u8;
+        for b in x25519_private.iter() {
+            any |= *b;
         }
+        if x25519_private.len() != 32 || any == 0 {
+            c.reject_input();
+        }
+        c
+    }
+
+    /// Bad constructor input: fail before anything is sent.
+    #[never_panics]
+    fn reject_input(&mut self) {
+        self.out.clear();
+        self.stop(Error::IllegalParameter);
     }
 
     #[never_panics]

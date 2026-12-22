@@ -416,6 +416,25 @@ fn hello_bytes() {
 }
 
 #[test]
+fn bad_constructor_input_fails_before_sending() {
+    let bad = [
+        Client::new("example.com", &[1; 31], &[2; 32], &[0x11; 32], NOW),
+        Client::new("example.com", &[1; 32], &[2; 33], &[0x11; 32], NOW),
+        Client::new("example.com", &[1; 32], &[2; 32], &[], NOW),
+        Client::new("example.com", &[1; 32], &[2; 32], &[0; 32], NOW),
+        Client::with_hello(&rfc("client: construct a ClientHello handshake message", "ClientHello", 0), &[0x11; 16], "server", NOW),
+    ];
+    for mut c in bad {
+        assert_eq!(c.state(), State::Failed);
+        assert_eq!(c.take_output(), Vec::<u8>::new());
+        assert_eq!(c.recv(&[22, 3, 3, 0, 0], &[]), Err(Error::IllegalParameter));
+        assert_eq!(c.send(b"x"), Err(Error::IllegalParameter));
+        c.close();
+        assert_eq!(c.take_output(), Vec::<u8>::new());
+    }
+}
+
+#[test]
 fn rfc8448_replay() {
     let ch = rfc("client: construct a ClientHello handshake message", "ClientHello", 0);
     let private = rfc("client: create an ephemeral x25519 key pair", "private key", 0);
