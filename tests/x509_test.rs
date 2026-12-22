@@ -10,7 +10,7 @@ mod rsa;
 mod x509;
 
 use p256::Curve;
-use x509::{parse, parse_roots, time, Error, PublicKey, SigAlg};
+use x509::{host_matches, parse, parse_roots, time, verify_chain, verify_signed, Error, PublicKey, SigAlg};
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -215,4 +215,120 @@ fn key_usage_padding() {
     // 07 81: lowest padding bit set.
     bad[at] = 0x81;
     assert_eq!(parse(&bad).err(), Some(Error::Malformed));
+}
+
+const NOW: i64 = 1797897600;
+
+fn real_roots() -> Vec<x509::Cert> {
+    real().into_iter().filter(|(h, _)| h == "root").map(|(_, c)| parse(&c[0]).unwrap()).collect()
+}
+
+#[test]
+fn generated_cases() {
+    let mut fails = Vec::new();
+    let mut n = 0;
+    for line in include_str!("data/x509_cases.txt").lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.first() != Some(&"case") {
+            continue;
+        }
+        n += 1;
+        let (name, expect, host) = (f[1], f[2], f[3]);
+        let now: i64 = f[4].parse().unwrap();
+        let rc: usize = f[5].parse().unwrap();
+        let roots: Vec<x509::Cert> = f[6..6 + rc].iter().map(|h| parse(&unhex(h)).unwrap()).collect();
+        let chain: Vec<Vec<u8>> = f[6 + rc..].iter().filter(|h| !h.starts_with("py=")).map(|h| unhex(h)).collect();
+        let got = match verify_chain(&chain, &roots, host, now) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        if got != expect {
+            fails.push(format!("{name}: expected {expect}, got {got}"));
+        }
+    }
+    assert!(n >= 38, "only {n} cases");
+    assert!(fails.is_empty(), "{} of {n} cases failed:\n{}", fails.len(), fails.join("\n"));
+}
+
+#[test]
+fn real_chains() {
+    let roots = real_roots();
+    assert_eq!(roots.len(), 2);
+    for host in ["api.anthropic.com", "api.openai.com", "api.x.ai", "ollama.com"] {
+        let c = chain(host);
+        assert!(verify_chain(&c, &roots, host, NOW).is_ok(), "{host}: {:?}", verify_chain(&c, &roots, host, NOW).err());
+        assert_eq!(verify_chain(&c, &roots, host, 1900000000).err(), Some(Error::Expired), "{host}");
+        assert_eq!(verify_chain(&c, &[], host, NOW).err(), Some(Error::UnknownIssuer), "{host}");
+    }
+    let a = chain("api.anthropic.com");
+    let key = verify_chain(&a, &roots, "api.anthropic.com", NOW).unwrap();
+    assert!(matches!(&key, PublicKey::Ec(Curve::P256, _)));
+    assert_eq!(key, parse(&a[0]).unwrap().key);
+    assert_eq!(
+        verify_chain(&chain("api.openai.com"), &roots, "api.anthropic.com", NOW).err(),
+        Some(Error::HostnameMismatch)
+    );
+}
+
+#[test]
+fn verify_signed_direct() {
+    let a = chain("api.anthropic.com");
+    let leaf = parse(&a[0]).unwrap();
+    let we1 = parse(&a[1]).unwrap();
+    assert!(verify_signed(SigAlg::EcdsaSha256, &we1.key, &leaf.tbs, &leaf.sig));
+    let mut tbs = leaf.tbs.clone();
+    tbs[100] ^= 1;
+    assert!(!verify_signed(SigAlg::EcdsaSha256, &we1.key, &tbs, &leaf.sig));
+    assert!(!verify_signed(SigAlg::Other, &we1.key, &leaf.tbs, &leaf.sig));
+    assert!(!verify_signed(SigAlg::RsaPkcs1Sha256, &we1.key, &leaf.tbs, &leaf.sig));
+    // Parse checks only the point's prefix and length: an off-curve point must just fail.
+    if let PublicKey::Ec(c, p) = &we1.key {
+        let mut p = p.clone();
+        p[64] ^= 1;
+        assert!(!verify_signed(SigAlg::EcdsaSha256, &PublicKey::Ec(*c, p), &leaf.tbs, &leaf.sig));
+    }
+    // RSA n/e are not range-checked by parse: degenerate values must just fail.
+    for (n, e) in [(vec![0u8], vec![3u8]), (vec![1u8; 256], vec![0u8]), (vec![0xffu8; 256], vec![1u8])] {
+        assert!(!verify_signed(SigAlg::RsaPkcs1Sha256, &PublicKey::Rsa(n.clone(), e.clone()), &leaf.tbs, &[1u8; 256]));
+        assert!(!verify_signed(SigAlg::RsaPssSha256, &PublicKey::Rsa(n, e), &leaf.tbs, &[1u8; 256]));
+    }
+}
+
+#[test]
+fn host_names_hostile() {
+    let mut leaf = parse(&chain("api.anthropic.com")[0]).unwrap();
+    let names: [&[u8]; 9] = [
+        b"", b".", b"api..anthropic.com", b".api.anthropic.com", b"api.anthropic.com.",
+        b"api.anthropic.com\0", b"api.anthr\xc3\xb3pic.com", b"*", b"*.",
+    ];
+    for n in names {
+        leaf.dns_names = vec![n.to_vec()];
+        for host in ["api.anthropic.com", "", ".", "x.", "api..anthropic.com"] {
+            assert!(!host_matches(&leaf, host), "{:?} vs {host:?}", String::from_utf8_lossy(n));
+        }
+    }
+    leaf.dns_names = vec![b"API.Anthropic.COM".to_vec()];
+    assert!(host_matches(&leaf, "api.anthropic.com"));
+    assert!(!host_matches(&leaf, "api.anthropic.com.."));
+    assert!(!host_matches(&leaf, "api.anthr\u{f3}pic.com"));
+    leaf.dns_names = vec![b"a*.anthropic.com".to_vec(), b"*.*.com".to_vec(), b"api.*.com".to_vec()];
+    assert!(!host_matches(&leaf, "api.anthropic.com"));
+    leaf.dns_names = vec![b"::1".to_vec(), b"[::1]".to_vec()];
+    assert!(!host_matches(&leaf, "::1"));
+    assert!(!host_matches(&leaf, "[::1]"));
+}
+
+#[test]
+fn hostile() {
+    let a = chain("api.anthropic.com");
+    let mut c = vec![a[0].clone()];
+    for _ in 0..64 {
+        c.push(a[1].clone());
+    }
+    // Store holds only GTS Root R1, which did not issue WE1: every copy of WE1 is a dead end.
+    let r1: Vec<x509::Cert> = real_roots().into_iter().filter(|r| matches!(r.key, PublicKey::Rsa(..))).collect();
+    assert_eq!(r1.len(), 1);
+    let t = std::time::Instant::now();
+    assert!(verify_chain(&c, &r1, "api.anthropic.com", NOW).is_err());
+    assert!(t.elapsed().as_secs_f64() < 5.0, "took {:?}", t.elapsed());
 }

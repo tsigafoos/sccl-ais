@@ -4,7 +4,9 @@
 // The DER reader works on offsets: `tlv` returns (tag, content start, content end) inside a bound,
 // so nothing borrows and every slice is taken with get(). OIDs stay raw content bytes.
 
-use crate::p256::Curve;
+use crate::p256::{self, Curve};
+use crate::rsa::{self, Hash};
+use crate::sha2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
@@ -111,6 +113,8 @@ const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13];
 const OID_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f];
 const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x25];
 const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11];
+const OID_SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_ANY_EKU: [u8; 4] = [0x55, 0x1d, 0x25, 0x00];
 
 /// The DER element at `pos`, which must end by `end`: (tag, content start, content end).
 /// Single-byte tags only; lengths definite, minimal, at most 3 bytes.
@@ -643,6 +647,403 @@ pub fn parse_roots(blob: &[u8]) -> Vec<Cert> {
         pos = end;
     }
     out
+}
+
+const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
+const KU_KEY_CERT_SIGN: u16 = 1 << 5;
+/// Longest path, anchor included.
+const MAX_PATH: usize = 6;
+/// Most signature checks one `verify_chain` may do.
+const MAX_SIGNATURES: u32 = 32;
+
+/// True if `sig` over `data` verifies under `key` with `alg`. False for `Other` or a key of the wrong type.
+#[never_panics]
+pub fn verify_signed(alg: SigAlg, key: &PublicKey, data: &[u8], sig: &[u8]) -> bool {
+    match key {
+        PublicKey::Ec(curve, point) => {
+            let digest = match alg {
+                SigAlg::EcdsaSha256 => sha2::sha256(data),
+                SigAlg::EcdsaSha384 => sha2::sha384(data),
+                _ => return false,
+            };
+            p256::verify_der(*curve, point, &digest, sig)
+        }
+        PublicKey::Rsa(n, e) => {
+            let (hash, digest, pss) = match alg {
+                SigAlg::RsaPkcs1Sha256 => (Hash::Sha256, sha2::sha256(data), false),
+                SigAlg::RsaPkcs1Sha384 => (Hash::Sha384, sha2::sha384(data), false),
+                SigAlg::RsaPkcs1Sha512 => (Hash::Sha512, sha2::sha512(data), false),
+                SigAlg::RsaPssSha256 => (Hash::Sha256, sha2::sha256(data), true),
+                SigAlg::RsaPssSha384 => (Hash::Sha384, sha2::sha384(data), true),
+                SigAlg::RsaPssSha512 => (Hash::Sha512, sha2::sha512(data), true),
+                _ => return false,
+            };
+            if pss {
+                rsa::verify_pss(n, e, hash, &digest, sig, digest.len())
+            } else {
+                rsa::verify_pkcs1(n, e, hash, &digest, sig)
+            }
+        }
+    }
+}
+
+/// A DNS label byte: ASCII letter, digit, '-' or '_'.
+#[never_panics]
+fn label_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_'
+}
+
+/// True if `name` is one or more non-empty labels of `label_byte`s separated by single dots.
+/// Rejects empty names, empty labels, '*', NUL and non-ASCII bytes.
+#[never_panics]
+fn dns_ok(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut after_dot = true;
+    let mut i = 0usize;
+    while i < name.len() {
+        let b = match name.get(i) {
+            Some(&b) => b,
+            None => return false,
+        };
+        if b == b'.' {
+            if after_dot {
+                return false;
+            }
+            after_dot = true;
+        } else if label_byte(b) {
+            after_dot = false;
+        } else {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    !after_dot
+}
+
+/// ASCII case-insensitive equality.
+#[never_panics]
+fn eq_fold(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        match (a.get(i), b.get(i)) {
+            (Some(&x), Some(&y)) => {
+                if x.to_ascii_lowercase() != y.to_ascii_lowercase() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Index of the first '.' in `s`.
+#[never_panics]
+fn first_dot(s: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s.get(i) == Some(&b'.') {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// True if the last label of `s` is all digits (an IPv4 literal; no TLD is numeric).
+#[never_panics]
+fn numeric_tail(s: &[u8]) -> bool {
+    let mut i = s.len();
+    while i > 0 {
+        i = i.saturating_sub(1);
+        match s.get(i) {
+            Some(&b'.') => return true,
+            Some(&b) if b >= b'0' && b <= b'9' => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// One SAN dNSName against a validated host. A wildcard is only the whole leftmost label,
+/// stands for exactly one label, and needs at least two labels after it.
+#[never_panics]
+fn name_matches(name: &[u8], host: &[u8]) -> bool {
+    if name.get(..2) == Some(&b"*."[..]) {
+        let rest = match name.get(2..) {
+            Some(r) => r,
+            None => return false,
+        };
+        if !dns_ok(rest) || first_dot(rest).is_none() {
+            return false;
+        }
+        match first_dot(host) {
+            Some(d) => match host.get(d.saturating_add(1)..) {
+                Some(h) => eq_fold(rest, h),
+                None => false,
+            },
+            None => false,
+        }
+    } else {
+        dns_ok(name) && eq_fold(name, host)
+    }
+}
+
+/// True if a SAN dNSName of `cert` matches `host` (subject CN ignored). One trailing '.' on the host is dropped;
+/// IP literals never match.
+#[never_panics]
+pub fn host_matches(cert: &Cert, host: &str) -> bool {
+    let h = host.as_bytes();
+    let h = match h.split_last() {
+        Some((&b'.', rest)) => rest,
+        _ => h,
+    };
+    // dns_ok rejects ':' and '[' (IPv6); numeric_tail catches IPv4.
+    if !dns_ok(h) || numeric_tail(h) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < cert.dns_names.len() {
+        if let Some(n) = cert.dns_names.get(i) {
+            if name_matches(n, h) {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// `not_before <= now <= not_after`.
+#[never_panics]
+fn validity(c: &Cert, now: i64) -> Result<(), Error> {
+    if now < c.not_before {
+        Err(Error::NotYetValid)
+    } else if now > c.not_after {
+        Err(Error::Expired)
+    } else {
+        Ok(())
+    }
+}
+
+/// True if ExtendedKeyUsage is absent or allows server authentication.
+#[never_panics]
+fn eku_server(eku: &Option<Vec<Vec<u8>>>) -> bool {
+    let list = match eku {
+        Some(l) => l,
+        None => return true,
+    };
+    let mut i = 0usize;
+    while i < list.len() {
+        if let Some(o) = list.get(i) {
+            if o.as_slice() == &OID_SERVER_AUTH[..] || o.as_slice() == &OID_ANY_EKU[..] {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Rules for an issuer that is not an anchor, with `below` intermediates under it on the path.
+/// Version 1 and 2 certificates cannot carry extensions (parse enforces it), so they fail as `NotCa`.
+#[never_panics]
+fn issuer_rules(c: &Cert, below: usize, now: i64) -> Result<(), Error> {
+    if c.unknown_critical {
+        return Err(Error::UnknownCriticalExtension);
+    }
+    if !c.is_ca {
+        return Err(Error::NotCa);
+    }
+    if let Some(n) = c.path_len {
+        if below > n as usize {
+            return Err(Error::PathLength);
+        }
+    }
+    if let Some(ku) = c.key_usage {
+        if ku & KU_KEY_CERT_SIGN == 0 {
+            return Err(Error::KeyUsage);
+        }
+    }
+    if !eku_server(&c.eku) {
+        return Err(Error::ExtKeyUsage);
+    }
+    validity(c, now)
+}
+
+/// Keeps the error from the deepest failed step of the path search.
+#[never_panics]
+fn note(best: &mut Option<(usize, Error)>, depth: usize, e: Error) {
+    let deeper = match *best {
+        Some((d, _)) => depth > d,
+        None => true,
+    };
+    if deeper {
+        *best = Some((depth, e));
+    }
+}
+
+/// One non-anchor certificate on the path: its index in the chain, and the next candidate issuer to try
+/// (roots first, then chain certificates).
+#[derive(Clone, Copy)]
+struct Frame {
+    cert: usize,
+    next: usize,
+}
+
+/// True if a certificate with `c`'s subject and key is already on the path (loop guard).
+#[never_panics]
+fn on_path(certs: &[Option<Cert>], stack: &[Frame], c: &Cert) -> bool {
+    let mut i = 0usize;
+    while i < stack.len() {
+        if let Some(f) = stack.get(i) {
+            if let Some(Some(p)) = certs.get(f.cert) {
+                if p.subject == c.subject && p.key == c.key {
+                    return true;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Verifies a TLS Certificate list (leaf first) for `host` at `now` against `roots`; returns the leaf's key.
+/// Depth-first path search with an explicit stack, anchors preferred at every step, backtracking on failure,
+/// bounded by MAX_PATH certificates and MAX_SIGNATURES signature checks.
+#[never_panics]
+pub fn verify_chain(chain: &[Vec<u8>], roots: &[Cert], host: &str, now: i64) -> Result<PublicKey, Error> {
+    // An extra certificate that fails to parse is never used; a bad leaf fails the whole chain.
+    let mut certs: Vec<Option<Cert>> = Vec::new();
+    let mut i = 0usize;
+    while i < chain.len() {
+        if let Some(d) = chain.get(i) {
+            match parse(d) {
+                Ok(c) => certs.push(Some(c)),
+                Err(e) => {
+                    if i == 0 {
+                        return Err(e);
+                    }
+                    certs.push(None);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let leaf = match certs.first() {
+        Some(Some(c)) => c,
+        _ => return Err(Error::Malformed),
+    };
+    validity(leaf, now)?;
+    if !host_matches(leaf, host) {
+        return Err(Error::HostnameMismatch);
+    }
+    if leaf.unknown_critical {
+        return Err(Error::UnknownCriticalExtension);
+    }
+    if let Some(ku) = leaf.key_usage {
+        if ku & KU_DIGITAL_SIGNATURE == 0 {
+            return Err(Error::KeyUsage);
+        }
+    }
+    if !eku_server(&leaf.eku) {
+        return Err(Error::ExtKeyUsage);
+    }
+
+    let total = roots.len().saturating_add(certs.len());
+    let mut stack: Vec<Frame> = Vec::new();
+    stack.push(Frame { cert: 0, next: 0 });
+    let mut best: Option<(usize, Error)> = None;
+    let mut sigs = 0u32;
+    loop {
+        let depth = stack.len();
+        let top = match stack.last() {
+            Some(f) => *f,
+            None => break,
+        };
+        if top.next >= total {
+            stack.pop();
+            continue;
+        }
+        if let Some(f) = stack.last_mut() {
+            f.next = top.next.saturating_add(1);
+        }
+        let child = match certs.get(top.cert) {
+            Some(Some(c)) => c,
+            _ => {
+                stack.pop();
+                continue;
+            }
+        };
+        if top.next < roots.len() {
+            let a = match roots.get(top.next) {
+                Some(a) => a,
+                None => continue,
+            };
+            if a.subject != child.issuer {
+                continue;
+            }
+            if child.sig_alg == SigAlg::Other {
+                note(&mut best, depth, Error::UnsupportedAlgorithm);
+                continue;
+            }
+            if sigs >= MAX_SIGNATURES {
+                break;
+            }
+            sigs = sigs.saturating_add(1);
+            // A root whose key does not verify the certificate is not its anchor: no error of its own.
+            if !verify_signed(child.sig_alg, &a.key, &child.tbs, &child.sig) {
+                continue;
+            }
+            match validity(a, now) {
+                Ok(()) => return Ok(leaf.key.clone()),
+                Err(e) => {
+                    note(&mut best, depth, e);
+                    continue;
+                }
+            }
+        }
+        let j = top.next.saturating_sub(roots.len());
+        let cand = match certs.get(j) {
+            Some(Some(c)) => c,
+            _ => continue,
+        };
+        if cand.subject != child.issuer || on_path(&certs, &stack, cand) {
+            continue;
+        }
+        // The path would be the stack, this certificate, then an anchor.
+        if depth.saturating_add(2) > MAX_PATH {
+            note(&mut best, depth, Error::ChainTooLong);
+            continue;
+        }
+        if let Err(e) = issuer_rules(cand, depth.saturating_sub(1), now) {
+            note(&mut best, depth, e);
+            continue;
+        }
+        if child.sig_alg == SigAlg::Other {
+            note(&mut best, depth, Error::UnsupportedAlgorithm);
+            continue;
+        }
+        if sigs >= MAX_SIGNATURES {
+            break;
+        }
+        sigs = sigs.saturating_add(1);
+        if !verify_signed(child.sig_alg, &cand.key, &child.tbs, &child.sig) {
+            note(&mut best, depth, Error::BadSignature);
+            continue;
+        }
+        stack.push(Frame { cert: j, next: 0 });
+    }
+    Err(match best {
+        Some((_, e)) => e,
+        None => Error::UnknownIssuer,
+    })
 }
 
 /// `n` ASCII digits of `s` from `i`.
