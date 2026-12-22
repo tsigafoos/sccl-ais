@@ -1,4 +1,4 @@
-//! SHA-256, SHA-384 and SHA-512 (FIPS 180-4).
+//! SHA-256, SHA-384 and SHA-512 (FIPS 180-4), plus HMAC (RFC 2104) and HKDF (RFC 5869) over SHA-256 and SHA-384.
 //! Pure: no I/O.
 //! Streaming: `update` takes bytes, `finish` returns the digest and leaves the state usable,
 //! so TLS can hash a transcript and read "the hash so far" at any point.
@@ -277,4 +277,99 @@ pub fn sha384(data: &[u8]) -> Vec<u8> {
     let mut s = Sha512::sha384();
     s.update(data);
     s.finish()
+}
+
+/// Which hash HMAC and HKDF use. TLS picks it from the cipher suite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Alg {
+    Sha256,
+    Sha384,
+}
+
+/// Output length in bytes.
+#[never_panics]
+pub fn len(alg: Alg) -> usize {
+    match alg {
+        Alg::Sha256 => 32,
+        Alg::Sha384 => 48,
+    }
+}
+
+#[never_panics]
+fn block_len(alg: Alg) -> usize {
+    match alg {
+        Alg::Sha256 => 64,
+        Alg::Sha384 => 128,
+    }
+}
+
+#[never_panics]
+pub fn hash(alg: Alg, data: &[u8]) -> Vec<u8> {
+    match alg {
+        Alg::Sha256 => sha256(data),
+        Alg::Sha384 => sha384(data),
+    }
+}
+
+/// hash(prefix || data), streaming so `data` is not copied.
+#[never_panics]
+fn hash2(alg: Alg, prefix: &[u8], data: &[u8]) -> Vec<u8> {
+    match alg {
+        Alg::Sha256 => {
+            let mut s = Sha256::default();
+            s.update(prefix);
+            s.update(data);
+            s.finish()
+        }
+        Alg::Sha384 => {
+            let mut s = Sha512::sha384();
+            s.update(prefix);
+            s.update(data);
+            s.finish()
+        }
+    }
+}
+
+/// HMAC (RFC 2104).
+#[never_panics]
+pub fn hmac(alg: Alg, key: &[u8], data: &[u8]) -> Vec<u8> {
+    let b = block_len(alg);
+    let mut k = if key.len() > b { hash(alg, key) } else { key.to_vec() };
+    k.resize(b, 0);
+    let ipad: Vec<u8> = k.iter().map(|x| x ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|x| x ^ 0x5c).collect();
+    let inner = hash2(alg, &ipad, data);
+    hash2(alg, &opad, &inner)
+}
+
+/// HKDF-Extract (RFC 5869). An empty salt means a string of zeros of hash length.
+#[never_panics]
+pub fn hkdf_extract(alg: Alg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    if salt.is_empty() {
+        hmac(alg, &vec![0u8; len(alg)], ikm)
+    } else {
+        hmac(alg, salt, ikm)
+    }
+}
+
+/// HKDF-Expand (RFC 5869): `n` bytes, or an empty Vec when `n` is over 255 hash lengths.
+#[never_panics]
+pub fn hkdf_expand(alg: Alg, prk: &[u8], info: &[u8], n: usize) -> Vec<u8> {
+    let h = len(alg);
+    if n > h.saturating_mul(255) {
+        return Vec::new();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut t: Vec<u8> = Vec::new();
+    let mut i: u8 = 1;
+    while out.len() < n {
+        let mut msg = t.clone();
+        msg.extend_from_slice(info);
+        msg.push(i);
+        t = hmac(alg, prk, &msg);
+        out.extend_from_slice(&t);
+        i = i.wrapping_add(1);
+    }
+    out.truncate(n);
+    out
 }
