@@ -14,6 +14,7 @@
 mod aesgcm;
 mod agent;
 mod ais;
+mod bignum;
 mod chacha;
 mod conf;
 mod decimal;
