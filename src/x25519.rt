@@ -1,0 +1,221 @@
+//! X25519 Diffie-Hellman (RFC 7748).
+//! Pure: no I/O. Constant time: the ladder swaps with masks; no secret-dependent branch or index.
+
+// Field elements are [i64; 16] mod 2^255 - 19: limb i holds bits 16i..16i+15 (TweetNaCl layout).
+
+/// Byte `i` of `b`; missing bytes read as 0.
+#[never_panics]
+fn byte(b: &[u8], i: usize) -> i64 {
+    *b.get(i).unwrap_or(&0) as i64
+}
+
+#[never_panics]
+fn unpack(b: &[u8]) -> [i64; 16] {
+    let mut o = [0i64; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        let j = i.saturating_mul(2);
+        o[i & 15] = byte(b, j) | (byte(b, j.saturating_add(1)) << 8);
+        i = i.saturating_add(1);
+    }
+    o[15] &= 0x7fff;
+    o
+}
+
+#[never_panics]
+fn carry(o: &mut [i64; 16]) {
+    let mut i = 0usize;
+    while i < 16 {
+        o[i & 15] = o[i & 15].wrapping_add(1 << 16);
+        let c = o[i & 15] >> 16;
+        if i < 15 {
+            o[i.wrapping_add(1) & 15] = o[i.wrapping_add(1) & 15].wrapping_add(c.wrapping_sub(1));
+        } else {
+            o[0] = o[0].wrapping_add(c.wrapping_sub(1).wrapping_mul(38));
+        }
+        o[i & 15] = o[i & 15].wrapping_sub(c.wrapping_shl(16));
+        i = i.saturating_add(1);
+    }
+}
+
+#[never_panics]
+fn add(a: &[i64; 16], b: &[i64; 16]) -> [i64; 16] {
+    let mut o = [0i64; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        o[i & 15] = a[i & 15].wrapping_add(b[i & 15]);
+        i = i.saturating_add(1);
+    }
+    o
+}
+
+#[never_panics]
+fn sub(a: &[i64; 16], b: &[i64; 16]) -> [i64; 16] {
+    let mut o = [0i64; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        o[i & 15] = a[i & 15].wrapping_sub(b[i & 15]);
+        i = i.saturating_add(1);
+    }
+    o
+}
+
+#[never_panics]
+fn mul(a: &[i64; 16], b: &[i64; 16]) -> [i64; 16] {
+    let mut t = [0i64; 32];
+    let mut i = 0usize;
+    while i < 16 {
+        let mut j = 0usize;
+        while j < 16 {
+            let k = i.wrapping_add(j) & 31;
+            t[k] = t[k].wrapping_add(a[i & 15].wrapping_mul(b[j & 15]));
+            j = j.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    let mut o = [0i64; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        o[i & 15] = t[i & 31].wrapping_add(t[i.wrapping_add(16) & 31].wrapping_mul(38));
+        i = i.saturating_add(1);
+    }
+    carry(&mut o);
+    carry(&mut o);
+    o
+}
+
+#[never_panics]
+fn sq(a: &[i64; 16]) -> [i64; 16] {
+    mul(a, a)
+}
+
+/// Swap `p` and `q` when `bit` is 1, keep them when 0, without branching on `bit`.
+#[never_panics]
+fn cswap(p: &mut [i64; 16], q: &mut [i64; 16], bit: i64) {
+    let mask = !(bit.wrapping_sub(1));
+    let mut i = 0usize;
+    while i < 16 {
+        let t = mask & (p[i & 15] ^ q[i & 15]);
+        p[i & 15] ^= t;
+        q[i & 15] ^= t;
+        i = i.saturating_add(1);
+    }
+}
+
+/// a^(p-2): the exponent bits are public and fixed.
+#[never_panics]
+fn inv(a: &[i64; 16]) -> [i64; 16] {
+    let mut c = *a;
+    let mut i = 254usize;
+    while i > 0 {
+        i = i.saturating_sub(1);
+        c = sq(&c);
+        if i != 2 && i != 4 {
+            c = mul(&c, a);
+        }
+    }
+    c
+}
+
+#[never_panics]
+fn pack(n: &[i64; 16]) -> Vec<u8> {
+    let mut t = *n;
+    carry(&mut t);
+    carry(&mut t);
+    carry(&mut t);
+    let mut round = 0usize;
+    while round < 2 {
+        let mut m = [0i64; 16];
+        m[0] = t[0].wrapping_sub(0xffed);
+        let mut i = 1usize;
+        while i < 15 {
+            m[i & 15] = t[i & 15].wrapping_sub(0xffff).wrapping_sub((m[i.wrapping_sub(1) & 15] >> 16) & 1);
+            m[i.wrapping_sub(1) & 15] &= 0xffff;
+            i = i.saturating_add(1);
+        }
+        m[15] = t[15].wrapping_sub(0x7fff).wrapping_sub((m[14] >> 16) & 1);
+        let borrow = (m[15] >> 16) & 1;
+        m[14] &= 0xffff;
+        cswap(&mut t, &mut m, 1i64.wrapping_sub(borrow));
+        round = round.saturating_add(1);
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < 16 {
+        out.push((t[i & 15] & 0xff) as u8);
+        out.push(((t[i & 15] >> 8) & 0xff) as u8);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// X25519(scalar, u) per RFC 7748 section 5: clamps the scalar, masks bit 255 of u.
+/// Missing input bytes read as 0, extra bytes are ignored; the output is always 32 bytes.
+#[never_panics]
+pub fn x25519(scalar: &[u8], u: &[u8]) -> Vec<u8> {
+    let mut z = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        z[i & 31] = *scalar.get(i).unwrap_or(&0);
+        i = i.saturating_add(1);
+    }
+    z[31] = (z[31] & 127) | 64;
+    z[0] &= 248;
+    let x = unpack(u);
+    let mut a = [0i64; 16];
+    let mut b = x;
+    let mut c = [0i64; 16];
+    let mut d = [0i64; 16];
+    a[0] = 1;
+    d[0] = 1;
+    let mut a24 = [0i64; 16];
+    a24[0] = 0xdb41;
+    a24[1] = 1;
+    let mut i = 255usize;
+    while i > 0 {
+        i = i.saturating_sub(1);
+        let r = ((z[(i >> 3) & 31] >> (i & 7)) & 1) as i64;
+        cswap(&mut a, &mut b, r);
+        cswap(&mut c, &mut d, r);
+        let mut e = add(&a, &c);
+        a = sub(&a, &c);
+        c = add(&b, &d);
+        b = sub(&b, &d);
+        d = sq(&e);
+        let f = sq(&a);
+        a = mul(&c, &a);
+        c = mul(&b, &e);
+        e = add(&a, &c);
+        a = sub(&a, &c);
+        b = sq(&a);
+        c = sub(&d, &f);
+        a = mul(&c, &a24);
+        a = add(&a, &d);
+        c = mul(&c, &a);
+        a = mul(&d, &f);
+        d = mul(&b, &x);
+        b = sq(&e);
+        cswap(&mut a, &mut b, r);
+        cswap(&mut c, &mut d, r);
+    }
+    pack(&mul(&a, &inv(&c)))
+}
+
+/// Public key for `private`: X25519 with the base point u = 9.
+#[never_panics]
+pub fn public_key(private: &[u8]) -> Vec<u8> {
+    let mut nine = [0u8; 32];
+    nine[0] = 9;
+    x25519(private, &nine)
+}
+
+/// Shared secret (RFC 7748 6.1, RFC 8446 7.4.2); None when the result is all zero (low-order peer).
+#[never_panics]
+pub fn shared(private: &[u8], peer_public: &[u8]) -> Option<Vec<u8>> {
+    let out = x25519(private, peer_public);
+    let mut acc = 0u8;
+    for v in out.iter() {
+        acc |= *v;
+    }
+    if acc == 0 { None } else { Some(out) }
+}
