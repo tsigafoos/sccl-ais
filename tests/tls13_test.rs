@@ -1245,6 +1245,7 @@ fn write_trace(path: &str, now: i64, run: &Run) {
         hex(&LIVE_SID),
         hex(&LIVE_PRIV)
     );
+    t.push_str(&format!("r {}\n", hex(&run.response)));
     for (d, b) in &run.trace {
         t.push_str(&format!("{d} {}\n", hex(b)));
     }
@@ -1292,8 +1293,8 @@ fn live_openssl() {
 
     // TLS 1.2 only server.
     let srv = server("ec", &["-tls1_2"]);
-    let r = drive(srv.port, "localhost", unix_now()).result;
-    assert!(r == Err(Error::ProtocolVersion) || r == Err(Error::Alert(70)), "tls1_2 server: {r:?}");
+    // OpenSSL 4.1.1 answers the TLS 1.3-only ClientHello with a protocol_version alert.
+    assert_eq!(drive(srv.port, "localhost", unix_now()).result, Err(Error::Alert(70)));
 }
 
 #[test]
@@ -1349,5 +1350,6 @@ fn trace_replay() {
         }
     }
     assert!(app.starts_with(b"HTTP/1.0 200 ok"));
+    assert_eq!(app, unhex(field("r")));
     assert_eq!(c.suite(), Some(Suite::Aes128GcmSha256));
 }
