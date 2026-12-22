@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 15 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 16 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification) are proven never to panic, and 2 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client) are proven never to panic, and 2 more
 partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (over curl; native http:// not yet run on the device) all pass.
-- **Partly proven:** 15 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 16 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -103,6 +103,7 @@ rsh:/# exit
 | `src/chacha.rt`: ChaCha20-Poly1305 AEAD (RFC 8439) | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Tested against the RFC 8439 vectors. Check it: `boot/prove.sh chacha`. |
 | `src/x25519.rt`: X25519 Diffie-Hellman (RFC 7748) | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Tested against the RFC 7748 vectors. Check it: `boot/prove.sh x25519`. |
 | `src/sntp.rt`: SNTP (RFC 4330) | **Proven never to panic**: all 3 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sntp`. |
+| `src/tls13.rt`: TLS 1.3 client (RFC 8446) | **Proven never to panic**: all 63 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against the RFC 8448 trace, a synthetic server, live OpenSSL (all three suites, EC and RSA certificates) and a recorded trace. |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
 | Other `src/*.rt` (25 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 29 C imports | **Axioms.** The verdict prints them as assumptions. |
