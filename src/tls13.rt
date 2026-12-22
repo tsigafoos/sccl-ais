@@ -339,6 +339,8 @@ pub enum State {
     WaitCertificateVerify,
     WaitFinished,
     Connected,
+    /// After close() or a close_notify received while Connected. A close_notify before Connected
+    /// is a failure (Error::Alert(0)).
     Closed,
     Failed,
 }
@@ -861,10 +863,8 @@ impl Client {
             return;
         }
         match data.get(1).copied() {
-            Some(0) => {
-                self.state = State::Closed;
-                self.hsbuf.clear();
-            }
+            // A close_notify before the server is authenticated must not look like a clean close.
+            Some(0) if self.connected() => self.state = State::Closed,
             Some(d) => self.stop(Error::Alert(d)),
             None => {}
         }

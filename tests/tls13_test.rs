@@ -1055,6 +1055,21 @@ fn server_misbehaves() {
     let (mut c, _) = client();
     assert_eq!(c.recv(&plain(21, &[2, 70]), &roots), Err(Alert(70)));
     assert_eq!(c.take_output(), Vec::<u8>::new());
+
+    // close_notify before Connected is a failure, not a clean close, and gets no alert back.
+    let (mut c, _) = client();
+    assert_eq!(c.recv(&plain(21, &[1, 0]), &roots), Err(Alert(0)));
+    assert_eq!(c.state(), State::Failed);
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    assert_eq!(c.recv(&[], &roots), Err(Alert(0)));
+    let (mut c, mut s) = past_sh();
+    let ee = s.ee(&[]);
+    let r = [s.w.seal(22, &ee), s.w.seal(21, &[1, 0])].concat();
+    assert_eq!(c.recv(&r, &roots), Err(Alert(0)));
+    assert_eq!(c.state(), State::Failed);
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    assert_eq!(c.recv(&[], &roots), Err(Alert(0)));
+    assert_eq!(c.send(b"x"), Err(Alert(0)));
 }
 
 #[test]
