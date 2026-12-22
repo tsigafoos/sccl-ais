@@ -56,7 +56,7 @@ fn strip(b: &[u8]) -> (Vec<u8>, usize) {
 }
 
 /// Checks the key and signature, then returns `sig^e mod n` as exactly k bytes and n's bit length.
-/// n: 2048..=4096 bits and odd. e: odd, 3 <= e < n. sig: exactly k bytes, below n.
+/// n: 2048..=4096 bits and odd. e: odd, 3 <= e < n, at most 33 bits. sig: exactly k bytes, below n.
 #[never_panics]
 fn public_op(n: &[u8], e: &[u8], sig: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (nb, bits) = strip(n);
@@ -64,10 +64,11 @@ fn public_op(n: &[u8], e: &[u8], sig: &[u8]) -> Option<(Vec<u8>, usize)> {
         return None;
     }
     let k = nb.len();
-    if sig.len() != k || e.last()? & 1 == 0 {
+    let (eb, ebits) = strip(e);
+    if sig.len() != k || ebits > 33 || eb.last()? & 1 == 0 {
         return None;
     }
-    let (nl, el, s) = (from_be(&nb), from_be(e), from_be(sig));
+    let (nl, el, s) = (from_be(&nb), from_be(&eb), from_be(sig));
     if cmp(&s, &nl) != Ordering::Less || cmp(&el, &[3]) == Ordering::Less || cmp(&el, &nl) != Ordering::Less {
         return None;
     }

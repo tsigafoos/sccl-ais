@@ -153,6 +153,11 @@ fn edges() {
         assert!(!rsa::verify_pkcs1(&n, &bad_e, h, &d, &p1));
         assert!(!rsa::verify_pss(&n, &bad_e, h, &d, &ps, 32));
     }
+    // Exponent bit length: 2^33+1 (34 bits) is rejected; 2^33-1 (33 bits) is accepted by the cap but wrong.
+    for bad_e in [vec![2u8, 0, 0, 0, 1], vec![1, 255, 255, 255, 255]] {
+        assert!(!rsa::verify_pkcs1(&n, &bad_e, h, &d, &p1));
+        assert!(!rsa::verify_pss(&n, &bad_e, h, &d, &ps, 32));
+    }
     // Signature length k-1 (drop a byte), k+1 (leading zero, or a trailing byte).
     for s in [&p1, &ps] {
         let short = s[1..].to_vec();
@@ -185,18 +190,21 @@ fn edges() {
             1 => (r.next() % 600) as usize,
             _ => (r.next() % 70) as usize,
         };
-        let (dd, sig) = (r.bytes(600), r.bytes(600));
+        let dd = r.bytes(600);
         // Half the cases use the real key so the random signature reaches the padding checks.
-        let (nn, ee, sig) = if i % 2 == 0 {
+        let real = i % 2 == 0;
+        let (nn, ee, sig) = if real {
             let mut s: Vec<u8> = (0..n.len()).map(|_| r.next() as u8).collect();
             s[0] &= 0x7f;
             (n.clone(), e.clone(), s)
         } else {
-            (r.bytes(600), r.bytes(600), sig)
+            (r.bytes(600), r.bytes(600), r.bytes(600))
         };
         let dd = if i % 4 == 0 { dd.iter().copied().cycle().take(rsa_len(hh)).collect::<Vec<u8>>() } else { dd };
-        let _ = rsa::verify_pkcs1(&nn, &ee, hh, &dd, &sig);
-        let _ = rsa::verify_pss(&nn, &ee, hh, &dd, &sig, sl);
+        let (a, b) = (rsa::verify_pkcs1(&nn, &ee, hh, &dd, &sig), rsa::verify_pss(&nn, &ee, hh, &dd, &sig, sl));
+        if real {
+            assert!(!a && !b, "random signature verified");
+        }
     }
 }
 
