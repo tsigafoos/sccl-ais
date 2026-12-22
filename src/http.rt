@@ -11,7 +11,7 @@ pub struct Url {
 }
 
 /// Splits a URL. None for any other scheme, an empty host, a bad or zero port,
-/// user info (`@`), or spaces and control bytes in the host.
+/// user info (`@`), or spaces and control bytes in the host or path.
 #[never_panics]
 pub fn parse_url(url: &str) -> Option<Url> {
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -26,10 +26,14 @@ pub fn parse_url(url: &str) -> Option<Url> {
         None => (rest, "/"),
     };
     let (host, port) = match hostport.rfind(':') {
-        Some(i) => (hostport.get(..i)?, port_of(hostport.get(i + 1..)?)?),
+        Some(i) => (hostport.get(..i)?, port_of(hostport.get(i.saturating_add(1)..)?)?),
         None => (hostport, if https { 443 } else { 80 }),
     };
     if host.is_empty() || host.bytes().any(|b| b <= b' ' || b == b'@' || b == 0x7f) {
+        return None;
+    }
+    // A control byte or space in the path would inject into the request line.
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return None;
     }
     Some(Url { https, host: host.to_string(), port, path: path.to_string() })
@@ -56,11 +60,14 @@ fn push(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-/// Request bytes. `headers` holds `name: value` lines split by '\n'; blank lines and
+/// Request bytes; an empty Vec if `method` isn't 1 to 10 ASCII uppercase letters. `headers` holds `name: value` lines split by '\n'; blank lines and
 /// lines holding an inner '\r' are dropped (one trailing '\r', from CRLF input, is trimmed), so a value can't smuggle in another header.
 #[never_panics]
 pub fn request(method: &str, u: &Url, headers: &str, body: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::new();
+    if method.is_empty() || method.len() > 10 || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return out;
+    }
     push(&mut out, method);
     push(&mut out, " ");
     push(&mut out, &u.path);

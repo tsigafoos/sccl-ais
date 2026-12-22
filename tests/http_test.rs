@@ -43,3 +43,19 @@ fn request_drops_header_lines_with_cr_or_blank() {
     assert!(r.contains("a: 1\r\nb: 2\r\n\r\n"), "{r}");
     assert!(!r.contains("evil"));
 }
+
+#[test]
+fn parse_url_rejects_injection_in_path_and_host() {
+    for bad in ["http://box/x HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET /admin", "http://box/a b", "http://box/a\r\nb", "http://box/a\x7f", "http://h\x01/"] {
+        assert_eq!(parse_url(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn request_rejects_bad_method() {
+    let u = parse_url("http://box/").unwrap();
+    for m in ["GET\r\nX: y", "", "get", "ABCDEFGHIJK"] {
+        assert!(request(m, &u, "", None).is_empty(), "{m:?}");
+    }
+    assert!(!request("ABCDEFGHIJ", &u, "", None).is_empty());
+}
