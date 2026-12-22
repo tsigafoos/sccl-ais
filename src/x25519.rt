@@ -134,6 +134,7 @@ fn pack(n: &[i64; 16]) -> Vec<u8> {
             i = i.saturating_add(1);
         }
         m[15] = t[15].wrapping_sub(0x7fff).wrapping_sub((m[14] >> 16) & 1);
+        // m[15] needs no mask: m is swapped in only when borrow is 0, and then m[15] is in [0, 0x7fff].
         let borrow = (m[15] >> 16) & 1;
         m[14] &= 0xffff;
         cswap(&mut t, &mut m, 1i64.wrapping_sub(borrow));

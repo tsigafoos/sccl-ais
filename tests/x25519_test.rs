@@ -56,6 +56,12 @@ fn low_order_and_bad_lengths() {
     let mut one = [0u8; 32];
     one[0] = 1;
     assert_eq!(x25519::shared(&a, &one), None);
+    // p = 2^255 - 19 (little-endian) reduces to u = 0.
+    let p = unhex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    assert_eq!(x25519::shared(&a, &p), None);
+    // A point of order 8.
+    let o8 = unhex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
+    assert_eq!(x25519::shared(&a, &o8), None);
     assert_eq!(x25519::x25519(b"", b"").len(), 32);
     assert_eq!(x25519::x25519(&[1u8; 40], &[2u8; 40]).len(), 32);
 }
