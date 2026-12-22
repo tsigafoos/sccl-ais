@@ -1,0 +1,190 @@
+//! RSA signature verification: PKCS#1 v1.5 and PSS (RFC 8017).
+//! Pure: no I/O. Variable time: verification of public values only.
+
+// Keys are big-endian bytes (modulus n, public exponent e). Moduli are 2048..=4096 bits.
+// PKCS#1 v1.5 is checked by encoding the expected EM and comparing, so no parser is needed.
+// PSS uses MGF1 with the signature hash, as TLS 1.3 requires.
+
+use crate::bignum::{cmp, from_be, to_be, Mont};
+use crate::sha2::{sha256, sha384, sha512};
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+// DER DigestInfo prefixes (RFC 8017 9.2 note 1).
+const PREFIX_SHA256: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+const PREFIX_SHA384: [u8; 19] = [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30];
+const PREFIX_SHA512: [u8; 19] = [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40];
+
+/// `data` hashed with `h`.
+#[never_panics]
+fn hash_of(h: Hash, data: &[u8]) -> Vec<u8> {
+    match h {
+        Hash::Sha256 => sha256(data),
+        Hash::Sha384 => sha384(data),
+        Hash::Sha512 => sha512(data),
+    }
+}
+
+/// Output length of `h` in bytes.
+#[never_panics]
+fn hash_len(h: Hash) -> usize {
+    match h {
+        Hash::Sha256 => 32,
+        Hash::Sha384 => 48,
+        Hash::Sha512 => 64,
+    }
+}
+
+/// `b` without leading zero bytes, and its bit length.
+#[never_panics]
+fn strip(b: &[u8]) -> (Vec<u8>, usize) {
+    let mut i = 0usize;
+    while i < b.len() && b.get(i) == Some(&0) {
+        i = i.saturating_add(1);
+    }
+    let v = b.get(i..).unwrap_or(&[]).to_vec();
+    let top = *v.first().unwrap_or(&0);
+    let top_bits = 8usize.saturating_sub(top.leading_zeros() as usize);
+    let bits = v.len().saturating_sub(1).saturating_mul(8).saturating_add(top_bits);
+    (v, bits)
+}
+
+/// Checks the key and signature, then returns `sig^e mod n` as exactly k bytes and n's bit length.
+/// n: 2048..=4096 bits and odd. e: odd, 3 <= e < n, at most 33 bits. sig: exactly k bytes, below n.
+#[never_panics]
+fn public_op(n: &[u8], e: &[u8], sig: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let (nb, bits) = strip(n);
+    if bits < 2048 || bits > 4096 || nb.last()? & 1 == 0 {
+        return None;
+    }
+    let k = nb.len();
+    let (eb, ebits) = strip(e);
+    if sig.len() != k || ebits > 33 || eb.last()? & 1 == 0 {
+        return None;
+    }
+    let (nl, el, s) = (from_be(&nb), from_be(&eb), from_be(sig));
+    if cmp(&s, &nl) != Ordering::Less || cmp(&el, &[3]) == Ordering::Less || cmp(&el, &nl) != Ordering::Less {
+        return None;
+    }
+    let m = Mont::new(&nl)?.pow(&s, &el);
+    Some((to_be(&m, k), bits))
+}
+
+/// PKCS#1 v1.5 EM = 00 01 FF..FF 00 || DigestInfo || digest, exactly `k` bytes, at least 8 FF.
+#[never_panics]
+fn pkcs1_em(h: Hash, digest: &[u8], k: usize) -> Option<Vec<u8>> {
+    let prefix: &[u8] = match h {
+        Hash::Sha256 => &PREFIX_SHA256,
+        Hash::Sha384 => &PREFIX_SHA384,
+        Hash::Sha512 => &PREFIX_SHA512,
+    };
+    let t_len = prefix.len().saturating_add(digest.len());
+    let ps_len = k.checked_sub(t_len)?.checked_sub(3)?;
+    if ps_len < 8 {
+        return None;
+    }
+    let mut em = Vec::new();
+    em.push(0u8);
+    em.push(1u8);
+    em.resize(ps_len.saturating_add(2), 0xff);
+    em.push(0u8);
+    em.extend_from_slice(prefix);
+    em.extend_from_slice(digest);
+    Some(em)
+}
+
+/// MGF1 (RFC 8017 B.2.1): Hash(seed || counter) for counter = 0, 1, ..., cut to `len` bytes.
+#[never_panics]
+fn mgf1(h: Hash, seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut counter = 0u32;
+    while out.len() < len {
+        let mut block = seed.to_vec();
+        block.extend_from_slice(&counter.to_be_bytes());
+        out.extend_from_slice(&hash_of(h, &block));
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+/// RSASSA-PKCS1-v1_5 verification (RFC 8017 8.2.2) of `digest`, already hashed with `hash`.
+#[never_panics]
+pub fn verify_pkcs1(n: &[u8], e: &[u8], hash: Hash, digest: &[u8], sig: &[u8]) -> bool {
+    if digest.len() != hash_len(hash) {
+        return false;
+    }
+    let (m, _) = match public_op(n, e, sig) {
+        Some(r) => r,
+        None => return false,
+    };
+    match pkcs1_em(hash, digest, m.len()) {
+        Some(em) => em == m,
+        None => false,
+    }
+}
+
+/// RSASSA-PSS verification (RFC 8017 8.1.2, 9.1.2) of `digest` with MGF1 on `hash` and a salt of `salt_len` bytes.
+#[never_panics]
+pub fn verify_pss(n: &[u8], e: &[u8], hash: Hash, digest: &[u8], sig: &[u8], salt_len: usize) -> bool {
+    pss_check(n, e, hash, digest, sig, salt_len).unwrap_or(false)
+}
+
+/// `verify_pss`, with None for any malformed input.
+#[never_panics]
+fn pss_check(n: &[u8], e: &[u8], hash: Hash, digest: &[u8], sig: &[u8], salt_len: usize) -> Option<bool> {
+    let h_len = hash_len(hash);
+    if digest.len() != h_len {
+        return None;
+    }
+    let (m, mod_bits) = public_op(n, e, sig)?;
+    // Step 1: EM is m as emLen bytes; when emLen = k - 1 the top byte of m must be zero.
+    let em_bits = mod_bits.saturating_sub(1);
+    let em_len = em_bits.saturating_add(7).wrapping_shr(3);
+    let skip = m.len().checked_sub(em_len)?;
+    if m.iter().take(skip).any(|&b| b != 0) {
+        return None;
+    }
+    let em = m.get(skip..)?;
+    // Step 2.
+    if em_len < h_len.saturating_add(salt_len).saturating_add(2) {
+        return None;
+    }
+    // Step 3.
+    if *em.last()? != 0xbc {
+        return None;
+    }
+    // Step 4.
+    let db_len = em_len.checked_sub(h_len)?.checked_sub(1)?;
+    let masked = em.get(..db_len)?;
+    let h = em.get(db_len..db_len.checked_add(h_len)?)?;
+    // Step 5: the top 8*emLen - emBits bits (0..=7) of maskedDB must be zero.
+    let zero_bits = em_len.saturating_mul(8).saturating_sub(em_bits);
+    let top_mask = (0xffu32.wrapping_shl((8usize.saturating_sub(zero_bits) & 31) as u32) & 0xff) as u8;
+    if *masked.first()? & top_mask != 0 {
+        return None;
+    }
+    // Step 6.
+    let mask = mgf1(hash, h, db_len);
+    let mut db: Vec<u8> = masked.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
+    if let Some(b) = db.get_mut(0) {
+        *b &= !top_mask;
+    }
+    // Step 7: PS zeros, then 0x01.
+    let ps_len = db_len.checked_sub(salt_len)?.checked_sub(1)?;
+    if db.iter().take(ps_len).any(|&b| b != 0) || *db.get(ps_len)? != 1 {
+        return None;
+    }
+    // Step 8: H' = Hash(00*8 || digest || salt).
+    let salt = db.get(db_len.checked_sub(salt_len)?..)?;
+    let mut m2 = vec![0u8; 8];
+    m2.extend_from_slice(digest);
+    m2.extend_from_slice(salt);
+    Some(hash_of(hash, &m2) == h)
+}
