@@ -1,0 +1,92 @@
+//! HTTP/1.1 client bytes: URLs, requests and responses. Pure: no I/O.
+//! One request per connection (`connection: close`); bodies are never compressed.
+
+/// An http:// or https:// URL. `path` starts with '/' and keeps any query.
+#[derive(Debug, PartialEq, Drop)]
+pub struct Url {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+/// Splits a URL. None for any other scheme, an empty host, a bad or zero port,
+/// user info (`@`), or spaces and control bytes in the host.
+#[never_panics]
+pub fn parse_url(url: &str) -> Option<Url> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (rest.get(..i)?, rest.get(i..)?),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rfind(':') {
+        Some(i) => (hostport.get(..i)?, port_of(hostport.get(i + 1..)?)?),
+        None => (hostport, if https { 443 } else { 80 }),
+    };
+    if host.is_empty() || host.bytes().any(|b| b <= b' ' || b == b'@' || b == 0x7f) {
+        return None;
+    }
+    Some(Url { https, host: host.to_string(), port, path: path.to_string() })
+}
+
+/// 1..=65535 from decimal digits, else None.
+#[never_panics]
+fn port_of(s: &str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    if n == 0 || n > 65535 { None } else { Some(n as u16) }
+}
+
+#[never_panics]
+fn push(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Request bytes. `headers` holds `name: value` lines split by '\n'; blank lines and
+/// lines holding an inner '\r' are dropped (one trailing '\r', from CRLF input, is trimmed), so a value can't smuggle in another header.
+#[never_panics]
+pub fn request(method: &str, u: &Url, headers: &str, body: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    push(&mut out, method);
+    push(&mut out, " ");
+    push(&mut out, &u.path);
+    push(&mut out, " HTTP/1.1\r\nhost: ");
+    push(&mut out, &u.host);
+    if u.port != if u.https { 443 } else { 80 } {
+        push(&mut out, ":");
+        push(&mut out, &u.port.to_string());
+    }
+    push(&mut out, "\r\nconnection: close\r\naccept-encoding: identity\r\n");
+    for raw in headers.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() || line.contains('\r') {
+            continue;
+        }
+        push(&mut out, line);
+        push(&mut out, "\r\n");
+    }
+    if let Some(b) = body {
+        push(&mut out, "content-length: ");
+        push(&mut out, &b.len().to_string());
+        push(&mut out, "\r\n");
+    }
+    push(&mut out, "\r\n");
+    if let Some(b) = body {
+        out.extend_from_slice(b);
+    }
+    out
+}
