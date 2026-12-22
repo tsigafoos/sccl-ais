@@ -311,7 +311,6 @@ pub fn fetch(method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Res
 /// `fetch`, trusting the roots in `roots_path` for https://.
 /// Errors never quote `headers` or the request (they carry the key).
 pub fn fetch_with(method: &str, url: &str, headers: &str, body: Option<&[u8]>, roots_path: &str) -> Result<(u16, Vec<u8>), String> {
-    let started = SystemTime::now();
     let u = http::parse_url(url).ok_or(format!("not a valid URL: {url}"))?;
     let req = http::request(method, &u, headers, body);
     if req.is_empty() {
@@ -321,7 +320,7 @@ pub fn fetch_with(method: &str, url: &str, headers: &str, body: Option<&[u8]>, r
     let mut session: Option<tls::Session> = None;
     // The first bytes to send: the ClientHello for https://, else the request itself.
     let first = if u.https {
-        if clock_unset() {
+        if now_secs() < tls::TIME_FLOOR as u64 {
             let _ = sync_clock();
         }
         // shortcut: roots parsed per call (ms) instead of once at boot; cache if calls get frequent.
@@ -337,6 +336,8 @@ pub fn fetch_with(method: &str, url: &str, headers: &str, body: Option<&[u8]>, r
     } else {
         req
     };
+    // After any clock sync above: a clock step must not count as elapsed time.
+    let started = SystemTime::now();
     let ips = resolve(&u.host)?;
     let ip = *ips.first().ok_or(format!("{} has no IPv4 address", u.host))?;
     let fd = sys::tcp_connect(ip, u.port, 20_000);

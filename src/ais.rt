@@ -384,7 +384,7 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             let (code, body) = net::fetch("GET", url, "", None)?;
             println!("HTTP {code}, {} bytes", body.len());
             let text = String::from_utf8_lossy(&body);
-            println!("{}", text.chars().take(2000).collect::<String>());
+            println!("{}", text.chars().take(2000).map(|c| if c.is_control() && c != '\n' && c != '\t' { '.' } else { c }).collect::<String>());
         }
         Some("scan") => {
             let iface = wireless_iface(args)?;

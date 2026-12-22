@@ -30,7 +30,7 @@ executable." The other modules, then a whole-program theorem, are the next piece
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
 execve, mount, sockets), which the verdict lists as 30 axioms; the Linux kernel; and the outside tools the image
-carries (curl for HTTPS, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
+carries (curl for model calls over HTTPS, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
 **How it was built.** The author directed the design and tested every piece on real hardware; much of
@@ -238,10 +238,10 @@ its reason and goes through the same discretion gate as `ais act` (PROCEED runs,
 refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
 25 rounds of actions at most per request.
 
-Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3, `src/tls.rt`), but model calls over https:// still go through curl until stage 5.
+Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3, `src/tls.rt`), but model calls over https:// still go through curl; `ais net get` and plain-HTTP calls use the native client.
 A native http:// call can't be stopped with Ctrl-C; it gives up after 600 s. Use an IP address or a full host name for http:// endpoints.
 
-Model calls over HTTPS go through curl until stage 5 (the rest is native): build with `--curl`, which ships the host's curl and CA bundle. The
+Model calls over HTTPS still go through curl; `ais net get` and plain-HTTP calls use the native client. For the curl path, build with `--curl`, which ships the host's curl and CA bundle. The
 key reaches curl through a 0600 header file in RAM, removed after each call, so it is never on a command line. Requests
 use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a
 model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:
