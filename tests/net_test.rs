@@ -141,10 +141,21 @@ mod sys {
 fn errno_text_names_the_common_failures() {
     assert_eq!(net::errno_text(-111), "connection refused");
     assert_eq!(net::errno_text(-110), "timed out");
+    assert_eq!(net::errno_text(-11), "timed out");
     assert_eq!(net::errno_text(-113), "no route to host");
     assert_eq!(net::errno_text(-101), "network unreachable");
     assert_eq!(net::errno_text(-104), "connection reset");
     assert_eq!(net::errno_text(-5), "error 5");
+}
+
+#[test]
+fn fetch_refuses_bad_input_and_names_the_failed_connect() {
+    let err = |m: &str, u: &str| net::fetch(m, u, "", None).unwrap_err();
+    assert!(err("GET", "ftp://x").contains("not a valid URL"));
+    assert!(err("GET", "https://x/").contains("not handled natively"));
+    assert!(err("get", "http://x/").contains("bad HTTP method"));
+    let e = err("GET", "http://1.2.3.4/");
+    assert!(e.starts_with("could not connect to 1.2.3.4:80"), "{e}");
 }
 
 #[test]

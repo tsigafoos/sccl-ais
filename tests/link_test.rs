@@ -11,7 +11,14 @@ mod sys {
 mod net {
     pub fn clock_unset() -> bool { false }
     pub fn sync_clock() -> Result<(String, i64), String> { Err("stand-in".into()) }
-    pub fn fetch(_: &str, _: &str, _: &str, _: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { Err("stand-in".into()) }
+    thread_local! {
+        /// (method, url, headers) of each fetch, for the test to check.
+        pub static SEEN: std::cell::RefCell<Vec<(String, String, String)>> = std::cell::RefCell::new(Vec::new());
+    }
+    pub fn fetch(m: &str, u: &str, h: &str, _: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+        SEEN.with(|s| s.borrow_mut().push((m.to_string(), u.to_string(), h.to_string())));
+        Ok((401, br#"{"error":"x"}"#.to_vec()))
+    }
 }
 mod vault {
     pub const ROOT: &str = "/nonexistent-vault";
@@ -66,4 +73,22 @@ fn blank_template_is_left_alone_and_model_lists_parse() {
     assert_eq!(link::find_key_in(&d).unwrap().1, vec![("xai", "xai-abcdefghijklmnop".to_string())]);
     assert_eq!(link::model_ids(r#"{"object":"list","data":[{"id":"grok-a"},{"id":"grok-b","x":1}]}"#), vec!["grok-a", "grok-b"]);
     assert!(link::model_ids("nope").is_empty());
+}
+
+#[test]
+fn http_endpoints_use_the_native_client_and_write_no_files() {
+    let files = ["/tmp/.ais-hdr", "/tmp/.ais-req.json"];
+    assert!(files.iter().all(|f| fs::metadata(f).is_err()), "left over from an earlier run");
+    let link = link::Link { p: provider::get("openai").unwrap(), endpoint: "http://h:11434/v1".into(),
+                            model: "m".into(), key: Some("sk-test".into()) };
+    let post = link::call(&link, "/chat/completions", Some("{}")).unwrap();
+    assert_eq!(post, (401, r#"{"error":"x"}"#.to_string()));
+    let get = link::call(&link, "/models", None).unwrap();
+    assert_eq!(get.0, 401);
+    let seen = net::SEEN.with(|s| s.borrow().clone());
+    assert_eq!(seen.len(), 2);
+    assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("POST", "http://h:11434/v1/chat/completions"));
+    assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("GET", "http://h:11434/v1/models"));
+    assert!(seen.iter().all(|(_, _, h)| h.lines().any(|l| l == "authorization: Bearer sk-test")));
+    assert!(files.iter().all(|f| fs::metadata(f).is_err()));
 }

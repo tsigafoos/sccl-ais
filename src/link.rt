@@ -180,10 +180,10 @@ fn curl() -> Option<&'static str> {
 /// One HTTP(S) call: GET when `body` is None, else POST. Gives (status, body).
 /// Status 0 means no HTTP answer; the error then says why.
 pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
+    let headers = provider::headers(link.p, link.key.as_deref(), beta);
     if link.endpoint.starts_with("http://") {
         let url = format!("{}{path}", link.endpoint);
-        let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
-        let headers = provider::headers(link.p, link.key.as_deref(), beta);
         let method = if body.is_some() { "POST" } else { "GET" };
         let (code, bytes) = net::fetch(method, &url, &headers, body.map(|b| b.as_bytes()))
             .map_err(|e| format!("no answer from {}: {e}", link.endpoint))?;
@@ -213,8 +213,7 @@ pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String)
     }
     words.push(0);
 
-    let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
-    write_private(HDR, &provider::headers(link.p, link.key.as_deref(), beta))?;
+    write_private(HDR, &headers)?;
     if let Some(b) = body {
         if let Err(e) = write_private(REQ, b) {
             let _ = fs::remove_file(HDR);

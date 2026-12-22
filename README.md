@@ -62,7 +62,7 @@ rsh:/# exit
 
 ## Status
 
-- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` all pass.
+- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (over curl; native http:// not yet run on the device) all pass.
 - **Partly proven:** 7 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
@@ -90,7 +90,7 @@ rsh:/# exit
 | `src/decimal.rt`: Exact decimal numbers | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh decimal`. |
 | `src/dhcp.rt`: DHCP (RFC 2131), client side | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dhcp`. |
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
-| `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
+| `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 11 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -225,6 +225,8 @@ refused), and lands in the papertrail as `agent`. Output it reads goes back to t
 25 rounds of actions at most per request.
 
 Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle; `https://` still goes through curl until native TLS lands.
+A native http:// call can't be stopped with Ctrl-C; it gives up after 600 s. Use an IP address or a full host name for http:// endpoints.
+
 HTTPS goes through curl for now (own TLS later): build with `--curl`, which ships the host's curl and CA bundle. The
 key reaches curl through a 0600 header file in RAM, removed after each call, so it is never on a command line. Requests
 use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a

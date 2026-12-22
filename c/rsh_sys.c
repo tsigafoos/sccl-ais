@@ -444,6 +444,7 @@ int32_t rsh_sethostname(const uint8_t *name, size_t name_len) {
 #define SO_REUSEADDR 2
 #define SO_BROADCAST 6
 #define SO_BINDTODEVICE 25
+#define SO_SNDTIMEO 21
 #define SIOCADDRT 0x890B
 #define SIOCDELRT 0x890C
 #define SIOCGIFFLAGS 0x8913
@@ -763,7 +764,7 @@ int32_t rsh_tcp_write(int32_t fd, const uint8_t *data, size_t len) {
 }
 
 // Connects to ip[0..4]:port, waiting up to `ms`. Gives the socket, or -errno
-// (-110 on timeout). The socket is blocking again once connected.
+// (-110 on timeout). The socket is blocking again once connected; sends time out after 60 s.
 int32_t rsh_tcp_connect(const uint8_t *ip, size_t ip_len, uint32_t port, uint32_t ms) {
     if (ip_len < 4 || port == 0 || port > 65535) return -22;
     long s = sc3(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -789,6 +790,9 @@ int32_t rsh_tcp_connect(const uint8_t *ip, size_t ip_len, uint32_t port, uint32_
         }
     }
     if (r < 0) { sc1(SYS_close, s); return (int32_t)r; }
+    // A blocked send gives up after 60 s (-11 EAGAIN) instead of hanging forever.
+    struct { long sec, usec; } tv = {60, 0};
+    sc5(SYS_setsockopt, s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     sc3(SYS_fcntl, s, 4 /* F_SETFL */, fl);
     return (int32_t)s;
 }

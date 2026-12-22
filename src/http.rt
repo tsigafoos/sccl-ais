@@ -210,16 +210,16 @@ fn head_fields(head: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
     let code_txt = status.split(' ').nth(1).unwrap_or("");
     let mut code: u16 = 0;
     if code_txt.len() != 3 {
-        return Err(format!("bad status line: {status}"));
+        return Err(format!("bad status line: {}", shown(status)));
     }
     for b in code_txt.bytes() {
         if !b.is_ascii_digit() {
-            return Err(format!("bad status line: {status}"));
+            return Err(format!("bad status line: {}", shown(status)));
         }
         code = code.saturating_mul(10).saturating_add((b - b'0') as u16);
     }
     if code < 100 {
-        return Err(format!("bad status line: {status}"));
+        return Err(format!("bad status line: {}", shown(status)));
     }
     let mut te: Option<String> = None;
     let mut length: Option<usize> = None;
@@ -231,7 +231,7 @@ fn head_fields(head: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
             let v = value.to_ascii_lowercase();
             te = Some(match te { Some(t) => format!("{t},{v}"), None => v });
         } else if name == "content-length" {
-            let n = digits(value).ok_or(format!("bad content-length: {value}"))?;
+            let n = digits(value).ok_or(format!("bad content-length: {}", shown(value)))?;
             if length.is_some() && length != Some(n) {
                 return Err("two different content-length headers".to_string());
             }
@@ -242,11 +242,21 @@ fn head_fields(head: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
     let mut chunked = false;
     if let Some(t) = te {
         if t.trim() != "chunked" {
-            return Err(format!("unsupported transfer-encoding: {t}"));
+            return Err(format!("unsupported transfer-encoding: {}", shown(&t)));
         }
         chunked = true;
     }
     Ok((code, chunked, length))
+}
+
+/// Server text fit for an error message: control bytes become '?', at most 80 characters.
+#[never_panics]
+fn shown(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars().take(80) {
+        out.push(if c < ' ' || c == '\u{7f}' { '?' } else { c });
+    }
+    out
 }
 
 /// A decimal count of at most 12 digits, else None.

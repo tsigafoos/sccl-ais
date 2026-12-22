@@ -284,7 +284,7 @@ pub fn sync_clock() -> Result<(String, i64), String> {
 pub fn errno_text(e: i32) -> String {
     match e {
         -111 => "connection refused".to_string(),
-        -110 => "timed out".to_string(),
+        -110 | -11 => "timed out".to_string(),
         -113 => "no route to host".to_string(),
         -101 => "network unreachable".to_string(),
         -104 => "connection reset".to_string(),
@@ -294,11 +294,14 @@ pub fn errno_text(e: i32) -> String {
 
 /// How long to wait for the next bytes of an answer. Local models can think for minutes.
 const READ_MS: u32 = 600_000;
+/// The most a whole call may take, like curl's --max-time 600.
+const TOTAL_MS: u128 = 600_000;
 
 /// One plain-HTTP call: resolve, connect, send, read to the end. Gives (status, body).
 /// https:// is refused here: curl handles it until native TLS lands.
 /// Errors never quote `headers` (they carry the key).
 pub fn fetch(method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+    let started = SystemTime::now();
     let u = http::parse_url(url).ok_or(format!("not a valid URL: {url}"))?;
     if u.https {
         return Err("https:// is not handled natively yet".to_string());
@@ -316,21 +319,30 @@ pub fn fetch(method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Res
     let w = sys::tcp_write(fd, &req);
     if w < 0 {
         sys::close(fd);
-        return Err(format!("{}:{} closed the connection while we were sending: {}", u.host, u.port, errno_text(w)));
+        return Err(format!("could not send to {}:{}: {}", u.host, u.port, errno_text(w)));
     }
     let mut buf: Vec<u8> = Vec::new();
     let result = loop {
-        let (got, eof) = match sys::tcp_recv(fd, READ_MS) {
+        // A clock that steps backwards counts as the deadline passed, as in `exchange`.
+        let spent = started.elapsed().map(|d| d.as_millis()).unwrap_or(TOTAL_MS);
+        if spent >= TOTAL_MS {
+            break Err(format!("{}:{} sent no complete answer within {} s", u.host, u.port, TOTAL_MS / 1000));
+        }
+        let wait = (TOTAL_MS - spent).min(READ_MS as u128) as u32;
+        let (got, eof) = match sys::tcp_recv(fd, wait) {
             Ok(b) => {
                 let e = b.is_empty();
                 (b, e)
             }
-            Err(e) => break Err(format!("no answer from {}:{}: {}", u.host, u.port, errno_text(e))),
+            Err(-110) => continue, // the wait ran out: the deadline check above decides
+            Err(e) => break Err(format!("{}:{} broke off the answer: {}", u.host, u.port, errno_text(e))),
         };
         buf.extend_from_slice(&got);
         match http::parse_response(&buf, eof) {
             Parse::Done(code, b) => break Ok((code, b)),
             Parse::Bad(why) => break Err(format!("bad answer from {}:{}: {why}", u.host, u.port)),
+            // After a 0-byte read nothing more can come; never read again.
+            Parse::More if eof => break Err(format!("{}:{} closed the connection early", u.host, u.port)),
             Parse::More => {}
         }
     };

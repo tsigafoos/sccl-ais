@@ -154,3 +154,19 @@ fn transfer_encoding_rules() {
     assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", false).contains("unsupported transfer-encoding"));
     assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", false).contains("unsupported transfer-encoding"));
 }
+
+#[test]
+fn server_text_in_errors_is_masked_and_capped() {
+    let e = bad(b"HTTP/1.1 2x0 \x1b[31mOK\x7f\r\n\r\n", false);
+    assert!(e.starts_with("bad status line: "), "{e}");
+    assert!(!e.contains('\x1b') && !e.contains('\x7f'), "{e:?}");
+    assert!(e.contains("?[31mOK?"), "{e}");
+    let mut long = b"HTTP/1.1 999999 ".to_vec();
+    long.extend(std::iter::repeat(b'z').take(500));
+    long.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(bad(&long, false).len(), "bad status line: ".len() + 80);
+    let e = bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: x\x1by\r\n\r\n", false);
+    assert!(e.ends_with("x?y"), "{e:?}");
+    let e = bad(b"HTTP/1.1 200 OK\r\nContent-Length: 1\x1b\r\n\r\n", false);
+    assert!(e.ends_with("1?"), "{e:?}");
+}
