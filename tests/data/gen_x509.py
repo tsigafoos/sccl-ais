@@ -53,7 +53,7 @@ SERVER = [ExtendedKeyUsageOID.SERVER_AUTH]
 
 def cert(subj, issuer, *, ca=True, pathlen=None, bc=True, keyusage="default", eku=None,
          san=None, nb=NB, na=NA, hash_=hashes.SHA256(), pss=False, extra=(), subject_name=None):
-    """subj is signed by issuer (an Ent). ca=None means no BasicConstraints."""
+    """subj is signed by issuer (an Ent). bc=False means no BasicConstraints."""
     b = (x509.CertificateBuilder()
          .subject_name(subject_name or subj.name).issuer_name(issuer.name)
          .public_key(subj.key.public_key()).serial_number(x509.random_serial_number())
