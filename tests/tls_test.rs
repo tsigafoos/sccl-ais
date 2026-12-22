@@ -16,6 +16,8 @@ mod rsa;
 mod x509;
 #[path = "../src/tls13.rt"]
 mod tls13;
+#[path = "../src/tls12.rt"]
+mod tls12;
 #[path = "../src/tls.rt"]
 mod tls;
 
@@ -188,21 +190,41 @@ fn bad_server_bytes_give_named_error() {
     assert_eq!(s.feed(&[1, 2, 3], &[]).err().unwrap(), e); // latched: the same error again
 }
 
-/// Until tls12 takes the handoff (stage 4 Task 3), a TLS 1.2 ServerHello is an error and the request is never sent.
-#[test]
-fn tls12_server_hello_is_refused_for_now() {
-    let mut s = tls::start("example.com", &[7u8; 96], tls::TIME_FLOOR, b"secret".to_vec()).unwrap();
-    let _ = s.output();
+fn sh12_record(exts: &[u8]) -> Vec<u8> {
     let mut body = vec![3, 3];
     body.extend_from_slice(&[0x33; 32]);
     body.push(32);
     body.extend_from_slice(&[7; 32]); // the session id: random[32..64]
-    body.extend_from_slice(&[0xc0, 0x2f, 0, 0, 4, 0, 23, 0, 0]);
+    body.extend_from_slice(&[0xc0, 0x2f, 0]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(exts);
     let msg = [vec![2, 0, 0, body.len() as u8], body].concat();
-    let rec = [vec![22, 3, 3, 0, msg.len() as u8], msg].concat();
-    let e = s.feed(&rec, &[]).err().unwrap();
-    assert!(e.contains("TLS 1.2"), "{e}");
+    [vec![22, 3, 3, 0, msg.len() as u8], msg].concat()
+}
+
+/// A TLS 1.2 ServerHello moves the session to tls12, which waits for the Certificate; the
+/// request is held until the TLS 1.2 handshake completes.
+#[test]
+fn tls12_server_hello_moves_to_tls12() {
+    let mut s = tls::start("example.com", &[7u8; 96], tls::TIME_FLOOR, b"secret".to_vec()).unwrap();
+    let _ = s.output();
+    assert_eq!(s.feed(&sh12_record(&[0, 23, 0, 0]), &[]).unwrap(), Vec::<u8>::new());
     assert_eq!(s.output(), Vec::<u8>::new());
-    assert!(s.feed(&[], &[]).is_err());
-    assert_eq!(s.output(), Vec::<u8>::new());
+    assert!(!s.closed());
+    // tls12 now owns the connection: its errors come through feed, and they latch.
+    let e = s.feed(&[22, 3, 3, 0, 4, 14, 0, 0, 0], &[]).err().unwrap();
+    assert!(e.contains("unexpected"), "{e}");
+    assert_eq!(s.output(), vec![21, 3, 3, 0, 2, 2, 10]);
+    assert_eq!(s.feed(&[], &[]).err().unwrap(), e);
+}
+
+/// tls12's ServerHello checks fail inside the same feed that carried the ServerHello.
+#[test]
+fn tls12_server_hello_without_ems_fails_at_once() {
+    let mut s = tls::start("example.com", &[7u8; 96], tls::TIME_FLOOR, b"secret".to_vec()).unwrap();
+    let _ = s.output();
+    let e = s.feed(&sh12_record(&[0xff, 1, 0, 1, 0]), &[]).err().unwrap();
+    assert!(e.contains("extended master secret"), "{e}");
+    assert_eq!(s.output(), vec![21, 3, 3, 0, 2, 2, 40]);
+    assert_eq!(s.feed(&[], &[]).err().unwrap(), e);
 }

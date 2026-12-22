@@ -1,10 +1,14 @@
-//! TLS 1.2 crypto core (RFC 5246, RFC 7627, RFC 5288, RFC 7905): PRF, extended master secret,
-//! key block, Finished verify_data and AEAD record protection.
+//! TLS 1.2 client (RFC 5246, RFC 7627, RFC 5288, RFC 7905): PRF, extended master secret,
+//! key block, Finished verify_data, AEAD record protection, and the client state machine that
+//! continues after tls13 hands off a TLS 1.2 ServerHello. ECDHE (X25519) only.
 //! Pure: no I/O; the caller supplies every input.
 
 use crate::aesgcm;
 use crate::chacha;
 use crate::sha2::{self, Alg};
+use crate::tls13::{cert_alert, ct_eq, handshake_msg, num, opaque, put_vec, Error, Handoff, Transcript};
+use crate::x25519;
+use crate::x509::{self, Cert, PublicKey, SigAlg};
 
 /// Largest plaintext (RFC 5246 6.2.1) and protected record body (6.2.3: 2^14 + 2048).
 const MAX_PLAIN: usize = 16384;
@@ -12,6 +16,8 @@ const MAX_BODY: usize = 16384 + 2048;
 const TAG: usize = 16;
 /// The PRF output is never longer than a key block; the cap keeps the loop bounded.
 const MAX_PRF: usize = 1024;
+/// Largest handshake message accepted (a certificate chain fits easily).
+const MAX_HS: usize = 1 << 17;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Suite12 {
@@ -238,5 +244,697 @@ impl Keys12 {
         };
         self.seq = self.seq.wrapping_add(1);
         Some(plain)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    WaitCertificate,
+    WaitKeyExchange,
+    WaitDone,
+    /// Our flight is sent; the server's ChangeCipherSpec comes next.
+    WaitCcs,
+    WaitFinished,
+    Connected,
+    /// After close() or a close_notify received while Connected.
+    Closed,
+    Failed,
+}
+
+/// The ECDSA or RSA scheme of a ServerKeyExchange paired with the leaf key; None if they do not
+/// match. TLS 1.2 does not tie the ECDSA hash to the curve (p256::verify truncates the digest).
+#[never_panics]
+fn ske_alg(scheme: usize, key: &PublicKey) -> Option<SigAlg> {
+    match key {
+        PublicKey::Ec(_, _) => match scheme {
+            0x0403 => Some(SigAlg::EcdsaSha256),
+            0x0503 => Some(SigAlg::EcdsaSha384),
+            _ => None,
+        },
+        PublicKey::Rsa(_, _) => match scheme {
+            0x0401 => Some(SigAlg::RsaPkcs1Sha256),
+            0x0501 => Some(SigAlg::RsaPkcs1Sha384),
+            0x0601 => Some(SigAlg::RsaPkcs1Sha512),
+            0x0804 => Some(SigAlg::RsaPssSha256),
+            0x0805 => Some(SigAlg::RsaPssSha384),
+            0x0806 => Some(SigAlg::RsaPssSha512),
+            _ => None,
+        },
+    }
+}
+
+/// The TLS 1.2 client state machine, started from tls13's Handoff. Bytes from the server go in
+/// through `recv`, bytes for the server come out of `take_output`; the caller owns the socket.
+#[derive(Drop)]
+pub struct Client {
+    state: State,
+    error: Option<Error>,
+    host: String,
+    now: i64,
+    private: Vec<u8>,
+    suite: Option<Suite12>,
+    client_random: Vec<u8>,
+    server_random: Vec<u8>,
+    transcript: Transcript,
+    inbuf: Vec<u8>,
+    hsbuf: Vec<u8>,
+    out: Vec<u8>,
+    app: Vec<u8>,
+    read: Option<Keys12>,
+    write: Option<Keys12>,
+    /// The server's keys, used from its ChangeCipherSpec on.
+    next_read: Option<Keys12>,
+    master: Vec<u8>,
+    leaf: Option<PublicKey>,
+    server_point: Vec<u8>,
+    close_sent: bool,
+}
+
+impl Client {
+    /// Continues the handshake tls13 started: checks the ServerHello, then processes the bytes
+    /// that came with it. Check `state()` (or call `recv` with no data) for an early failure.
+    #[never_panics]
+    pub fn from_handoff(h: Handoff, roots: &[Cert]) -> Client {
+        let client_random = match h.hello.get(6..38) {
+            Some(r) => r.to_vec(),
+            None => Vec::new(),
+        };
+        let mut transcript = Transcript::default();
+        transcript.update(&h.hello);
+        let mut c = Client {
+            state: State::WaitCertificate,
+            error: None,
+            host: h.host.clone(),
+            now: h.now,
+            private: h.private.clone(),
+            suite: None,
+            client_random,
+            server_random: Vec::new(),
+            transcript,
+            inbuf: Vec::new(),
+            hsbuf: Vec::new(),
+            out: Vec::new(),
+            app: Vec::new(),
+            read: None,
+            write: None,
+            next_read: None,
+            master: Vec::new(),
+            leaf: None,
+            server_point: Vec::new(),
+            close_sent: false,
+        };
+        c.server_hello(&h.server_hello);
+        if c.error.is_none() && !h.hs_rest.is_empty() {
+            c.hsbuf = h.hs_rest.clone();
+            c.handshake(roots);
+        }
+        let _ = c.recv(&h.records, roots);
+        c
+    }
+
+    #[never_panics]
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    #[never_panics]
+    pub fn suite(&self) -> Option<Suite12> {
+        self.suite
+    }
+
+    #[never_panics]
+    pub fn connected(&self) -> bool {
+        matches!(self.state, State::Connected)
+    }
+
+    #[never_panics]
+    pub fn closed(&self) -> bool {
+        matches!(self.state, State::Closed)
+    }
+
+    #[never_panics]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        let o = self.out.clone();
+        self.out.clear();
+        o
+    }
+
+    #[never_panics]
+    pub fn take_app_data(&mut self) -> Vec<u8> {
+        let o = self.app.clone();
+        self.app.clear();
+        o
+    }
+
+    /// Server bytes, split anywhere. Err once the connection has failed (then always the same error).
+    #[never_panics]
+    pub fn recv(&mut self, data: &[u8], roots: &[Cert]) -> Result<(), Error> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        if self.closed() {
+            return Ok(());
+        }
+        self.inbuf.extend_from_slice(data);
+        let mut pos: usize = 0;
+        while self.error.is_none() && !self.closed() {
+            let ty = match self.inbuf.get(pos) {
+                Some(t) => *t,
+                None => break,
+            };
+            let mut lp = pos.saturating_add(3);
+            let len = match num(&self.inbuf, &mut lp, 2) {
+                Some(n) => n,
+                None => break,
+            };
+            // Checked on the header alone, before the whole record is buffered.
+            let limit = if self.read.is_some() { MAX_BODY } else { MAX_PLAIN };
+            if len > limit {
+                self.fail(Error::RecordOverflow, 22);
+                break;
+            }
+            let end = lp.saturating_add(len);
+            let body = match self.inbuf.get(lp..end) {
+                Some(r) => r.to_vec(),
+                None => break,
+            };
+            pos = end;
+            self.record(ty, &body, roots);
+        }
+        if self.error.is_some() || self.closed() {
+            self.inbuf.clear();
+        } else {
+            self.inbuf = match self.inbuf.get(pos..) {
+                Some(r) => r.to_vec(),
+                None => Vec::new(),
+            };
+        }
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Queues `app_data` as application_data records. Connected only.
+    #[never_panics]
+    pub fn send(&mut self, app_data: &[u8]) -> Result<(), Error> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        match self.state {
+            State::Connected => {}
+            State::Closed => return Err(Error::Closed),
+            _ => return Err(Error::Unexpected),
+        }
+        let mut p: usize = 0;
+        while p < app_data.len() && self.error.is_none() {
+            let end = p.saturating_add(MAX_PLAIN).min(app_data.len());
+            if let Some(chunk) = app_data.get(p..end) {
+                self.seal_out(23, chunk);
+            }
+            p = end;
+        }
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Queues close_notify (encrypted once our keys are on) and moves to Closed. Once only.
+    #[never_panics]
+    pub fn close(&mut self) {
+        if self.error.is_some() || self.close_sent {
+            return;
+        }
+        self.close_sent = true;
+        self.send_alert(1, 0);
+        self.state = State::Closed;
+    }
+
+    /// Seals one record into the output; an exhausted sequence number fails closed.
+    #[never_panics]
+    fn seal_out(&mut self, ty: u8, plain: &[u8]) {
+        let r = match &mut self.write {
+            Some(k) => k.seal(ty, plain),
+            None => None,
+        };
+        match r {
+            Some(rec) => self.out.extend_from_slice(&rec),
+            None => self.stop(Error::RecordOverflow),
+        }
+    }
+
+    #[never_panics]
+    fn send_alert(&mut self, level: u8, description: u8) {
+        if self.write.is_some() {
+            self.seal_out(21, &[level, description]);
+        } else {
+            self.out.extend_from_slice(&[21, 3, 3, 0, 2, level, description]);
+        }
+    }
+
+    /// Terminal failure without an alert. Drops every secret.
+    #[never_panics]
+    fn stop(&mut self, err: Error) {
+        if self.error.is_none() {
+            self.error = Some(err);
+            self.state = State::Failed;
+            self.hsbuf.clear();
+            self.private.clear();
+            self.master.clear();
+            self.next_read = None;
+            self.read = None;
+        }
+    }
+
+    /// Terminal failure: queue a fatal alert (with the write keys, if on), keep the error.
+    #[never_panics]
+    fn fail(&mut self, err: Error, alert: u8) {
+        if self.error.is_none() {
+            self.stop(err);
+            self.send_alert(2, alert);
+        }
+    }
+
+    /// One record: type and body (header stripped).
+    #[never_panics]
+    fn record(&mut self, ty: u8, body: &[u8], roots: &[Cert]) {
+        if ty == 20 {
+            self.change_cipher_spec(body);
+            return;
+        }
+        if !matches!(ty, 21 | 22 | 23) {
+            self.fail(Error::Unexpected, 10);
+            return;
+        }
+        let mut plain: Option<Vec<u8>> = None;
+        let mut too_big = false;
+        if let Some(k) = &mut self.read {
+            let lead = if k.suite.iv_len() == 12 { 0usize } else { 8 };
+            too_big = body.len() > MAX_PLAIN.saturating_add(lead).saturating_add(TAG);
+            if !too_big {
+                plain = k.open(ty, body);
+            }
+        } else {
+            plain = Some(body.to_vec());
+        }
+        if too_big {
+            self.fail(Error::RecordOverflow, 22);
+            return;
+        }
+        match plain {
+            Some(p) => self.content(ty, &p, roots),
+            None => self.fail(Error::BadRecordMac, 20),
+        }
+    }
+
+    /// The server's ChangeCipherSpec: once, body 01, after our flight, between whole handshake messages.
+    #[never_panics]
+    fn change_cipher_spec(&mut self, body: &[u8]) {
+        if !matches!(self.state, State::WaitCcs) || !self.hsbuf.is_empty() || body.len() != 1 || body.first().copied() != Some(1) {
+            self.fail(Error::Unexpected, 10);
+            return;
+        }
+        self.read = self.next_read.take();
+        self.state = State::WaitFinished;
+    }
+
+    /// Record content of type `ty` (decrypted, or plaintext before the server's CCS).
+    #[never_panics]
+    fn content(&mut self, ty: u8, data: &[u8], roots: &[Cert]) {
+        // A handshake message split across records must not be interleaved with other types.
+        if ty != 22 && !self.hsbuf.is_empty() {
+            self.fail(Error::Unexpected, 10);
+            return;
+        }
+        match ty {
+            21 => self.alert(data),
+            22 => {
+                if data.is_empty() {
+                    self.fail(Error::Unexpected, 10);
+                    return;
+                }
+                self.hsbuf.extend_from_slice(data);
+                self.handshake(roots);
+            }
+            23 => {
+                if self.connected() {
+                    self.app.extend_from_slice(data);
+                } else {
+                    self.fail(Error::Unexpected, 10);
+                }
+            }
+            _ => self.fail(Error::Unexpected, 10),
+        }
+    }
+
+    #[never_panics]
+    fn alert(&mut self, data: &[u8]) {
+        if data.len() != 2 {
+            self.fail(Error::Decode, 50);
+            return;
+        }
+        match data.get(1).copied() {
+            // A close_notify before the server is authenticated must not look like a clean close.
+            Some(0) if self.connected() => self.state = State::Closed,
+            Some(d) => self.stop(Error::Alert(d)),
+            None => {}
+        }
+    }
+
+    /// Processes every complete message in the handshake buffer.
+    #[never_panics]
+    fn handshake(&mut self, roots: &[Cert]) {
+        while self.error.is_none() {
+            let mut p: usize = 1;
+            let len = match num(&self.hsbuf, &mut p, 3) {
+                Some(n) => n,
+                None => return,
+            };
+            if len > MAX_HS {
+                self.fail(Error::Decode, 50);
+                return;
+            }
+            let end = p.saturating_add(len);
+            let msg = match self.hsbuf.get(..end) {
+                Some(m) => m.to_vec(),
+                None => return,
+            };
+            self.hsbuf = match self.hsbuf.get(end..) {
+                Some(r) => r.to_vec(),
+                None => Vec::new(),
+            };
+            self.message(&msg, roots);
+        }
+    }
+
+    /// One handshake message, in the order SH (done), Certificate, SKE, SHD, server Finished.
+    #[never_panics]
+    fn message(&mut self, msg: &[u8], roots: &[Cert]) {
+        let ty = msg.first().copied().unwrap_or(0);
+        match self.state {
+            State::WaitCertificate if ty == 11 => self.certificate(msg, roots),
+            State::WaitKeyExchange if ty == 12 => self.server_key_exchange(msg),
+            State::WaitDone if ty == 13 => self.stop(Error::ClientCertRequested),
+            State::WaitDone if ty == 14 => self.server_hello_done(msg),
+            State::WaitFinished if ty == 20 => self.finished(msg),
+            State::Connected if ty == 0 => {
+                // HelloRequest: we never renegotiate (RFC 5246 7.4.1.1); warn and carry on.
+                if msg.len() != 4 {
+                    self.fail(Error::Decode, 50);
+                } else {
+                    self.send_alert(1, 100);
+                }
+            }
+            _ => self.fail(Error::Unexpected, 10),
+        }
+    }
+
+    /// The TLS 1.2 ServerHello (RFC 5246 7.4.1.3), checked in full: tls13 only read the version.
+    #[never_panics]
+    fn server_hello(&mut self, msg: &[u8]) {
+        let mut p: usize = 38;
+        let mut parsed: Option<(usize, usize)> = None;
+        if opaque(msg, &mut p, 1).is_some() {
+            if let Some(s) = num(msg, &mut p, 2) {
+                if let Some(c) = num(msg, &mut p, 1) {
+                    parsed = Some((s, c));
+                }
+            }
+        }
+        let (suite_id, compression) = match parsed {
+            Some(v) => v,
+            None => {
+                self.fail(Error::Decode, 50);
+                return;
+            }
+        };
+        let suite = match Suite12::from_id((suite_id & 0xffff) as u16) {
+            Some(s) => s,
+            None => {
+                self.fail(Error::IllegalParameter, 47);
+                return;
+            }
+        };
+        if compression != 0 {
+            self.fail(Error::IllegalParameter, 47);
+            return;
+        }
+        // No extensions block at all means no extended_master_secret either.
+        let exts = if p == msg.len() { Some(Vec::new()) } else { opaque(msg, &mut p, 2) };
+        let exts = match exts {
+            Some(e) if p == msg.len() => e,
+            _ => {
+                self.fail(Error::Decode, 50);
+                return;
+            }
+        };
+        let mut seen: Vec<usize> = Vec::new();
+        let mut ems = false;
+        let mut q: usize = 0;
+        while q < exts.len() {
+            let mut item: Option<(usize, Vec<u8>)> = None;
+            if let Some(t) = num(&exts, &mut q, 2) {
+                if let Some(d) = opaque(&exts, &mut q, 2) {
+                    item = Some((t, d));
+                }
+            }
+            let (t, data) = match item {
+                Some(v) => v,
+                None => {
+                    self.fail(Error::Decode, 50);
+                    return;
+                }
+            };
+            if seen.contains(&t) {
+                self.fail(Error::IllegalParameter, 47);
+                return;
+            }
+            seen.push(t);
+            match t {
+                0 | 23 => {
+                    if !data.is_empty() {
+                        self.fail(Error::Decode, 50);
+                        return;
+                    }
+                    ems = ems || t == 23;
+                }
+                11 => {
+                    let mut r: usize = 0;
+                    match opaque(&data, &mut r, 1) {
+                        Some(f) if r == data.len() => {
+                            if !f.contains(&0) {
+                                self.fail(Error::IllegalParameter, 47);
+                                return;
+                            }
+                        }
+                        _ => {
+                            self.fail(Error::Decode, 50);
+                            return;
+                        }
+                    }
+                }
+                // renegotiation_info: empty renegotiated_connection on an initial handshake (RFC 5746 3.4).
+                0xff01 => {
+                    if data.len() != 1 || data.first().copied() != Some(0) {
+                        self.fail(Error::IllegalParameter, 40);
+                        return;
+                    }
+                }
+                _ => {
+                    self.fail(Error::UnsupportedExtension, 110);
+                    return;
+                }
+            }
+        }
+        if !ems {
+            self.fail(Error::NoExtendedMasterSecret, 40);
+            return;
+        }
+        self.server_random = match msg.get(6..38) {
+            Some(r) => r.to_vec(),
+            None => Vec::new(),
+        };
+        self.suite = Some(suite);
+        self.transcript.update(msg);
+    }
+
+    #[never_panics]
+    fn certificate(&mut self, msg: &[u8], roots: &[Cert]) {
+        let mut chain: Vec<Vec<u8>> = Vec::new();
+        let mut p: usize = 4;
+        let mut ok = false;
+        if let Some(list) = opaque(msg, &mut p, 3) {
+            ok = p == msg.len() && !list.is_empty();
+            let mut q: usize = 0;
+            while ok && q < list.len() {
+                match opaque(&list, &mut q, 3) {
+                    Some(der) if !der.is_empty() => chain.push(der),
+                    _ => ok = false,
+                }
+            }
+        }
+        if !ok {
+            self.fail(Error::Decode, 50);
+            return;
+        }
+        let rsa = match self.suite {
+            Some(s) => s.rsa(),
+            None => return,
+        };
+        match x509::verify_chain(&chain, roots, &self.host, self.now) {
+            Ok(key) => {
+                if rsa != matches!(key, PublicKey::Rsa(_, _)) {
+                    self.fail(Error::IllegalParameter, 47);
+                    return;
+                }
+                self.leaf = Some(key);
+                self.transcript.update(msg);
+                self.state = State::WaitKeyExchange;
+            }
+            Err(e) => self.fail(Error::Certificate(e), cert_alert(e)),
+        }
+    }
+
+    /// ECDHE parameters (RFC 8422 5.4): named_curve x25519 and its point, signed by the leaf.
+    #[never_panics]
+    fn server_key_exchange(&mut self, msg: &[u8]) {
+        let mut p: usize = 4;
+        let mut head: Option<(usize, usize)> = None;
+        if let Some(t) = num(msg, &mut p, 1) {
+            if let Some(g) = num(msg, &mut p, 2) {
+                head = Some((t, g));
+            }
+        }
+        let (curve_type, group) = match head {
+            Some(v) => v,
+            None => {
+                self.fail(Error::Decode, 50);
+                return;
+            }
+        };
+        if curve_type != 3 || group != 0x1d {
+            self.fail(Error::IllegalParameter, 47);
+            return;
+        }
+        let point = match opaque(msg, &mut p, 1) {
+            Some(pt) => pt,
+            None => {
+                self.fail(Error::Decode, 50);
+                return;
+            }
+        };
+        if point.len() != 32 {
+            self.fail(Error::IllegalParameter, 47);
+            return;
+        }
+        let params_end = p;
+        let mut signature: Option<(usize, Vec<u8>)> = None;
+        if let Some(s) = num(msg, &mut p, 2) {
+            if let Some(g) = opaque(msg, &mut p, 2) {
+                if p == msg.len() {
+                    signature = Some((s, g));
+                }
+            }
+        }
+        let (scheme, sig) = match signature {
+            Some(v) => v,
+            None => {
+                self.fail(Error::Decode, 50);
+                return;
+            }
+        };
+        let alg = match &self.leaf {
+            Some(key) => ske_alg(scheme, key),
+            None => None,
+        };
+        let alg = match alg {
+            Some(a) => a,
+            None => {
+                self.fail(Error::IllegalParameter, 47);
+                return;
+            }
+        };
+        let mut signed = self.client_random.clone();
+        signed.extend_from_slice(&self.server_random);
+        if let Some(params) = msg.get(4..params_end) {
+            signed.extend_from_slice(params);
+        }
+        let ok = match &self.leaf {
+            Some(key) => x509::verify_signed(alg, key, &signed, &sig),
+            None => false,
+        };
+        if !ok {
+            self.fail(Error::DecryptError, 51);
+            return;
+        }
+        self.server_point = point;
+        self.transcript.update(msg);
+        self.state = State::WaitDone;
+    }
+
+    /// ServerHelloDone: send ClientKeyExchange, ChangeCipherSpec and our Finished in one flight.
+    #[never_panics]
+    fn server_hello_done(&mut self, msg: &[u8]) {
+        if msg.len() != 4 {
+            self.fail(Error::Decode, 50);
+            return;
+        }
+        let suite = match self.suite {
+            Some(s) => s,
+            None => return,
+        };
+        let shared = x25519::shared(&self.private, &self.server_point);
+        let public = x25519::public_key(&self.private);
+        self.private.clear();
+        let pms = match shared {
+            Some(s) => s,
+            None => {
+                self.fail(Error::IllegalParameter, 47);
+                return;
+            }
+        };
+        self.transcript.update(msg);
+        let mut cke_body: Vec<u8> = Vec::new();
+        put_vec(&mut cke_body, &public, 1);
+        let cke = handshake_msg(16, &cke_body);
+        self.transcript.update(&cke);
+        let alg = suite.alg();
+        let session_hash = self.transcript.hash(alg);
+        self.master = master_secret(alg, &pms, &session_hash);
+        let (c, s) = key_block(suite, &self.master, &self.client_random, &self.server_random);
+        let fin = handshake_msg(20, &verify_data(alg, &self.master, b"client finished", &session_hash));
+        self.out.extend_from_slice(&[22, 3, 3]);
+        put_vec(&mut self.out, &cke, 2);
+        self.out.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+        self.write = Some(c);
+        self.next_read = Some(s);
+        self.seal_out(22, &fin);
+        self.transcript.update(&fin);
+        if self.error.is_none() {
+            self.state = State::WaitCcs;
+        }
+    }
+
+    /// Server Finished (RFC 5246 7.4.9): verify_data over everything through our Finished.
+    #[never_panics]
+    fn finished(&mut self, msg: &[u8]) {
+        let alg = match self.suite {
+            Some(s) => s.alg(),
+            None => return,
+        };
+        let want = verify_data(alg, &self.master, b"server finished", &self.transcript.hash(alg));
+        let got = msg.get(4..).unwrap_or(&[]);
+        if msg.len() != 16 {
+            self.fail(Error::Decode, 50);
+            return;
+        }
+        if !ct_eq(got, &want) {
+            self.fail(Error::DecryptError, 51);
+            return;
+        }
+        self.master.clear();
+        self.transcript = Transcript::default();
+        self.state = State::Connected;
     }
 }
