@@ -15,6 +15,7 @@ use crate::provider;
 use crate::qr;
 use crate::format;
 use crate::transform;
+use crate::query;
 use crate::intel::{self, Facts};
 use crate::missions;
 use crate::net;
@@ -601,6 +602,60 @@ fn transform_cmd(args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
     deliver(&o, file, &bytes, &out, args)
+}
+
+/// `ais query FILE [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,..] [--sort COL[:desc]]
+/// [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]`. Read-only:
+/// the result goes to stdout, the counts and notes to stderr.
+fn query_cmd(args: &[&str]) -> Result<(), String> {
+    let usage = "usage: ais query FILE [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]";
+    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or(usage)?;
+    let q = query::Query::from_args(args.get(2..).unwrap_or(&[]))?;
+    let bytes = read_data(file)?;
+    let mut r = transform::Recipe::default();
+    for key in ["dates", "locale"] {
+        let v = opt(args, &format!("--{key}"));
+        if !v.is_empty() { r.set(key, &v)?; }
+    }
+    let o = transform::transform(&bytes, &r)?;
+    if !o.blockers.is_empty() {
+        return Err(format!("{file}: {}; settle it with --dates or --locale", o.blockers.join("; ")));
+    }
+    let rows: Vec<Vec<String>> = o.rows.iter().map(|(_, c)| c.clone()).collect();
+    let a = query::run(&o.header, &o.types, &rows, &o.restricted, &q)?;
+    let held = o.input.saturating_sub(o.rows.len());
+    let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
+    match fmt.as_str() {
+        "" | "table" => print!("{}", query::render(&a)),
+        "csv" | "md" => print!("{}", format::render(&answer_outcome(&a), &fmt)),
+        "json" => print!("{}", query_json(&a, args, held)),
+        f => return Err(format!("--format {f}: say table, csv, json or md")),
+    }
+    eprintln!("{} rows read, {} matched, {} held", a.read, a.matched, held);
+    for n in &a.notes { eprintln!("note: {n}"); }
+    Ok(())
+}
+
+/// The answer in `format`'s shape, so CSV and Markdown are written exactly as `transform` writes them.
+fn answer_outcome(a: &query::Answer) -> transform::Outcome {
+    transform::Outcome {
+        header: a.header.clone(),
+        types: a.types.clone(),
+        rows: a.rows.iter().map(|r| (0, r.clone())).collect(),
+        changes: Vec::new(),
+        held: Vec::new(),
+        blockers: Vec::new(),
+        restricted: Vec::new(),
+        input: a.rows.len(),
+    }
+}
+
+fn query_json(a: &query::Answer, args: &[&str], held: usize) -> String {
+    use inspect::{jarr, js};
+    let cols: Vec<String> = a.header.iter().zip(&a.types)
+        .map(|(h, t)| format!("{{\"name\":{},\"type\":{}}}", js(h), js(t))).collect();
+    format!("{{\"query\":{},\"rows\":{{\"read\":{},\"matched\":{},\"held\":{held}}},\"columns\":[{}],\"results\":{},\"notes\":{}}}\n",
+        js(&args.join(" ")), a.read, a.matched, cols.join(","), format::json(&answer_outcome(a)).trim_end(), jarr(&a.notes))
 }
 
 /// Output: writes the ready rows to `out`, only when nothing blocks the plan, then files a receipt.
@@ -1199,6 +1254,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
         }
         "inspect" => inspect_cmd(args)?,
         "transform" => transform_cmd(args)?,
+        "query" => query_cmd(args)?,
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let text = fs::read_to_string(format!("{}/receipts.log", vault::ROOT)).unwrap_or_default();
