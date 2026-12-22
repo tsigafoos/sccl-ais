@@ -116,3 +116,46 @@ fn through_transform() {
     assert_eq!(col(&a, "sku"), ["000731"]);
     assert_eq!(col(&a, "price_currency"), ["EUR"]);
 }
+
+#[test]
+fn not_never_matches_empty_cells() {
+    assert_eq!(q(&["--where", "not qty < 100"]).matched, 0);
+    assert_eq!(col(&q(&["--where", "not qty > 5"]), "sku"), ["731"]);
+}
+
+#[test]
+fn literal_before_is_empty_is_rejected() {
+    assert!(err(&["--where", "prce is empty"]).contains("columns:"));
+}
+
+#[test]
+fn bad_literals_fail_before_any_row_is_read() {
+    assert!(err(&["--where", "sku = nope", "--where", "qty > abc"]).contains("not a number"));
+    assert!(err(&["--where", "sku = nope", "--where", "valid_from > x"]).contains("YYYY-MM-DD"));
+}
+
+#[test]
+fn select_restricted_and_withheld() {
+    // with no --select the private column prints (withheld); naming it is RESTRICTED
+    let a = try_q(&[], &["name"], &["--where", "sku = 731"]).unwrap();
+    assert_eq!(col(&a, "name"), ["(withheld)"]);
+    assert!(try_q(&[], &["name"], &["--select", "sku,name"]).unwrap_err().starts_with("RESTRICTED"));
+    assert!(try_q(&[], &["name"], &["--select", "name", "--sort", "name"]).unwrap_err().starts_with("RESTRICTED"));
+    assert!(try_q(&[], &["name"], &["--select", "sku", "--sort", "name"]).unwrap_err().starts_with("RESTRICTED"));
+}
+
+#[test]
+fn precedence_and_syntax_errors() {
+    // a or b and c == a or (b and c): 000731 matches the first, 000732 only the and-group
+    let a = q(&["--where", "sku = 000731 or sku = 000732 and qty > 100"]);
+    assert_eq!(col(&a, "sku"), ["000731"]);
+    // not binds tighter than and: (not sku = 731) and name contains bolt
+    assert_eq!(col(&q(&["--where", "not sku = 731 and name contains bolt"]), "sku"), ["000731"]);
+    assert!(!err(&["--where", "( )"]).is_empty());
+    assert!(err(&["--where", "price >"]).contains("expected a value"));
+}
+
+#[test]
+fn group_by_with_select_is_rejected() {
+    assert!(Query::from_args(&["--group-by", "sku", "--select", "name"]).unwrap_err().contains("--select works without --agg"));
+}

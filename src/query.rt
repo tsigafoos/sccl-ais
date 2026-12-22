@@ -81,11 +81,11 @@ impl Query {
         if !flag.is_empty() {
             set(&mut q, flag, &value.join(" "))?;
         }
-        if !q.aggs.is_empty() && !q.select.is_empty() {
-            return Err("--select works without --agg; with --agg the columns are --group-by and the aggregates".to_string());
-        }
         if !q.group_by.is_empty() && q.aggs.is_empty() {
             q.aggs.push(("count".to_string(), String::new()));
+        }
+        if !q.aggs.is_empty() && !q.select.is_empty() {
+            return Err("--select works without --agg; with --agg the columns are --group-by and the aggregates".to_string());
         }
         Ok(q)
     }
@@ -251,6 +251,9 @@ fn factor(t: &[Tok], i: &mut usize, h: &[String]) -> Result<Expr, String> {
             return Err("say `is empty` or `is not empty`".to_string());
         }
         *i = i.saturating_add(1);
+        if let Operand::Lit(a) = &left {
+            return Err(format!("{a} is not a column (columns: {})", h.join(", ")));
+        }
         return Ok(Expr::Empty(left, !not));
     }
     let op = match t.get(*i) {
@@ -353,36 +356,43 @@ fn kind(a: &Operand, b: &Operand, types: &[&'static str]) -> Result<&'static str
     }
 }
 
-fn holds(e: &Expr, row: &[String], types: &[&'static str]) -> Result<bool, String> {
+/// Three-valued: None is unknown (an empty cell in a comparison). A row passes only on Some(true).
+fn holds(e: &Expr, row: &[String], types: &[&'static str]) -> Result<Option<bool>, String> {
     match e {
         Expr::Or(v) => {
+            let mut unknown = false;
             for x in v {
-                if holds(x, row, types)? {
-                    return Ok(true);
+                match holds(x, row, types)? {
+                    Some(true) => return Ok(Some(true)),
+                    None => unknown = true,
+                    Some(false) => {}
                 }
             }
-            Ok(false)
+            Ok(if unknown { None } else { Some(false) })
         }
         Expr::And(v) => {
+            let mut unknown = false;
             for x in v {
-                if !holds(x, row, types)? {
-                    return Ok(false);
+                match holds(x, row, types)? {
+                    Some(false) => return Ok(Some(false)),
+                    None => unknown = true,
+                    Some(true) => {}
                 }
             }
-            Ok(true)
+            Ok(if unknown { None } else { Some(true) })
         }
         Expr::Not(v) => match v.first() {
-            Some(x) => Ok(!holds(x, row, types)?),
-            None => Ok(false),
+            Some(x) => Ok(holds(x, row, types)?.map(|b| !b)),
+            None => Ok(Some(false)),
         },
-        Expr::Empty(o, want) => Ok(value(o, row).is_empty() == *want),
+        Expr::Empty(o, want) => Ok(Some(value(o, row).is_empty() == *want)),
         Expr::Cmp(a, op, b) => {
             let k = kind(a, b, types)?;
             let (x, y) = (value(a, row), value(b, row));
             if x.is_empty() || y.is_empty() {
-                return Ok(false); // an empty cell matches only `is empty`
+                return Ok(None); // an empty cell is unknown: matches only `is empty`, also under `not`
             }
-            Ok(match op.as_str() {
+            Ok(Some(match op.as_str() {
                 "contains" => x.contains(y.as_str()),
                 "starts-with" => x.starts_with(y.as_str()),
                 _ => {
@@ -396,8 +406,28 @@ fn holds(e: &Expr, row: &[String], types: &[&'static str]) -> Result<bool, Strin
                         _ => o != Ordering::Less,
                     }
                 }
-            })
+            }))
         }
+    }
+}
+
+/// Checks each column-vs-literal comparison's literal against the column type, before any row is read.
+fn check(e: &Expr, types: &[&'static str]) -> Result<(), String> {
+    match e {
+        Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
+            for x in v {
+                check(x, types)?;
+            }
+            Ok(())
+        }
+        Expr::Cmp(a, op, b) if op != "contains" && op != "starts-with" => {
+            if let (Operand::Col(_), Operand::Lit(l)) | (Operand::Lit(l), Operand::Col(_)) = (a, b) {
+                let k = kind(a, b, types)?;
+                order(k, l, l)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -439,6 +469,7 @@ pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], rest
     let mut cur: Vec<&Vec<String>> = rows.iter().collect();
     for w in &q.wheres {
         let e = parse_expr(w, header)?;
+        check(&e, types)?;
         let mut used = Vec::new();
         cols(&e, &mut used);
         for &c in &used {
@@ -451,7 +482,7 @@ pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], rest
         }
         let mut next = Vec::new();
         for r in cur {
-            if holds(&e, r, types)? {
+            if holds(&e, r, types)? == Some(true) {
                 next.push(r);
             }
         }
