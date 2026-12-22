@@ -139,3 +139,44 @@ fn suites() {
     assert!(Suite12::from_id(0x1301).is_none());
     assert!(Suite12::from_id(0xc013).is_none());
 }
+
+#[test]
+fn plaintext_cap_replay_explicit() {
+    // 16385-byte plaintext sealed straight through the AEAD (Keys12::seal refuses it).
+    let aad = |seq: u64, n: usize| {
+        let mut a = seq.to_be_bytes().to_vec();
+        a.extend_from_slice(&[23, 3, 3, (n >> 8) as u8, n as u8]);
+        a
+    };
+    let big = vec![9u8; (1 << 14) + 1];
+    let mut k = Keys12 { suite: suite("c02b"), key: vec![7; 16], iv: vec![1; 4], seq: 0 };
+    let mut body = 0u64.to_be_bytes().to_vec();
+    body.extend(aesgcm::seal(&k.key, &[&k.iv[..], &body[..]].concat(), &aad(0, big.len()), &big));
+    assert_eq!(k.open(23, &body), None);
+    assert_eq!(k.seq, 0);
+    let mut c = Keys12 { suite: suite("cca9"), key: vec![7; 32], iv: vec![1; 12], seq: 0 };
+    let mut nonce = c.iv.clone();
+    nonce[11] ^= 0; // seq 0
+    let body = chacha::seal(&c.key, &nonce, &aad(0, big.len()), &big);
+    assert_eq!(c.open(23, &body), None);
+    assert_eq!(c.seq, 0);
+
+    // replay: the same body at seq+1 fails (AAD binds seq; ChaCha nonce too).
+    for (id, kl, il) in [("c02b", 16, 4), ("cca9", 32, 12)] {
+        let mk = || Keys12 { suite: suite(id), key: vec![5; kl], iv: vec![2; il], seq: 0 };
+        let rec = mk().seal(23, b"hello").unwrap();
+        let mut k = mk();
+        assert_eq!(k.open(23, &rec[5..]), Some(b"hello".to_vec()));
+        assert_eq!(k.open(23, &rec[5..]), None);
+        assert_eq!(k.seq, 1);
+    }
+
+    // GCM: an explicit nonce other than seq still opens (RFC 5288 3); the AAD seq stays bound.
+    let mut k = Keys12 { suite: suite("c02b"), key: vec![7; 16], iv: vec![1; 4], seq: 3 };
+    let ex = [0xaau8; 8];
+    let mut body = ex.to_vec();
+    body.extend(aesgcm::seal(&k.key, &[&k.iv[..], &ex[..]].concat(), &aad(3, 5), b"hello"));
+    assert_eq!(k.open(23, &body), Some(b"hello".to_vec()));
+    let mut k = Keys12 { suite: suite("c02b"), key: vec![7; 16], iv: vec![1; 4], seq: 4 };
+    assert_eq!(k.open(23, &body), None);
+}

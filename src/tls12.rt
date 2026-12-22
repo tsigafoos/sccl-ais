@@ -163,7 +163,7 @@ impl Keys12 {
         a
     }
 
-    /// GCM: iv || explicit. ChaCha: iv XOR (0^4 || seq). Empty when the iv has the wrong length.
+    /// GCM: iv || explicit. ChaCha: iv XOR (0^4 || seq). The AEAD fails closed on a nonce that is not 12 bytes.
     #[never_panics]
     fn nonce(&self, explicit: &[u8]) -> Vec<u8> {
         if self.suite.chacha() {
@@ -223,6 +223,9 @@ impl Keys12 {
         }
         let lead = if self.suite.chacha() { 0usize } else { 8 };
         let plain_len = body.len().checked_sub(lead.saturating_add(TAG))?;
+        if plain_len > MAX_PLAIN {
+            return None;
+        }
         let sealed = body.get(lead..)?;
         // GCM uses the explicit nonce the peer sent (RFC 5288 3); ChaCha derives it from seq.
         let used = if lead == 8 { body.get(..8)?.to_vec() } else { be8(self.seq) };
