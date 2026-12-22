@@ -22,10 +22,10 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 6 modules proven never to panic.** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 6 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, JSON, providers) are proven never to panic (JSON: 13 of
-its 17 functions); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic) are proven never to panic, and 2 more
+partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` all pass.
-- **Partly proven:** 6 modules are proven never to panic (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 6 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -87,13 +87,15 @@ rsh:/# exit
 <!-- proof-status:start -->
 | Part | Status |
 |---|---|
+| `src/decimal.rt`: Exact decimal numbers | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh decimal`. |
 | `src/dhcp.rt`: DHCP (RFC 2131), client side | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dhcp`. |
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 11 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
+| `src/query.rt`: `ais query` | **Proven memory safe; 27 of 32 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 5 have no no-panic contract yet. Check it: `boot/prove.sh query decimal`. |
 | `src/sntp.rt`: SNTP (RFC 4330) | **Proven never to panic**: all 3 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sntp`. |
-| Other `src/*.rt` (24 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| Other `src/*.rt` (25 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 28 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
@@ -291,6 +293,7 @@ writing anything; ambiguous rows stay held until the recipe decides.
 `--out PATH [--format csv|json|md]` writes the ready rows, but only when nothing is blocked or held
 (`--skip-held` writes the ready rows anyway, `--replace` overwrites). Each write files a receipt (rows, sha256 of
 output and source) in `/vault/receipts.log`; `ais receipts` lists them.
+`ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only.
 Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.

@@ -14,6 +14,7 @@
 mod agent;
 mod ais;
 mod conf;
+mod decimal;
 mod dhcp;
 mod dns;
 mod format;
@@ -28,6 +29,8 @@ mod pair;
 mod policy;
 mod provider;
 mod qr;
+mod query;
+mod query_out;
 mod report;
 mod seal;
 mod skills;
@@ -449,7 +452,7 @@ const SCHEMA: [(&str, &str, &str, &str); 27] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|inspect|transform|receipts|mission|debrief|papertrail|discretion|act|standdown|resume-ops|status|sitrep|reset",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|inspect|transform|query|receipts|mission|debrief|papertrail|discretion|act|standdown|resume-ops|status|sitrep|reset",
      "text reports",
      "act: runs CMD as the Agent through the discretion gate; mission/debrief/standdown write /vault; reset reruns the wizard"),
     ("help", "help", "text", "none"),
@@ -1170,6 +1173,7 @@ agent:    ais orient | whoami | controller | sphere | standing-orders | clearanc
           ais mission new NAME --objective TEXT | ais mission status | list | ais debrief --outcome T --lessons T
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
+          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]
 network:  ais net (status) | ais net time (set the clock from the internet)
 ";
 
@@ -1266,6 +1270,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]");
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
+            println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
@@ -1305,7 +1310,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "ais" if args.first() == Some(&"act") => act(sh, &args[1..]),
         "ais" if args.first() == Some(&"ask") => ask(sh, &args[1..]),
         "ais" => ais::command(args, &mut sh.ais),
-        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "receipts"
+        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "query" | "receipts"
         | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais),
         "why" => why(sh, args),
         "remember" => remember(sh, args),

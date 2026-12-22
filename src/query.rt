@@ -1,0 +1,788 @@
+//! `ais query`: filter, select, sort, group and aggregate typed rows, exactly. Pure: takes the
+//! header, column types and rows that `transform` produced, gives an `Answer`. No floating point.
+//! Each `--where` is a stage: rows that pass one go on to the next.
+
+use crate::decimal;
+use std::cmp::Ordering;
+
+#[derive(Debug, Drop)]
+pub struct Query {
+    pub wheres: Vec<String>,
+    pub select: Vec<String>,
+    pub group_by: Vec<String>,
+    /// (function, column); the column is empty for `count`.
+    pub aggs: Vec<(String, String)>,
+    /// (column, descending).
+    pub sort: Vec<(String, bool)>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Drop)]
+pub struct Answer {
+    pub header: Vec<String>,
+    pub types: Vec<&'static str>,
+    pub rows: Vec<Vec<String>>,
+    pub read: usize,
+    pub matched: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Drop)]
+enum Expr {
+    Or(Vec<Expr>),
+    And(Vec<Expr>),
+    /// Exactly one inner expression.
+    Not(Vec<Expr>),
+    Cmp(Operand, String, Operand),
+    /// true: `is empty`; false: `is not empty`.
+    Empty(Operand, bool),
+}
+
+#[derive(Debug, Drop)]
+enum Operand {
+    Col(usize),
+    Lit(String),
+}
+
+#[derive(Debug, Clone, Drop)]
+enum Tok {
+    Word(String),
+    Quoted(String),
+}
+
+const MAX_DEPTH: usize = 64;
+const OPS: &[&str] = &["=", "!=", "<", "<=", ">", ">=", "contains", "starts-with"];
+/// Options `ais query` reads elsewhere (file typing and output), passed over here.
+const ELSEWHERE: &[&str] = &["--json", "--format", "--dates", "--locale"];
+
+impl Query {
+    #[never_panics]
+    pub fn default() -> Query {
+        Query { wheres: Vec::new(), select: Vec::new(), group_by: Vec::new(), aggs: Vec::new(), sort: Vec::new(), limit: None }
+    }
+
+    /// Reads the options after FILE. A value runs until the next `--` option, its words joined by
+    /// one space (the shell splits on spaces; `'..'` inside --where keeps a phrase together).
+    #[never_panics]
+    pub fn from_args(args: &[&str]) -> Result<Query, String> {
+        let mut q = Query::default();
+        let mut flag = "";
+        let mut value: Vec<&str> = Vec::new();
+        for &a in args {
+            if a.starts_with("--") {
+                if !flag.is_empty() {
+                    set(&mut q, flag, &value.join(" "))?;
+                }
+                flag = a;
+                value.clear();
+            } else if flag.is_empty() {
+                return Err(format!("unexpected {a}"));
+            } else {
+                value.push(a);
+            }
+        }
+        if !flag.is_empty() {
+            set(&mut q, flag, &value.join(" "))?;
+        }
+        if !q.group_by.is_empty() && q.aggs.is_empty() {
+            q.aggs.push(("count".to_string(), String::new()));
+        }
+        if !q.aggs.is_empty() && !q.select.is_empty() {
+            return Err("--select works without --agg; with --agg the columns are --group-by and the aggregates".to_string());
+        }
+        Ok(q)
+    }
+}
+
+#[never_panics]
+fn list(v: &str) -> Vec<String> {
+    v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+#[never_panics]
+fn set(q: &mut Query, flag: &str, v: &str) -> Result<(), String> {
+    if ELSEWHERE.contains(&flag) {
+        return Ok(());
+    }
+    if !["--where", "--select", "--group-by", "--agg", "--sort", "--limit"].contains(&flag) {
+        return Err(format!("unknown option {flag}"));
+    }
+    if v.is_empty() {
+        return Err(format!("{flag} needs a value"));
+    }
+    match flag {
+        "--where" => q.wheres.push(v.to_string()),
+        "--select" => q.select = list(v),
+        "--group-by" => q.group_by = list(v),
+        "--agg" => {
+            for a in list(v) {
+                let (f, c) = a.split_once(':').unwrap_or((a.as_str(), ""));
+                if !["count", "sum", "min", "max", "avg"].contains(&f) {
+                    return Err(format!("--agg: unknown function {f} (count, sum, min, max, avg)"));
+                }
+                if f != "count" && c.is_empty() {
+                    return Err(format!("--agg: {f} needs a column, like {f}:price"));
+                }
+                q.aggs.push((f.to_string(), c.to_string()));
+            }
+        }
+        "--sort" => {
+            for s in list(v) {
+                let (c, desc) = match s.split_once(':') {
+                    None => (s.as_str(), false),
+                    Some((c, "asc")) => (c, false),
+                    Some((c, "desc")) => (c, true),
+                    Some(_) => return Err(format!("--sort {s}: say COL, COL:asc or COL:desc")),
+                };
+                q.sort.push((c.to_string(), desc));
+            }
+        }
+        "--limit" => q.limit = Some(v.parse().map_err(|_| format!("--limit takes a number, not {v}"))?),
+        _ => {}
+    }
+    Ok(())
+}
+
+// ---- --where expressions ----
+
+#[never_panics]
+fn flush(out: &mut Vec<Tok>, cur: &mut String) {
+    if !cur.is_empty() {
+        out.push(Tok::Word(cur.clone()));
+        cur.clear();
+    }
+}
+
+/// Words of an expression. Quotes keep spaces; ( ) stand alone; runs of = ! < > form one operator.
+#[never_panics]
+fn tokens(s: &str) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_op = false;
+    for c in s.chars() {
+        if let Some(qc) = quote {
+            if c == qc {
+                out.push(Tok::Quoted(cur.clone()));
+                cur.clear();
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        let is_op = matches!(c, '=' | '!' | '<' | '>');
+        if c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '"') || is_op != in_op {
+            flush(&mut out, &mut cur);
+        }
+        match c {
+            '(' | ')' => out.push(Tok::Word(c.to_string())),
+            '\'' | '"' => quote = Some(c),
+            c if c.is_whitespace() => {}
+            c => {
+                cur.push(c);
+                in_op = is_op;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in --where".to_string());
+    }
+    flush(&mut out, &mut cur);
+    Ok(out)
+}
+
+#[never_panics]
+fn is_word(t: Option<&Tok>, w: &str) -> bool {
+    matches!(t, Some(Tok::Word(x)) if x == w)
+}
+
+#[never_panics]
+fn shown(t: Option<&Tok>) -> String {
+    match t {
+        Some(Tok::Word(w)) => w.clone(),
+        Some(Tok::Quoted(w)) => format!("'{w}'"),
+        None => "the end".to_string(),
+    }
+}
+
+fn parse_expr(s: &str, header: &[String]) -> Result<Expr, String> {
+    let t = tokens(s)?;
+    let mut i = 0usize;
+    let e = or_expr(&t, &mut i, header, 0)?;
+    if i < t.len() {
+        return Err(format!("--where {s}: unexpected {}", shown(t.get(i))));
+    }
+    Ok(e)
+}
+
+/// `d` is the nesting depth so far: each `not` and `(` is one level, at most MAX_DEPTH
+/// (rsh is PID 1, so a deep --where must not overflow the stack).
+fn or_expr(t: &[Tok], i: &mut usize, h: &[String], d: usize) -> Result<Expr, String> {
+    let mut parts = vec![and_expr(t, i, h, d)?];
+    while is_word(t.get(*i), "or") {
+        *i = i.saturating_add(1);
+        parts.push(and_expr(t, i, h, d)?);
+    }
+    Ok(Expr::Or(parts))
+}
+
+fn and_expr(t: &[Tok], i: &mut usize, h: &[String], d: usize) -> Result<Expr, String> {
+    let mut parts = vec![factor(t, i, h, d)?];
+    while is_word(t.get(*i), "and") {
+        *i = i.saturating_add(1);
+        parts.push(factor(t, i, h, d)?);
+    }
+    Ok(Expr::And(parts))
+}
+
+fn factor(t: &[Tok], i: &mut usize, h: &[String], d: usize) -> Result<Expr, String> {
+    let opens = is_word(t.get(*i), "not") || is_word(t.get(*i), "(");
+    if opens && d >= MAX_DEPTH {
+        return Err(format!("--where nests too deeply (more than {MAX_DEPTH} levels)"));
+    }
+    if is_word(t.get(*i), "not") {
+        *i = i.saturating_add(1);
+        return Ok(Expr::Not(vec![factor(t, i, h, d.saturating_add(1))?]));
+    }
+    if is_word(t.get(*i), "(") {
+        *i = i.saturating_add(1);
+        let e = or_expr(t, i, h, d.saturating_add(1))?;
+        if !is_word(t.get(*i), ")") {
+            return Err(format!("expected ) but found {}", shown(t.get(*i))));
+        }
+        *i = i.saturating_add(1);
+        return Ok(e);
+    }
+    let left = operand(t.get(*i), h).ok_or(format!("expected a column or value, found {}", shown(t.get(*i))))?;
+    *i = i.saturating_add(1);
+    if is_word(t.get(*i), "is") {
+        *i = i.saturating_add(1);
+        let not = is_word(t.get(*i), "not");
+        if not {
+            *i = i.saturating_add(1);
+        }
+        if !is_word(t.get(*i), "empty") {
+            return Err("say `is empty` or `is not empty`".to_string());
+        }
+        *i = i.saturating_add(1);
+        if let Operand::Lit(a) = &left {
+            return Err(format!("{a} is not a column (columns: {})", h.join(", ")));
+        }
+        return Ok(Expr::Empty(left, !not));
+    }
+    let op = match t.get(*i) {
+        Some(Tok::Word(w)) if OPS.contains(&w.as_str()) => w.clone(),
+        other => return Err(format!("expected an operator ({}), found {}", OPS.join(" "), shown(other))),
+    };
+    *i = i.saturating_add(1);
+    let right = operand(t.get(*i), h).ok_or(format!("expected a value after {op}"))?;
+    *i = i.saturating_add(1);
+    if let (Operand::Lit(a), Operand::Lit(b)) = (&left, &right) {
+        return Err(format!("neither side of {a} {op} {b} is a column (columns: {})", h.join(", ")));
+    }
+    Ok(Expr::Cmp(left, op, right))
+}
+
+#[never_panics]
+fn operand(t: Option<&Tok>, h: &[String]) -> Option<Operand> {
+    match t? {
+        Tok::Quoted(s) => Some(Operand::Lit(s.clone())),
+        Tok::Word(w) if w == "(" || w == ")" || OPS.contains(&w.as_str()) || ["and", "or", "not", "is"].contains(&w.as_str()) => None,
+        Tok::Word(w) => Some(match h.iter().position(|c| c == w) {
+            Some(c) => Operand::Col(c),
+            None => Operand::Lit(w.clone()),
+        }),
+    }
+}
+
+/// Every column an expression reads.
+#[never_panics]
+fn cols(e: &Expr, out: &mut Vec<usize>) {
+    match e {
+        Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
+            for x in v {
+                cols(x, out);
+            }
+        }
+        Expr::Cmp(a, _, b) => {
+            for o in [a, b] {
+                if let Operand::Col(c) = o {
+                    out.push(*c);
+                }
+            }
+        }
+        Expr::Empty(Operand::Col(c), _) => out.push(*c),
+        Expr::Empty(Operand::Lit(_), _) => {}
+    }
+}
+
+// ---- evaluation ----
+
+#[never_panics]
+fn num(t: &str) -> bool {
+    t == "integer" || t == "decimal"
+}
+
+#[never_panics]
+fn iso(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+}
+
+/// Orders two non-empty values of one column type: numbers by value, dates as ISO, the rest by bytes.
+#[never_panics]
+fn order(kind: &str, x: &str, y: &str) -> Result<Ordering, String> {
+    if num(kind) {
+        let a = decimal::parse(x).ok_or(format!("{x} is not a number"))?;
+        let b = decimal::parse(y).ok_or(format!("{y} is not a number"))?;
+        return Ok(decimal::cmp(&a, &b));
+    }
+    if kind == "date" {
+        for v in [x, y] {
+            if !iso(v) {
+                return Err(format!("dates compare as YYYY-MM-DD; {v} is not one"));
+            }
+        }
+    }
+    if kind == "boolean" {
+        for v in [x, y] {
+            if v != "true" && v != "false" {
+                return Err(format!("{v} is not true or false"));
+            }
+        }
+    }
+    Ok(x.cmp(y))
+}
+
+#[never_panics]
+fn value(o: &Operand, row: &[String]) -> String {
+    match o {
+        Operand::Col(c) => row.get(*c).cloned().unwrap_or_default(),
+        Operand::Lit(s) => s.clone(),
+    }
+}
+
+#[never_panics]
+fn kind(a: &Operand, b: &Operand, types: &[&'static str]) -> Result<&'static str, String> {
+    let t = |o: &Operand| match o {
+        Operand::Col(c) => types.get(*c).copied(),
+        Operand::Lit(_) => None,
+    };
+    match (t(a), t(b)) {
+        (Some(x), Some(y)) if x == y => Ok(x),
+        (Some(x), Some(y)) if num(x) && num(y) => Ok("decimal"),
+        (Some(x), Some(y)) => Err(format!("cannot compare a {x} column with a {y} column")),
+        (Some(x), None) | (None, Some(x)) => Ok(x),
+        (None, None) => Ok("string"),
+    }
+}
+
+/// Three-valued: None is unknown (an empty cell in a comparison). A row passes only on Some(true).
+#[never_panics]
+fn holds(e: &Expr, row: &[String], types: &[&'static str]) -> Result<Option<bool>, String> {
+    match e {
+        Expr::Or(v) => {
+            let mut unknown = false;
+            for x in v {
+                match holds(x, row, types)? {
+                    Some(true) => return Ok(Some(true)),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            Ok(if unknown { None } else { Some(false) })
+        }
+        Expr::And(v) => {
+            let mut unknown = false;
+            for x in v {
+                match holds(x, row, types)? {
+                    Some(false) => return Ok(Some(false)),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            Ok(if unknown { None } else { Some(true) })
+        }
+        Expr::Not(v) => match v.first() {
+            Some(x) => Ok(holds(x, row, types)?.map(|b| !b)),
+            None => Ok(Some(false)),
+        },
+        Expr::Empty(o, want) => Ok(Some(value(o, row).is_empty() == *want)),
+        Expr::Cmp(a, op, b) => {
+            let k = kind(a, b, types)?;
+            let (x, y) = (value(a, row), value(b, row));
+            if x.is_empty() || y.is_empty() {
+                return Ok(None); // an empty cell is unknown: matches only `is empty`, also under `not`
+            }
+            Ok(Some(match op.as_str() {
+                "contains" => x.contains(y.as_str()),
+                "starts-with" => x.starts_with(y.as_str()),
+                _ => {
+                    let o = order(k, &x, &y)?;
+                    match op.as_str() {
+                        "=" => o == Ordering::Equal,
+                        "!=" => o != Ordering::Equal,
+                        "<" => o == Ordering::Less,
+                        "<=" => o != Ordering::Greater,
+                        ">" => o == Ordering::Greater,
+                        _ => o != Ordering::Less,
+                    }
+                }
+            }))
+        }
+    }
+}
+
+/// Checks each column-vs-literal comparison's literal against the column type, before any row is read.
+#[never_panics]
+fn check(e: &Expr, types: &[&'static str]) -> Result<(), String> {
+    match e {
+        Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
+            for x in v {
+                check(x, types)?;
+            }
+            Ok(())
+        }
+        Expr::Cmp(a, op, b) if op != "contains" && op != "starts-with" => {
+            if let (Operand::Col(_), Operand::Lit(l)) | (Operand::Lit(l), Operand::Col(_)) = (a, b) {
+                let k = kind(a, b, types)?;
+                order(k, l, l)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---- running a query ----
+
+#[never_panics]
+fn private(header: &[String], restricted: &[String], c: usize) -> bool {
+    header.get(c).map_or(false, |h| restricted.contains(h))
+}
+
+#[never_panics]
+fn find(header: &[String], restricted: &[String], name: &str) -> Result<usize, String> {
+    let c = header.iter().position(|h| h == name).ok_or(format!("no column {name} (columns: {})", header.join(", ")))?;
+    if private(header, restricted, c) {
+        return Err(format!("RESTRICTED: {name} is private; it cannot be queried"));
+    }
+    Ok(c)
+}
+
+/// Money is column X plus X_currency. More than one currency among `rows` for the columns `cs`
+/// together is an error. Checks nothing unless every column in `cs` has its X_currency sibling.
+#[never_panics]
+fn one_currency(rows: &[&Vec<String>], header: &[String], cs: &[usize]) -> Result<(), String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut cur_names: Vec<String> = Vec::new();
+    let mut ks: Vec<usize> = Vec::new();
+    for &c in cs {
+        let Some(name) = header.get(c) else { return Ok(()) };
+        let cur_name = format!("{name}_currency");
+        let Some(k) = header.iter().position(|h| *h == cur_name) else { return Ok(()) };
+        names.push(name.clone());
+        cur_names.push(cur_name);
+        ks.push(k);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for r in rows {
+        for &k in &ks {
+            if let Some(v) = r.get(k) {
+                if !v.is_empty() && !seen.contains(v) {
+                    seen.push(v.clone());
+                }
+            }
+        }
+    }
+    if seen.len() > 1 {
+        let has = if names.len() > 1 { "have" } else { "has" };
+        return Err(format!("CURRENCY_MIX: {} {has} {}; filter on {} first (put that --where first)", names.join(" and "), seen.join(", "), cur_names.join(" and ")));
+    }
+    Ok(())
+}
+
+/// Every comparison of two numeric columns in `e`, as (left, right).
+#[never_panics]
+fn num_pairs(e: &Expr, types: &[&'static str], out: &mut Vec<(usize, usize)>) {
+    match e {
+        Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
+            for x in v {
+                num_pairs(x, types, out);
+            }
+        }
+        Expr::Cmp(Operand::Col(a), _, Operand::Col(b)) => {
+            if types.get(*a).map_or(false, |t| num(t)) && types.get(*b).map_or(false, |t| num(t)) {
+                out.push((*a, *b));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The numeric column X behind an aggregate output column `sum_X`, `avg_X`, `min_X` or `max_X`.
+#[never_panics]
+fn agg_source(header: &[String], types: &[&'static str], name: &str) -> Option<usize> {
+    for f in ["sum_", "avg_", "min_", "max_"] {
+        if let Some(x) = name.strip_prefix(f) {
+            let c = header.iter().position(|h| h == x)?;
+            return if types.get(c).map_or(false, |t| num(t)) { Some(c) } else { None };
+        }
+    }
+    None
+}
+
+pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], restricted: &[String], q: &Query) -> Result<Answer, String> {
+    let mut notes: Vec<String> = Vec::new();
+    let mut cur: Vec<&Vec<String>> = rows.iter().collect();
+    for w in &q.wheres {
+        let e = parse_expr(w, header)?;
+        check(&e, types)?;
+        let mut used = Vec::new();
+        cols(&e, &mut used);
+        for &c in &used {
+            if private(header, restricted, c) {
+                return Err(format!("RESTRICTED: {} is private; it cannot be queried", header.get(c).cloned().unwrap_or_default()));
+            }
+            if types.get(c).map_or(false, |t| num(t)) {
+                one_currency(&cur, header, &[c])?;
+            }
+        }
+        let mut pairs = Vec::new();
+        num_pairs(&e, types, &mut pairs);
+        for (a, b) in pairs {
+            one_currency(&cur, header, &[a, b])?;
+        }
+        let mut next = Vec::new();
+        let mut unknown = 0usize;
+        for r in cur {
+            match holds(&e, r, types)? {
+                Some(true) => next.push(r),
+                Some(false) => {}
+                None => unknown = unknown.saturating_add(1),
+            }
+        }
+        if unknown > 0 {
+            let n = if unknown == 1 { "1 row".to_string() } else { format!("{unknown} rows") };
+            push_note(&mut notes, format!("--where {w}: {n} with an empty cell left out"));
+        }
+        cur = next;
+    }
+    let matched = cur.len();
+    for (name, _) in &q.sort {
+        if let Some(c) = header.iter().position(|h| h == name) {
+            if private(header, restricted, c) {
+                return Err(format!("RESTRICTED: {name} is private; it cannot be queried"));
+            }
+            if q.aggs.is_empty() && types.get(c).map_or(false, |t| num(t)) {
+                one_currency(&cur, header, &[c])?;
+            }
+        } else if !q.aggs.is_empty() {
+            // Sorting groups on an aggregate of money ranks their totals against each other:
+            // one currency among the matched rows, or the ranking mixes currencies.
+            if let Some(c) = agg_source(header, types, name) {
+                one_currency(&cur, header, &[c])?;
+            }
+        }
+    }
+    let (out_header, out_types, mut out_rows) = if q.aggs.is_empty() {
+        let mut pick: Vec<usize> = Vec::new();
+        if q.select.is_empty() {
+            pick = (0..header.len()).collect();
+        } else {
+            for s in &q.select {
+                pick.push(find(header, restricted, s)?);
+            }
+        }
+        let h: Vec<String> = pick.iter().map(|&c| header.get(c).cloned().unwrap_or_default()).collect();
+        let t: Vec<&'static str> = pick.iter().map(|&c| types.get(c).copied().unwrap_or("string")).collect();
+        let rs: Vec<Vec<String>> = cur.iter().map(|r| pick.iter().map(|&c| {
+            let v = r.get(c).cloned().unwrap_or_default();
+            if private(header, restricted, c) && !v.is_empty() { "(withheld)".to_string() } else { v }
+        }).collect()).collect();
+        (h, t, rs)
+    } else {
+        aggregate(header, types, &cur, q, restricted, &mut notes)?
+    };
+    let mut keys: Vec<(usize, bool)> = Vec::new();
+    for (name, desc) in &q.sort {
+        let c = out_header.iter().position(|h| h == name).ok_or(format!("--sort {name}: not an output column ({})", out_header.join(", ")))?;
+        keys.push((c, *desc));
+    }
+    out_rows.sort_by(|a, b| {
+        for &(c, desc) in &keys {
+            let x = a.get(c).map(|s| s.as_str()).unwrap_or("");
+            let y = b.get(c).map(|s| s.as_str()).unwrap_or("");
+            let o = match (x.is_empty(), y.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater, // empty cells sort last either way
+                (false, true) => Ordering::Less,
+                _ => {
+                    let o = order(out_types.get(c).copied().unwrap_or("string"), x, y).unwrap_or_else(|_| x.cmp(y));
+                    if desc { o.reverse() } else { o }
+                }
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
+    });
+    if let Some(n) = q.limit {
+        out_rows.truncate(n);
+    }
+    Ok(Answer { header: out_header, types: out_types, rows: out_rows, read: rows.len(), matched, notes })
+}
+
+#[never_panics]
+fn push_note(notes: &mut Vec<String>, n: String) {
+    if !notes.contains(&n) {
+        notes.push(n);
+    }
+}
+
+/// The most decimal places any value in column `c` has.
+#[never_panics]
+fn scale_of(rows: &[&Vec<String>], c: usize) -> usize {
+    // A plain loop, not Iterator::max: the whole-crate prover can't show max never panics. Same result, 0 when no value parses.
+    let mut most = 0;
+    for v in rows.iter().filter_map(|r| r.get(c)) {
+        if let Some(d) = decimal::parse(v) {
+            if d.scale > most {
+                most = d.scale;
+            }
+        }
+    }
+    most
+}
+
+/// Groups `cur` by the --group-by columns (in first-seen order) and computes each --agg per group.
+/// With no --group-by there is one group, even when no row matched.
+#[never_panics]
+fn aggregate(header: &[String], types: &[&'static str], cur: &[&Vec<String>], q: &Query, restricted: &[String], notes: &mut Vec<String>)
+    -> Result<(Vec<String>, Vec<&'static str>, Vec<Vec<String>>), String> {
+    let mut gcols: Vec<usize> = Vec::new();
+    for g in &q.group_by {
+        gcols.push(find(header, restricted, g)?);
+    }
+    let mut acols: Vec<Option<usize>> = Vec::new();
+    for (f, c) in &q.aggs {
+        acols.push(if f == "count" { None } else { Some(find(header, restricted, c)?) });
+    }
+    let mut out_h: Vec<String> = q.group_by.clone();
+    let mut out_t: Vec<&'static str> = gcols.iter().map(|&c| types.get(c).copied().unwrap_or("string")).collect();
+    for ((f, c), ac) in q.aggs.iter().zip(&acols) {
+        out_h.push(if f == "count" { "count".to_string() } else { format!("{f}_{c}") });
+        let t = ac.and_then(|k| types.get(k).copied()).unwrap_or("string");
+        out_t.push(match f.as_str() {
+            "count" => "integer",
+            "sum" | "avg" => {
+                if !num(t) {
+                    return Err(format!("{f} needs a number column; {c} is {t}"));
+                }
+                "decimal"
+            }
+            _ => t,
+        });
+    }
+    let mut groups: Vec<(Vec<String>, Vec<&Vec<String>>)> = Vec::new();
+    for &r in cur {
+        let key: Vec<String> = gcols.iter().map(|&c| r.get(c).cloned().unwrap_or_default()).collect();
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(r),
+            None => groups.push((key, vec![r])),
+        }
+    }
+    if groups.is_empty() && gcols.is_empty() {
+        groups.push((Vec::new(), Vec::new()));
+    }
+    let mut rows = Vec::new();
+    for (key, members) in &groups {
+        let mut row = key.clone();
+        for ((f, c), ac) in q.aggs.iter().zip(&acols) {
+            let Some(k) = *ac else {
+                row.push(members.len().to_string());
+                continue;
+            };
+            let vals: Vec<String> = members.iter().filter_map(|r| r.get(k)).filter(|v| !v.is_empty()).cloned().collect();
+            let skipped = members.len().saturating_sub(vals.len());
+            if skipped > 0 {
+                push_note(notes, format!("{f}:{c} skipped {skipped} empty cell{}", if skipped == 1 { "" } else { "s" }));
+            }
+            let t = types.get(k).copied().unwrap_or("string");
+            if num(t) {
+                one_currency(members, header, &[k])?;
+            }
+            let cell = match f.as_str() {
+                "sum" | "avg" => {
+                    let mut total = decimal::zero();
+                    for v in &vals {
+                        let d = decimal::parse(v).ok_or(format!("{c}: {v} is not a number"))?;
+                        total = decimal::add(&total, &d);
+                    }
+                    if vals.is_empty() {
+                        String::new()
+                    } else if f == "sum" {
+                        decimal::to_string(&total)
+                    } else {
+                        let scale = scale_of(cur, k).saturating_add(2);
+                        push_note(notes, format!("avg_{c} rounded half-even to {scale} decimal places"));
+                        decimal::div_count(&total, vals.len(), scale).map(|d| decimal::to_string(&d)).unwrap_or_default()
+                    }
+                }
+                _ => {
+                    let mut best: Option<String> = None;
+                    for v in vals {
+                        best = Some(match best {
+                            None => v,
+                            Some(b) => {
+                                let o = order(t, &v, &b)?;
+                                let better = if f == "min" { o == Ordering::Less } else { o == Ordering::Greater };
+                                if better { v } else { b }
+                            }
+                        });
+                    }
+                    best.unwrap_or_default()
+                }
+            };
+            row.push(cell);
+        }
+        rows.push(row);
+    }
+    Ok((out_h, out_t, rows))
+}
+
+#[never_panics]
+fn pad(v: &str, width: usize, right: bool) -> String {
+    let fill = " ".repeat(width.saturating_sub(v.chars().count()));
+    if right { fill + v } else { v.to_string() + &fill }
+}
+
+/// A plain text table: two spaces between columns, numbers right-aligned.
+#[never_panics]
+pub fn render(a: &Answer) -> String {
+    let mut w: Vec<usize> = a.header.iter().map(|h| h.chars().count()).collect();
+    for r in &a.rows {
+        for (i, v) in r.iter().enumerate() {
+            if let Some(x) = w.get_mut(i) {
+                *x = (*x).max(v.chars().count());
+            }
+        }
+    }
+    let line = |cells: &[String]| -> String {
+        let parts: Vec<String> = cells.iter().enumerate().map(|(i, v)| {
+            let right = a.types.get(i).map_or(false, |t| num(t));
+            pad(v, w.get(i).copied().unwrap_or(0), right)
+        }).collect();
+        parts.join("  ").trim_end().to_string() + "\n"
+    };
+    let mut s = line(&a.header);
+    for r in &a.rows {
+        s += &line(r);
+    }
+    if a.rows.is_empty() {
+        s += "(no rows)\n";
+    }
+    s
+}

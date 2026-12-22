@@ -1,0 +1,183 @@
+//! Exact decimal numbers: compare, add, subtract, and divide by a count with half-even rounding.
+//! Pure, no floating point. A value is its digits (most significant first) and how many of them
+//! are after the point, so "12.50" keeps its two places.
+
+use std::cmp::Ordering;
+
+/// `digits` always has at least `scale + 1` entries, each 0-9, with no extra leading zeros; zero is never negative.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Dec {
+    pub neg: bool,
+    pub digits: Vec<u8>,
+    pub scale: usize,
+}
+
+#[never_panics]
+pub fn zero() -> Dec {
+    Dec { neg: false, digits: vec![0], scale: 0 }
+}
+
+/// `-?digits(.digits)?` and nothing else: no `+`, exponent, spaces or grouping.
+#[never_panics]
+pub fn parse(s: &str) -> Option<Dec> {
+    let (neg, body) = match s.strip_prefix('-') { Some(b) => (true, b), None => (false, s) };
+    let (int, frac) = match body.split_once('.') { Some((a, b)) => (a, b), None => (body, "") };
+    if int.is_empty() || (body.contains('.') && frac.is_empty()) {
+        return None;
+    }
+    if !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits: Vec<u8> = int.bytes().chain(frac.bytes()).map(|b| b.wrapping_sub(b'0')).collect();
+    Some(make(neg, digits, frac.len()))
+}
+
+#[never_panics]
+pub fn to_string(d: &Dec) -> String {
+    let split = d.digits.len().saturating_sub(d.scale);
+    let mut s = String::new();
+    if d.neg {
+        s.push('-');
+    }
+    for (i, &x) in d.digits.iter().enumerate() {
+        if i == split && d.scale > 0 {
+            s.push('.');
+        }
+        s.push(char::from(b'0'.wrapping_add(x % 10)));
+    }
+    s
+}
+
+#[never_panics]
+pub fn cmp(a: &Dec, b: &Dec) -> Ordering {
+    let s = a.scale.max(b.scale);
+    let (x, y) = (widen(a, s), widen(b, s));
+    match (a.neg, b.neg) {
+        (false, true) => Ordering::Greater,
+        (true, false) => Ordering::Less,
+        (false, false) => cmp_mag(&x, &y),
+        (true, true) => cmp_mag(&y, &x),
+    }
+}
+
+#[never_panics]
+pub fn add(a: &Dec, b: &Dec) -> Dec {
+    let s = a.scale.max(b.scale);
+    let (x, y) = (widen(a, s), widen(b, s));
+    if a.neg == b.neg {
+        return make(a.neg, add_mag(&x, &y), s);
+    }
+    match cmp_mag(&x, &y) {
+        Ordering::Less => make(b.neg, sub_mag(&y, &x), s),
+        _ => make(a.neg, sub_mag(&x, &y), s),
+    }
+}
+
+#[never_panics]
+pub fn sub(a: &Dec, b: &Dec) -> Dec {
+    let mut nb = b.clone();
+    nb.neg = !nb.neg;
+    add(a, &nb)
+}
+
+/// `a / n` to `scale` places, rounded half-even. None if n is 0 or `scale` is below `a`'s.
+#[never_panics]
+pub fn div_count(a: &Dec, n: usize, scale: usize) -> Option<Dec> {
+    let n = u64::try_from(n).ok().filter(|&n| n > 0)?;
+    if scale < a.scale {
+        return None;
+    }
+    let mut q: Vec<u8> = Vec::new();
+    let mut rem: u64 = 0;
+    for &x in &widen(a, scale) {
+        let cur = rem.checked_mul(10)?.checked_add(u64::from(x))?;
+        q.push(u8::try_from(cur / n).ok()?); // rem < n, so cur / n < 10
+        rem = cur % n;
+    }
+    let twice = rem.checked_mul(2)?;
+    let last_odd = q.last().map_or(false, |&l| l % 2 == 1);
+    if twice > n || (twice == n && last_odd) {
+        q = add_mag(&q, &[1]);
+    }
+    Some(make(a.neg, q, scale))
+}
+
+/// Pads to `scale + 1` digits, drops extra leading zeros, and makes zero non-negative.
+#[never_panics]
+fn make(neg: bool, mut digits: Vec<u8>, scale: usize) -> Dec {
+    while digits.len() <= scale {
+        digits.insert(0, 0);
+    }
+    let keep = scale.saturating_add(1);
+    let lead = digits.iter().take_while(|&&x| x == 0).count();
+    let cut = lead.min(digits.len().saturating_sub(keep));
+    let digits = digits.get(cut..).map(|d| d.to_vec()).unwrap_or_default();
+    let all_zero = digits.iter().all(|&x| x == 0);
+    Dec { neg: neg && !all_zero, digits, scale }
+}
+
+/// The digits with zeros appended to reach `s` places (`s` >= `d.scale`).
+#[never_panics]
+fn widen(d: &Dec, s: usize) -> Vec<u8> {
+    let mut v = d.digits.clone();
+    for _ in 0..s.saturating_sub(d.scale) {
+        v.push(0);
+    }
+    v
+}
+
+#[never_panics]
+fn strip(x: &[u8]) -> &[u8] {
+    let lead = x.iter().take_while(|&&d| d == 0).count();
+    x.get(lead..).unwrap_or(&[])
+}
+
+#[never_panics]
+fn cmp_mag(x: &[u8], y: &[u8]) -> Ordering {
+    let (x, y) = (strip(x), strip(y));
+    x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+}
+
+#[never_panics]
+fn add_mag(x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut carry = 0u8;
+    let (mut i, mut j) = (x.len(), y.len());
+    while i > 0 || j > 0 || carry > 0 {
+        let a = if i > 0 { i -= 1; x.get(i).copied().unwrap_or(0) } else { 0 };
+        let b = if j > 0 { j -= 1; y.get(j).copied().unwrap_or(0) } else { 0 };
+        let t = a.wrapping_add(b).wrapping_add(carry); // at most 9 + 9 + 1
+        out.push(t % 10);
+        carry = t / 10;
+    }
+    out.reverse();
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+/// `x - y` for `x >= y` (same scale).
+#[never_panics]
+fn sub_mag(x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut borrow = 0u8;
+    let mut j = y.len();
+    for i in (0..x.len()).rev() {
+        let a = x.get(i).copied().unwrap_or(0);
+        let b = if j > 0 { j -= 1; y.get(j).copied().unwrap_or(0) } else { 0 };
+        let need = b.wrapping_add(borrow);
+        if a >= need {
+            out.push(a - need);
+            borrow = 0;
+        } else {
+            out.push(a.wrapping_add(10).wrapping_sub(need));
+            borrow = 1;
+        }
+    }
+    out.reverse();
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}

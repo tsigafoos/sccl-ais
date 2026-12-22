@@ -1,0 +1,30 @@
+//! `ais query` output: the answer as `transform`'s Outcome (for CSV and Markdown) and as JSON.
+//! Kept out of query.rt so query.rt proves on its own: transform, format and inspect have no
+//! memory-safety proof yet, and prove.sh fails a module whose dependencies don't prove.
+
+use crate::format;
+use crate::inspect::{jarr, js};
+use crate::query::Answer;
+use crate::transform;
+
+/// The answer in `format`'s shape, so CSV and Markdown are written exactly as `transform` writes them.
+pub fn answer_outcome(a: &Answer) -> transform::Outcome {
+    transform::Outcome {
+        header: a.header.clone(),
+        types: a.types.clone(),
+        rows: a.rows.iter().map(|r| (0, r.clone())).collect(),
+        changes: Vec::new(),
+        held: Vec::new(),
+        blockers: Vec::new(),
+        restricted: Vec::new(),
+        input: a.rows.len(),
+    }
+}
+
+/// The `--json` answer: the query, the row counts, the columns, the results and the notes.
+pub fn query_json(a: &Answer, args: &[&str], held: usize) -> String {
+    let cols: Vec<String> = a.header.iter().zip(&a.types)
+        .map(|(h, t)| format!("{{\"name\":{},\"type\":{}}}", js(h), js(t))).collect();
+    format!("{{\"query\":{},\"rows\":{{\"read\":{},\"matched\":{},\"held\":{held}}},\"columns\":[{}],\"results\":{},\"notes\":{}}}\n",
+        js(&args.join(" ")), a.read, a.matched, cols.join(","), format::json(&answer_outcome(a)).trim_end(), jarr(&a.notes))
+}

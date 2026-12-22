@@ -84,6 +84,7 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "transform", "a.csv"], yes, no), Class::Observe);
     assert_eq!(classify(&["ais", "transform", "a.csv", "--out", "b.csv"], no, no), Class::Reversible);
     assert_eq!(classify(&["ais", "transform", "a.csv", "--out", "b.csv"], yes, no), Class::Overwrite);
+    assert_eq!(classify(&["ais", "query", "f.csv", "--where", "price", ">", "1"], no, no), Class::Observe);
 }
 #[test]
 fn context_from_conf_is_strict_by_default() {
