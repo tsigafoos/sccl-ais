@@ -361,6 +361,10 @@ fn records(d: &[u8]) -> Vec<(usize, usize)> {
 }
 
 fn run_fetch(t: &Trace, chunks: Vec<Vec<u8>>, url: &str) -> Result<(u16, Vec<u8>), String> {
+    run_fetch_with(t, chunks, url, "", None)
+}
+
+fn run_fetch_with(t: &Trace, chunks: Vec<Vec<u8>>, url: &str, headers: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
     let roots = std::env::temp_dir().join(format!("net_test_roots_{}_{:?}.der", std::process::id(), std::thread::current().id()));
     std::fs::write(&roots, include_bytes!("data/tls/root.der")).unwrap();
     sys::SCRIPT.with(|s| {
@@ -369,7 +373,7 @@ fn run_fetch(t: &Trace, chunks: Vec<Vec<u8>>, url: &str) -> Result<(u16, Vec<u8>
         s.random = Some(t.random.clone());
         s.recv = chunks.into_iter().map(Ok).collect();
     });
-    let r = net::fetch_with("GET", url, "", None, roots.to_str().unwrap());
+    let r = net::fetch_with(if body.is_some() { "POST" } else { "GET" }, url, headers, body, roots.to_str().unwrap());
     let _ = std::fs::remove_file(&roots);
     r
 }
@@ -423,17 +427,25 @@ fn bad(t: &Trace) -> Vec<Vec<u8>> {
     out
 }
 
-fn check_bad(t: &Trace) {
-    let e = run_fetch(t, bad(t), URL).unwrap_err();
+const SECRETS: &str = "X-Key: SECRETMARK";
+
+fn no_secrets(e: &str) { assert!(!e.contains("SECRETMARK") && !e.contains("BODYMARK"), "{e}"); }
+
+fn check_bad(t: &Trace, alert_type: u8, writes: usize, alert_len: usize) {
+    let e = run_fetch_with(t, bad(t), URL, SECRETS, Some(b"BODYMARK")).unwrap_err();
     assert!(e.starts_with("TLS with localhost: ") && e.contains("failed authentication"), "{e}");
+    no_secrets(&e);
     let w = written();
-    assert!(w.len() > 2 && matches!(w.last().unwrap()[0], 21 | 23), "alert record written");
+    assert_eq!(w.len(), writes);
+    assert_eq!(w.last().unwrap()[0], alert_type, "the alert record is written last");
+    assert_eq!(w.last().unwrap().len(), alert_len, "an alert only, not request data");
     assert!(closed());
 }
 
 fn check_cut(t: &Trace) {
-    let e = run_fetch(t, cut(t), URL).unwrap_err();
+    let e = run_fetch_with(t, cut(t), URL, SECRETS, Some(b"BODYMARK")).unwrap_err();
     assert!(e.contains(tls::CUT), "{e}");
+    no_secrets(&e);
     assert!(closed());
 }
 
@@ -465,13 +477,13 @@ fn https_tls12_trace() {
 fn https_cut_before_close() { check_cut(&tls13()); }
 
 #[test]
-fn https_bad_record() { check_bad(&tls13()); }
+fn https_bad_record() { check_bad(&tls13(), 23, 3, 24); }
 
 #[test]
 fn https_tls12_cut() { check_cut(&tls12()); }
 
 #[test]
-fn https_tls12_bad_record() { check_bad(&tls12()); }
+fn https_tls12_bad_record() { check_bad(&tls12(), 21, 4, 23); }
 
 #[test]
 fn http_plain_unchanged() {
