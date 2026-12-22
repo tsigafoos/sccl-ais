@@ -470,6 +470,10 @@ fn extensions(der: &[u8], s: usize, e: usize) -> Option<Ext> {
             if unused > 7 || v.len() > 3 || (v.len() == 1 && unused != 0) {
                 return None;
             }
+            // Padding bits must be zero, or a padding bit would read as a usage.
+            if v.len() > 1 && *v.last()? & (1u8 << (unused & 7)).wrapping_sub(1) != 0 {
+                return None;
+            }
             let mut ku = 0u16;
             let mut i = 0u32;
             while i < 16 {

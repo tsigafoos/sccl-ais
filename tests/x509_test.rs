@@ -200,3 +200,19 @@ fn fuzz() {
     // Most single-byte changes land in key or signature bytes and still parse; some must not.
     assert!(failed > 100, "only {failed} rejected");
 }
+
+#[test]
+fn key_usage_padding() {
+    // Leaf KeyUsage extension: critical, BIT STRING 03 02 07 80 (only digitalSignature).
+    let leaf = chain("api.anthropic.com").remove(0);
+    let ku = unhex("0603551d0f0101ff040403020780");
+    let at = leaf.windows(ku.len()).position(|w| w == &ku[..]).unwrap() + ku.len() - 1;
+    assert_eq!(parse(&leaf).unwrap().key_usage, Some(0x01));
+    // 07 84: bit 5 (keyCertSign) set in a padding bit; must not read as a real bit.
+    let mut bad = leaf.clone();
+    bad[at] = 0x84;
+    assert_eq!(parse(&bad).err(), Some(Error::Malformed));
+    // 07 81: lowest padding bit set.
+    bad[at] = 0x81;
+    assert_eq!(parse(&bad).err(), Some(Error::Malformed));
+}
