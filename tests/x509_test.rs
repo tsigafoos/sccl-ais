@@ -223,11 +223,11 @@ fn real_roots() -> Vec<x509::Cert> {
     real().into_iter().filter(|(h, _)| h == "root").map(|(_, c)| parse(&c[0]).unwrap()).collect()
 }
 
-#[test]
-fn generated_cases() {
+/// Runs every `case` line of a test-data file; returns (case count, failures).
+fn run_cases(data: &str) -> (usize, Vec<String>) {
     let mut fails = Vec::new();
     let mut n = 0;
-    for line in include_str!("data/x509_cases.txt").lines() {
+    for line in data.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.first() != Some(&"case") {
             continue;
@@ -246,7 +246,21 @@ fn generated_cases() {
             fails.push(format!("{name}: expected {expect}, got {got}"));
         }
     }
+    (n, fails)
+}
+
+#[test]
+fn generated_cases() {
+    let (n, fails) = run_cases(include_str!("data/x509_cases.txt"));
     assert!(n >= 38, "only {n} cases");
+    assert!(fails.is_empty(), "{} of {n} cases failed:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// Adversarial chains from the Task 2 review.
+#[test]
+fn attack_cases() {
+    let (n, fails) = run_cases(include_str!("data/x509_attacks.txt"));
+    assert_eq!(n, 19, "only {n} cases");
     assert!(fails.is_empty(), "{} of {n} cases failed:\n{}", fails.len(), fails.join("\n"));
 }
 

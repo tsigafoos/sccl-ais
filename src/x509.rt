@@ -1008,37 +1008,38 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Cert], host: &str, now: i64) -> 
                     continue;
                 }
             }
+        } else {
+            let j = top.next.saturating_sub(roots.len());
+            let cand = match certs.get(j) {
+                Some(Some(c)) => c,
+                _ => continue,
+            };
+            if cand.subject != child.issuer || on_path(&certs, &stack, cand) {
+                continue;
+            }
+            // The path would be the stack, this certificate, then an anchor.
+            if depth.saturating_add(2) > MAX_PATH {
+                note(&mut best, depth, Error::ChainTooLong);
+                continue;
+            }
+            if let Err(e) = issuer_rules(cand, depth.saturating_sub(1), now) {
+                note(&mut best, depth, e);
+                continue;
+            }
+            if child.sig_alg == SigAlg::Other {
+                note(&mut best, depth, Error::UnsupportedAlgorithm);
+                continue;
+            }
+            if sigs >= MAX_SIGNATURES {
+                break;
+            }
+            sigs = sigs.saturating_add(1);
+            if !verify_signed(child.sig_alg, &cand.key, &child.tbs, &child.sig) {
+                note(&mut best, depth, Error::BadSignature);
+                continue;
+            }
+            stack.push(Frame { cert: j, next: 0 });
         }
-        let j = top.next.saturating_sub(roots.len());
-        let cand = match certs.get(j) {
-            Some(Some(c)) => c,
-            _ => continue,
-        };
-        if cand.subject != child.issuer || on_path(&certs, &stack, cand) {
-            continue;
-        }
-        // The path would be the stack, this certificate, then an anchor.
-        if depth.saturating_add(2) > MAX_PATH {
-            note(&mut best, depth, Error::ChainTooLong);
-            continue;
-        }
-        if let Err(e) = issuer_rules(cand, depth.saturating_sub(1), now) {
-            note(&mut best, depth, e);
-            continue;
-        }
-        if child.sig_alg == SigAlg::Other {
-            note(&mut best, depth, Error::UnsupportedAlgorithm);
-            continue;
-        }
-        if sigs >= MAX_SIGNATURES {
-            break;
-        }
-        sigs = sigs.saturating_add(1);
-        if !verify_signed(child.sig_alg, &cand.key, &child.tbs, &child.sig) {
-            note(&mut best, depth, Error::BadSignature);
-            continue;
-        }
-        stack.push(Frame { cert: j, next: 0 });
     }
     Err(match best {
         Some((_, e)) => e,
