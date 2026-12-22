@@ -430,10 +430,13 @@ int32_t rsh_sethostname(const uint8_t *name, size_t name_len) {
 
 #define SYS_poll 7
 #define SYS_socket 41
+#define SYS_connect 42
 #define SYS_sendto 44
 #define SYS_recvfrom 45
 #define SYS_bind 49
 #define SYS_setsockopt 54
+#define SYS_getsockopt 55
+#define SYS_fcntl 72
 #define AF_INET 2
 #define SOCK_DGRAM 2
 #define SOCK_CLOEXEC 02000000
@@ -738,12 +741,13 @@ int32_t rsh_tcp_accept(int32_t fd, uint8_t *from, size_t from_len, uint32_t ms) 
     return (int32_t)c;
 }
 
-// Waits up to `ms` for bytes on a connection. Gives how many were read, 0 on timeout
-// or end of stream, or -errno.
+// Waits up to `ms` for bytes on a connection. Gives how many were read, 0 at end of
+// stream, -110 on timeout, or -errno.
 int32_t rsh_tcp_read(int32_t fd, uint8_t *buf, size_t buf_len, uint32_t ms) {
     struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
     long n = sc3(SYS_poll, &p, 1, (long)ms);
-    if (n <= 0) return (int32_t)n;
+    if (n == 0) return -110; // ETIMEDOUT: nothing within ms
+    if (n < 0) return (int32_t)n;
     return (int32_t)sc3(SYS_read, fd, buf, buf_len);
 }
 
@@ -756,4 +760,35 @@ int32_t rsh_tcp_write(int32_t fd, const uint8_t *data, size_t len) {
         done += (size_t)w;
     }
     return 0;
+}
+
+// Connects to ip[0..4]:port, waiting up to `ms`. Gives the socket, or -errno
+// (-110 on timeout). The socket is blocking again once connected.
+int32_t rsh_tcp_connect(const uint8_t *ip, size_t ip_len, uint32_t port, uint32_t ms) {
+    if (ip_len < 4 || port == 0 || port > 65535) return -22;
+    long s = sc3(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return (int32_t)s;
+    long fl = sc3(SYS_fcntl, s, 3 /* F_GETFL */, 0);
+    sc3(SYS_fcntl, s, 4 /* F_SETFL */, fl | 04000 /* O_NONBLOCK */);
+    struct in4 a;
+    zero(&a, sizeof a);
+    a.family = AF_INET;
+    a.port = (uint16_t)(((port & 0xff) << 8) | ((port >> 8) & 0xff));
+    a.addr[0] = ip[0]; a.addr[1] = ip[1]; a.addr[2] = ip[2]; a.addr[3] = ip[3];
+    long r = sc3(SYS_connect, s, &a, sizeof a);
+    if (r == -115 /* EINPROGRESS */) {
+        struct { int32_t fd; int16_t events, revents; } p = {(int32_t)s, 4 /* POLLOUT */, 0};
+        long n = sc3(SYS_poll, &p, 1, (long)ms);
+        if (n == 0) r = -110;
+        else if (n < 0) r = n;
+        else {
+            int err = 0;
+            uint32_t len = sizeof err;
+            sc5(SYS_getsockopt, s, SOL_SOCKET, 4 /* SO_ERROR */, &err, &len);
+            r = err ? -err : 0;
+        }
+    }
+    if (r < 0) { sc1(SYS_close, s); return (int32_t)r; }
+    sc3(SYS_fcntl, s, 4 /* F_SETFL */, fl);
+    return (int32_t)s;
 }

@@ -11,6 +11,7 @@ mod sys {
 mod net {
     pub fn clock_unset() -> bool { false }
     pub fn sync_clock() -> Result<(String, i64), String> { Err("stand-in".into()) }
+    pub fn fetch(_: &str, _: &str, _: &str, _: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { Err("stand-in".into()) }
 }
 mod vault {
     pub const ROOT: &str = "/nonexistent-vault";

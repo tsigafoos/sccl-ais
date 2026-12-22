@@ -113,14 +113,38 @@ fn dns_answer_follows_cname_and_compression() {
 
 #[path = "../src/wifi.rt"]
 mod wifi;
+#[path = "../src/net.rt"]
+mod net;
+#[path = "../src/http.rt"]
+mod http;
+// Stand-in for sys.rt: every call fails, so nothing touches the host's network.
 mod sys {
+    pub struct IfInfo { pub up: bool, pub mac: [u8; 6], pub ip: [u8; 4], pub mask: [u8; 4] }
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
     pub fn if_up(_: &str, _: bool) -> i32 { -1 }
     pub fn spawn(_: &[u8], _: &str) -> i32 { -1 }
+    pub fn if_info(_: &str) -> Option<IfInfo> { None }
+    pub fn if_addr(_: &str, _: [u8; 4], _: [u8; 4]) -> i32 { -1 }
+    pub fn route_default(_: &str, _: [u8; 4]) -> i32 { -1 }
+    pub fn udp_open(_: &str, _: u16) -> i32 { -1 }
+    pub fn udp_send(_: i32, _: [u8; 4], _: u16, _: &[u8]) -> i32 { -1 }
+    pub fn udp_recv(_: i32, _: u32) -> Option<(Vec<u8>, [u8; 4])> { None }
+    pub fn set_clock(_: u64, _: u32) -> i32 { -1 }
+    pub fn close(_: i32) {}
+    pub fn tcp_connect(_: [u8; 4], _: u16, _: u32) -> i32 { -1 }
+    pub fn tcp_write(_: i32, _: &[u8]) -> i32 { -1 }
+    pub fn tcp_recv(_: i32, _: u32) -> Result<Vec<u8>, i32> { Err(-1) }
 }
-mod net {
-    pub fn carrier(_: &str) -> bool { false }
+
+#[test]
+fn errno_text_names_the_common_failures() {
+    assert_eq!(net::errno_text(-111), "connection refused");
+    assert_eq!(net::errno_text(-110), "timed out");
+    assert_eq!(net::errno_text(-113), "no route to host");
+    assert_eq!(net::errno_text(-101), "network unreachable");
+    assert_eq!(net::errno_text(-104), "connection reset");
+    assert_eq!(net::errno_text(-5), "error 5");
 }
 
 #[test]

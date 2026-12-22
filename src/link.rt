@@ -1,6 +1,7 @@
-//! The Intelligence Link's I/O: provider keys in the vault, and HTTP(S) calls through curl.
-//! The key goes to curl in a 0600 header file in RAM (/tmp), removed after each call,
-//! so it is never on a command line. The request and reply also stay in /tmp.
+//! The Intelligence Link's I/O: provider keys in the vault, and HTTP(S) calls.
+//! http:// endpoints use the native client (net::fetch): the key stays in memory.
+//! https:// still goes through curl: the key goes to curl in a 0600 header file in RAM (/tmp),
+//! removed after each call, so it is never on a command line. The request and reply also stay in /tmp.
 
 use std::fs;
 use std::io::Write;
@@ -179,6 +180,15 @@ fn curl() -> Option<&'static str> {
 /// One HTTP(S) call: GET when `body` is None, else POST. Gives (status, body).
 /// Status 0 means no HTTP answer; the error then says why.
 pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    if link.endpoint.starts_with("http://") {
+        let url = format!("{}{path}", link.endpoint);
+        let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
+        let headers = provider::headers(link.p, link.key.as_deref(), beta);
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let (code, bytes) = net::fetch(method, &url, &headers, body.map(|b| b.as_bytes()))
+            .map_err(|e| format!("no answer from {}: {e}", link.endpoint))?;
+        return Ok((code, String::from_utf8_lossy(&bytes).into_owned()));
+    }
     let curl = curl().ok_or("curl is not in this image (build-initramfs.sh --curl)")?;
     let https = link.endpoint.starts_with("https://");
     // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.

@@ -18,6 +18,7 @@ mod decimal;
 mod dhcp;
 mod dns;
 mod format;
+mod http;
 mod inspect;
 mod intel;
 mod json;

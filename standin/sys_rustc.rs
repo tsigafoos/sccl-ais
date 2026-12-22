@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn rsh_tcp_accept(fd: i32, f: *mut u8, fl: usize, ms: u32) -> i32;
     fn rsh_tcp_read(fd: i32, b: *mut u8, bl: usize, ms: u32) -> i32;
     fn rsh_tcp_write(fd: i32, d: *const u8, dl: usize) -> i32;
+    fn rsh_tcp_connect(ip: *const u8, il: usize, port: u32, ms: u32) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -69,3 +70,5 @@ pub fn tcp_listen(port: u16) -> i32 { unsafe { rsh_tcp_listen(port as u32) } }
 pub fn tcp_accept(fd: i32, ms: u32) -> Option<(i32, [u8; 4])> { let mut f = [0u8; 4]; let c = unsafe { rsh_tcp_accept(fd, f.as_mut_ptr(), 4, ms) }; if c > 0 { Some((c, f)) } else { None } }
 pub fn tcp_read(fd: i32, ms: u32) -> Vec<u8> { let mut b = vec![0u8; 4096]; let n = unsafe { rsh_tcp_read(fd, b.as_mut_ptr(), b.len(), ms) }; b.truncate(if n > 0 { n as usize } else { 0 }); b }
 pub fn tcp_write(fd: i32, d: &[u8]) -> i32 { unsafe { rsh_tcp_write(fd, d.as_ptr(), d.len()) } }
+pub fn tcp_connect(ip: [u8; 4], port: u16, ms: u32) -> i32 { unsafe { rsh_tcp_connect(ip.as_ptr(), 4, port as u32, ms) } }
+pub fn tcp_recv(fd: i32, ms: u32) -> Result<Vec<u8>, i32> { let mut b = vec![0u8; 16384]; let n = unsafe { rsh_tcp_read(fd, b.as_mut_ptr(), b.len(), ms) }; if n < 0 { return Err(n); } b.truncate(n as usize); Ok(b) }
