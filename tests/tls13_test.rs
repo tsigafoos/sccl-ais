@@ -1116,3 +1116,238 @@ fn handshake_fuzz() {
     }
     assert!(connected < 2000);
 }
+
+// ---- live tests against `openssl s_server`, and a recorded trace ----
+
+const LIVE_RANDOM: [u8; 32] = [0x31; 32];
+const LIVE_SID: [u8; 32] = [0x32; 32];
+const LIVE_PRIV: [u8; 32] = [0x33; 32];
+const REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn have_openssl() -> bool {
+    std::process::Command::new("openssl").arg("version").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// An `openssl s_server`, killed on drop (also when an assert fails).
+struct Server {
+    child: std::process::Child,
+    port: u16,
+    log: std::path::PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+fn data_path(name: &str) -> String {
+    format!("{}/data/tls/{name}", std::path::Path::new(file!()).parent().unwrap().display())
+}
+
+/// Starts s_server with `extra` args and waits until it accepts connections.
+fn server(kind: &str, extra: &[&str]) -> Server {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let log = std::env::temp_dir().join(format!("tls13_srv_{}_{port}.log", std::process::id()));
+    let f = std::fs::File::create(&log).unwrap();
+    let child = std::process::Command::new("openssl")
+        .args(["s_server", "-accept", &format!("127.0.0.1:{port}")])
+        .args(["-cert", &data_path(&format!("leaf_{kind}.pem")), "-key", &data_path(&format!("leaf_{kind}.key"))])
+        .args(["-cert_chain", &data_path("intermediate.pem"), "-www", "-quiet"])
+        .args(extra)
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let srv = Server { child, port, log };
+    let t = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(t.elapsed().as_secs() < 5, "s_server did not start: {}", std::fs::read_to_string(&srv.log).unwrap_or_default());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    srv
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+struct Run {
+    result: Result<(), Error>,
+    response: Vec<u8>,
+    suite: Option<Suite>,
+    trace: Vec<(char, Vec<u8>)>,
+}
+
+/// Drives a Client over TCP: handshake, request when Connected, read until close or failure.
+fn drive(port: u16, host: &str, now: i64) -> Run {
+    use std::io::{Read, Write};
+    let mut c = Client::new(host, &LIVE_RANDOM, &LIVE_SID, &LIVE_PRIV, now);
+    let roots = roots();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let mut trace: Vec<(char, Vec<u8>)> = Vec::new();
+    let mut response = Vec::new();
+    let mut result = Ok(());
+    let mut sent = false;
+    let flush = |c: &mut Client, s: &mut std::net::TcpStream, trace: &mut Vec<(char, Vec<u8>)>| {
+        let o = c.take_output();
+        if !o.is_empty() {
+            trace.push(('c', o.clone()));
+            let _ = s.write_all(&o);
+        }
+    };
+    flush(&mut c, &mut s, &mut trace);
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = s.read(&mut buf).expect("read");
+        if n == 0 {
+            break;
+        }
+        trace.push(('s', buf[..n].to_vec()));
+        let r = c.recv(&buf[..n], &roots);
+        response.extend(c.take_app_data());
+        if c.state() == State::Connected && !sent {
+            sent = true;
+            c.send(REQUEST).unwrap();
+        }
+        flush(&mut c, &mut s, &mut trace);
+        if r.is_err() {
+            result = r;
+            break;
+        }
+        if c.state() == State::Closed {
+            break;
+        }
+    }
+    let suite = c.suite();
+    if result.is_ok() && c.state() == State::Connected {
+        c.close();
+        flush(&mut c, &mut s, &mut trace);
+    }
+    Run { result, response, suite, trace }
+}
+
+fn write_trace(path: &str, now: i64, run: &Run) {
+    let mut t = format!(
+        "# recorded against openssl s_server (EC leaf, TLS_AES_128_GCM_SHA256); c = client sent, s = client received\nhost localhost\nrandom {}\nsession_id {}\nprivate {}\nnow {now}\n",
+        hex(&LIVE_RANDOM),
+        hex(&LIVE_SID),
+        hex(&LIVE_PRIV)
+    );
+    for (d, b) in &run.trace {
+        t.push_str(&format!("{d} {}\n", hex(b)));
+    }
+    std::fs::write(path, t).unwrap();
+}
+
+#[test]
+fn live_openssl() {
+    if !have_openssl() {
+        eprintln!("live_openssl: openssl not on PATH, skipped");
+        return;
+    }
+    let names = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"];
+    for kind in ["ec", "rsa"] {
+        for (i, name) in names.iter().enumerate() {
+            let srv = server(kind, &["-tls1_3", "-ciphersuites", name]);
+            let now = unix_now();
+            let run = drive(srv.port, "localhost", now);
+            assert_eq!(run.result, Ok(()), "{kind} {name}");
+            assert_eq!(run.suite, Some(SUITES[i].0), "{kind} {name}");
+            assert!(run.response.starts_with(b"HTTP/1.0 200 ok"), "{kind} {name}: {:?}", String::from_utf8_lossy(&run.response));
+            if kind == "ec" && i == 0 {
+                if let Ok(p) = std::env::var("TLS_RECORD_TRACE") {
+                    write_trace(&p, now, &run);
+                }
+            }
+        }
+    }
+
+    // wrong host: the client fails on the certificate and sends bad_certificate (42).
+    let srv = server("ec", &["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-msg"]);
+    let run = drive(srv.port, "example.com", unix_now());
+    assert_eq!(run.result, Err(Error::Certificate(x509::Error::HostnameMismatch)));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let log = std::fs::read_to_string(&srv.log).unwrap();
+    assert!(log.contains("bad certificate") || log.contains("bad_certificate") || log.contains("alert"), "server log: {log}");
+    drop(srv);
+
+    // server wants P-256 only. The client lists only x25519 in supported_groups, so OpenSSL has no
+    // common group and sends handshake_failure (40) rather than a HelloRetryRequest (that path is
+    // covered by server_misbehaves).
+    let srv = server("ec", &["-tls1_3", "-groups", "P-256"]);
+    assert_eq!(drive(srv.port, "localhost", unix_now()).result, Err(Error::Alert(40)));
+    drop(srv);
+
+    // TLS 1.2 only server.
+    let srv = server("ec", &["-tls1_2"]);
+    let r = drive(srv.port, "localhost", unix_now()).result;
+    assert!(r == Err(Error::ProtocolVersion) || r == Err(Error::Alert(70)), "tls1_2 server: {r:?}");
+}
+
+#[test]
+fn trace_replay() {
+    let t = include_str!("data/tls/trace_ec_aes128.txt");
+    let field = |k: &str| -> &str {
+        t.lines().find_map(|l| l.strip_prefix(&format!("{k} "))).unwrap_or_else(|| panic!("no {k}"))
+    };
+    let now: i64 = field("now").parse().unwrap();
+    let mut c = Client::new(field("host"), &unhex(field("random")), &unhex(field("session_id")), &unhex(field("private")), now);
+    let roots = roots();
+    let lines: Vec<(char, Vec<u8>)> = t
+        .lines()
+        .filter_map(|l| {
+            let (d, h) = l.split_once(' ')?;
+            (d == "c" || d == "s").then(|| (d.chars().next().unwrap(), unhex(h)))
+        })
+        .collect();
+    assert!(lines.len() > 4);
+    let mut app = Vec::new();
+    let mut sent = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let (d, b) = &lines[i];
+        if *d == 's' {
+            c.recv(b, &roots).unwrap();
+            app.extend(c.take_app_data());
+            i += 1;
+            let out = c.take_output();
+            if !out.is_empty() {
+                // the client answered this chunk: the recording must show the same bytes next
+                if !sent && c.state() == State::Connected {
+                    sent = true;
+                    c.send(REQUEST).unwrap();
+                    let mut all = out;
+                    all.extend(c.take_output());
+                    assert_eq!(lines[i], ('c', all), "line {i}");
+                } else {
+                    assert_eq!(lines[i], ('c', out), "line {i}");
+                }
+                i += 1;
+            }
+        } else {
+            // client-initiated: the ClientHello first, the final close_notify last
+            let out = if i == 0 {
+                c.take_output()
+            } else {
+                c.close();
+                c.take_output()
+            };
+            assert_eq!(*b, out, "line {i}");
+            i += 1;
+        }
+    }
+    assert!(app.starts_with(b"HTTP/1.0 200 ok"));
+    assert_eq!(c.suite(), Some(Suite::Aes128GcmSha256));
+}
