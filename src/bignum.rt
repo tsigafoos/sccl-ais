@@ -1,0 +1,323 @@
+//! Modular big-number arithmetic for signature verification.
+//! Pure: no I/O. Variable time: for public values only (certificates, signatures, server keys); never pass secrets.
+
+// Numbers are little-endian `u32` limbs. An empty Vec is zero. Results are trimmed of high zero limbs.
+// Moduli are capped at 128 limbs (4096 bits).
+
+use std::cmp::Ordering;
+
+const MAX_LIMBS: usize = 128;
+
+#[never_panics]
+fn limb(a: &[u32], i: usize) -> u32 {
+    *a.get(i).unwrap_or(&0)
+}
+
+#[never_panics]
+fn put(v: &mut Vec<u32>, i: usize, x: u32) {
+    if let Some(s) = v.get_mut(i) {
+        *s = x;
+    }
+}
+
+/// Length of `a` without high zero limbs.
+#[never_panics]
+fn sig_len(a: &[u32]) -> usize {
+    let mut n = a.len();
+    while n > 0 && limb(a, n.wrapping_sub(1)) == 0 {
+        n = n.saturating_sub(1);
+    }
+    n
+}
+
+#[never_panics]
+fn trimmed(a: &[u32]) -> Vec<u32> {
+    a.iter().take(sig_len(a)).copied().collect()
+}
+
+/// `a` as exactly `k` limbs (high limbs dropped, short input zero-extended).
+#[never_panics]
+fn padded(a: &[u32], k: usize) -> Vec<u32> {
+    let mut v = vec![0u32; k];
+    let mut i = 0usize;
+    while i < k {
+        put(&mut v, i, limb(a, i));
+        i = i.saturating_add(1);
+    }
+    v
+}
+
+/// Big-endian bytes to limbs. Leading zero bytes are allowed; the result is trimmed.
+#[never_panics]
+pub fn from_be(b: &[u8]) -> Vec<u32> {
+    let mut v = vec![0u32; b.len().saturating_add(3).wrapping_shr(2)];
+    let mut i = 0usize;
+    while i < b.len() {
+        let x = *b.get(b.len().wrapping_sub(1).wrapping_sub(i)).unwrap_or(&0) as u32;
+        let w = i.wrapping_shr(2);
+        let cur = limb(&v, w);
+        put(&mut v, w, cur | x.wrapping_shl(((i & 3) as u32).wrapping_mul(8) & 31));
+        i = i.saturating_add(1);
+    }
+    let n = sig_len(&v);
+    v.truncate(n);
+    v
+}
+
+/// Exactly `len` big-endian bytes. Limbs that do not fit are dropped; callers make sure they are zero.
+#[never_panics]
+pub fn to_be(a: &[u32], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut i = 0usize;
+    while i < len {
+        let x = limb(a, i.wrapping_shr(2)).wrapping_shr(((i & 3) as u32).wrapping_mul(8) & 31);
+        if let Some(o) = out.get_mut(len.wrapping_sub(1).wrapping_sub(i)) {
+            *o = (x & 0xff) as u8;
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Compare by value, ignoring high zero limbs.
+#[never_panics]
+pub fn cmp(a: &[u32], b: &[u32]) -> Ordering {
+    let (la, lb) = (sig_len(a), sig_len(b));
+    if la != lb {
+        return la.cmp(&lb);
+    }
+    let mut i = la;
+    while i > 0 {
+        i = i.saturating_sub(1);
+        let (x, y) = (limb(a, i), limb(b, i));
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    Ordering::Equal
+}
+
+#[never_panics]
+pub fn is_zero(a: &[u32]) -> bool {
+    sig_len(a) == 0
+}
+
+/// x -= n over x.len() limbs (n padded with zeros). Returns the final borrow.
+#[never_panics]
+fn sub_assign(x: &mut Vec<u32>, n: &[u32]) -> bool {
+    let mut borrow = 0u64;
+    let mut i = 0usize;
+    while i < x.len() {
+        let d = (limb(x, i) as u64).wrapping_sub(limb(n, i) as u64).wrapping_sub(borrow);
+        put(x, i, (d & 0xffff_ffff) as u32);
+        borrow = (d >> 63) & 1;
+        i = i.saturating_add(1);
+    }
+    borrow != 0
+}
+
+/// x += n over x.len() limbs. Returns the final carry.
+#[never_panics]
+fn add_assign(x: &mut Vec<u32>, n: &[u32]) -> bool {
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < x.len() {
+        let s = (limb(x, i) as u64).wrapping_add(limb(n, i) as u64).wrapping_add(carry);
+        put(x, i, (s & 0xffff_ffff) as u32);
+        carry = s >> 32;
+        i = i.saturating_add(1);
+    }
+    carry != 0
+}
+
+/// r = (2*r + bit) mod n, for r < n, both k limbs.
+#[never_panics]
+fn shl1_mod(r: &mut Vec<u32>, n: &[u32], bit: u32) {
+    let mut c = bit & 1;
+    let mut i = 0usize;
+    while i < r.len() {
+        let x = limb(r, i);
+        put(r, i, x.wrapping_shl(1) | c);
+        c = x.wrapping_shr(31);
+        i = i.saturating_add(1);
+    }
+    if c != 0 || cmp(r, n) != Ordering::Less {
+        sub_assign(r, n);
+    }
+}
+
+/// Modulus context for Montgomery arithmetic. Odd modulus of 2..=128 limbs.
+#[derive(Clone, Debug, Drop)]
+pub struct Mont {
+    pub n: Vec<u32>,
+    n0inv: u32,
+    rr: Vec<u32>,
+}
+
+impl Mont {
+    /// None for an even modulus, zero, 1, or more than 128 limbs. `n` is trimmed first.
+    #[never_panics]
+    pub fn new(n: &[u32]) -> Option<Mont> {
+        let n = trimmed(n);
+        let k = n.len();
+        let n0 = limb(&n, 0);
+        if k == 0 || k > MAX_LIMBS || n0 & 1 == 0 || (k == 1 && n0 == 1) {
+            return None;
+        }
+        let mut x = 1u32;
+        let mut i = 0usize;
+        while i < 5 {
+            x = x.wrapping_mul(2u32.wrapping_sub(n0.wrapping_mul(x)));
+            i = i.saturating_add(1);
+        }
+        // R^2 mod n: double 1 a total of 64k times.
+        let mut rr = padded(&[1], k);
+        let mut j = 0usize;
+        while j < k.saturating_mul(64) {
+            shl1_mod(&mut rr, &n, 0);
+            j = j.saturating_add(1);
+        }
+        Some(Mont { n, n0inv: x.wrapping_neg(), rr })
+    }
+
+    #[never_panics]
+    fn k(&self) -> usize {
+        self.n.len()
+    }
+
+    /// `a mod n` for any `a` up to 256 limbs. A longer `a` returns zero.
+    #[never_panics]
+    pub fn reduce(&self, a: &[u32]) -> Vec<u32> {
+        let a = trimmed(a);
+        if a.len() > MAX_LIMBS.saturating_mul(2) {
+            return Vec::new();
+        }
+        if cmp(&a, &self.n) == Ordering::Less {
+            return a;
+        }
+        // Bit-serial long reduction, top bit first.
+        let mut r = vec![0u32; self.k()];
+        let mut i = a.len().saturating_mul(32);
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let bit = limb(&a, i.wrapping_shr(5)).wrapping_shr((i & 31) as u32) & 1;
+            shl1_mod(&mut r, &self.n, bit);
+        }
+        trimmed(&r)
+    }
+
+    /// CIOS Montgomery product a*b/R mod n. `a` and `b` are k limbs, below n.
+    #[never_panics]
+    fn mont_mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let k = self.k();
+        let mut t = vec![0u32; k.saturating_add(2)];
+        let mut i = 0usize;
+        while i < k {
+            let bi = limb(b, i) as u64;
+            let mut c = 0u64;
+            let mut j = 0usize;
+            while j < k {
+                let s = (limb(&t, j) as u64).wrapping_add((limb(a, j) as u64).wrapping_mul(bi)).wrapping_add(c);
+                put(&mut t, j, (s & 0xffff_ffff) as u32);
+                c = s >> 32;
+                j = j.saturating_add(1);
+            }
+            let s = (limb(&t, k) as u64).wrapping_add(c);
+            put(&mut t, k, (s & 0xffff_ffff) as u32);
+            put(&mut t, k.saturating_add(1), (s >> 32) as u32);
+            let m = limb(&t, 0).wrapping_mul(self.n0inv) as u64;
+            let s = (limb(&t, 0) as u64).wrapping_add(m.wrapping_mul(limb(&self.n, 0) as u64));
+            c = s >> 32;
+            j = 1;
+            while j < k {
+                let s = (limb(&t, j) as u64).wrapping_add(m.wrapping_mul(limb(&self.n, j) as u64)).wrapping_add(c);
+                put(&mut t, j.wrapping_sub(1), (s & 0xffff_ffff) as u32);
+                c = s >> 32;
+                j = j.saturating_add(1);
+            }
+            let s = (limb(&t, k) as u64).wrapping_add(c);
+            put(&mut t, k.wrapping_sub(1), (s & 0xffff_ffff) as u32);
+            let hi = limb(&t, k.saturating_add(1)).wrapping_add((s >> 32) as u32);
+            put(&mut t, k, hi);
+            i = i.saturating_add(1);
+        }
+        let over = limb(&t, k) != 0;
+        t.truncate(k);
+        if over || cmp(&t, &self.n) != Ordering::Less {
+            sub_assign(&mut t, &self.n);
+        }
+        t
+    }
+
+    #[never_panics]
+    fn to_mont(&self, a: &[u32]) -> Vec<u32> {
+        let a = padded(&self.reduce(a), self.k());
+        self.mont_mul(&a, &self.rr)
+    }
+
+    #[never_panics]
+    fn from_mont(&self, a: &[u32]) -> Vec<u32> {
+        trimmed(&self.mont_mul(a, &padded(&[1], self.k())))
+    }
+
+    /// `a*b mod n`; inputs are reduced first.
+    /// An input longer than 256 limbs counts as zero (see `reduce`); callers range-check.
+    #[never_panics]
+    pub fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        self.from_mont(&self.mont_mul(&self.to_mont(a), &self.to_mont(b)))
+    }
+
+    /// `(a+b) mod n`; inputs are reduced first.
+    /// An input longer than 256 limbs counts as zero (see `reduce`); callers range-check.
+    #[never_panics]
+    pub fn add(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut x = padded(&self.reduce(a), self.k());
+        let carry = add_assign(&mut x, &self.reduce(b));
+        if carry || cmp(&x, &self.n) != Ordering::Less {
+            sub_assign(&mut x, &self.n);
+        }
+        trimmed(&x)
+    }
+
+    /// `(a-b) mod n`; inputs are reduced first.
+    /// An input longer than 256 limbs counts as zero (see `reduce`); callers range-check.
+    #[never_panics]
+    pub fn sub(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut x = padded(&self.reduce(a), self.k());
+        if sub_assign(&mut x, &self.reduce(b)) {
+            add_assign(&mut x, &self.n);
+        }
+        trimmed(&x)
+    }
+
+    /// `base^exp mod n`, left-to-right square-and-multiply in Montgomery form. `exp` zero gives 1.
+    /// An `exp` longer than 128 limbs returns zero (callers range-check; same rule as `reduce`).
+    #[never_panics]
+    pub fn pow(&self, base: &[u32], exp: &[u32]) -> Vec<u32> {
+        if sig_len(exp) > MAX_LIMBS {
+            return Vec::new();
+        }
+        if sig_len(exp) == 0 {
+            return vec![1u32];
+        }
+        let bm = self.to_mont(base);
+        let mut acc = self.to_mont(&[1]);
+        let mut i = sig_len(exp).saturating_mul(32);
+        while i > 0 {
+            i = i.saturating_sub(1);
+            acc = self.mont_mul(&acc, &acc);
+            if limb(exp, i.wrapping_shr(5)).wrapping_shr((i & 31) as u32) & 1 == 1 {
+                acc = self.mont_mul(&acc, &bm);
+            }
+        }
+        self.from_mont(&acc)
+    }
+
+    /// `a^(n-2) mod n`. Valid only when `n` is prime. `a = 0` gives 0.
+    #[never_panics]
+    pub fn inv_prime(&self, a: &[u32]) -> Vec<u32> {
+        let mut e = self.n.clone();
+        sub_assign(&mut e, &[2]);
+        self.pow(a, &e)
+    }
+}
