@@ -158,8 +158,7 @@ fn plaintext_cap_replay_explicit() {
     assert_eq!(k.open(23, &body), None);
     assert_eq!(k.seq, 0);
     let mut c = Keys12 { suite: suite("cca9"), key: vec![7; 32], iv: vec![1; 12], seq: 0 };
-    let mut nonce = c.iv.clone();
-    nonce[11] ^= 0; // seq 0
+    let nonce = c.iv.clone();
     let body = chacha::seal(&c.key, &nonce, &aad(0, big.len()), &big);
     assert_eq!(c.open(23, &body), None);
     assert_eq!(c.seq, 0);

@@ -189,7 +189,7 @@ docs/specs/2026-12-20-ais-sealed-vault-design.md.
 ## Network
 
 `ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net scan` and
-`ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`; `ais net get URL` (an http:// or https:// GET, native TLS 1.3 or 1.2, roots from `/etc/ais/roots.der`).
+`ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`; `ais net get URL` (an http:// or https:// GET, native TLS 1.3 or 1.2, roots from `/etc/ais/roots.der`). TLS 1.2 uses X25519 key exchange only and requires the extended master secret, so TLS 1.2 servers without them are refused.
 After every lease the clock is set by SNTP (time.cloudflare.com, time.google.com, pool.ntp.org, then the
 gateway); `ais net time` does it by hand. Machines whose hardware clock the kernel can't read (Surface Pro 7)
 would otherwise boot in 1970, and TLS (the Claude link) would refuse every certificate.
@@ -239,7 +239,7 @@ its reason and goes through the same discretion gate as `ais act` (PROCEED runs,
 refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
 25 rounds of actions at most per request.
 
-Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3 and 1.2, `src/tls.rt`), but model calls over https:// still go through curl; `ais net get` and plain-HTTP calls use the native client.
+Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3 and 1.2, `src/tls.rt`).
 A native http:// call can't be stopped with Ctrl-C; it gives up after 600 s. Use an IP address or a full host name for http:// endpoints.
 
 Model calls over HTTPS still go through curl; `ais net get` and plain-HTTP calls use the native client. For the curl path, build with `--curl`, which ships the host's curl and CA bundle. The
