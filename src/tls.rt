@@ -1,0 +1,110 @@
+//! The layer between net.rt's socket loop and tls13.rt. It holds the clock floor and
+//! the SNI host check, splits the randomness, sends the request once the handshake is
+//! done, and gives one-line errors. Pure: no I/O. Stage 4 adds the TLS 1.2 choice here.
+
+use crate::tls13::{Client, State};
+use crate::x509::{self, Cert};
+
+/// Certificates are never checked before 2026-12-22 00:00 UTC. SNTP is unauthenticated:
+/// this floor stops a spoofed clock from reviving certificates that expired before this
+/// code was written. Raise it at each release.
+pub const TIME_FLOOR: i64 = 1_797_897_600;
+
+/// The error when TCP ends before the server's close_notify.
+pub const CUT: &str = "the connection was cut before the TLS close (the answer may be truncated)";
+
+/// One https:// exchange. Holds the request (it carries the API key) until the handshake is done.
+#[derive(Drop)]
+pub struct Session {
+    client: Client,
+    request: Vec<u8>,
+    sent: bool,
+}
+
+/// The SNI name for `host`: lowercase, one trailing dot dropped. Same rule as x509 host
+/// matching (non-empty labels of [a-z0-9_-], last label not numeric), at most 253 bytes.
+/// Err for anything else, with its own message for an IP literal (SNI forbids them).
+#[never_panics]
+pub fn sni_host(host: &str) -> Result<String, String> {
+    let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if h.is_empty() {
+        return Err("https:// needs a host name".to_string());
+    }
+    let b = h.as_bytes();
+    if b.contains(&b':') || x509::numeric_tail(b) {
+        return Err(format!("https:// needs a host name, not an IP address ({h})"));
+    }
+    if b.len() > 253 || !x509::dns_ok(b) {
+        return Err(format!("https:// needs a valid host name ({h})"));
+    }
+    Ok(h)
+}
+
+/// Starts a handshake. `random`: 96 bytes from getrandom (client random, session id,
+/// X25519 key, 32 each). `now`: Unix seconds. Err when the clock is below TIME_FLOOR, the
+/// randomness is not 96 bytes or gives an all-zero key, or the host is not a DNS name.
+#[never_panics]
+pub fn start(host: &str, random: &[u8], now: i64, request: Vec<u8>) -> Result<Session, String> {
+    if now < TIME_FLOOR {
+        return Err("the clock is not set (no time server answered): run `ais net time`, then try again".to_string());
+    }
+    let h = sni_host(host)?;
+    if random.len() != 96 {
+        return Err("no randomness from the kernel".to_string());
+    }
+    // Nested `if let`, not a tuple match: the prover handles these.
+    if let Some(r) = random.get(0..32) {
+        if let Some(s) = random.get(32..64) {
+            if let Some(k) = random.get(64..96) {
+                let client = Client::new(&h, r, s, k, now);
+                if let State::Failed = client.state() {
+                    return Err("bad randomness from the kernel".to_string());
+                }
+                return Ok(Session { client, request, sent: false });
+            }
+        }
+    }
+    Err("no randomness from the kernel".to_string())
+}
+
+impl Session {
+    /// Bytes to write to the socket now: ClientHello, Finished, the request, alerts, close_notify.
+    #[never_panics]
+    pub fn output(&mut self) -> Vec<u8> {
+        self.client.take_output()
+    }
+
+    /// Takes bytes read from the socket; gives decrypted response bytes. Sends the request
+    /// as soon as the handshake completes. Err is fatal: write output() once more (the
+    /// alert), then close the socket.
+    #[never_panics]
+    pub fn feed(&mut self, data: &[u8], roots: &[Cert]) -> Result<Vec<u8>, String> {
+        if let Err(e) = self.client.recv(data, roots) {
+            return Err(e.name().to_string());
+        }
+        if !self.sent && self.closed() {
+            return Err("the server closed the connection before the request was sent".to_string());
+        }
+        if !self.sent && matches!(self.client.state(), State::Connected) {
+            self.sent = true;
+            let r = self.client.send(&self.request);
+            self.request.clear();
+            if let Err(e) = r {
+                return Err(e.name().to_string());
+            }
+        }
+        Ok(self.client.take_app_data())
+    }
+
+    /// True once the server sent close_notify: nothing more will come.
+    #[never_panics]
+    pub fn closed(&self) -> bool {
+        matches!(self.client.state(), State::Closed)
+    }
+
+    /// Queues our close_notify; write output() after.
+    #[never_panics]
+    pub fn close(&mut self) {
+        self.client.close();
+    }
+}

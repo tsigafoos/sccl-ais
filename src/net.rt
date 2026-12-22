@@ -7,6 +7,8 @@ use crate::dns::{self, Answer};
 use crate::http::{self, Parse};
 use crate::sntp;
 use crate::sys;
+use crate::tls;
+use crate::x509;
 use std::fs;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -297,26 +299,52 @@ const READ_MS: u32 = 600_000;
 /// The most a whole call may take, like curl's --max-time 600.
 const TOTAL_MS: u128 = 600_000;
 
-/// One plain-HTTP call: resolve, connect, send, read to the end. Gives (status, body).
-/// https:// is refused here: curl handles it until native TLS lands.
+/// Root certificates for https:// (concatenated DER), written by boot/roots-der.sh.
+pub const ROOTS: &str = "/etc/ais/roots.der";
+
+/// One HTTP call: resolve, connect, send, read to the end. Gives (status, body).
 /// Errors never quote `headers` (they carry the key).
 pub fn fetch(method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
-    let started = SystemTime::now();
+    fetch_with(method, url, headers, body, ROOTS)
+}
+
+/// `fetch`, trusting the roots in `roots_path` for https://.
+/// Errors never quote `headers` or the request (they carry the key).
+pub fn fetch_with(method: &str, url: &str, headers: &str, body: Option<&[u8]>, roots_path: &str) -> Result<(u16, Vec<u8>), String> {
     let u = http::parse_url(url).ok_or(format!("not a valid URL: {url}"))?;
-    if u.https {
-        return Err("https:// is not handled natively yet".to_string());
-    }
     let req = http::request(method, &u, headers, body);
     if req.is_empty() {
         return Err(format!("bad HTTP method: {method}"));
     }
+    let mut roots = Vec::new();
+    let mut session: Option<tls::Session> = None;
+    // The first bytes to send: the ClientHello for https://, else the request itself.
+    let first = if u.https {
+        if now_secs() < tls::TIME_FLOOR as u64 {
+            let _ = sync_clock();
+        }
+        // shortcut: roots parsed per call (ms) instead of once at boot; cache if calls get frequent.
+        roots = x509::parse_roots(&fs::read(roots_path).unwrap_or_default());
+        if roots.is_empty() {
+            return Err(format!("no root certificates in {roots_path}"));
+        }
+        let random = sys::random(96).ok_or("no randomness from the kernel (getrandom failed)".to_string())?;
+        let mut s = tls::start(&u.host, &random, now_secs() as i64, req).map_err(|e| format!("TLS with {}: {e}", u.host))?;
+        let hello = s.output();
+        session = Some(s);
+        hello
+    } else {
+        req
+    };
+    // After any clock sync above: a clock step must not count as elapsed time.
+    let started = SystemTime::now();
     let ips = resolve(&u.host)?;
     let ip = *ips.first().ok_or(format!("{} has no IPv4 address", u.host))?;
     let fd = sys::tcp_connect(ip, u.port, 20_000);
     if fd < 0 {
         return Err(format!("could not connect to {}:{}: {}", u.host, u.port, errno_text(fd)));
     }
-    let w = sys::tcp_write(fd, &req);
+    let w = sys::tcp_write(fd, &first);
     if w < 0 {
         sys::close(fd);
         return Err(format!("could not send to {}:{}: {}", u.host, u.port, errno_text(w)));
@@ -329,15 +357,37 @@ pub fn fetch(method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Res
             break Err(format!("{}:{} sent no complete answer within {} s", u.host, u.port, TOTAL_MS / 1000));
         }
         let wait = (TOTAL_MS - spent).min(READ_MS as u128) as u32;
-        let (got, eof) = match sys::tcp_recv(fd, wait) {
-            Ok(b) => {
-                let e = b.is_empty();
-                (b, e)
-            }
+        let got = match sys::tcp_recv(fd, wait) {
+            Ok(b) => b,
             Err(-110) => continue, // the wait ran out: the deadline check above decides
             Err(e) => break Err(format!("{}:{} broke off the answer: {}", u.host, u.port, errno_text(e))),
         };
-        buf.extend_from_slice(&got);
+        let eof = match session.as_mut() {
+            None => {
+                buf.extend_from_slice(&got);
+                got.is_empty()
+            }
+            // TCP EOF before close_notify: the answer may be truncated, so never trust it.
+            Some(s) if got.is_empty() && !s.closed() => break Err(format!("{}:{}: {}", u.host, u.port, tls::CUT)),
+            Some(_) if got.is_empty() => true,
+            Some(s) => match s.feed(&got, &roots) {
+                Err(e) => {
+                    let _ = sys::tcp_write(fd, &s.output()); // best effort: the alert
+                    break Err(format!("TLS with {}: {e}", u.host));
+                }
+                Ok(data) => {
+                    let out = s.output();
+                    if !out.is_empty() {
+                        let w = sys::tcp_write(fd, &out);
+                        if w < 0 {
+                            break Err(format!("could not send to {}:{}: {}", u.host, u.port, errno_text(w)));
+                        }
+                    }
+                    buf.extend_from_slice(&data);
+                    s.closed()
+                }
+            },
+        };
         match http::parse_response(&buf, eof) {
             Parse::Done(code, b) => break Ok((code, b)),
             Parse::Bad(why) => break Err(format!("bad answer from {}:{}: {why}", u.host, u.port)),
@@ -346,6 +396,10 @@ pub fn fetch(method: &str, url: &str, headers: &str, body: Option<&[u8]>) -> Res
             Parse::More => {}
         }
     };
+    if let Some(s) = session.as_mut() {
+        s.close();
+        let _ = sys::tcp_write(fd, &s.output()); // best effort: our close_notify
+    }
     sys::close(fd);
     result
 }

@@ -67,6 +67,8 @@ unsafe extern "C" {
     safe fn rsh_tcp_write(fd: i32, data: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_tcp_connect(ip: &[u8], port: u32, ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_getrandom(buf: &mut [u8]) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -253,6 +255,12 @@ pub fn tcp_read(fd: i32, ms: u32) -> Vec<u8> {
 /// Writes all of `data`. Gives 0, or -errno.
 pub fn tcp_write(fd: i32, data: &[u8]) -> i32 {
     rsh_tcp_write(fd, data)
+}
+
+/// `n` bytes from the kernel's CSPRNG, or None. Never a partial or zero-filled buffer.
+pub fn random(n: usize) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    if rsh_getrandom(&mut b) == 0 { Some(b) } else { None }
 }
 
 /// Connects to ip:port, waiting up to `ms`. Gives the socket, or -errno (-110 on timeout).

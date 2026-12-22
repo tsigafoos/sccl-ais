@@ -699,7 +699,7 @@ fn label_byte(b: u8) -> bool {
 /// True if `name` is one or more non-empty labels of `label_byte`s separated by single dots.
 /// Rejects empty names, empty labels, '*', NUL and non-ASCII bytes.
 #[never_panics]
-fn dns_ok(name: &[u8]) -> bool {
+pub fn dns_ok(name: &[u8]) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -761,7 +761,7 @@ fn first_dot(s: &[u8]) -> Option<usize> {
 
 /// True if the last label of `s` is all digits (an IPv4 literal; no TLD is numeric).
 #[never_panics]
-fn numeric_tail(s: &[u8]) -> bool {
+pub fn numeric_tail(s: &[u8]) -> bool {
     let mut i = s.len();
     while i > 0 {
         i = i.saturating_sub(1);
