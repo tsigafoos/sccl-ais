@@ -104,7 +104,7 @@ rsh:/# exit
 | Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
-No module's results are specified yet: "never panics" is the whole claim. `boot/proof-status.sh` regenerates the rows above.
+No module's results are specified yet: "never panics" is the whole claim. `boot/proof-status.sh` regenerates the rows above. The crypto modules (SHA-2, HMAC, HKDF, ChaCha20-Poly1305) avoid secret-dependent branches and table lookups, but they are not side-channel audited, and correctness is tested against published vectors, not proven.
 
 Next steps up the proof ladder: mark the parser and /proc readers `#[never_panics]` (no crash on any input), then `#[total]` for the parser, then a spec for `lex` and `parse` (for example, words round-trip).
 

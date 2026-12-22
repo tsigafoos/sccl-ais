@@ -102,6 +102,7 @@ fn aead_bad_lengths_and_empty() {
     let (k, n, aad) = aead_inputs();
     assert!(chacha::seal(&k[..31], &n, &aad, b"x").is_empty());
     assert!(chacha::seal(&k, &n[..11], &aad, b"x").is_empty());
+    assert_eq!(chacha::open(&k, &n[..11], &aad, &unhex(AEAD)), None);
     assert_eq!(chacha::open(&k[..31], &n, &aad, &unhex(AEAD)), None);
     let e = chacha::seal(&k, &n, b"", b"");
     assert_eq!(e.len(), 16);

@@ -195,6 +195,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// ChaCha20-Poly1305 seal: ciphertext || 16-byte tag. Empty on bad key or nonce length.
+/// Plaintext must stay under 2^38 bytes (RFC 8439 2.8); past that the block counter wraps. TLS records are far smaller.
 #[never_panics]
 pub fn seal(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     if key.len() != 32 || nonce.len() != 12 {
