@@ -229,7 +229,8 @@ Any small `.txt` holding a bare key with a known prefix (sk-ant-, sk-, xai-) wor
 
 Keys live only in the vault, one file per provider (`/vault/intel/PROVIDER.key`, 0600), never in `ais.conf` or the
 image. `ais link` (status), `ais link setup` (at the keyboard), `ais link model` (pick again from the live list),
-`ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`.
+`ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`,
+`ais link curl` and `ais link native` (the model-call transport).
 
 A claude.ai, ChatGPT or Grok chat subscription is not an API key, and those providers don't allow other apps to use
 one. Anthropic's Max, Ultra and Team plans include monthly API credits you can claim in a Console account.

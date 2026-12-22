@@ -9,7 +9,6 @@ mod sys {
     pub fn umount(_: &str) -> i32 { 0 }
 }
 mod net {
-    pub fn clock_unset() -> bool { false }
     pub fn sync_clock() -> Result<(String, i64), String> { Err("stand-in".into()) }
     pub fn now_secs() -> u64 { 1_900_000_000 }
     thread_local! {
