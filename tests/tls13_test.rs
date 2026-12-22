@@ -383,7 +383,7 @@ fn hello_bytes() {
         v
     };
     assert_eq!(take(1), [1]);
-    assert_eq!(take(3), [0, 0, 207]);
+    assert_eq!(take(3), [0, 0, 211]);
     assert_eq!(take(2), [3, 3]);
     assert_eq!(take(32), [1; 32]);
     assert_eq!(take(1), [32]);
@@ -394,13 +394,14 @@ fn hello_bytes() {
     assert_eq!(take(6), [0xc0, 0x2b, 0xc0, 0x2c, 0xcc, 0xa9]);
     assert_eq!(take(6), [0xc0, 0x2f, 0xc0, 0x30, 0xcc, 0xa8]);
     assert_eq!(take(2), [1, 0]);
-    assert_eq!(take(2), [0, 116]);
+    assert_eq!(take(2), [0, 120]);
     // server_name
     assert_eq!(take(4), [0, 0, 0, 16]);
     assert_eq!(take(5), [0, 14, 0, 0, 11]);
     assert_eq!(take(11), b"example.com");
     // supported_groups
-    assert_eq!(take(8), [0, 10, 0, 4, 0, 2, 0, 0x1d]);
+    // supported_groups: x25519, secp256r1, secp384r1
+    assert_eq!(take(12), [0, 10, 0, 8, 0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]);
     // ec_point_formats: uncompressed only
     assert_eq!(take(6), [0, 11, 0, 2, 1, 0]);
     // signature_algorithms
@@ -416,10 +417,10 @@ fn hello_bytes() {
     // renegotiation_info: empty renegotiated_connection
     assert_eq!(take(5), [0xff, 1, 0, 1, 0]);
     assert_eq!(p, m.len());
-    assert_eq!(m.len(), 211);
+    assert_eq!(m.len(), 215);
 
     let mut c = Client::new("example.com", &[1; 32], &[2; 32], &[0x11; 32], NOW);
-    assert_eq!(c.take_output(), [vec![22, 3, 1, 0, 211], m].concat());
+    assert_eq!(c.take_output(), [vec![22, 3, 1, 0, 215], m].concat());
     assert_eq!(c.take_output(), Vec::<u8>::new());
     assert_eq!(c.state(), State::WaitServerHello);
     assert_eq!(c.suite(), None);
@@ -1407,10 +1408,16 @@ fn live_openssl() {
     assert!(log.contains("bad certificate") || log.contains("bad_certificate") || log.contains("alert"), "server log: {log}");
     drop(srv);
 
-    // server wants P-256 only. The client lists only x25519 in supported_groups, so OpenSSL has no
-    // common group and sends handshake_failure (40) rather than a HelloRetryRequest (that path is
-    // covered by server_misbehaves).
+    // server wants P-256 only. The client lists P-256 in supported_groups but sends only an x25519
+    // key_share, so OpenSSL sends a HelloRetryRequest, which the client refuses without an alert.
     let srv = server("ec", &["-tls1_3", "-groups", "P-256"]);
+    let run = drive(srv.port, "localhost", unix_now());
+    assert_eq!(run.result, Err(Error::HelloRetryRequest));
+    assert_eq!(run.trace.iter().filter(|(d, _)| *d == 'c').count(), 1);
+    drop(srv);
+
+    // server wants P-521 only, which we do not list: no common group, handshake_failure (40).
+    let srv = server("ec", &["-tls1_3", "-groups", "P-521"]);
     assert_eq!(drive(srv.port, "localhost", unix_now()).result, Err(Error::Alert(40)));
     drop(srv);
 
@@ -1422,11 +1429,13 @@ fn live_openssl() {
     assert_eq!(run.trace.iter().filter(|(d, _)| *d == 'c').count(), 1);
     drop(srv);
 
-    // TLS 1.2 only server, ECDSA P-256 leaf: OpenSSL 4.1.1 needs the leaf's curve in
-    // supported_groups for a TLS 1.2 ECDSA suite (RFC 8422 5.1); we list x25519 only, so it
-    // sends handshake_failure (40).
+    // TLS 1.2 only server, ECDSA P-256 leaf: OpenSSL needs the leaf's curve in supported_groups
+    // for a TLS 1.2 ECDSA suite (RFC 8422 5.1). We list P-256, so it hands off too.
     let srv = server("ec", &["-tls1_2"]);
-    assert_eq!(drive(srv.port, "localhost", unix_now()).result, Err(Error::Alert(40)));
+    let run = drive(srv.port, "localhost", unix_now());
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.state, State::Tls12);
+    assert_eq!(run.trace.iter().filter(|(d, _)| *d == 'c').count(), 1);
 }
 
 #[test]

@@ -440,7 +440,9 @@ pub fn client_hello(host: &str, random: &[u8], session_id: &[u8], x25519_public:
     let mut names: Vec<u8> = Vec::new();
     put_vec(&mut names, &name, 2);
     extension(&mut ext, 0, &names);
-    extension(&mut ext, 10, &[0, 2, 0, 0x1d]);
+    // x25519, secp256r1, secp384r1: in TLS 1.2 this list also bounds the ECDSA certificate's curve
+    // (RFC 8422 5.1). The key_share stays x25519 only.
+    extension(&mut ext, 10, &[0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]);
     extension(&mut ext, 11, &[1, 0]);
     let mut algs: Vec<u8> = Vec::new();
     for a in SIG_SCHEMES.iter() {
