@@ -37,6 +37,7 @@ mod qr;
 mod query;
 mod query_out;
 mod report;
+mod rsa;
 mod seal;
 mod sha2;
 mod skills;
