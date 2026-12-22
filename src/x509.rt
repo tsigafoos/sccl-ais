@@ -897,6 +897,35 @@ struct Frame {
     next: usize,
 }
 
+/// Key equality; the derived `PartialEq` of `PublicKey` and `Curve` is not proven never to panic.
+#[never_panics]
+fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
+    match a {
+        PublicKey::Ec(ca, pa) => match b {
+            PublicKey::Ec(cb, pb) => {
+                let same_curve = match ca {
+                    Curve::P256 => matches_p256(*cb),
+                    Curve::P384 => !matches_p256(*cb),
+                };
+                same_curve && pa == pb
+            }
+            PublicKey::Rsa(_, _) => false,
+        },
+        PublicKey::Rsa(na, ea) => match b {
+            PublicKey::Rsa(nb, eb) => na == nb && ea == eb,
+            PublicKey::Ec(_, _) => false,
+        },
+    }
+}
+
+#[never_panics]
+fn matches_p256(c: Curve) -> bool {
+    match c {
+        Curve::P256 => true,
+        Curve::P384 => false,
+    }
+}
+
 /// True if a certificate with `c`'s subject and key is already on the path (loop guard).
 #[never_panics]
 fn on_path(certs: &[Option<Cert>], stack: &[Frame], c: &Cert) -> bool {
@@ -904,7 +933,7 @@ fn on_path(certs: &[Option<Cert>], stack: &[Frame], c: &Cert) -> bool {
     while i < stack.len() {
         if let Some(f) = stack.get(i) {
             if let Some(Some(p)) = certs.get(f.cert) {
-                if p.subject == c.subject && p.key == c.key {
+                if p.subject == c.subject && same_key(&p.key, &c.key) {
                     return true;
                 }
             }
@@ -989,7 +1018,7 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Cert], host: &str, now: i64) -> 
             if a.subject != child.issuer {
                 continue;
             }
-            if child.sig_alg == SigAlg::Other {
+            if let SigAlg::Other = child.sig_alg {
                 note(&mut best, depth, Error::UnsupportedAlgorithm);
                 continue;
             }
@@ -1026,7 +1055,7 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Cert], host: &str, now: i64) -> 
                 note(&mut best, depth, e);
                 continue;
             }
-            if child.sig_alg == SigAlg::Other {
+            if let SigAlg::Other = child.sig_alg {
                 note(&mut best, depth, Error::UnsupportedAlgorithm);
                 continue;
             }
