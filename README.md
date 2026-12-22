@@ -240,7 +240,7 @@ refused), and lands in the papertrail as `agent`. Output it reads goes back to t
 Plain `http://` endpoints (Ollama on your network) use AIS's own HTTP client, written in Rattle. `net::fetch` also speaks https:// natively (TLS 1.3, `src/tls.rt`), but model calls over https:// still go through curl until stage 5.
 A native http:// call can't be stopped with Ctrl-C; it gives up after 600 s. Use an IP address or a full host name for http:// endpoints.
 
-HTTPS goes through curl for now (own TLS later): build with `--curl`, which ships the host's curl and CA bundle. The
+Model calls over HTTPS go through curl until stage 5 (the rest is native): build with `--curl`, which ships the host's curl and CA bundle. The
 key reaches curl through a 0600 header file in RAM, removed after each call, so it is never on a command line. Requests
 use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a
 model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:

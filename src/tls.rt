@@ -3,7 +3,7 @@
 //! done, and gives one-line errors. Pure: no I/O. Stage 4 adds the TLS 1.2 choice here.
 
 use crate::tls13::{Client, State};
-use crate::x509::Cert;
+use crate::x509::{self, Cert};
 
 /// Certificates are never checked before 2026-12-22 00:00 UTC. SNTP is unauthenticated:
 /// this floor stops a spoofed clock from reviving certificates that expired before this
@@ -21,16 +21,21 @@ pub struct Session {
     sent: bool,
 }
 
-/// The SNI name for `host`: lowercase, one trailing dot dropped. Err for an empty name or
-/// an IP literal (SNI forbids them, and x509 matches DNS names only).
+/// The SNI name for `host`: lowercase, one trailing dot dropped. Same rule as x509 host
+/// matching (non-empty labels of [a-z0-9_-], last label not numeric), at most 253 bytes.
+/// Err for anything else, with its own message for an IP literal (SNI forbids them).
 #[never_panics]
 pub fn sni_host(host: &str) -> Result<String, String> {
     let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     if h.is_empty() {
         return Err("https:// needs a host name".to_string());
     }
-    if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    let b = h.as_bytes();
+    if b.contains(&b':') || x509::numeric_tail(b) {
         return Err(format!("https:// needs a host name, not an IP address ({h})"));
+    }
+    if b.len() > 253 || !x509::dns_ok(b) {
+        return Err(format!("https:// needs a valid host name ({h})"));
     }
     Ok(h)
 }
@@ -47,15 +52,19 @@ pub fn start(host: &str, random: &[u8], now: i64, request: Vec<u8>) -> Result<Se
     if random.len() != 96 {
         return Err("no randomness from the kernel".to_string());
     }
-    let (r, s, k) = match (random.get(0..32), random.get(32..64), random.get(64..96)) {
-        (Some(r), Some(s), Some(k)) => (r, s, k),
-        _ => return Err("no randomness from the kernel".to_string()),
-    };
-    let client = Client::new(&h, r, s, k, now);
-    if client.state() == State::Failed {
-        return Err("bad randomness from the kernel".to_string());
+    // Nested `if let`, not a tuple match: the prover handles these.
+    if let Some(r) = random.get(0..32) {
+        if let Some(s) = random.get(32..64) {
+            if let Some(k) = random.get(64..96) {
+                let client = Client::new(&h, r, s, k, now);
+                if let State::Failed = client.state() {
+                    return Err("bad randomness from the kernel".to_string());
+                }
+                return Ok(Session { client, request, sent: false });
+            }
+        }
     }
-    Ok(Session { client, request, sent: false })
+    Err("no randomness from the kernel".to_string())
 }
 
 impl Session {
@@ -73,7 +82,10 @@ impl Session {
         if let Err(e) = self.client.recv(data, roots) {
             return Err(e.name().to_string());
         }
-        if !self.sent && self.client.state() == State::Connected {
+        if !self.sent && self.closed() {
+            return Err("the server closed the connection before the request was sent".to_string());
+        }
+        if !self.sent && matches!(self.client.state(), State::Connected) {
             self.sent = true;
             let r = self.client.send(&self.request);
             self.request.clear();
@@ -87,7 +99,7 @@ impl Session {
     /// True once the server sent close_notify: nothing more will come.
     #[never_panics]
     pub fn closed(&self) -> bool {
-        self.client.state() == State::Closed
+        matches!(self.client.state(), State::Closed)
     }
 
     /// Queues our close_notify; write output() after.

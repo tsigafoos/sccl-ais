@@ -35,6 +35,15 @@ fn sni_host_rules() {
     assert!(tls::sni_host(".").is_err());
     assert!(tls::sni_host("100.125.182.76").is_err());
     assert!(tls::sni_host("::1").is_err());
+    // Same rule as x509 host matching, plus the 253-byte DNS limit.
+    assert_eq!(tls::sni_host("My-Host_1.Example.com").unwrap(), "my-host_1.example.com");
+    for bad in ["a..b", ".x", "*.x", "a b", "a/b", "127.1", "0x7f.1", "example.123"] {
+        assert!(tls::sni_host(bad).is_err(), "{bad}");
+    }
+    assert!(tls::sni_host("0x7f.1").unwrap_err().contains("IP address"));
+    let long = format!("{}.com", "a".repeat(249)); // 253 bytes; like x509, no 63-byte label limit
+    assert!(tls::sni_host(&long).is_ok());
+    assert!(tls::sni_host(&format!("a{long}")).is_err()); // 254 bytes
 }
 
 #[test]
@@ -105,6 +114,41 @@ fn trace_through_session() {
     }
     assert_eq!(app, r);
     assert!(s.closed());
+    // The server's close_notify does not set tls13's close_sent: our close() still queues
+    // one encrypted close_notify (an application_data record on the wire).
+    s.close();
+    let out = s.output();
+    assert_eq!(out.first(), Some(&23u8));
+    assert_eq!(out.len(), 5 + 2 + 1 + 16); // one record: header, alert, inner type, tag
+    s.close();
+    assert!(s.output().is_empty()); // once only
+}
+
+/// Server Finished, the response and close_notify in one read: the request was never
+/// sent, so the session refuses instead of returning a response to nothing.
+#[test]
+fn server_close_before_request_is_an_error() {
+    let (mut s, lines, _) = load();
+    let _ = s.output();
+    let all: Vec<u8> = lines.iter().filter(|(d, _)| *d == 's').flat_map(|(_, b)| b.clone()).collect();
+    let e = s.feed(&all, &roots()).err().unwrap();
+    assert!(e.contains("before the request was sent"), "{e}");
+    assert!(!s.output().windows(REQUEST.len()).any(|w| w == REQUEST)); // sealed anyway; not sent at all
+}
+
+/// Unknown root: a named error and exactly one alert record, no application data after it.
+#[test]
+fn unknown_root_gives_one_alert() {
+    let (mut s, lines, _) = load();
+    let _ = s.output();
+    let first = &lines.iter().find(|(d, _)| *d == 's').unwrap().1;
+    let e = s.feed(first, &[]).err().unwrap();
+    assert!(e.contains("unknown root"), "{e}");
+    let out = s.output();
+    assert!(out.len() > 5);
+    let len = u16::from_be_bytes([out[3], out[4]]) as usize;
+    assert_eq!(out.len(), 5 + len, "one record only");
+    assert_eq!(len, 2 + 1 + 16); // an encrypted alert (handshake keys), not the request
 }
 
 /// TCP EOF before close_notify: closed() is false, so net.rt reports tls::CUT.
@@ -134,5 +178,5 @@ fn bad_server_bytes_give_named_error() {
     let e = s.feed(&[21, 3, 3, 0, 2, 2, 40], &[]).err().unwrap(); // plaintext fatal alert 40
     assert!(e.contains("handshake_failure"), "{e}");
     let _ = s.output(); // the alert, if any; must not panic
-    assert!(s.feed(&[1, 2, 3], &[]).is_err());
+    assert_eq!(s.feed(&[1, 2, 3], &[]).err().unwrap(), e); // latched: the same error again
 }

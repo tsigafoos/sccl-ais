@@ -201,13 +201,14 @@ for f in "${firmware[@]}"; do
   echo "firmware: $name"
 done
 
-# Sample files for `ais inspect` (read-only demo data).
 here=$(cd "$(dirname "$0")/.." && pwd)
 
 # Root certificates for native https:// (net.rt), as concatenated DER. Always shipped.
 ca=$(ca_bundle)
 mkdir -p "$root/etc/ais"
 bash "$here/boot/roots-der.sh" "$ca" "$root/etc/ais/roots.der"
+
+# Sample files for `ais inspect` (read-only demo data).
 if [ -d "$here/samples" ]; then
   mkdir -p "$root/samples" && cp "$here"/samples/*.csv "$root/samples/"
 fi
