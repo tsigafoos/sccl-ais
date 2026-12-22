@@ -65,6 +65,8 @@ unsafe extern "C" {
     safe fn rsh_tcp_read(fd: i32, buf: &mut [u8], ms: u32) -> i32;
     #[unconfined]
     safe fn rsh_tcp_write(fd: i32, data: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_tcp_connect(ip: &[u8], port: u32, ms: u32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -251,4 +253,20 @@ pub fn tcp_read(fd: i32, ms: u32) -> Vec<u8> {
 /// Writes all of `data`. Gives 0, or -errno.
 pub fn tcp_write(fd: i32, data: &[u8]) -> i32 {
     rsh_tcp_write(fd, data)
+}
+
+/// Connects to ip:port, waiting up to `ms`. Gives the socket, or -errno (-110 on timeout).
+pub fn tcp_connect(ip: [u8; 4], port: u16, ms: u32) -> i32 {
+    rsh_tcp_connect(&ip, port as u32, ms)
+}
+
+/// Waits up to `ms` for bytes. Ok(empty) at end of stream, Err(-110) on timeout, Err(-errno).
+pub fn tcp_recv(fd: i32, ms: u32) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; 16384];
+    let n = rsh_tcp_read(fd, &mut buf, ms);
+    if n < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
 }
