@@ -315,3 +315,141 @@ impl Aes {
         out
     }
 }
+
+/// Big-endian u64 at byte offset `j`; missing bytes read as 0 (this is GCM's zero padding).
+#[never_panics]
+fn be64(b: &[u8], j: usize) -> u64 {
+    let mut r = 0u64;
+    let mut k = 0usize;
+    while k < 8 {
+        r = (r << 8) | *b.get(j.saturating_add(k)).unwrap_or(&0) as u64;
+        k = k.saturating_add(1);
+    }
+    r
+}
+
+/// GF(2^128) multiply, SP 800-38D Algorithm 1 on (high, low) halves. Masks only: no branch on data bits.
+#[never_panics]
+fn gf_mul(x: (u64, u64), h: (u64, u64)) -> (u64, u64) {
+    let (mut zh, mut zl) = (0u64, 0u64);
+    let (mut vh, mut vl) = h;
+    let mut i = 0u32;
+    while i < 128 {
+        let w = if i < 64 { x.0 } else { x.1 };
+        let m = 0u64.wrapping_sub(w.wrapping_shr(63u32.wrapping_sub(i & 63)) & 1);
+        zh ^= vh & m;
+        zl ^= vl & m;
+        let r = 0u64.wrapping_sub(vl & 1);
+        vl = (vl >> 1) | (vh << 63);
+        vh = (vh >> 1) ^ (0xe1u64 << 56 & r);
+        i = i.saturating_add(1);
+    }
+    (zh, zl)
+}
+
+/// Fold `data`, zero-padded to 16-byte blocks, into the GHASH state `y`.
+#[never_panics]
+fn ghash_absorb(y: (u64, u64), h: (u64, u64), data: &[u8]) -> (u64, u64) {
+    let mut y = y;
+    let mut i = 0usize;
+    while i < data.len() {
+        y = gf_mul((y.0 ^ be64(data, i), y.1 ^ be64(data, i.saturating_add(8))), h);
+        i = i.saturating_add(16);
+    }
+    y
+}
+
+/// GHASH over aad, ct and the block of both bit lengths.
+#[never_panics]
+fn ghash(h: (u64, u64), aad: &[u8], ct: &[u8]) -> (u64, u64) {
+    let y = ghash_absorb((0, 0), h, aad);
+    let y = ghash_absorb(y, h, ct);
+    let a = (aad.len() as u64).wrapping_mul(8);
+    let c = (ct.len() as u64).wrapping_mul(8);
+    gf_mul((y.0 ^ a, y.1 ^ c), h)
+}
+
+/// Counter block: nonce || 32-bit big-endian counter.
+#[never_panics]
+fn counter_block(nonce: &[u8], ctr: u32) -> Vec<u8> {
+    let mut b = nonce.to_vec();
+    b.extend_from_slice(&ctr.to_be_bytes());
+    b
+}
+
+/// CTR keystream from counter 2 (inc32(J0)) XORed into `data`; the last partial block truncates.
+#[never_panics]
+fn ctr(aes: &Aes, nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut c = 2u32;
+    for chunk in data.chunks(16) {
+        let ks = aes.encrypt_block(&counter_block(nonce, c));
+        for (x, k) in chunk.iter().zip(ks.iter()) {
+            out.push(x ^ k);
+        }
+        c = c.wrapping_add(1);
+    }
+    out
+}
+
+/// Tag = E(K, J0) XOR GHASH(H, aad, ct).
+#[never_panics]
+fn tag_for(aes: &Aes, nonce: &[u8], aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let hb = aes.encrypt_block(&[0u8; 16]);
+    let s = ghash((be64(&hb, 0), be64(&hb, 8)), aad, ct);
+    let mut sb = Vec::new();
+    sb.extend_from_slice(&s.0.to_be_bytes());
+    sb.extend_from_slice(&s.1.to_be_bytes());
+    let ek = aes.encrypt_block(&counter_block(nonce, 1));
+    let mut tag = Vec::new();
+    for (x, y) in ek.iter().zip(sb.iter()) {
+        tag.push(x ^ y);
+    }
+    tag
+}
+
+/// Constant-time equality: OR of XORs, one decision at the end.
+#[never_panics]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
+/// AES-GCM seal: ciphertext || 16-byte tag. Empty unless the key is 16 or 32 bytes and the nonce 12.
+/// Plaintext must stay under 2^36 - 32 bytes (SP 800-38D); past that the counter wraps. TLS records are far smaller.
+#[never_panics]
+pub fn seal(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    if nonce.len() != 12 {
+        return Vec::new();
+    }
+    let aes = match Aes::new(key) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    let mut out = ctr(&aes, nonce, plaintext);
+    let tag = tag_for(&aes, nonce, aad, &out);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// Verify the tag, then decrypt. None on bad lengths or tag mismatch.
+#[never_panics]
+pub fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    if nonce.len() != 12 || sealed.len() < 16 {
+        return None;
+    }
+    let aes = Aes::new(key)?;
+    let split = sealed.len().saturating_sub(16);
+    let ct = sealed.get(..split)?;
+    let tag = sealed.get(split..)?;
+    if !ct_eq(&tag_for(&aes, nonce, aad, ct), tag) {
+        return None;
+    }
+    Some(ctr(&aes, nonce, ct))
+}
