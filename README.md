@@ -242,7 +242,7 @@ refused), and lands in the papertrail as `agent`. Output it reads goes back to t
 
 Model calls use AIS's own HTTP client, written in Rattle: plain `http://` (Ollama on your network) and `https://`
 (TLS 1.3 and 1.2, `src/tls.rt`) alike, so the key stays in memory. A native call can't be stopped with Ctrl-C; it gives
-up after 600 s. Use an IP address or a full host name for http:// endpoints. `ais link status` shows the transport.
+up after 600 s. Use an IP address or a full host name for http:// endpoints. Cloud providers need https://. `ais link status` shows the transport.
 
 For one release, `ais link curl` switches model calls back to curl (`ais link native` returns); it needs an image built
 with `--curl`, which ships the host's curl and CA bundle. On that path the key reaches curl through a 0600 header file

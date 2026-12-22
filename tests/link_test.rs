@@ -106,6 +106,20 @@ fn https_endpoints_use_the_native_client_too() {
 }
 
 #[test]
+fn from_conf_refuses_http_for_https_providers() {
+    let c = |p: &str, e: &str| {
+        let mut conf = std::collections::BTreeMap::new();
+        for (k, v) in [("provider", p), ("endpoint", e), ("model", "m")] { conf.insert(k.to_string(), v.to_string()); }
+        link::from_conf(&conf).map(|_| ())
+    };
+    assert!(c("anthropic", "http://api.anthropic.com").unwrap_err().contains("https://"));
+    // No key exists in the test sandbox, so a passing endpoint ends at "no key yet", never at the https rule.
+    assert!(c("anthropic", "https://proxy.example").unwrap_err().contains("key yet"));
+    assert!(c("custom", "http://10.0.0.5:8080/v1").is_ok());
+    assert!(c("ollama", "http://localhost:11434").is_ok());
+}
+
+#[test]
 fn from_conf_reads_the_transport() {
     let mut conf = std::collections::BTreeMap::new();
     conf.insert("provider".to_string(), "ollama".to_string());

@@ -68,6 +68,7 @@ fn validates_each_provider() {
     assert!(v("provider=ollama-cloud").is_err(), "cloud needs a key");
     assert_eq!(v("provider=ollama-cloud&key=0123456789abcdef.abc").unwrap().endpoint, "https://ollama.com/v1");
     assert_eq!(v("provider=xai&key=xai-abcdefghijklmnop").unwrap().endpoint, "https://api.x.ai/v1");
+    assert!(v("provider=xai&key=xai-abcdefghijklmnop&endpoint=http://api.x.ai/v1").unwrap_err().contains("https://"));
     assert!(v("provider=nobody&key=x").is_err());
     assert!(v("provider=xai&key=xai-abcdefghijklmnop&model=two words").is_err());
 }

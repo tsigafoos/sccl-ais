@@ -79,6 +79,7 @@ pub fn from_conf(conf: &BTreeMap<String, String>) -> Result<Link, String> {
     if endpoint.is_empty() {
         return Err(format!("{} needs an endpoint; run: ais link setup", p.name));
     }
+    provider::https_only(p, &endpoint)?;
     let model = conf.get("model").cloned().filter(|m| !m.is_empty()).unwrap_or_else(|| p.model.to_string());
     if model.is_empty() {
         return Err("no model chosen; run: ais link setup".to_string());
@@ -186,6 +187,7 @@ fn curl() -> Option<&'static str> {
 }
 
 pub const NO_CURL: &str = "curl is not in this image (build-initramfs.sh --curl)";
+const NO_CURL_CALL: &str = "curl is not in this image (build-initramfs.sh --curl); back to native: ais link native";
 
 /// Whether the curl fallback can run here.
 pub fn has_curl() -> bool {
@@ -204,7 +206,7 @@ pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String)
             .map_err(|e| format!("no answer from {}: {e}", link.endpoint))?;
         return Ok((code, String::from_utf8_lossy(&bytes).into_owned()));
     }
-    let curl = curl().ok_or(NO_CURL)?;
+    let curl = curl().ok_or(NO_CURL_CALL)?;
     let https = link.endpoint.starts_with("https://");
     // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.
     if https && net::now_secs() < tls::TIME_FLOOR as u64 {
