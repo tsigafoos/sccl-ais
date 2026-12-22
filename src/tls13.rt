@@ -20,7 +20,7 @@ const HRR_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16,
     0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
-const SIG_SCHEMES: [u16; 8] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601];
+pub const SIG_SCHEMES: [u16; 8] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Suite {
@@ -261,6 +261,8 @@ pub enum Error {
     UnsupportedExtension,
     DecryptError,
     Closed,
+    Downgrade,
+    NoExtendedMasterSecret,
 }
 
 impl Error {
@@ -268,7 +270,7 @@ impl Error {
     pub fn name(self) -> &'static str {
         match self {
             Error::HelloRetryRequest => "server sent HelloRetryRequest (not supported)",
-            Error::ProtocolVersion => "server does not speak TLS 1.3",
+            Error::ProtocolVersion => "server speaks neither TLS 1.3 nor TLS 1.2",
             Error::Alert(d) => alert_name(d),
             Error::Certificate(e) => e.name(),
             Error::ClientCertRequested => "server asked for a client certificate (not supported)",
@@ -280,6 +282,8 @@ impl Error {
             Error::UnsupportedExtension => "server sent an extension that was not offered",
             Error::DecryptError => "server signature or Finished check failed",
             Error::Closed => "TLS connection closed",
+            Error::Downgrade => "server signalled a TLS downgrade (possible attack)",
+            Error::NoExtendedMasterSecret => "server does not support the extended master secret",
         }
     }
 }
@@ -321,7 +325,7 @@ fn alert_name(d: u8) -> &'static str {
 
 /// The alert for a certificate path failure.
 #[never_panics]
-fn cert_alert(e: x509::Error) -> u8 {
+pub fn cert_alert(e: x509::Error) -> u8 {
     match e {
         x509::Error::Expired | x509::Error::NotYetValid => 45,
         x509::Error::UnknownIssuer => 48,
@@ -343,11 +347,30 @@ pub enum State {
     /// is a failure (Error::Alert(0)).
     Closed,
     Failed,
+    /// The server chose TLS 1.2: take_handoff() gives the state for the tls12 module.
+    Tls12,
+}
+
+/// Everything the TLS 1.2 client needs to continue after a TLS 1.2 ServerHello.
+#[derive(Drop)]
+pub struct Handoff {
+    /// Our ClientHello handshake message (with its 4-byte header).
+    pub hello: Vec<u8>,
+    /// The ServerHello handshake message.
+    pub server_hello: Vec<u8>,
+    /// Handshake bytes already de-framed after the ServerHello.
+    pub hs_rest: Vec<u8>,
+    /// Raw bytes not yet parsed into records.
+    pub records: Vec<u8>,
+    /// The X25519 private key.
+    pub private: Vec<u8>,
+    pub host: String,
+    pub now: i64,
 }
 
 /// Appends `v` as an `n`-byte big-endian number.
 #[never_panics]
-fn put(out: &mut Vec<u8>, v: usize, n: usize) {
+pub fn put(out: &mut Vec<u8>, v: usize, n: usize) {
     let mut i = n;
     while i > 0 {
         i = i.wrapping_sub(1);
@@ -358,14 +381,14 @@ fn put(out: &mut Vec<u8>, v: usize, n: usize) {
 
 /// Appends `body` with an `n`-byte length prefix.
 #[never_panics]
-fn put_vec(out: &mut Vec<u8>, body: &[u8], n: usize) {
+pub fn put_vec(out: &mut Vec<u8>, body: &[u8], n: usize) {
     put(out, body.len(), n);
     out.extend_from_slice(body);
 }
 
 /// Reads an `n`-byte (at most 4) big-endian number at `*p` and advances.
 #[never_panics]
-fn num(b: &[u8], p: &mut usize, n: usize) -> Option<usize> {
+pub fn num(b: &[u8], p: &mut usize, n: usize) -> Option<usize> {
     let mut v = 0usize;
     let mut i = 0usize;
     while i < n && i < 4 {
@@ -378,7 +401,7 @@ fn num(b: &[u8], p: &mut usize, n: usize) -> Option<usize> {
 
 /// Reads a vector with an `n`-byte length prefix at `*p` and advances.
 #[never_panics]
-fn opaque(b: &[u8], p: &mut usize, n: usize) -> Option<Vec<u8>> {
+pub fn opaque(b: &[u8], p: &mut usize, n: usize) -> Option<Vec<u8>> {
     let len = num(b, p, n)?;
     let end = p.checked_add(len)?;
     let v = b.get(*p..end)?.to_vec();
@@ -388,32 +411,39 @@ fn opaque(b: &[u8], p: &mut usize, n: usize) -> Option<Vec<u8>> {
 
 /// A handshake message: type, 24-bit length, body.
 #[never_panics]
-fn handshake_msg(ty: u8, body: &[u8]) -> Vec<u8> {
+pub fn handshake_msg(ty: u8, body: &[u8]) -> Vec<u8> {
     let mut m = vec![ty];
     put_vec(&mut m, body, 3);
     m
 }
 
 #[never_panics]
-fn extension(out: &mut Vec<u8>, ty: usize, data: &[u8]) {
+pub fn extension(out: &mut Vec<u8>, ty: usize, data: &[u8]) {
     put(out, ty, 2);
     put_vec(out, data, 2);
 }
 
-/// The ClientHello handshake message (RFC 8446 4.1.2), contents as in the stage 3b plan.
+/// The ClientHello handshake message (RFC 8446 4.1.2), offering TLS 1.3 and TLS 1.2
+/// (contents as in the stage 4 plan's Global Constraints).
 #[never_panics]
 pub fn client_hello(host: &str, random: &[u8], session_id: &[u8], x25519_public: &[u8]) -> Vec<u8> {
     let mut b: Vec<u8> = vec![3, 3];
     b.extend_from_slice(random);
     put_vec(&mut b, session_id, 1);
-    b.extend_from_slice(&[0, 6, 0x13, 1, 0x13, 2, 0x13, 3, 1, 0]);
+    // TLS 1.3 suites, then ECDHE-ECDSA and ECDHE-RSA with AES128-GCM, AES256-GCM, ChaCha20; null compression.
+    b.extend_from_slice(&[
+        0, 18, 0x13, 1, 0x13, 2, 0x13, 3, 0xc0, 0x2b, 0xc0, 0x2c, 0xcc, 0xa9, 0xc0, 0x2f, 0xc0, 0x30, 0xcc, 0xa8, 1, 0,
+    ]);
     let mut ext: Vec<u8> = Vec::new();
     let mut name: Vec<u8> = vec![0];
     put_vec(&mut name, host.as_bytes(), 2);
     let mut names: Vec<u8> = Vec::new();
     put_vec(&mut names, &name, 2);
     extension(&mut ext, 0, &names);
-    extension(&mut ext, 10, &[0, 2, 0, 0x1d]);
+    // x25519, secp256r1, secp384r1: in TLS 1.2 this list also bounds the ECDSA certificate's curve
+    // (RFC 8422 5.1). The key_share stays x25519 only.
+    extension(&mut ext, 10, &[0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]);
+    extension(&mut ext, 11, &[1, 0]);
     let mut algs: Vec<u8> = Vec::new();
     for a in SIG_SCHEMES.iter() {
         put(&mut algs, usize::from(*a), 2);
@@ -421,12 +451,14 @@ pub fn client_hello(host: &str, random: &[u8], session_id: &[u8], x25519_public:
     let mut sigs: Vec<u8> = Vec::new();
     put_vec(&mut sigs, &algs, 2);
     extension(&mut ext, 13, &sigs);
-    extension(&mut ext, 43, &[2, 3, 4]);
+    extension(&mut ext, 23, &[]);
+    extension(&mut ext, 43, &[4, 3, 4, 3, 3]);
     let mut share: Vec<u8> = vec![0, 0x1d];
     put_vec(&mut share, x25519_public, 2);
     let mut shares: Vec<u8> = Vec::new();
     put_vec(&mut shares, &share, 2);
     extension(&mut ext, 51, &shares);
+    extension(&mut ext, 0xff01, &[0]);
     put_vec(&mut b, &ext, 2);
     handshake_msg(1, &b)
 }
@@ -478,7 +510,7 @@ fn cv_alg(scheme: usize, key: &PublicKey) -> Option<SigAlg> {
 
 /// Constant time: OR all differences, decide once.
 #[never_panics]
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -575,6 +607,9 @@ pub struct Client {
     leaf: Option<PublicKey>,
     ccs_seen: bool,
     close_sent: bool,
+    /// The TLS 1.2 ServerHello message, kept for the handoff.
+    sh12: Vec<u8>,
+    handed_off: bool,
 }
 
 impl Client {
@@ -625,6 +660,8 @@ impl Client {
             leaf: None,
             ccs_seen: false,
             close_sent: false,
+            sh12: Vec::new(),
+            handed_off: false,
         };
         // x25519 reads a short or zero scalar as a fixed public key: anyone could decrypt.
         let mut any = 0u8;
@@ -677,6 +714,41 @@ impl Client {
     }
 
     #[never_panics]
+    fn tls12(&self) -> bool {
+        match self.state {
+            State::Tls12 => true,
+            _ => false,
+        }
+    }
+
+    /// In State::Tls12, once: the state for the tls12 module. Clears the client's copies.
+    #[never_panics]
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        if !self.tls12() || self.handed_off {
+            return None;
+        }
+        self.handed_off = true;
+        // From here recv is a terminal no-op that returns this error.
+        self.error = Some(Error::Unexpected);
+        // In Tls12 the transcript holds only our ClientHello (the ServerHello was not added).
+        let h = Handoff {
+            hello: self.transcript.msgs.clone(),
+            server_hello: self.sh12.clone(),
+            hs_rest: self.hsbuf.clone(),
+            records: self.inbuf.clone(),
+            private: self.private.clone(),
+            host: self.host.clone(),
+            now: self.now,
+        };
+        self.transcript.msgs.clear();
+        self.sh12.clear();
+        self.hsbuf.clear();
+        self.inbuf.clear();
+        self.private.clear();
+        Some(h)
+    }
+
+    #[never_panics]
     fn connected(&self) -> bool {
         match self.state {
             State::Connected => true,
@@ -693,9 +765,14 @@ impl Client {
         if self.closed() {
             return Ok(());
         }
+        if self.tls12() {
+            // Kept for the handoff; after it, error is set and recv returns above.
+            self.inbuf.extend_from_slice(data);
+            return Ok(());
+        }
         self.inbuf.extend_from_slice(data);
         let mut pos: usize = 0;
-        while self.error.is_none() && !self.closed() {
+        while self.error.is_none() && !self.closed() && !self.tls12() {
             let ty = match self.inbuf.get(pos) {
                 Some(t) => *t,
                 None => break,
@@ -759,7 +836,7 @@ impl Client {
     /// Queues close_notify (encrypted once keys exist) and moves to Closed.
     #[never_panics]
     pub fn close(&mut self) {
-        if self.error.is_some() || self.close_sent {
+        if self.error.is_some() || self.close_sent || self.tls12() {
             return;
         }
         self.close_sent = true;
@@ -895,7 +972,7 @@ impl Client {
     /// Processes every complete message in the handshake buffer.
     #[never_panics]
     fn handshake(&mut self, roots: &[Cert]) {
-        while self.error.is_none() {
+        while self.error.is_none() && !self.tls12() {
             let mut p: usize = 1;
             let len = match num(&self.hsbuf, &mut p, 3) {
                 Some(n) => n,
@@ -914,10 +991,10 @@ impl Client {
                 Some(r) => r.to_vec(),
                 None => Vec::new(),
             };
-            // ServerHello, server Finished and KeyUpdate change a read key: the record must end with them.
+            // Server Finished and KeyUpdate change a read key: the record must end with them.
+            // A TLS 1.3 ServerHello does too; server_hello checks that once the version is known.
             let ty = msg.first().copied().unwrap_or(0);
             let key_change = match self.state {
-                State::WaitServerHello => ty == 2,
                 State::WaitFinished => ty == 20,
                 State::Connected => ty == 24,
                 _ => false,
@@ -962,8 +1039,17 @@ impl Client {
                 return;
             }
         };
-        if sh.versions == 0 || sh.version != 0x0304 {
-            self.fail(Error::ProtocolVersion, 70);
+        if sh.versions == 0 {
+            self.legacy_server_hello(msg);
+            return;
+        }
+        if sh.version != 0x0304 {
+            self.fail(Error::IllegalParameter, 47);
+            return;
+        }
+        // The TLS 1.3 ServerHello changes the read key: the record must end with it.
+        if !self.hsbuf.is_empty() {
+            self.fail(Error::Unexpected, 10);
             return;
         }
         let suite = match Suite::from_id((sh.suite & 0xffff) as u16) {
@@ -1005,6 +1091,32 @@ impl Client {
         self.write = Some(Keys::new(suite, &self.c_secret));
         self.suite = Some(suite);
         self.state = State::WaitEncryptedExtensions;
+    }
+
+    /// A ServerHello without supported_versions (RFC 8446 4.1.3, D.1): TLS 1.2 unless the
+    /// random carries the downgrade sentinel; any older version is refused.
+    #[never_panics]
+    fn legacy_server_hello(&mut self, msg: &[u8]) {
+        let mut tls12 = false;
+        if let Some(v) = msg.get(4..6) {
+            tls12 = v == &[3u8, 3][..];
+        }
+        if !tls12 {
+            self.fail(Error::ProtocolVersion, 70);
+            return;
+        }
+        let mut sentinel = false;
+        if let Some(s) = msg.get(30..37) {
+            if s == &b"DOWNGRD"[..] {
+                sentinel = matches!(msg.get(37).copied(), Some(0) | Some(1));
+            }
+        }
+        if sentinel {
+            self.fail(Error::Downgrade, 47);
+            return;
+        }
+        self.sh12 = msg.to_vec();
+        self.state = State::Tls12;
     }
 
     #[never_panics]

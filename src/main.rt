@@ -45,6 +45,7 @@ mod sntp;
 mod sys;
 mod tailscale;
 mod tls;
+mod tls12;
 mod tls13;
 mod transform;
 mod trail;

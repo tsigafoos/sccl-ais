@@ -1,8 +1,9 @@
-//! The layer between net.rt's socket loop and tls13.rt. It holds the clock floor and
-//! the SNI host check, splits the randomness, sends the request once the handshake is
-//! done, and gives one-line errors. Pure: no I/O. Stage 4 adds the TLS 1.2 choice here.
+//! The layer between net.rt's socket loop and the TLS clients. It holds the clock floor and
+//! the SNI host check, splits the randomness, picks TLS 1.3 or TLS 1.2 from the ServerHello,
+//! sends the request once the handshake is done, and gives one-line errors. Pure: no I/O.
 
-use crate::tls13::{Client, State};
+use crate::tls12;
+use crate::tls13::{Client, Error, State};
 use crate::x509::{self, Cert};
 
 /// Certificates are never checked before 2026-12-22 00:00 UTC. SNTP is unauthenticated:
@@ -14,11 +15,20 @@ pub const TIME_FLOOR: i64 = 1_797_897_600;
 pub const CUT: &str = "the connection was cut before the TLS close (the answer may be truncated)";
 
 /// One https:// exchange. Holds the request (it carries the API key) until the handshake is done.
+/// tls13 until a TLS 1.2 ServerHello, then tls12 from tls13's handoff.
+#[derive(Drop)]
+enum Conn {
+    V13(Client),
+    V12(tls12::Client),
+}
+
 #[derive(Drop)]
 pub struct Session {
-    client: Client,
+    client: Conn,
     request: Vec<u8>,
     sent: bool,
+    /// Latched when the handoff fails, so later feeds never reach tls13 again.
+    error: Option<Error>,
 }
 
 /// The SNI name for `host`: lowercase, one trailing dot dropped. Same rule as x509 host
@@ -60,7 +70,7 @@ pub fn start(host: &str, random: &[u8], now: i64, request: Vec<u8>) -> Result<Se
                 if let State::Failed = client.state() {
                     return Err("bad randomness from the kernel".to_string());
                 }
-                return Ok(Session { client, request, sent: false });
+                return Ok(Session { client: Conn::V13(client), request, sent: false, error: None });
             }
         }
     }
@@ -71,7 +81,10 @@ impl Session {
     /// Bytes to write to the socket now: ClientHello, Finished, the request, alerts, close_notify.
     #[never_panics]
     pub fn output(&mut self) -> Vec<u8> {
-        self.client.take_output()
+        match &mut self.client {
+            Conn::V13(c) => c.take_output(),
+            Conn::V12(c) => c.take_output(),
+        }
     }
 
     /// Takes bytes read from the socket; gives decrypted response bytes. Sends the request
@@ -79,32 +92,85 @@ impl Session {
     /// alert), then close the socket.
     #[never_panics]
     pub fn feed(&mut self, data: &[u8], roots: &[Cert]) -> Result<Vec<u8>, String> {
-        if let Err(e) = self.client.recv(data, roots) {
+        if let Err(e) = self.recv(data, roots) {
             return Err(e.name().to_string());
         }
         if !self.sent && self.closed() {
             return Err("the server closed the connection before the request was sent".to_string());
         }
-        if !self.sent && matches!(self.client.state(), State::Connected) {
+        if !self.sent && self.connected() {
             self.sent = true;
-            let r = self.client.send(&self.request);
+            let r = match &mut self.client {
+                Conn::V13(c) => c.send(&self.request),
+                Conn::V12(c) => c.send(&self.request),
+            };
             self.request.clear();
             if let Err(e) = r {
                 return Err(e.name().to_string());
             }
         }
-        Ok(self.client.take_app_data())
+        Ok(match &mut self.client {
+            Conn::V13(c) => c.take_app_data(),
+            Conn::V12(c) => c.take_app_data(),
+        })
+    }
+
+    /// One recv on the current client. When tls13 lands in State::Tls12, its handoff is taken at
+    /// once (tls13 buffers without limit in that state) and tls12 continues from it.
+    #[never_panics]
+    fn recv(&mut self, data: &[u8], roots: &[Cert]) -> Result<(), Error> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let mut next: Option<tls12::Client> = None;
+        match &mut self.client {
+            Conn::V13(c) => {
+                c.recv(data, roots)?;
+                if matches!(c.state(), State::Tls12) {
+                    // The ClientHello was already written: the server answered it.
+                    match c.take_handoff() {
+                        Some(h) => next = Some(tls12::Client::from_handoff(h, roots)),
+                        None => {
+                            self.error = Some(Error::Unexpected);
+                            return Err(Error::Unexpected);
+                        }
+                    }
+                }
+            }
+            Conn::V12(c) => c.recv(data, roots)?,
+        }
+        if let Some(mut n) = next {
+            // from_handoff already processed every byte; this only returns its error, if any.
+            let r = n.recv(&[], roots);
+            self.client = Conn::V12(n);
+            r?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn connected(&self) -> bool {
+        match &self.client {
+            Conn::V13(c) => matches!(c.state(), State::Connected),
+            Conn::V12(c) => c.connected(),
+        }
     }
 
     /// True once the server sent close_notify: nothing more will come.
     #[never_panics]
     pub fn closed(&self) -> bool {
-        matches!(self.client.state(), State::Closed)
+        match &self.client {
+            Conn::V13(c) => matches!(c.state(), State::Closed),
+            Conn::V12(c) => c.closed(),
+        }
     }
 
     /// Queues our close_notify; write output() after.
     #[never_panics]
     pub fn close(&mut self) {
-        self.client.close();
+        match &mut self.client {
+            Conn::V13(c) => c.close(),
+            Conn::V12(c) => c.close(),
+        }
     }
 }

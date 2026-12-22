@@ -121,6 +121,8 @@ mod http;
 mod tls;
 #[path = "../src/tls13.rt"]
 mod tls13;
+#[path = "../src/tls12.rt"]
+mod tls12;
 #[path = "../src/x509.rt"]
 mod x509;
 #[path = "../src/sha2.rt"]

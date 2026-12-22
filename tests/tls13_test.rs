@@ -383,33 +383,44 @@ fn hello_bytes() {
         v
     };
     assert_eq!(take(1), [1]);
-    assert_eq!(take(3), [0, 0, 178]);
+    assert_eq!(take(3), [0, 0, 211]);
     assert_eq!(take(2), [3, 3]);
     assert_eq!(take(32), [1; 32]);
     assert_eq!(take(1), [32]);
     assert_eq!(take(32), [2; 32]);
-    assert_eq!(take(8), [0, 6, 0x13, 1, 0x13, 2, 0x13, 3]);
+    // TLS 1.3 suites, then c02b c02c cca9 (ECDSA) and c02f c030 cca8 (RSA).
+    assert_eq!(take(2), [0, 18]);
+    assert_eq!(take(6), [0x13, 1, 0x13, 2, 0x13, 3]);
+    assert_eq!(take(6), [0xc0, 0x2b, 0xc0, 0x2c, 0xcc, 0xa9]);
+    assert_eq!(take(6), [0xc0, 0x2f, 0xc0, 0x30, 0xcc, 0xa8]);
     assert_eq!(take(2), [1, 0]);
-    assert_eq!(take(2), [0, 99]);
+    assert_eq!(take(2), [0, 120]);
     // server_name
     assert_eq!(take(4), [0, 0, 0, 16]);
     assert_eq!(take(5), [0, 14, 0, 0, 11]);
     assert_eq!(take(11), b"example.com");
     // supported_groups
-    assert_eq!(take(8), [0, 10, 0, 4, 0, 2, 0, 0x1d]);
+    // supported_groups: x25519, secp256r1, secp384r1
+    assert_eq!(take(12), [0, 10, 0, 8, 0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]);
+    // ec_point_formats: uncompressed only
+    assert_eq!(take(6), [0, 11, 0, 2, 1, 0]);
     // signature_algorithms
     assert_eq!(take(6), [0, 13, 0, 18, 0, 16]);
     assert_eq!(take(16), [4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1]);
-    // supported_versions
-    assert_eq!(take(7), [0, 43, 0, 3, 2, 3, 4]);
+    // extended_master_secret
+    assert_eq!(take(4), [0, 23, 0, 0]);
+    // supported_versions: 1.3, 1.2
+    assert_eq!(take(9), [0, 43, 0, 5, 4, 3, 4, 3, 3]);
     // key_share
     assert_eq!(take(10), [0, 51, 0, 38, 0, 36, 0, 0x1d, 0, 32]);
     assert_eq!(take(32), public);
+    // renegotiation_info: empty renegotiated_connection
+    assert_eq!(take(5), [0xff, 1, 0, 1, 0]);
     assert_eq!(p, m.len());
-    assert_eq!(m.len(), 182);
+    assert_eq!(m.len(), 215);
 
     let mut c = Client::new("example.com", &[1; 32], &[2; 32], &[0x11; 32], NOW);
-    assert_eq!(c.take_output(), [vec![22, 3, 1, 0, 182], m].concat());
+    assert_eq!(c.take_output(), [vec![22, 3, 1, 0, 215], m].concat());
     assert_eq!(c.take_output(), Vec::<u8>::new());
     assert_eq!(c.state(), State::WaitServerHello);
     assert_eq!(c.suite(), None);
@@ -867,6 +878,97 @@ fn past_sh() -> (Client, Srv) {
     (c, s)
 }
 
+/// A TLS 1.2 ServerHello: legacy_version `version`, no supported_versions, extended_master_secret.
+fn sh12(version: [u8; 2], random: &[u8]) -> Vec<u8> {
+    let mut m = sh_msg(random, &[9; 32], 0xc02f, 0, &ext(23, &[]));
+    m[4..6].copy_from_slice(&version);
+    m
+}
+
+#[test]
+fn tls12_server_hello_hands_off() {
+    let (mut c, ch) = client();
+    let sh = sh12([3, 3], &[0x33; 32]);
+    assert_eq!(c.recv(&plain(22, &sh), &roots()), Ok(()));
+    assert_eq!(c.state(), State::Tls12);
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    // Terminal for tls13: no sending, close does nothing.
+    assert_eq!(c.send(b"x"), Err(Error::Unexpected));
+    c.close();
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    assert_eq!(c.state(), State::Tls12);
+    let h = c.take_handoff().unwrap();
+    assert_eq!(h.hello, ch);
+    assert_eq!(h.server_hello, sh);
+    assert_eq!(h.hs_rest, Vec::<u8>::new());
+    assert_eq!(h.records, Vec::<u8>::new());
+    assert_eq!(h.private, CPRIV.to_vec());
+    assert_eq!(h.host, "localhost");
+    assert_eq!(h.now, NOW);
+    assert!(c.take_handoff().is_none());
+    assert_eq!(c.recv(&[22], &roots()), Err(Error::Unexpected));
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+}
+
+#[test]
+fn handoff_carries_trailing_bytes() {
+    let (mut c, _) = client();
+    let sh = sh12([3, 3], &[0x33; 32]);
+    let cert = hsm(11, &[0, 0, 3, 0, 0, 0]);
+    let partial = vec![22, 3, 3, 0, 40, 14, 0];
+    // A complete record after the handoff point must not be processed either.
+    let later = plain(22, &hsm(14, &[]));
+    assert_eq!(c.recv(&[plain(22, &[sh.clone(), cert.clone()].concat()), later.clone()].concat(), &roots()), Ok(()));
+    assert_eq!(c.state(), State::Tls12);
+    assert_eq!(c.recv(&partial, &roots()), Ok(()));
+    assert_eq!(c.take_output(), Vec::<u8>::new());
+    let h = c.take_handoff().unwrap();
+    assert_eq!(h.server_hello, sh);
+    assert_eq!(h.hs_rest, cert);
+    assert_eq!(h.records, [later, partial].concat());
+    assert!(c.take_handoff().is_none());
+}
+
+#[test]
+fn downgrade_sentinel_fails() {
+    assert_eq!(Error::Downgrade.name(), "server signalled a TLS downgrade (possible attack)");
+    assert_eq!(Error::NoExtendedMasterSecret.name(), "server does not support the extended master secret");
+    for last in [1u8, 0] {
+        let mut random = [0x33u8; 32];
+        random[24..32].copy_from_slice(&[b'D', b'O', b'W', b'N', b'G', b'R', b'D', last]);
+        let (mut c, r) = after_sh(&sh12([3, 3], &random));
+        plain_fail(&mut c, r, Error::Downgrade, 47);
+        assert!(c.take_handoff().is_none());
+    }
+    // Any other final byte is no sentinel.
+    let mut random = [0x33u8; 32];
+    random[24..32].copy_from_slice(b"DOWNGRD\x02");
+    let (c, r) = after_sh(&sh12([3, 3], &random));
+    assert_eq!(r, Ok(()));
+    assert_eq!(c.state(), State::Tls12);
+}
+
+#[test]
+fn tls11_fails() {
+    let (mut c, r) = after_sh(&sh12([3, 2], &[0x33; 32]));
+    plain_fail(&mut c, r, Error::ProtocolVersion, 70);
+    // The sentinel does not matter when the version is refused anyway.
+    let mut random = [0x33u8; 32];
+    random[24..32].copy_from_slice(b"DOWNGRD\x00");
+    let (mut c, r) = after_sh(&sh12([3, 2], &random));
+    plain_fail(&mut c, r, Error::ProtocolVersion, 70);
+}
+
+#[test]
+fn supported_versions_0303_fails() {
+    let spub = x25519::public_key(&SPRIV);
+    let (mut c, r) = after_sh(&sh_msg(&[0x33; 32], &[9; 32], 0xc02f, 0, &[ext(43, &[3, 3]), ext(23, &[])].concat()));
+    plain_fail(&mut c, r, Error::IllegalParameter, 47);
+    let (mut c, r) = after_sh(&sh_msg(&[0x33; 32], &[9; 32], 0x1301, 0, &[ext(43, &[3, 3]), key_share(0x1d, &spub)].concat()));
+    plain_fail(&mut c, r, Error::IllegalParameter, 47);
+    assert!(c.take_handoff().is_none());
+}
+
 #[test]
 fn server_misbehaves() {
     use Error::*;
@@ -880,11 +982,9 @@ fn server_misbehaves() {
     assert_eq!(c.take_output(), Vec::<u8>::new());
     assert_eq!(c.state(), State::Failed);
     assert_eq!(HelloRetryRequest.name(), "server sent HelloRetryRequest (not supported)");
-    let tls12 = sh_msg(&[0x33; 32], &[9; 32], 0x1301, 0, &key_share(0x1d, &spub));
-    let (mut c, r) = after_sh(&tls12);
-    plain_fail(&mut c, r, ProtocolVersion, 70);
+    // (No supported_versions: TLS 1.2, tested in tls12_server_hello_hands_off and below.)
     let (mut c, r) = after_sh(&sh_msg(&[0x33; 32], &[9; 32], 0x1301, 0, &[ext(43, &[3, 3]), key_share(0x1d, &spub)].concat()));
-    plain_fail(&mut c, r, ProtocolVersion, 70);
+    plain_fail(&mut c, r, IllegalParameter, 47);
     let (mut c, r) = after_sh(&sh_msg(&[0x33; 32], &[8; 32], 0x1301, 0, &sh_exts()));
     plain_fail(&mut c, r, IllegalParameter, 47);
     let (mut c, r) = after_sh(&sh_msg(&[0x33; 32], &[], 0x1301, 0, &sh_exts()));
@@ -1120,7 +1220,7 @@ fn handshake_fuzz() {
         }
         let (mut c, _) = client();
         let _ = c.recv(&m, &roots);
-        if !matches!(c.state(), State::Failed | State::Connected) {
+        if !matches!(c.state(), State::Failed | State::Connected | State::Tls12) {
             // Waiting on a record whose length grew: what follows completes it, then fails.
             let _ = c.recv(&vec![0u8; 1 << 15], &roots);
         }
@@ -1129,7 +1229,8 @@ fn handshake_fuzz() {
                 connected += 1;
                 assert!(hit.iter().all(|h| ignored.contains(h)), "connected after mutating {hit:?}");
             }
-            State::Failed => {}
+            // A mutated supported_versions can read as a TLS 1.2 ServerHello: handed off, not connected.
+            State::Failed | State::Tls12 => {}
             st => panic!("ended in {st:?} after mutating {hit:?}"),
         }
     }
@@ -1203,6 +1304,7 @@ fn unix_now() -> i64 {
 
 struct Run {
     result: Result<(), Error>,
+    state: State,
     response: Vec<u8>,
     suite: Option<Suite>,
     trace: Vec<(char, Vec<u8>)>,
@@ -1245,7 +1347,8 @@ fn drive(port: u16, host: &str, now: i64) -> Run {
             result = r;
             break;
         }
-        if c.state() == State::Closed {
+        // Closed, or handed off to TLS 1.2 (the server now waits for us).
+        if c.state() == State::Closed || c.state() == State::Tls12 {
             break;
         }
     }
@@ -1254,7 +1357,7 @@ fn drive(port: u16, host: &str, now: i64) -> Run {
         c.close();
         flush(&mut c, &mut s, &mut trace);
     }
-    Run { result, response, suite, trace }
+    Run { result, state: c.state(), response, suite, trace }
 }
 
 fn write_trace(path: &str, now: i64, run: &Run) {
@@ -1285,6 +1388,8 @@ fn live_openssl() {
             let run = drive(srv.port, "localhost", now);
             assert_eq!(run.result, Ok(()), "{kind} {name}");
             assert_eq!(run.suite, Some(SUITES[i].0), "{kind} {name}");
+            // Offering TLS 1.2 too must not change the outcome: TLS 1.3, connected and closed.
+            assert_eq!(run.state, State::Closed, "{kind} {name}");
             assert!(run.response.starts_with(b"HTTP/1.0 200 ok"), "{kind} {name}: {:?}", String::from_utf8_lossy(&run.response));
             if kind == "ec" && i == 0 {
                 if let Ok(p) = std::env::var("TLS_RECORD_TRACE") {
@@ -1303,17 +1408,34 @@ fn live_openssl() {
     assert!(log.contains("bad certificate") || log.contains("bad_certificate") || log.contains("alert"), "server log: {log}");
     drop(srv);
 
-    // server wants P-256 only. The client lists only x25519 in supported_groups, so OpenSSL has no
-    // common group and sends handshake_failure (40) rather than a HelloRetryRequest (that path is
-    // covered by server_misbehaves).
+    // server wants P-256 only. The client lists P-256 in supported_groups but sends only an x25519
+    // key_share, so OpenSSL sends a HelloRetryRequest, which the client refuses without an alert.
     let srv = server("ec", &["-tls1_3", "-groups", "P-256"]);
+    let run = drive(srv.port, "localhost", unix_now());
+    assert_eq!(run.result, Err(Error::HelloRetryRequest));
+    assert_eq!(run.trace.iter().filter(|(d, _)| *d == 'c').count(), 1);
+    drop(srv);
+
+    // server wants P-521 only, which we do not list: no common group, handshake_failure (40).
+    let srv = server("ec", &["-tls1_3", "-groups", "P-521"]);
     assert_eq!(drive(srv.port, "localhost", unix_now()).result, Err(Error::Alert(40)));
     drop(srv);
 
-    // TLS 1.2 only server.
+    // TLS 1.2 only server, RSA leaf: the client hands off to TLS 1.2 and sends nothing more.
+    let srv = server("rsa", &["-tls1_2"]);
+    let run = drive(srv.port, "localhost", unix_now());
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.state, State::Tls12);
+    assert_eq!(run.trace.iter().filter(|(d, _)| *d == 'c').count(), 1);
+    drop(srv);
+
+    // TLS 1.2 only server, ECDSA P-256 leaf: OpenSSL needs the leaf's curve in supported_groups
+    // for a TLS 1.2 ECDSA suite (RFC 8422 5.1). We list P-256, so it hands off too.
     let srv = server("ec", &["-tls1_2"]);
-    // OpenSSL 4.1.1 answers the TLS 1.3-only ClientHello with a protocol_version alert.
-    assert_eq!(drive(srv.port, "localhost", unix_now()).result, Err(Error::Alert(70)));
+    let run = drive(srv.port, "localhost", unix_now());
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.state, State::Tls12);
+    assert_eq!(run.trace.iter().filter(|(d, _)| *d == 'c').count(), 1);
 }
 
 #[test]
