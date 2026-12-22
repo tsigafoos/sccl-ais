@@ -11,6 +11,7 @@
 // same code with rustc and booting it in QEMU.
 #![dialect(Rust)]
 
+mod aesgcm;
 mod agent;
 mod ais;
 mod chacha;
