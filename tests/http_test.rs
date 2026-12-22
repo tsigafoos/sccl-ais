@@ -132,3 +132,25 @@ fn oversized_headers_are_refused() {
     r.extend(std::iter::repeat(b'a').take(70_000));
     assert!(bad(&r, false).contains("headers"));
 }
+
+#[test]
+fn hostile_sizes_and_codes() {
+    let mut r = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+    r.extend(std::iter::repeat(b'a').take(8 * 1024 * 1024 + 1));
+    assert!(bad(&r, true).contains("8 MiB"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", false).contains("8 MiB"));
+    let conts = b"HTTP/1.1 100 Continue\r\n\r\n".repeat(20000);
+    assert!(bad(&conts, false).contains("headers"));
+    assert!(bad(b"HTTP/1.1 000 X\r\n\r\n", false).contains("status"));
+    assert!(bad(b"HTTP/1.1 099 X\r\n\r\n", false).contains("status"));
+    assert!(bad(b"HTTP/1.1 20 OK\r\n\r\n", false).contains("status"));
+    assert!(bad(b"SMTP", false).contains("not an HTTP response"));
+}
+
+#[test]
+fn transfer_encoding_rules() {
+    let r = b"HTTP/1.1 404 NF\r\nTransfer-Encoding: Chunked\r\nContent-Length: 99\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+    assert_eq!(done(r, false), (404, "hi".into()));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", false).contains("unsupported transfer-encoding"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", false).contains("unsupported transfer-encoding"));
+}

@@ -100,6 +100,8 @@ pub fn request(method: &str, u: &Url, headers: &str, body: Option<&[u8]>) -> Vec
 
 /// Largest header block accepted (status line + headers).
 const MAX_HEAD: usize = 65536;
+/// Largest response (headers + body) accepted.
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
 /// What a response buffer holds so far.
 #[derive(Debug, PartialEq, Drop)]
@@ -141,13 +143,16 @@ fn find_crlf(b: &[u8], from: usize) -> Option<usize> {
 /// Parses everything received so far. `eof`: the peer has closed the connection.
 #[never_panics]
 pub fn parse_response(buf: &[u8], eof: bool) -> Parse {
+    if buf.len() > MAX_RESPONSE {
+        return Parse::Bad("the response is larger than 8 MiB".to_string());
+    }
     let mut start = 0usize;
     loop {
         let rest = match buf.get(start..) { Some(r) => r, None => return Parse::More };
         let end = match find_crlf2(rest, 0) {
             Some(e) => e,
             None => {
-                if rest.len() > MAX_HEAD {
+                if buf.len() > MAX_HEAD {
                     return Parse::Bad("the response headers are too long".to_string());
                 }
                 if eof {
@@ -160,7 +165,7 @@ pub fn parse_response(buf: &[u8], eof: bool) -> Parse {
                 return Parse::More;
             }
         };
-        if end > MAX_HEAD {
+        if start.saturating_add(end) > MAX_HEAD {
             return Parse::Bad("the response headers are too long".to_string());
         }
         let head = match rest.get(..end) { Some(h) => h, None => return Parse::More };
@@ -178,7 +183,9 @@ pub fn parse_response(buf: &[u8], eof: bool) -> Parse {
         }
         return match length {
             Some(n) => {
-                if body.len() >= n {
+                if n > MAX_RESPONSE {
+                    Parse::Bad("the response is larger than 8 MiB".to_string())
+                } else if body.len() >= n {
                     Parse::Done(code, body.get(..n).unwrap_or(b"").to_vec())
                 } else if eof {
                     Parse::Bad(format!("the connection closed after {} of {n} body bytes", body.len()))
@@ -211,14 +218,18 @@ fn head_fields(head: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
         }
         code = code.saturating_mul(10).saturating_add((b - b'0') as u16);
     }
-    let mut chunked = false;
+    if code < 100 {
+        return Err(format!("bad status line: {status}"));
+    }
+    let mut te: Option<String> = None;
     let mut length: Option<usize> = None;
     for line in lines {
         let (name, value) = match line.split_once(':') { Some(p) => p, None => continue };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
-        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
+        if name == "transfer-encoding" {
+            let v = value.to_ascii_lowercase();
+            te = Some(match te { Some(t) => format!("{t},{v}"), None => v });
         } else if name == "content-length" {
             let n = digits(value).ok_or(format!("bad content-length: {value}"))?;
             if length.is_some() && length != Some(n) {
@@ -226,6 +237,14 @@ fn head_fields(head: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
             }
             length = Some(n);
         }
+    }
+    // Transfer-Encoding wins over Content-Length; only plain "chunked" is decoded.
+    let mut chunked = false;
+    if let Some(t) = te {
+        if t.trim() != "chunked" {
+            return Err(format!("unsupported transfer-encoding: {t}"));
+        }
+        chunked = true;
     }
     Ok((code, chunked, length))
 }
@@ -278,6 +297,7 @@ fn short(eof: bool) -> Parse {
     }
 }
 
+// shortcut: re-scans the whole body on each read (O(n^2) on slow drips), bounded by MAX_RESPONSE; make it stateful if large bodies matter.
 /// Removes chunked framing. Trailers after the last chunk are ignored.
 #[never_panics]
 fn dechunk(code: u16, b: &[u8], eof: bool) -> Parse {
