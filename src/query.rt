@@ -55,12 +55,14 @@ const OPS: &[&str] = &["=", "!=", "<", "<=", ">", ">=", "contains", "starts-with
 const ELSEWHERE: &[&str] = &["--json", "--format", "--dates", "--locale"];
 
 impl Query {
+    #[never_panics]
     pub fn default() -> Query {
         Query { wheres: Vec::new(), select: Vec::new(), group_by: Vec::new(), aggs: Vec::new(), sort: Vec::new(), limit: None }
     }
 
     /// Reads the options after FILE. A value runs until the next `--` option, its words joined by
     /// one space (the shell splits on spaces; `'..'` inside --where keeps a phrase together).
+    #[never_panics]
     pub fn from_args(args: &[&str]) -> Result<Query, String> {
         let mut q = Query::default();
         let mut flag = "";
@@ -91,10 +93,12 @@ impl Query {
     }
 }
 
+#[never_panics]
 fn list(v: &str) -> Vec<String> {
     v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
+#[never_panics]
 fn set(q: &mut Query, flag: &str, v: &str) -> Result<(), String> {
     if ELSEWHERE.contains(&flag) {
         return Ok(());
@@ -140,6 +144,7 @@ fn set(q: &mut Query, flag: &str, v: &str) -> Result<(), String> {
 
 // ---- --where expressions ----
 
+#[never_panics]
 fn flush(out: &mut Vec<Tok>, cur: &mut String) {
     if !cur.is_empty() {
         out.push(Tok::Word(cur.clone()));
@@ -148,6 +153,7 @@ fn flush(out: &mut Vec<Tok>, cur: &mut String) {
 }
 
 /// Words of an expression. Quotes keep spaces; ( ) stand alone; runs of = ! < > form one operator.
+#[never_panics]
 fn tokens(s: &str) -> Result<Vec<Tok>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -185,10 +191,12 @@ fn tokens(s: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+#[never_panics]
 fn is_word(t: Option<&Tok>, w: &str) -> bool {
     matches!(t, Some(Tok::Word(x)) if x == w)
 }
 
+#[never_panics]
 fn shown(t: Option<&Tok>) -> String {
     match t {
         Some(Tok::Word(w)) => w.clone(),
@@ -269,6 +277,7 @@ fn factor(t: &[Tok], i: &mut usize, h: &[String]) -> Result<Expr, String> {
     Ok(Expr::Cmp(left, op, right))
 }
 
+#[never_panics]
 fn operand(t: Option<&Tok>, h: &[String]) -> Option<Operand> {
     match t? {
         Tok::Quoted(s) => Some(Operand::Lit(s.clone())),
@@ -281,6 +290,7 @@ fn operand(t: Option<&Tok>, h: &[String]) -> Option<Operand> {
 }
 
 /// Every column an expression reads.
+#[never_panics]
 fn cols(e: &Expr, out: &mut Vec<usize>) {
     match e {
         Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
@@ -302,16 +312,19 @@ fn cols(e: &Expr, out: &mut Vec<usize>) {
 
 // ---- evaluation ----
 
+#[never_panics]
 fn num(t: &str) -> bool {
     t == "integer" || t == "decimal"
 }
 
+#[never_panics]
 fn iso(v: &str) -> bool {
     let b = v.as_bytes();
     b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
 }
 
 /// Orders two non-empty values of one column type: numbers by value, dates as ISO, the rest by bytes.
+#[never_panics]
 fn order(kind: &str, x: &str, y: &str) -> Result<Ordering, String> {
     if num(kind) {
         let a = decimal::parse(x).ok_or(format!("{x} is not a number"))?;
@@ -335,6 +348,7 @@ fn order(kind: &str, x: &str, y: &str) -> Result<Ordering, String> {
     Ok(x.cmp(y))
 }
 
+#[never_panics]
 fn value(o: &Operand, row: &[String]) -> String {
     match o {
         Operand::Col(c) => row.get(*c).cloned().unwrap_or_default(),
@@ -342,6 +356,7 @@ fn value(o: &Operand, row: &[String]) -> String {
     }
 }
 
+#[never_panics]
 fn kind(a: &Operand, b: &Operand, types: &[&'static str]) -> Result<&'static str, String> {
     let t = |o: &Operand| match o {
         Operand::Col(c) => types.get(*c).copied(),
@@ -357,6 +372,7 @@ fn kind(a: &Operand, b: &Operand, types: &[&'static str]) -> Result<&'static str
 }
 
 /// Three-valued: None is unknown (an empty cell in a comparison). A row passes only on Some(true).
+#[never_panics]
 fn holds(e: &Expr, row: &[String], types: &[&'static str]) -> Result<Option<bool>, String> {
     match e {
         Expr::Or(v) => {
@@ -412,6 +428,7 @@ fn holds(e: &Expr, row: &[String], types: &[&'static str]) -> Result<Option<bool
 }
 
 /// Checks each column-vs-literal comparison's literal against the column type, before any row is read.
+#[never_panics]
 fn check(e: &Expr, types: &[&'static str]) -> Result<(), String> {
     match e {
         Expr::Or(v) | Expr::And(v) | Expr::Not(v) => {
@@ -433,10 +450,12 @@ fn check(e: &Expr, types: &[&'static str]) -> Result<(), String> {
 
 // ---- running a query ----
 
+#[never_panics]
 fn private(header: &[String], restricted: &[String], c: usize) -> bool {
     header.get(c).map_or(false, |h| restricted.contains(h))
 }
 
+#[never_panics]
 fn find(header: &[String], restricted: &[String], name: &str) -> Result<usize, String> {
     let c = header.iter().position(|h| h == name).ok_or(format!("no column {name} (columns: {})", header.join(", ")))?;
     if private(header, restricted, c) {
@@ -446,6 +465,7 @@ fn find(header: &[String], restricted: &[String], name: &str) -> Result<usize, S
 }
 
 /// Money is column X plus X_currency. More than one currency among `rows` for X is an error.
+#[never_panics]
 fn one_currency(rows: &[&Vec<String>], header: &[String], c: usize) -> Result<(), String> {
     let Some(name) = header.get(c) else { return Ok(()) };
     let cur_name = format!("{name}_currency");
@@ -548,6 +568,7 @@ pub fn run(header: &[String], types: &[&'static str], rows: &[Vec<String>], rest
     Ok(Answer { header: out_header, types: out_types, rows: out_rows, read: rows.len(), matched, notes })
 }
 
+#[never_panics]
 fn push_note(notes: &mut Vec<String>, n: String) {
     if !notes.contains(&n) {
         notes.push(n);
@@ -555,12 +576,23 @@ fn push_note(notes: &mut Vec<String>, n: String) {
 }
 
 /// The most decimal places any value in column `c` has.
+#[never_panics]
 fn scale_of(rows: &[&Vec<String>], c: usize) -> usize {
-    rows.iter().filter_map(|r| r.get(c)).filter_map(|v| decimal::parse(v)).map(|d| d.scale).max().unwrap_or(0)
+    // A plain loop, not Iterator::max: the whole-crate prover can't show max never panics. Same result, 0 when no value parses.
+    let mut most = 0;
+    for v in rows.iter().filter_map(|r| r.get(c)) {
+        if let Some(d) = decimal::parse(v) {
+            if d.scale > most {
+                most = d.scale;
+            }
+        }
+    }
+    most
 }
 
 /// Groups `cur` by the --group-by columns (in first-seen order) and computes each --agg per group.
 /// With no --group-by there is one group, even when no row matched.
+#[never_panics]
 fn aggregate(header: &[String], types: &[&'static str], cur: &[&Vec<String>], q: &Query, restricted: &[String], notes: &mut Vec<String>)
     -> Result<(Vec<String>, Vec<&'static str>, Vec<Vec<String>>), String> {
     let mut gcols: Vec<usize> = Vec::new();
@@ -654,12 +686,14 @@ fn aggregate(header: &[String], types: &[&'static str], cur: &[&Vec<String>], q:
     Ok((out_h, out_t, rows))
 }
 
+#[never_panics]
 fn pad(v: &str, width: usize, right: bool) -> String {
     let fill = " ".repeat(width.saturating_sub(v.chars().count()));
     if right { fill + v } else { v.to_string() + &fill }
 }
 
 /// A plain text table: two spaces between columns, numbers right-aligned.
+#[never_panics]
 pub fn render(a: &Answer) -> String {
     let mut w: Vec<usize> = a.header.iter().map(|h| h.chars().count()).collect();
     for r in &a.rows {

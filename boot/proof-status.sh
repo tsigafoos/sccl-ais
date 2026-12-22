@@ -20,7 +20,9 @@ for f in "$here"/src/*.rt; do
   fns=$(grep -cE '^ *(pub )?fn [a-z_0-9]+' "$f")
   # The module's first doc line, up to its first colon: "DNS (RFC 1035) stub resolver".
   what=$(grep -m1 '^//!' "$f" | sed -e 's|^//! *||' -e 's|:.*||' -e 's|\.$||')
-  if "$here/boot/prove.sh" "$m" > /dev/null 2>&1; then
+  # Modules it uses (`crate::decimal`) are proved with it, as prove.sh needs them to compile.
+  cmd="$m$(grep -oE 'crate::[a-z_0-9]+' "$f" | sed 's|crate::| |' | sort -u | tr -d '\n' || true)"
+  if "$here/boot/prove.sh" $cmd > /dev/null 2>&1; then
     if [ "$marked" -eq "$fns" ]; then
       status="**Proven never to panic**: all $fns functions are \`#[never_panics]\`, so every index is in bounds and nothing overflows."
     else
@@ -28,10 +30,10 @@ for f in "$here"/src/*.rt; do
     fi
     echo "proved: $m ($marked/$fns)" >&2
   else
-    status="**Marked, does not prove yet.** \`boot/prove.sh $m\` shows the open goals."
+    status="**Marked, does not prove yet.** \`boot/prove.sh $cmd\` shows the open goals."
     echo "FAILED: $m" >&2
   fi
-  echo "| \`src/$m.rt\`: $what | $status Check it: \`boot/prove.sh $m\`. |" >> "$rows"
+  echo "| \`src/$m.rt\`: $what | $status Check it: \`boot/prove.sh $cmd\`. |" >> "$rows"
 done
 echo "| Other \`src/*.rt\` ($others modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |" >> "$rows"
 
