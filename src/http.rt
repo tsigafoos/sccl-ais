@@ -97,3 +97,218 @@ pub fn request(method: &str, u: &Url, headers: &str, body: Option<&[u8]>) -> Vec
     }
     out
 }
+
+/// Largest header block accepted (status line + headers).
+const MAX_HEAD: usize = 65536;
+
+/// What a response buffer holds so far.
+#[derive(Debug, PartialEq, Drop)]
+pub enum Parse {
+    /// Incomplete: read more, then call again.
+    More,
+    /// Status and the whole body (chunked framing removed).
+    Done(u16, Vec<u8>),
+    /// Malformed or cut short; the reason, in one line.
+    Bad(String),
+}
+
+/// Index of the first "\r\n\r\n" in `b`, at or after `from`.
+#[never_panics]
+fn find_crlf2(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i.saturating_add(4) <= b.len() {
+        if b.get(i..i.saturating_add(4)) == Some(b"\r\n\r\n".as_slice()) {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Index of the first "\r\n" in `b`, at or after `from`.
+#[never_panics]
+fn find_crlf(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i.saturating_add(2) <= b.len() {
+        if b.get(i) == Some(&b'\r') && b.get(i.saturating_add(1)) == Some(&b'\n') {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Parses everything received so far. `eof`: the peer has closed the connection.
+#[never_panics]
+pub fn parse_response(buf: &[u8], eof: bool) -> Parse {
+    let mut start = 0usize;
+    loop {
+        let rest = match buf.get(start..) { Some(r) => r, None => return Parse::More };
+        let end = match find_crlf2(rest, 0) {
+            Some(e) => e,
+            None => {
+                if rest.len() > MAX_HEAD {
+                    return Parse::Bad("the response headers are too long".to_string());
+                }
+                if eof {
+                    return Parse::Bad("the connection closed before the headers ended".to_string());
+                }
+                if !rest.is_empty() && !b"HTTP/".starts_with(rest.get(..rest.len().min(5)).unwrap_or(b""))
+                {
+                    return Parse::Bad("not an HTTP response".to_string());
+                }
+                return Parse::More;
+            }
+        };
+        if end > MAX_HEAD {
+            return Parse::Bad("the response headers are too long".to_string());
+        }
+        let head = match rest.get(..end) { Some(h) => h, None => return Parse::More };
+        let body = rest.get(end.saturating_add(4)..).unwrap_or(b"");
+        let (code, chunked, length) = match head_fields(head) {
+            Ok(x) => x,
+            Err(e) => return Parse::Bad(e),
+        };
+        if (100..200).contains(&code) {
+            start = start.saturating_add(end).saturating_add(4);
+            continue;
+        }
+        if chunked {
+            return dechunk(code, body, eof);
+        }
+        return match length {
+            Some(n) => {
+                if body.len() >= n {
+                    Parse::Done(code, body.get(..n).unwrap_or(b"").to_vec())
+                } else if eof {
+                    Parse::Bad(format!("the connection closed after {} of {n} body bytes", body.len()))
+                } else {
+                    Parse::More
+                }
+            }
+            None => if eof { Parse::Done(code, body.to_vec()) } else { Parse::More },
+        };
+    }
+}
+
+/// Status code, chunked or not, and Content-Length from a header block.
+#[never_panics]
+fn head_fields(head: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or("");
+    if !status.starts_with("HTTP/1.") {
+        return Err("not an HTTP response".to_string());
+    }
+    let code_txt = status.split(' ').nth(1).unwrap_or("");
+    let mut code: u16 = 0;
+    if code_txt.len() != 3 {
+        return Err(format!("bad status line: {status}"));
+    }
+    for b in code_txt.bytes() {
+        if !b.is_ascii_digit() {
+            return Err(format!("bad status line: {status}"));
+        }
+        code = code.saturating_mul(10).saturating_add((b - b'0') as u16);
+    }
+    let mut chunked = false;
+    let mut length: Option<usize> = None;
+    for line in lines {
+        let (name, value) = match line.split_once(':') { Some(p) => p, None => continue };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if name == "content-length" {
+            let n = digits(value).ok_or(format!("bad content-length: {value}"))?;
+            if length.is_some() && length != Some(n) {
+                return Err("two different content-length headers".to_string());
+            }
+            length = Some(n);
+        }
+    }
+    Ok((code, chunked, length))
+}
+
+/// A decimal count of at most 12 digits, else None.
+#[never_panics]
+fn digits(s: &str) -> Option<usize> {
+    if s.is_empty() || s.len() > 12 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+    }
+    Some(n)
+}
+
+/// A chunk size: hex, before any ';' extension; at most 8 hex digits.
+#[never_panics]
+fn chunk_size(line: &[u8]) -> Option<usize> {
+    let mut n: usize = 0;
+    let mut seen = 0usize;
+    for &b in line {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            b';' | b' ' | b'\t' => break,
+            _ => return None,
+        };
+        seen = seen.saturating_add(1);
+        if seen > 8 {
+            return None;
+        }
+        n = n.saturating_mul(16).saturating_add(d as usize);
+    }
+    if seen == 0 { None } else { Some(n) }
+}
+
+/// The result when a chunked body stops short: wait, or fail if the peer closed.
+#[never_panics]
+fn short(eof: bool) -> Parse {
+    if eof {
+        Parse::Bad("the connection closed in the middle of a chunk".to_string())
+    } else {
+        Parse::More
+    }
+}
+
+/// Removes chunked framing. Trailers after the last chunk are ignored.
+#[never_panics]
+fn dechunk(code: u16, b: &[u8], eof: bool) -> Parse {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let line_end = match find_crlf(b, at) { Some(e) => e, None => return short(eof) };
+        let size = match b.get(at..line_end).and_then(chunk_size) {
+            Some(s) => s,
+            None => return Parse::Bad("bad chunk size".to_string()),
+        };
+        let data = line_end.saturating_add(2);
+        if size == 0 {
+            // Trailers (if any) end with an empty line.
+            return match find_crlf2(b, line_end) {
+                Some(_) => Parse::Done(code, out),
+                None => if b.get(data..data.saturating_add(2)) == Some(b"\r\n".as_slice()) {
+                    Parse::Done(code, out)
+                } else {
+                    short(eof)
+                },
+            };
+        }
+        let after = data.saturating_add(size);
+        let chunk = match b.get(data..after) { Some(c) => c, None => return short(eof) };
+        match b.get(after..after.saturating_add(2)) {
+            Some(t) if t == b"\r\n" => {}
+            Some(_) => return Parse::Bad("bad chunk: no CRLF after the data".to_string()),
+            None => return short(eof),
+        }
+        out.extend_from_slice(chunk);
+        at = after.saturating_add(2);
+    }
+}

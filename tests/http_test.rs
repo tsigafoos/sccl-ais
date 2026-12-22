@@ -59,3 +59,76 @@ fn request_rejects_bad_method() {
     }
     assert!(!request("ABCDEFGHIJ", &u, "", None).is_empty());
 }
+
+fn done(b: &[u8], eof: bool) -> (u16, String) {
+    match parse_response(b, eof) {
+        Parse::Done(c, body) => (c, String::from_utf8(body).unwrap()),
+        other => panic!("{other:?}"),
+    }
+}
+fn bad(b: &[u8], eof: bool) -> String {
+    match parse_response(b, eof) { Parse::Bad(e) => e, other => panic!("{other:?}") }
+}
+
+#[test]
+fn content_length_body() {
+    let r = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}";
+    assert_eq!(done(r, false), (200, "{\"a\":1}".into()));
+}
+
+#[test]
+fn every_split_point_waits_then_completes() {
+    let r = b"HTTP/1.1 201 Created\r\nContent-Length: 5\r\n\r\nhello";
+    for cut in 0..r.len() {
+        assert_eq!(parse_response(&r[..cut], false), Parse::More, "cut {cut}");
+    }
+    assert_eq!(done(r, false), (201, "hello".into()));
+}
+
+#[test]
+fn chunked_body_with_extensions_and_trailers() {
+    let r = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;x=y\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-T: 1\r\n\r\n";
+    assert_eq!(done(r, false), (200, "Wikipedia in\r\n\r\nchunks.".into()));
+    for cut in 0..r.len() - 2 {
+        assert_eq!(parse_response(&r[..cut], false), Parse::More, "cut {cut}");
+    }
+}
+
+#[test]
+fn no_length_reads_to_close() {
+    let r = b"HTTP/1.0 200 OK\r\n\r\nall of it";
+    assert_eq!(parse_response(r, false), Parse::More);
+    assert_eq!(done(r, true), (200, "all of it".into()));
+}
+
+#[test]
+fn error_status_still_gives_body() {
+    let r = b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\nnot found";
+    assert_eq!(done(r, false), (404, "not found".into()));
+}
+
+#[test]
+fn informational_100_is_skipped() {
+    let r = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    assert_eq!(done(r, false), (200, "ok".into()));
+}
+
+#[test]
+fn early_close_and_malformed_are_errors() {
+    assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", true).contains("5 of 10"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Le", true).contains("before the headers ended"));
+    assert!(bad(b"SMTP ready\r\n\r\n", false).contains("not an HTTP response"));
+    assert!(bad(b"HTTP/1.1 2x0 OK\r\n\r\n", false).contains("status"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", false).contains("content-length"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", false).contains("content-length"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", false).contains("chunk"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabX\r\n", false).contains("chunk"));
+    assert!(bad(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", true).contains("closed"));
+}
+
+#[test]
+fn oversized_headers_are_refused() {
+    let mut r = b"HTTP/1.1 200 OK\r\n".to_vec();
+    r.extend(std::iter::repeat(b'a').take(70_000));
+    assert!(bad(&r, false).contains("headers"));
+}
