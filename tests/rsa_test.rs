@@ -188,8 +188,7 @@ fn edges() {
         let (dd, sig) = (r.bytes(600), r.bytes(600));
         // Half the cases use the real key so the random signature reaches the padding checks.
         let (nn, ee, sig) = if i % 2 == 0 {
-            let mut s = r.bytes(0);
-            s.extend((0..n.len()).map(|_| r.next() as u8));
+            let mut s: Vec<u8> = (0..n.len()).map(|_| r.next() as u8).collect();
             s[0] &= 0x7f;
             (n.clone(), e.clone(), s)
         } else {
@@ -199,6 +198,23 @@ fn edges() {
         let _ = rsa::verify_pkcs1(&nn, &ee, hh, &dd, &sig);
         let _ = rsa::verify_pss(&nn, &ee, hh, &dd, &sig, sl);
     }
+}
+
+// 2049-bit key (8m+1 bits, so emLen = k - 1 and the top byte of s^e mod n is 0),
+// PSS SHA-256 with the maximum salt, emLen - hLen - 2 = 256 - 32 - 2 = 222.
+const N2049: &str = "0163432f50aec3ee87252c6ff6794fbc64c2eb872c076b1909d9b47040583478ee8ba88049da4e07074bc533e6ae6d7ef3e7cdebf0b09f414c8e8360fa3d71b7f37dff0943b3fc143f46114ea0642e1885c434f05f5ec0d746f154a6d6e8bbc85c32b2b12b269df24b5b709f355255e3ea178fa340faa34d0305be9fc35c228bf1c476076f8a8106f3a24733951f2aed94f387ec13c8b22c87a987516694e3204164085a4224ea7eb7554c4da16f9be85596457e4da0d3e857c1d5457279abcd7775260365a959bb8bcf85ec13280903e2f6b83ad0075bb4ef6db67412620de91e3865d6d4b9afd1867862dc7ffcd811de4aedf0a50ac97e2eb8f9526c16acdd33";
+const D2049: &str = "0b3a270f516a8c133480791666baba3599a34bd27d71f4f3fea60fa8f4a4c211";
+const PSS2049: &str = "010f2d5e13735ab3b7d42972ffa67550536dbddc85405802dcbb064e85a8e17437420d76309c85d813040ee44c1daae22e34c7eb35e75319543024b9b91bf464d5c76933c03c77d711c5e5b3284255a6f40038ab7ade31439658efc56ceee8b87d0dfb151a5e73eecd24575c3563fe586fc6a03b88f7acf23aab42bb2772d3fa0765625ba4cd9e461de8fd05804b62471835890dbc108a3f2bee9b8c36b37c18cd032a13b1a63cf40730adafbbfb9024e861a69252171df9c880843992fdf87d434c6c53788613a60f45c29163865aea40907f6f1113f454b8baab58333774b017d39c595655156b1c29a718354c4d33d799eb44a31b05c0e6e87c257531898037";
+
+#[test]
+fn pss_2049_max_salt() {
+    let (n, e, d, sig) = (unhex(N2049), unhex(PY_E), unhex(D2049), unhex(PSS2049));
+    assert_eq!(n.len(), 257);
+    assert!(rsa::verify_pss(&n, &e, Hash::Sha256, &d, &sig, 222));
+    assert!(!rsa::verify_pss(&n, &e, Hash::Sha256, &d, &sig, 221));
+    let mut bad = sig.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(!rsa::verify_pss(&n, &e, Hash::Sha256, &d, &bad, 222));
 }
 
 fn rsa_len(h: Hash) -> usize {
