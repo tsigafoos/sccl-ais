@@ -986,6 +986,8 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     let (path, real, text) = if wanted.is_empty() {
         (String::new(), String::new(), String::new())
     } else {
+        // Absolute now, so a `cd` in the Terminal never moves where Nano saves.
+        let wanted = absolute(&wanted);
         match open_text(&wanted, "") {
             Ok((real, text)) => (wanted, real, text),
             Err(e) if args.is_empty() => {
@@ -1158,6 +1160,7 @@ fn station_answer(sh: &mut Shell, st: &mut Station, k: editor::Key) -> bool {
             }
             Ask::SaveAs(leave) => {
                 if a.is_empty() { return false; }
+                let a = absolute(&a);
                 match open_text(&a, "") {
                     // Save as never overwrites: an existing file is opened with `station FILE`.
                     Ok((real, _)) if fs::symlink_metadata(&real).is_ok() => st.msg = Some(format!("{a} exists; not overwritten")),
@@ -1181,6 +1184,10 @@ fn station_answer(sh: &mut Shell, st: &mut Station, k: editor::Key) -> bool {
 
 fn nano_save(sh: &mut Shell, st: &mut Station) -> String {
     let real = st.real.clone();
+    // Checked again at save time: a symlink may have changed since the file was opened.
+    if secret_path(&real) {
+        return format!("not saved: {real} is a secret");
+    }
     edit_save(sh, &real, &mut st.ed)
 }
 
@@ -1235,6 +1242,7 @@ fn agent_send(sh: &mut Shell, st: &mut Station, text: &str) {
                 Ok(t) => t,
                 Err(e) => {
                     st.agent.push(&format!("error: {e}"));
+                    agent_log(sh, text, 1);
                     return;
                 }
             }
@@ -1249,11 +1257,20 @@ fn agent_send(sh: &mut Shell, st: &mut Station, text: &str) {
         .unwrap_or(40);
     let r = talk_turns(sh, &mut t, &mut Say::Panel(&mut st.agent, width));
     st.working = None;
+    agent_log(sh, text, if r.is_ok() { 0 } else { 1 });
     match r {
         Ok(true) => st.talk = Some(t),
         Ok(false) => st.agent.push(&format!("(conversation over: {}; type to start a new one)", t.usage_line())),
         Err(e) => st.agent.push(&format!("error: {e} (type to start a new conversation)")),
     }
+}
+
+/// The papertrail entry for one Agent-panel line, as the prompt logs `ais ask TEXT`.
+fn agent_log(sh: &Shell, text: &str, status: i32) {
+    if sh.ais.agent.is_none() { return; }
+    let mut words = vec!["ais", "ask"];
+    words.extend(text.split_whitespace());
+    ais::log("controller", &words, "", &status.to_string());
 }
 
 /// Ctrl+N in the Agent panel: the next line starts a new conversation.
@@ -1297,25 +1314,37 @@ fn terminal_run(sh: &mut Shell, st: &mut Station, line: &str) {
     if sh.ais.agent.is_some() { ais::log("controller", &raw, "", &status.to_string()); }
 }
 
+/// The most a program the Terminal runs may write to its capture file (on /tmp, in RAM); 1 MiB is shown.
+const TERM_FSIZE: u64 = 2 * 1024 * 1024;
+
 /// Runs `words` with stdout and stderr captured to TERM_OUT and stdin from /dev/null, in cooked mode
-/// so Ctrl+C stops a program as at the prompt. Gives what to show (at most 1 MiB) and the status.
+/// so Ctrl+C stops a program as at the prompt; a program it starts may write at most TERM_FSIZE.
+/// Gives what to show (at most 1 MiB) and the status.
 fn terminal_capture(sh: &mut Shell, words: &[&str]) -> (String, i32) {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
+    // Cooked first, while fd 0 is still the console (ISIG on: Ctrl+C reaches the program).
+    if !sys::raw(false) {
+        sys::raw(true);
+        return ("rsh: cannot give the console back for Ctrl+C; not run".to_string(), 1);
+    }
     if sys::stdin_null(true) != 0 {
+        sys::raw(true);
         return ("rsh: cannot point stdin at /dev/null; not run".to_string(), 1);
     }
     if sys::capture(TERM_OUT) != 0 {
         sys::stdin_null(false);
+        sys::raw(true);
         return ("rsh: cannot capture the output; not run".to_string(), 1);
     }
-    sys::raw(false);
+    sys::child_fsize(TERM_FSIZE);
     let status = run(sh, words);
+    sys::child_fsize(0);
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
-    sys::raw(true);
     sys::uncapture();
     sys::stdin_null(false);
+    sys::raw(true);
     let total = fs::metadata(TERM_OUT).map(|m| m.len()).unwrap_or(0);
     let mut bytes = Vec::new();
     if let Ok(f) = fs::File::open(TERM_OUT) {

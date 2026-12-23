@@ -324,11 +324,14 @@ fn inner_size_leaves_title_and_separator() {
 
 #[test]
 fn terminal_refuses_interactive_commands() {
-    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "ais act ls", "exit"] {
+    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "ais act ls", "exit",
+                 "ais link setup", "ais link pair", "ais link pair --tailscale", "ais link model", "ais net join",
+                 "ais net join --tailscale", "ais secret add K", "ais reset", "ais resume-ops"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_some(), "{line}");
     }
-    for line in ["ls", "ais orient", "ais", "cat edit", "echo station", "ais query f"] {
+    for line in ["ls", "ais orient", "ais", "cat edit", "echo station", "ais query f", "ais link", "ais link verify",
+                 "ais net", "ais net scan", "ais secret", "ais secret forget K", "ais standdown", "ais status"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_none(), "{line}");
     }

@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn rsh_capture(p: *const u8, pl: usize) -> i32;
     fn rsh_uncapture();
     fn rsh_stdin_null(on: u32) -> i32;
+    fn rsh_child_fsize(bytes: u64);
     fn rsh_set_clock(t: *const u64, tl: usize) -> i32;
     fn rsh_tcp_listen(port: u32) -> i32;
     fn rsh_tcp_accept(fd: i32, f: *mut u8, fl: usize, ms: u32) -> i32;
@@ -40,6 +41,7 @@ pub fn run_to(w: &[u8], o: &str) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), 
 pub fn capture(p: &str) -> i32 { unsafe { rsh_capture(p.as_ptr(), p.len()) } }
 pub fn uncapture() { unsafe { rsh_uncapture() } }
 pub fn stdin_null(on: bool) -> i32 { unsafe { rsh_stdin_null(on as u32) } }
+pub fn child_fsize(bytes: u64) { unsafe { rsh_child_fsize(bytes) } }
 pub fn init() -> bool { unsafe { rsh_init() == 1 } }
 pub fn reap() { unsafe { rsh_reap() } }
 pub fn power_off(r: bool) -> ! { unsafe { rsh_poweroff(r as u32) } }

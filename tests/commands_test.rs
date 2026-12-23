@@ -98,3 +98,30 @@ fn agent_cannot_edit() {
 fn agent_can_fetch() {
     assert!(between(MAIN, "const AGENT_COMMANDS", "\";").contains("ais net get URL"));
 }
+
+#[test]
+fn station_terminal_refuses_every_prompting_builtin() {
+    // Functions in ais.rt that read the console (or wait on a phone page). The station's Terminal runs
+    // commands with stdin from /dev/null, so station::refused must cover every command reaching one:
+    // first_boot (ais reset), ask_code (login: ais reset, ais resume-ops), net_cmd (ais net join),
+    // approve (only through the Agent's gate: ais act), read_secret and link_setup (ais link setup),
+    // choose_model (ais link setup|pair|model), ask_phone (ais net join, ais secret add, link_pair).
+    // A new one fails here until it is added to station::refused and this list.
+    let mut found = BTreeSet::new();
+    for part in AIS.split("\nfn ").chain(AIS.split("\npub fn ")).skip(1) {
+        let name = part.split('(').next().unwrap();
+        let body = part.split("\n}\n").next().unwrap();
+        let reads = ["read_line(", "read_secret(", "ask_phone(", "ask_code(", "choose_model(", "wizard::run("];
+        if reads.iter().any(|r| body.contains(r) && !body.starts_with(&r[..r.len() - 1])) { found.insert(name); }
+    }
+    let known: BTreeSet<&str> = ["first_boot", "ask_code", "login", "unseal_login", "net_cmd", "approve", "read_line",
+        "read_secret", "choose_model", "link_setup", "link_pair", "secret_cmd", "link_cmd", "command", "boot"].into_iter().collect();
+    assert!(["first_boot", "net_cmd", "link_setup", "choose_model", "secret_cmd", "approve"].iter().all(|f| found.contains(f)), "{found:?}");
+    let extra: Vec<&&str> = found.difference(&known).collect();
+    assert!(extra.is_empty(), "new prompting functions in ais.rt: {extra:?}; refuse their commands in station::refused");
+    let station = include_str!("../src/station.rt");
+    for c in ["(\"ais\", \"link\", \"setup\")", "(\"ais\", \"link\", \"pair\")", "(\"ais\", \"link\", \"model\")",
+              "(\"ais\", \"net\", \"join\")", "(\"ais\", \"secret\", \"add\")", "(\"ais\", \"reset\", _)", "(\"ais\", \"resume-ops\", _)"] {
+        assert!(station.contains(c), "station::refused is missing {c}");
+    }
+}

@@ -55,6 +55,18 @@ fn no_vault_no_save() {
 }
 
 #[test]
+fn oversized_conf_is_ignored() {
+    let v = scratch("big");
+    let mut text = "split_x=70\n".to_string();
+    text.push_str(&"#".repeat(station_io::MAX_CONF as usize));
+    std::fs::write(format!("{v}/station.conf"), &text).unwrap();
+    assert_eq!(station_io::load(&v), Layout::first_run());
+    std::fs::write(format!("{v}/station.conf"), "split_x=70\n").unwrap();
+    assert_eq!(station_io::load(&v).split_x, 70);
+    let _ = std::fs::remove_dir_all(&v);
+}
+
+#[test]
 fn bad_conf_loads_defaults() {
     let v = scratch("bad");
     std::fs::write(format!("{v}/station.conf"), "split_x=x\nopen=terminal\n\u{1b}junk\n").unwrap();

@@ -452,11 +452,23 @@ pub fn inner(r: Rect, cols: u16) -> (u16, u16) {
     (w, r.h.saturating_sub(1))
 }
 
-/// Why the Terminal panel won't run `words`, if it won't.
+const ASKS: &str = "it asks questions at the console (or shows a pairing page): leave the station (Ctrl+Q) to use it";
+
+/// Why the Terminal panel won't run `words`, if it won't: commands that take the screen, and the
+/// builtins that read the console (their stdin would be /dev/null): the access code (`ais reset`,
+/// which also runs the setup wizard, and `ais resume-ops`), `ais link setup|pair|model`,
+/// `ais net join` and `ais secret add`.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
     let first = words.first().copied().unwrap_or("");
     let second = words.get(1).copied().unwrap_or("");
+    let third = words.get(2).copied().unwrap_or("");
+    match (first, second, third) {
+        ("ais", "link", "setup") | ("ais", "link", "pair") | ("ais", "link", "model") => return Some(ASKS),
+        ("ais", "net", "join") | ("ais", "secret", "add") => return Some(ASKS),
+        ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
+        _ => {}
+    }
     match (first, second) {
         ("edit", _) => Some("edit takes the whole screen: use the Nano panel, or leave the station (Ctrl+Q)"),
         ("station", _) => Some("this is the station"),

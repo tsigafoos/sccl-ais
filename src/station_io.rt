@@ -2,6 +2,7 @@
 //! when it closes. The text format is `station::Layout`'s (`conf` lines).
 
 use std::fs;
+use std::io::Read;
 
 use crate::station::Layout;
 use crate::vault;
@@ -10,9 +11,18 @@ fn path(root: &str) -> String {
     format!("{root}/station.conf")
 }
 
-/// The saved layout; the first-run layout if there is none (or it can't be read).
+/// The most station.conf `load` reads; a bigger file is not a layout.
+pub const MAX_CONF: u64 = 64 * 1024;
+
+/// The saved layout; the first-run layout if there is none, or it can't be read, isn't UTF-8 or is
+/// over MAX_CONF.
 pub fn load(root: &str) -> Layout {
-    match fs::read_to_string(path(root)) {
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path(root)).and_then(|f| f.take(MAX_CONF + 1).read_to_end(&mut bytes));
+    if read.is_err() || bytes.len() as u64 > MAX_CONF {
+        return Layout::first_run();
+    }
+    match String::from_utf8(bytes) {
         Ok(t) => Layout::from_conf(&t),
         Err(_) => Layout::first_run(),
     }

@@ -29,7 +29,7 @@ partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the p
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 39 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 40 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -117,7 +117,7 @@ rsh:/# exit
 | `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks. |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
 | Other `src/*.rt` (27 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 39 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 40 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -135,7 +135,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 39 C imports, as axioms
+src/sys.rt              the 40 C imports, as axioms
 src/records.rt          JSON/JSONL records to a table (partly proven)
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
@@ -405,15 +405,18 @@ focused panel and the keys). The first run shows only the Agent panel; Ctrl+P op
 Every other key goes to the focused panel. Nano is `edit`'s editor (same 1 MiB limit, Ctrl+S journaled save,
 Ctrl+F find); in a scratch buffer Ctrl+S asks for a new file's name (an existing file is not overwritten). The
 Terminal runs a typed line as the prompt would and shows its output under `> line`: stdin is /dev/null (nothing
-run can read the console's keys), at most 1 MiB of output is shown (the rest is cut, with a note), and Ctrl+C
+run can read the console's keys), at most 1 MiB of output is shown (the rest is cut, with a note), a program
+may write at most 2 MiB to a file (past that it is stopped, so the capture in /tmp stays small), and Ctrl+C
 stops a program. It refuses `edit`, `station`, `ais ask` (use the Agent panel), `ais act` (it needs Control at
-the console) and `exit`. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`.
+the console), `exit`, and the commands that ask questions at the console or show a pairing page: `ais link
+setup|pair|model`, `ais net join`, `ais secret add`, `ais reset` and `ais resume-ops`. Nano's file is made
+absolute when it is opened or saved as, so a `cd` in the Terminal does not move it. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`.
 
 The Agent panel is `ais ask` in a panel: Enter sends the line (the first starts a conversation, later ones
 answer the Agent), and the reply is added to the panel, with `[<agent name> is working]` in the input line
 meanwhile. Ctrl+N starts a new conversation. The panel runs no commands: when the Agent asks for one it shows
 `(the Agent asked to run commands; use ais act in the shell)` and tells the Agent so. Errors (AIS not
-configured, the link down) go into the panel.
+configured, the link down) go into the panel. Each line sent is logged in the papertrail as `ais ask` is.
 
 On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one and Nano's file) is written
 to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens it,
