@@ -315,7 +315,8 @@ Ctrl+Shift+V at an `ais` or wizard line prompt types that escape text, so use it
 | Ctrl+F | find: type the text and Enter; the search wraps once |
 | Mouse | click moves the cursor, drag selects (the console's highlight), right or middle click or Ctrl+Shift+V pastes |
 
-Limits: text files up to 1 MiB, UTF-8 without NUL bytes; anything else is refused. No syntax colours, no undo
+Limits: regular text files up to 1 MiB, UTF-8 without NUL bytes; anything else (devices, FIFOs) is refused.
+A save keeps the file's mode, and through a symlink it changes the target and leaves the link. No syntax colours, no undo
 inside the editor (each save is one `undo` step at the prompt), and typing over a selection does not replace it.
 Line endings stay `\n`, and a file without a final newline is saved without one. The vault's secrets are refused,
 as by `cat`. The Agent cannot use it (`ais act edit` is refused: it cannot type); it uses `write`. Raw mode turns

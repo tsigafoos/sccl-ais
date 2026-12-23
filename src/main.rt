@@ -799,15 +799,30 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
 /// `edit FILE`: the full-screen editor (`editor.rt`) on the console. Text files up to 1 MiB; a missing
 /// FILE starts empty. ^S saves like `write` (journaled, so `undo` reverts it), ^Q quits.
 fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
-    let Some(&path) = args.first() else { return Err("usage: edit FILE".to_string()) };
+    let &[path] = args else { return Err("usage: edit FILE".to_string()) };
     if secret_path(path) {
         return Err(format!("{path}: secrets are not shown"));
     }
-    let text = match fs::metadata(path) {
+    // Edit and save the real file, so a symlink stays a link; a missing path is a new file as typed.
+    let real = match fs::symlink_metadata(path) {
+        Err(_) => path.to_string(),
+        Ok(_) => match fs::canonicalize(path) {
+            Ok(r) => r.to_string_lossy().to_string(),
+            Err(_) => return Err(format!("{path} is a symlink to nothing")),
+        },
+    };
+    let text = match fs::metadata(&real) {
         Ok(m) if m.is_dir() => return Err(format!("{path} is a directory")),
-        Ok(m) if m.len() > 1_048_576 => return Err(format!("{path} is larger than 1 MiB; edit opens text files up to 1 MiB")),
+        // Devices, FIFOs and ttys could block or never end (/dev/zero would fill memory).
+        Ok(m) if !m.is_file() => return Err(format!("{path} is not a regular file")),
         Ok(_) => {
-            let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            // Bounded, so the cap holds even if the file grows after the check.
+            let mut bytes = Vec::new();
+            let f = fs::File::open(&real).map_err(|e| format!("{path}: {e}"))?;
+            io::Read::read_to_end(&mut io::Read::take(f, 1_048_577), &mut bytes).map_err(|e| format!("{path}: {e}"))?;
+            if bytes.len() > 1_048_576 {
+                return Err(format!("{path} is larger than 1 MiB; edit opens text files up to 1 MiB"));
+            }
             match String::from_utf8(bytes) {
                 Ok(t) if !t.contains('\0') => t,
                 _ => return Err(format!("{path} is not a text file")),
@@ -823,7 +838,7 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, pointer: mouse::Mouse::new(cols, rows) };
     mice.rescan();
     out("\x1b[?1049h");
-    edit_loop(sh, path, &mut ed, &mut mice, rows, cols);
+    edit_loop(sh, path, &real, &mut ed, &mut mice, rows, cols);
     // The one way out: clear, show the cursor, leave the alternate screen, cooked mode, close our mice.
     out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l");
     sys::raw(false);
@@ -869,8 +884,9 @@ fn draw(ed: &editor::Editor, status: &str, rows: u16, cols: u16, x: u16, y: u16)
     for (i, l) in ed.view().iter().enumerate() {
         s.push_str(&format!("\x1b[{};1H\x1b[2K{l}", i + 1));
     }
-    // One cell short of the edge, so the last cell never wraps or scrolls.
-    let st: String = status.chars().chain(std::iter::repeat(' ')).take(cols as usize - 1).collect();
+    // One cell short of the edge, so the last cell never wraps or scrolls. Control chars (a path or
+    // needle holding ESC) show as '?', so nothing in them reaches the terminal as a sequence.
+    let st: String = status.chars().map(|c| if c.is_control() { '?' } else { c }).chain(std::iter::repeat(' ')).take(cols as usize - 1).collect();
     s.push_str(&format!("\x1b[{rows};1H\x1b[2K\x1b[7m{st}\x1b[0m\x1b[{y};{x}H\x1b[?25h"));
     out(&s);
 }
@@ -892,7 +908,8 @@ fn ask_line(m: &mut Mice, pend: &mut Vec<u8>, ed: &editor::Editor, ask: &str, ro
     }
 }
 
-fn edit_loop(sh: &mut Shell, path: &str, ed: &mut editor::Editor, m: &mut Mice, rows: u16, cols: u16) {
+/// `path` as typed is shown; `real` is what is saved.
+fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m: &mut Mice, rows: u16, cols: u16) {
     let mut pend: Vec<u8> = Vec::new();
     let mut msg: Option<String> = None;
     let mut hold = false;
@@ -919,10 +936,10 @@ fn edit_loop(sh: &mut Shell, path: &str, ed: &mut editor::Editor, m: &mut Mice, 
         match ed.key(k) {
             editor::Effect::None => {}
             editor::Effect::Quit => return,
-            editor::Effect::Save => msg = Some(edit_save(sh, path, ed)),
+            editor::Effect::Save => msg = Some(edit_save(sh, real, ed)),
             editor::Effect::AskSave => match ask_line(m, &mut pend, ed, "Save changes? (y/n/Esc) ", rows, cols, true).as_deref() {
                 Some("y") | Some("Y") => {
-                    let said = edit_save(sh, path, ed);
+                    let said = edit_save(sh, real, ed);
                     if !ed.dirty() { return; }
                     msg = Some(said); // the save failed: stay, with the error shown
                 }
@@ -942,6 +959,8 @@ fn edit_loop(sh: &mut Shell, path: &str, ed: &mut editor::Editor, m: &mut Mice, 
 /// Gives the line for the status bar; on failure the buffer stays dirty.
 fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
     let text = ed.text();
+    // The new file replaces the inode: keep the old mode (+x, 0600).
+    let mode = fs::metadata(path).map(|m| m.permissions()).ok();
     let change = if fs::metadata(path).is_ok() {
         match back_up(sh, path) {
             Ok(backup) => Change::Replaced { path: path.to_string(), backup },
@@ -953,9 +972,14 @@ fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
     if let Err(e) = fs::write(path, &text) {
         // Put the old file back, so a failed save loses nothing.
         if let Change::Replaced { backup, .. } = &change {
-            if fs::rename(backup.as_str(), path).is_err() { let _ = fs::copy(backup.as_str(), path); }
+            if fs::rename(backup.as_str(), path).is_err() && fs::copy(backup.as_str(), path).is_err() {
+                return format!("not saved: {path}: {e}; original kept at {backup}");
+            }
         }
         return format!("not saved: {path}: {e}");
+    }
+    if let Some(m) = mode {
+        let _ = fs::set_permissions(path, m);
     }
     let command = format!("edit {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
