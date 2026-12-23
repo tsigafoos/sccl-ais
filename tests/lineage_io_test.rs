@@ -214,8 +214,8 @@ fn private_column_not_confirmed() {
     r.set("rename", "who:buyer").unwrap();
     deliver(&d, &a, &a, src.as_bytes(), &r, ("", ""), "o.csv", "csv");
     let v = format!("{d}/vault");
-    assert_eq!(lineage_io::trace(&v, "a@x.org").unwrap(), "a@x.org: in a private column; not traced\n");
-    assert_eq!(lineage_io::trace(&v, "ann").unwrap(), "ann: in a private column; not traced\n");
+    assert_eq!(lineage_io::trace(&v, "a@x.org").unwrap(), "a@x.org: not found in delivered outputs (newest 200 receipts)\n");
+    assert_eq!(lineage_io::trace(&v, "ann").unwrap(), "ann: not found in delivered outputs (newest 200 receipts)\n");
     // A1 is in sku (traced) and in the private buyer column (not counted, never named).
     let t = lineage_io::trace(&v, "A1").unwrap();
     assert_eq!(t.matches(" in ").count(), 1, "{t}");
@@ -248,4 +248,41 @@ fn paths_missing_and_too_big() {
     fs::write(&a, &big).unwrap();
     let j = deliver(&d, &a, &a, big.as_bytes(), &Recipe::default(), ("", ""), "big.json", "json");
     assert!(lineage_io::trace(&v, "abcdefghij").unwrap().contains(&format!("{j} not searched (too big for trace)\n")));
+}
+
+#[test]
+fn private_quantity_columns() {
+    let (d, _) = scratch("qty");
+    let a = format!("{d}/a.csv");
+    let src = "sku,pack\nA1,12/case\nB2,6/box\n";
+    fs::write(&a, src).unwrap();
+    let mut r = Recipe::default();
+    r.set("private", "pack").unwrap();
+    let o = transform::transform(src.as_bytes(), &r).unwrap();
+    assert_eq!(o.header, vec!["sku", "pack_qty", "pack_unit"]);
+    deliver(&d, &a, &a, src.as_bytes(), &r, ("", ""), "o.csv", "csv");
+    let v = format!("{d}/vault");
+    let nf = |x: &str| format!("{x}: not found in delivered outputs (newest 200 receipts)\n");
+    assert_eq!(lineage_io::trace(&v, "12").unwrap(), nf("12"));
+    assert_eq!(lineage_io::trace(&v, "each/case").unwrap(), nf("each/case"));
+    assert!(lineage_io::trace(&v, "A1").unwrap().contains("column sku"));
+}
+
+#[test]
+fn unrecorded_receipts_counted() {
+    let (d, _) = scratch("unrecorded");
+    let a = format!("{d}/a.csv");
+    fs::write(&a, SRC).unwrap();
+    let v = format!("{d}/vault");
+    deliver(&d, &a, &a, SRC.as_bytes(), &recipe(), ("", ""), "o.csv", "csv");
+    assert!(!lineage_io::trace(&v, "A1").unwrap().contains("older outputs"));
+    // Two receipts from before trace: no lineage field.
+    let log = format!("{v}/receipts.log");
+    let mut all = fs::read_to_string(&log).unwrap();
+    for n in ["x.csv", "y.csv"] {
+        all.push_str(&format!("{T} {d}/{n} csv rows=1 held=0 sha256={} from={a} sha256={}\n", "ab".repeat(32), "cd".repeat(32)));
+    }
+    fs::write(&log, all).unwrap();
+    let t = lineage_io::trace(&v, "nope").unwrap();
+    assert_eq!(t, "nope: not found in delivered outputs (newest 200 receipts)\n2 older outputs not searched (no lineage record)\n");
 }

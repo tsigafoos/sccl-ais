@@ -27,9 +27,12 @@ const HITS: usize = 20;
 /// first changed cell of each column (a private column's values are already withheld in its
 /// `Change`), and each output row's source row.
 pub fn record(o: &Outcome, r: &Recipe, mut head: Head) -> Lineage {
-    for x in r.private.iter().chain(o.restricted.iter()) {
-        if !head.private.contains(x) {
-            head.private.push(x.clone());
+    // A private quantity column is written as NAME_qty and NAME_unit; neither may be a hit.
+    let parts = o.restricted.iter().filter(|n| !o.header.contains(n))
+        .flat_map(|n| [format!("{n}_qty"), format!("{n}_unit")]).filter(|n| o.header.contains(n));
+    for x in r.private.iter().cloned().chain(o.restricted.iter().cloned()).chain(parts) {
+        if !head.private.contains(&x) {
+            head.private.push(x);
         }
     }
     let src_of = |i: usize| o.src.get(i).map(|s| s.as_str()).unwrap_or("");
@@ -197,7 +200,8 @@ pub fn trace(vault: &str, value: &str) -> Result<String, String> {
     let v = shown(value);
     let mut notes: Vec<String> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
-    let (mut found, mut private) = (0usize, 0usize);
+    let mut found = 0usize;
+    let mut unrecorded = 0usize;
     // (path, matched a receipt) per output looked at; (path, sha) searched.
     let mut paths: Vec<(String, bool)> = Vec::new();
     let mut done: Vec<(String, String)> = Vec::new();
@@ -214,7 +218,10 @@ pub fn trace(vault: &str, value: &str) -> Result<String, String> {
         // Without a head the private columns are unknown, so the output is not searched.
         let head = match head_of(vault, r) {
             Ok(h) => h,
-            Err("no lineage recorded") => continue,
+            Err("no lineage recorded") => {
+                unrecorded = unrecorded.saturating_add(1);
+                continue;
+            }
             Err(why) => {
                 notes.push(format!("{o}: {why}; not searched"));
                 continue;
@@ -244,7 +251,6 @@ pub fn trace(vault: &str, value: &str) -> Result<String, String> {
                 return;
             }
             if head.private.iter().any(|p| p == col) {
-                private = private.saturating_add(1);
                 return;
             }
             found = found.saturating_add(1);
@@ -316,10 +322,11 @@ pub fn trace(vault: &str, value: &str) -> Result<String, String> {
     if found > HITS {
         out.push_str(&format!("\u{2026} and {} more\n", found.saturating_sub(HITS)));
     }
-    if found == 0 && private > 0 {
-        out.push_str(&format!("{v}: in a private column; not traced\n"));
-    } else if found == 0 {
+    if found == 0 {
         out.push_str(&format!("{v}: not found in delivered outputs (newest {NEWEST} receipts)\n"));
+    }
+    if unrecorded > 0 {
+        out.push_str(&format!("{unrecorded} older outputs not searched (no lineage record)\n"));
     }
     for n in notes.iter() {
         out.push_str(n);
