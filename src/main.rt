@@ -39,6 +39,7 @@ mod provider;
 mod qr;
 mod query;
 mod query_out;
+mod records;
 mod report;
 mod rsa;
 mod seal;
@@ -1379,7 +1380,7 @@ agent:    ais orient | whoami | controller | sphere | standing-orders | clearanc
           ais mission new NAME --objective TEXT | ais mission status | list | ais debrief --outcome T --lessons T
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
-          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]
+          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md]
           pipes, \"|\" as its own word: ais query FILE --where EXPR | ais query --select A,B | ais inspect (only query feeds a pipe, as CSV; --out on the last stage only)
 network:  ais net (status) | ais net time (set the clock from the internet) | ais net get URL (fetch a page; Control approves)
           curl, wget and other network programs are not issued: use ais net get
@@ -1477,8 +1478,8 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais debrief [--outcome T] [--lessons T]   ais papertrail [--last N]");
             println!("          ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]");
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
-            println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
-            println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]");
+            println!("          ais transform FILE .. --out PATH [--format csv|json|jsonl|md] [--replace] [--skip-held]   ais receipts [--last N]");
+            println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md]");
             println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");

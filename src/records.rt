@@ -1,0 +1,213 @@
+//! Records: JSONL (NDJSON), a JSON array of objects, or one JSON object as a table of text cells,
+//! for `ais inspect|transform|query`. Pure. Nested objects flatten to dotted names (`price.amount`);
+//! arrays stay as JSON text; numbers keep their text (json.rt never makes them floats). A missing
+//! key becomes an empty cell and `null` becomes `NA`, counted apart. The table goes on as CSV text,
+//! so the CSV path's typing is reused unchanged.
+
+use crate::json::{self, Json};
+
+#[derive(Drop)]
+pub enum Kind {
+    Csv,
+    Json,
+    Jsonl,
+}
+
+pub struct Table {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub missing: usize,
+    pub nulls: usize,
+    pub notes: Vec<String>,
+}
+
+/// One record: its flattened names, each with its text (`None` for `null`).
+type Rec = Vec<(String, Option<String>)>;
+
+/// By the first non-space character: `[` is a JSON array; `{` is JSONL when the first line closes
+/// its object, else one (pretty-printed) JSON object; anything else is CSV.
+#[never_panics]
+pub fn detect(bytes: &[u8]) -> Kind {
+    let Ok(text) = std::str::from_utf8(bytes) else { return Kind::Csv };
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    if t.starts_with('[') {
+        return Kind::Json;
+    }
+    if !t.starts_with('{') {
+        return Kind::Csv;
+    }
+    let first = match t.lines().next() {
+        Some(l) => l,
+        None => "",
+    };
+    if first.trim_end().ends_with('}') { Kind::Jsonl } else { Kind::Json }
+}
+
+/// The records in `bytes` as a table: the union of their names in first-seen order.
+/// No `#[never_panics]`: json.rt's `parse` and Json's derived drop have no no-panic contract yet.
+pub fn read(bytes: &[u8], kind: Kind) -> Result<Table, String> {
+    let Ok(text) = std::str::from_utf8(bytes) else { return Err("not UTF-8; convert the file first".to_string()) };
+    let text = text.trim_start_matches('\u{feff}');
+    let mut recs: Vec<Rec> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    match kind {
+        Kind::Csv => return Err("CSV is not JSON".to_string()),
+        Kind::Jsonl => {
+            let mut n: usize = 0;
+            for line in text.lines() {
+                n = n.saturating_add(1);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match json::parse(line) {
+                    Ok(v) => {
+                        if !record(&v, &mut recs, &mut notes) {
+                            return Err(format!("line {n}: not a JSON object"));
+                        }
+                    }
+                    Err(e) => return Err(format!("line {n}: {e}")),
+                }
+            }
+        }
+        Kind::Json => match json::parse(text) {
+            Ok(v) => {
+                if let Json::Arr(items) = &v {
+                    let mut n: usize = 0;
+                    for item in items {
+                        n = n.saturating_add(1);
+                        if !record(item, &mut recs, &mut notes) {
+                            return Err(format!("item {n}: not a JSON object"));
+                        }
+                    }
+                } else if !record(&v, &mut recs, &mut notes) {
+                    return Err("not a JSON object or an array of objects".to_string());
+                }
+            }
+            Err(e) => return Err(format!("JSON: {e}")),
+        },
+    }
+    if recs.is_empty() {
+        return Err("no JSON records".to_string());
+    }
+    Ok(table(&recs, notes))
+}
+
+/// Adds `v` to `recs` if it is an object; false if it is not.
+#[never_panics]
+fn record(v: &Json, recs: &mut Vec<Rec>, notes: &mut Vec<String>) -> bool {
+    if let Json::Obj(m) = v {
+        let mut rec: Rec = Vec::new();
+        flatten("", m, &mut rec, notes);
+        recs.push(rec);
+        true
+    } else {
+        false
+    }
+}
+
+/// `m`'s members into `rec`, nested objects under `prefix.`. Notes arrays and line breaks once per name.
+#[never_panics]
+fn flatten(prefix: &str, m: &[(String, Json)], rec: &mut Rec, notes: &mut Vec<String>) {
+    for (k, v) in m {
+        let mut name = String::from(prefix);
+        if !prefix.is_empty() {
+            name.push('.');
+        }
+        name.push_str(k);
+        match v {
+            Json::Obj(inner) => flatten(&name, inner, rec, notes),
+            Json::Arr(_) => {
+                note(notes, format!("{name}: arrays kept as JSON text"));
+                rec.push((name, Some(v.text())));
+            }
+            Json::Null => rec.push((name, None)),
+            Json::Bool(b) => rec.push((name, Some(if *b { "true".to_string() } else { "false".to_string() }))),
+            Json::Num(t) => rec.push((name, Some(t.clone()))),
+            Json::Str(s) => {
+                // The CSV reader splits lines before fields, so a line break in a cell would split the row.
+                if s.contains('\n') || s.contains('\r') {
+                    note(notes, format!("{name}: line breaks in values became spaces"));
+                    rec.push((name, Some(s.replace("\r\n", " ").replace(['\r', '\n'], " "))));
+                } else {
+                    rec.push((name, Some(s.clone())));
+                }
+            }
+        }
+    }
+}
+
+#[never_panics]
+fn note(notes: &mut Vec<String>, n: String) {
+    if !notes.contains(&n) {
+        notes.push(n);
+    }
+}
+
+#[never_panics]
+fn table(recs: &[Rec], notes: Vec<String>) -> Table {
+    let mut header: Vec<String> = Vec::new();
+    for rec in recs {
+        for (k, _) in rec {
+            if !header.contains(k) {
+                header.push(k.clone());
+            }
+        }
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut missing: usize = 0;
+    let mut nulls: usize = 0;
+    for rec in recs {
+        let mut row: Vec<String> = Vec::new();
+        for h in &header {
+            match rec.iter().find(|(k, _)| k == h) {
+                None => {
+                    missing = missing.saturating_add(1);
+                    row.push(String::new());
+                }
+                Some((_, None)) => {
+                    nulls = nulls.saturating_add(1);
+                    row.push("NA".to_string());
+                }
+                Some((_, Some(v))) => row.push(v.clone()),
+            }
+        }
+        rows.push(row);
+    }
+    Table { header, rows, missing, nulls, notes }
+}
+
+/// RFC 4180. Fields are quoted when they hold a quote, a line break or any delimiter the CSV
+/// reader might pick (`,` `;` tab `|`), so its delimiter detection always finds the comma.
+#[never_panics]
+pub fn to_csv(t: &Table) -> String {
+    let mut s = String::new();
+    line(&t.header, &mut s);
+    for r in &t.rows {
+        line(r, &mut s);
+    }
+    s
+}
+
+#[never_panics]
+fn line(cells: &[String], s: &mut String) {
+    let mut first = true;
+    for c in cells {
+        if !first {
+            s.push(',');
+        }
+        first = false;
+        if c.chars().any(|ch| matches!(ch, ',' | ';' | '\t' | '|' | '"' | '\n' | '\r')) {
+            s.push('"');
+            for ch in c.chars() {
+                if ch == '"' {
+                    s.push('"');
+                }
+                s.push(ch);
+            }
+            s.push('"');
+        } else {
+            s.push_str(c);
+        }
+    }
+    s.push('\n');
+}

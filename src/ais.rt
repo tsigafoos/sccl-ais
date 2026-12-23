@@ -17,6 +17,7 @@ use crate::format;
 use crate::transform;
 use crate::query;
 use crate::query_out;
+use crate::records;
 use crate::intel::{self, Facts};
 use crate::missions;
 use crate::net;
@@ -562,10 +563,13 @@ fn flag<'a>(args: &[&'a str]) -> &'a str {
 }
 
 /// Value after `--name` in args, joined to the next `--` flag.
-/// `ais inspect FILE [--json] [--locale L] [--dates D] [--private A,B] [--rows N]`. Reads only.
-fn inspect_cmd(args: &[&str], input: Option<(&str, &[u8])>) -> Result<(), String> {
-    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais inspect FILE|--stdin [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
-    let (file, mut bytes) = read_data(file, input)?;
+/// `ais inspect FILE [--input csv|json|jsonl] [--json] [--locale L] [--dates D] [--private A,B] [--rows N]`. Reads only.
+/// Gives the notes meant for stderr.
+fn inspect_cmd(args: &[&str], input: Option<(&str, &[u8])>) -> Result<String, String> {
+    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais inspect FILE|--stdin [--input csv|json|jsonl] [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
+    let (file, raw) = read_data(file, input)?;
+    let (csv, notes, member) = as_csv(&raw, file, args)?;
+    let mut bytes = csv.unwrap_or(raw);
     let mut o = inspect::Options::default();
     for (key, slot) in [("--locale", &mut o.locale), ("--dates", &mut o.dates)] {
         let v = opt(args, key);
@@ -581,8 +585,8 @@ fn inspect_cmd(args: &[&str], input: Option<(&str, &[u8])>) -> Result<(), String
         if let Some(c) = cut { bytes.truncate(c); }
     }
     let r = inspect::inspect(&bytes, &o)?;
-    if args.contains(&"--json") { println!("{}", inspect::render_json(&r, file)); } else { print!("{}", inspect::render(&r, file)); }
-    Ok(())
+    if args.contains(&"--json") { println!("{}", with_input(inspect::render_json(&r, file), &member)); } else { print!("{}", inspect::render(&r, file)); }
+    Ok(notes)
 }
 
 /// The source name and a data file's bytes, at most 64 MiB. `--stdin` is `input`: the previous pipe
@@ -595,11 +599,43 @@ fn read_data<'a>(file: &'a str, input: Option<(&'a str, &[u8])>) -> Result<(&'a 
     fs::read(file).map(|b| (file, b)).map_err(|e| format!("{file}: {e}"))
 }
 
+/// JSON and JSONL (`--input`, else detected by `records::detect`) as CSV bytes, `None` for CSV.
+/// Also gives the stderr notes (records, missing keys, nulls) and the `"input"` member for `--json`.
+fn as_csv(raw: &[u8], file: &str, args: &[&str]) -> Result<(Option<Vec<u8>>, String, String), String> {
+    let kind = match opt(args, "--input").as_str() {
+        "" => records::detect(raw),
+        "csv" => records::Kind::Csv,
+        "json" => records::Kind::Json,
+        "jsonl" | "ndjson" => records::Kind::Jsonl,
+        _ => return Err("--input is csv, json or jsonl".into()),
+    };
+    let name = match kind {
+        records::Kind::Csv => return Ok((None, String::new(), String::new())),
+        records::Kind::Json => "json",
+        records::Kind::Jsonl => "jsonl",
+    };
+    let t = records::read(raw, kind).map_err(|e| format!("{file}: {e}"))?;
+    let mut notes = format!("{file}: {name}, {} records, {} missing key(s) left empty, {} null(s) as NA\n", t.rows.len(), t.missing, t.nulls);
+    for n in &t.notes { notes.push_str(&format!("note: {n}\n")); }
+    let member = format!("\"input\":{{\"format\":\"{name}\",\"records\":{},\"missing\":{},\"nulls\":{},\"notes\":{}}}",
+        t.rows.len(), t.missing, t.nulls, inspect::jarr(&t.notes));
+    Ok((Some(records::to_csv(&t).into_bytes()), notes, member))
+}
+
+/// A `--json` object with `member` added last (nothing to add for CSV input).
+fn with_input(json: String, member: &str) -> String {
+    if member.is_empty() { return json; }
+    match json.trim_end().strip_suffix('}') { Some(head) => format!("{head},{member}}}\n"), None => json }
+}
+
 /// `ais transform FILE [--recipe PATH] [--dates D] [--locale L] [--drop A,B] [--rename old:new,..] [--na blank|keep]
-/// [--private A,B] [--rows N] [--json]`. A preview unless --out names a file (written by `deliver`).
-fn transform_cmd(args: &[&str], input: Option<(&str, &[u8])>, journal: &mut undo::Journal) -> Result<(), String> {
-    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais transform FILE|--stdin [--out PATH [--format csv|json|md] [--replace] [--skip-held]] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
-    let (file, bytes) = read_data(file, input)?;
+/// [--private A,B] [--rows N] [--input csv|json|jsonl] [--json]`. A preview unless --out names a file (written by `deliver`).
+/// Gives the notes meant for stderr.
+fn transform_cmd(args: &[&str], input: Option<(&str, &[u8])>, journal: &mut undo::Journal) -> Result<String, String> {
+    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais transform FILE|--stdin [--out PATH [--format csv|json|jsonl|md] [--replace] [--skip-held]] [--input csv|json|jsonl] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
+    let (file, raw) = read_data(file, input)?;
+    let (csv, notes, member) = as_csv(&raw, file, args)?;
+    let bytes = csv.as_deref().unwrap_or(&raw);
     let mut r = match opt(args, "--recipe") {
         p if p.is_empty() => transform::Recipe::default(),
         p => transform::Recipe::parse(&fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?,
@@ -609,29 +645,31 @@ fn transform_cmd(args: &[&str], input: Option<(&str, &[u8])>, journal: &mut undo
         if !v.is_empty() { r.set(key, &v)?; }
     }
     let n: usize = match opt(args, "--rows") { v if v.is_empty() => 10, v => v.parse().map_err(|_| "--rows takes a number")? };
-    let o = transform::transform(&bytes, &r)?;
+    let o = transform::transform(bytes, &r)?;
     let out = opt(args, "--out");
     if out.is_empty() {
-        if args.contains(&"--json") { print!("{}", transform::render_json(&o, file, n)); } else { print!("{}", transform::render(&o, file, n)); }
-        return Ok(());
+        if args.contains(&"--json") { print!("{}", with_input(transform::render_json(&o, file, n), &member)); } else { print!("{}", transform::render(&o, file, n)); }
+        return Ok(notes);
     }
-    deliver(&o, file, &bytes, &out, args, journal)
+    deliver(&o, file, &raw, &out, args, journal).map(|_| notes)
 }
 
 /// `ais query FILE [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,..] [--sort COL[:desc]]
-/// [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]`. Read-only:
+/// [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`. Read-only:
 /// the result goes to stdout; the counts and notes are given back for stderr.
 fn query_cmd(args: &[&str], input: Option<(&str, &[u8])>) -> Result<String, String> {
-    let usage = "usage: ais query FILE|--stdin [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]";
+    let usage = "usage: ais query FILE|--stdin [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]";
     let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or(usage)?;
     let q = query::Query::from_args(args.get(2..).unwrap_or(&[]))?;
-    let (file, bytes) = read_data(file, input)?;
+    let (file, raw) = read_data(file, input)?;
+    let (csv, mut notes, member) = as_csv(&raw, file, args)?;
+    let bytes = csv.as_deref().unwrap_or(&raw);
     let mut r = transform::Recipe::default();
     for key in ["dates", "locale"] {
         let v = opt(args, &format!("--{key}"));
         if !v.is_empty() { r.set(key, &v)?; }
     }
-    let o = transform::transform(&bytes, &r)?;
+    let o = transform::transform(bytes, &r)?;
     if !o.blockers.is_empty() {
         return Err(format!("{file}: {}; settle it with --dates or --locale", o.blockers.join("; ")));
     }
@@ -641,11 +679,11 @@ fn query_cmd(args: &[&str], input: Option<(&str, &[u8])>) -> Result<String, Stri
     let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
     match fmt.as_str() {
         "" | "table" => print!("{}", query::render(&a)),
-        "csv" | "md" => print!("{}", format::render(&query_out::answer_outcome(&a), &fmt)),
-        "json" => print!("{}", query_out::query_json(&a, args, held)),
-        f => return Err(format!("--format {f}: say table, csv, json or md")),
+        "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&query_out::answer_outcome(&a), format::by_name(&fmt).unwrap_or("csv"))),
+        "json" => print!("{}", with_input(query_out::query_json(&a, args, held), &member)),
+        f => return Err(format!("--format {f}: say table, csv, json, jsonl or md")),
     }
-    let mut notes = format!("{} rows read, {} matched, {} held\n", a.read, a.matched, held);
+    notes.push_str(&format!("{} rows read, {} matched, {} held\n", a.read, a.matched, held));
     for n in &a.notes { notes.push_str(&format!("note: {n}\n")); }
     Ok(notes)
 }
@@ -654,8 +692,8 @@ fn query_cmd(args: &[&str], input: Option<(&str, &[u8])>) -> Result<String, Stri
 /// Gives the notes meant for stderr, kept apart so a captured stage's output stays data.
 pub fn data(args: &[&str], input: Option<(&str, &[u8])>, journal: &mut undo::Journal) -> Result<String, String> {
     match args.first().copied() {
-        Some("inspect") => inspect_cmd(args, input).map(|_| String::new()),
-        Some("transform") => transform_cmd(args, input, journal).map(|_| String::new()),
+        Some("inspect") => inspect_cmd(args, input),
+        Some("transform") => transform_cmd(args, input, journal),
         Some("query") => query_cmd(args, input),
         _ => Err("pipes join ais data commands only".to_string()),
     }
@@ -665,8 +703,8 @@ pub fn data(args: &[&str], input: Option<(&str, &[u8])>, journal: &mut undo::Jou
 /// Held rows stop the write unless `--skip-held` says to leave them out; an existing file needs `--replace`.
 fn deliver(o: &transform::Outcome, file: &str, source: &[u8], out: &str, args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     let fmt = match opt(args, "--format") {
-        f if f.is_empty() => format::from_path(out).ok_or("say --format csv|json|md (or end the file name in .csv, .json or .md)")?,
-        f => format::by_name(&f).ok_or("--format is csv, json or md")?,
+        f if f.is_empty() => format::from_path(out).ok_or("say --format csv|json|jsonl|md (or end the file name in .csv, .json, .jsonl or .md)")?,
+        f => format::by_name(&f).ok_or("--format is csv, json, jsonl or md")?,
     };
     if !o.blockers.is_empty() {
         print!("{}", transform::render(o, file, 0));
@@ -1263,8 +1301,8 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
             let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
             println!("Mission {id} debriefed and closed.");
         }
-        "inspect" => inspect_cmd(args, None)?,
-        "transform" => transform_cmd(args, None, journal)?,
+        "inspect" => eprint!("{}", inspect_cmd(args, None)?),
+        "transform" => eprint!("{}", transform_cmd(args, None, journal)?),
         "query" => eprint!("{}", query_cmd(args, None)?),
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
