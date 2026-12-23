@@ -206,6 +206,12 @@ fn failed_rewrite_reverts_nothing() {
     j.push("write f".into(), vec![c]);
     let before = journal(&store);
     fs::set_permissions(&store, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(format!("{store}/probe"), "").is_ok() {
+        // Root ignores the mode, so the rewrite can't be made to fail this way.
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
     let r = j.undo();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(r.unwrap_err().starts_with("nothing undone"));
@@ -218,7 +224,7 @@ fn failed_rewrite_reverts_nothing() {
 }
 
 #[test]
-fn missing_backup_keeps_the_file_and_the_rest() {
+fn missing_backup_is_skipped_and_the_rest_stays() {
     let dir = scratch("missing");
     let store = format!("{dir}/store");
     let file = format!("{dir}/f.txt");
@@ -227,15 +233,42 @@ fn missing_backup_keeps_the_file_and_the_rest() {
     let c = j.save_file(&file, "new\n").unwrap();
     let Change::Replaced { backup, .. } = &c else { panic!() };
     fs::remove_file(backup).unwrap();
-    j.push("write f; mkdir d".into(), vec![c.clone(), Change::MadeDir(format!("{dir}/d"))]);
-    fs::create_dir(format!("{dir}/d")).unwrap();
+    let (a, b) = (format!("{dir}/a"), format!("{dir}/b"));
+    j.push("mkdir a; write f; mkdir b".into(), vec![Change::MadeDir(a.clone()), c.clone(), Change::MadeDir(b.clone())]);
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
     let e = j.undo().unwrap_err();
-    assert!(e.contains("couldn't fully undo"), "{e}");
+    assert!(e.contains("skipped it") && e.contains("is next for undo"), "{e}");
     assert_eq!(fs::read_to_string(&file).unwrap(), "new\n", "the current file is not deleted");
-    assert!(!std::path::Path::new(&format!("{dir}/d")).exists(), "the newer change was reverted");
-    // Only the change not yet reverted stays, in memory and on disk.
-    assert_eq!(j.entries, vec![("write f; mkdir d".to_string(), vec![c])]);
+    assert!(!std::path::Path::new(&b).exists(), "the newer change was reverted");
+    // The failing change is dropped; the older one is next, in memory and on disk.
+    assert_eq!(j.entries, vec![("mkdir a; write f; mkdir b".to_string(), vec![Change::MadeDir(a.clone())])]);
     assert_eq!(Journal::open(&store).entries, j.entries);
+    assert!(j.undo().is_ok());
+    assert!(!std::path::Path::new(&a).exists());
+    assert!(j.entries.is_empty());
+
+    // Failing on the oldest change drops the whole entry, so older undos aren't blocked.
+    j.push("mkdir a".into(), vec![Change::MadeDir(a.clone())]);
+    let c = j.save_file(&file, "newer\n").unwrap();
+    let Change::Replaced { backup, .. } = &c else { panic!() };
+    fs::remove_file(backup).unwrap();
+    j.push("write f".into(), vec![c]);
+    fs::create_dir(&a).unwrap();
+    assert!(j.undo().unwrap_err().contains("skipped it"));
+    assert_eq!(j.entries.len(), 1);
+    assert!(j.undo().is_ok());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn already_gone_counts_as_undone() {
+    let dir = scratch("gone");
+    let mut j = Journal::open(&format!("{dir}/store"));
+    // Like a `touch /tmp/x` before a reboot, undone after it: /tmp/x is gone.
+    j.push("touch x; mkdir d".into(), vec![Change::MadeFile(format!("{dir}/x")), Change::MadeDir(format!("{dir}/d"))]);
+    assert!(j.undo().is_ok());
+    assert!(j.entries.is_empty());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -252,5 +285,26 @@ fn oversized_or_binary_journal_loads_what_it_can() {
     let j = Journal::open(&store);
     assert_eq!(j.entries.len(), 2);
     assert_eq!(journal(&store), format!("{good}\n{good}\n"), "rewritten without the junk");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A backup on another file system comes back by a streamed copy (rename can't cross devices).
+#[test]
+fn cross_device_revert_copies() {
+    let shm = format!("/dev/shm/undo_test_{}", std::process::id());
+    if fs::create_dir_all(&shm).is_err() { return; }
+    let dir = scratch("xdev");
+    let file = format!("{shm}/f.txt");
+    fs::write(&file, "old\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut j = Journal::open(&format!("{dir}/store"));
+    let c = j.save_file(&file, "new\n").unwrap();
+    j.push("write f".into(), vec![c]);
+    assert!(j.undo().is_ok());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+    assert!(!std::path::Path::new(&format!("{file}.rsh-tmp")).exists());
+    assert_eq!(fs::read_dir(format!("{dir}/store")).unwrap().count(), 1, "backup deleted, journal left");
+    fs::remove_dir_all(&shm).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }

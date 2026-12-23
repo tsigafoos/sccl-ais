@@ -188,14 +188,14 @@ pub fn trim(entries: &mut Vec<Entry>, keep: usize) -> Vec<String> {
     gone
 }
 
-/// Writes `data` to `path` through PATH.rsh-tmp with `mode`: synced, renamed over PATH (a symlink at
+/// Writes what `src` gives (streamed, so a big file needs no big buffer) to `path` through PATH.rsh-tmp with `mode`: synced, renamed over PATH (a symlink at
 /// PATH is replaced, not followed), then the directory synced. On failure PATH is untouched and the
 /// temporary file is removed.
-fn write_synced(path: &str, data: &[u8], mode: u32) -> io::Result<()> {
+fn write_synced<R: Read>(path: &str, src: &mut R, mode: u32) -> io::Result<()> {
     let tmp = format!("{path}.rsh-tmp");
     let _ = fs::remove_file(tmp.as_str()); // a leftover from a crash; create_new never follows a planted link
     let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp.as_str())
-        .and_then(|mut f| { f.write_all(data)?; f.sync_all() })
+        .and_then(|mut f| { io::copy(src, &mut f)?; f.sync_all() })
         .and_then(|_| fs::rename(tmp.as_str(), path));
     if wrote.is_err() {
         let _ = fs::remove_file(tmp.as_str());
@@ -220,7 +220,7 @@ fn revert(change: &Change) -> io::Result<()> {
         Change::Replaced { path, backup } => fs::rename(backup.as_str(), path.as_str()).map(|_| sync_dir(path))
             .or_else(|_| {
                 let mode = fs::metadata(backup.as_str())?.permissions().mode() & 0o7777;
-                write_synced(path, &fs::read(backup.as_str())?, mode)
+                write_synced(path, &mut fs::File::open(backup.as_str())?, mode)
             }),
     }
 }
@@ -328,7 +328,7 @@ impl Journal {
         } else {
             None
         };
-        if let Err(e) = write_synced(path, text.as_bytes(), mode) {
+        if let Err(e) = write_synced(path, &mut text.as_bytes(), mode) {
             if let Some(b) = &backup { let _ = fs::remove_file(b.as_str()); }
             return Err(format!("{path}: {e}"));
         }
@@ -371,16 +371,17 @@ impl Journal {
     /// Writes journal.jsonl afresh from `entries`, atomically.
     fn rewrite(&self) -> Result<(), String> {
         let text: String = self.entries.iter().map(|(cmd, cs)| format!("{}\n", encode(cmd, cs))).collect();
-        write_synced(&self.file(), text.as_bytes(), 0o600).map_err(|e| {
+        write_synced(&self.file(), &mut text.as_bytes(), 0o600).map_err(|e| {
             eprintln!("rsh: {}: {e}", self.file());
             format!("{}: {e}", self.file())
         })
     }
 
     /// Reverts the newest entry, newest change first. The journal is rewritten without it first, so a
-    /// power cut never leaves it to be reverted twice; if that fails nothing is reverted. If a change
-    /// can't be reverted, the ones not yet reverted go back in the journal. Backups of reverted changes
-    /// are deleted.
+    /// power cut never leaves it to be reverted twice; if that fails nothing is reverted. A file or
+    /// directory to remove that is already gone counts as reverted. A change that can't be reverted is
+    /// reported and dropped (so it never blocks older undos); the changes older than it stay on top for
+    /// the next `undo`. Backups of reverted changes are deleted.
     pub fn undo(&mut self) -> Result<Entry, String> {
         let Some((cmd, changes)) = self.entries.pop() else {
             return Err("nothing to undo".to_string());
@@ -390,15 +391,27 @@ impl Journal {
             return Err(format!("nothing undone: can't update the journal: {e}"));
         }
         for i in (0..changes.len()).rev() {
-            if let Err(e) = revert(&changes[i]) {
-                let why = format!("couldn't fully undo '{}': {}: {e}; the rest stays in the journal", cmd, changes[i].describe());
-                for c in &changes[i + 1..] {
-                    if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
-                }
-                self.entries.push((cmd, changes[..=i].to_vec()));
-                let _ = self.rewrite();
-                return Err(why);
+            let e = match revert(&changes[i]) {
+                Ok(()) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+                    && matches!(changes[i], Change::MadeDir(_) | Change::MadeFile(_)) => continue,
+                Err(e) => e,
+            };
+            let mut why = format!("couldn't undo '{cmd}': {}: {e}; skipped it", changes[i].describe());
+            if let Change::Replaced { backup, .. } = &changes[i] {
+                why.push_str(&format!(" (its old content is at {backup} until the shell restarts)"));
             }
+            for c in &changes[i + 1..] {
+                if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
+            }
+            if i > 0 {
+                self.entries.push((cmd.clone(), changes[..i].to_vec()));
+                why.push_str(&format!("; the rest of '{cmd}' is next for undo"));
+                if let Err(e) = self.rewrite() {
+                    why.push_str(&format!("; but the journal couldn't be saved ({e}), so after a restart it is lost"));
+                }
+            }
+            return Err(why);
         }
         for c in &changes {
             if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
