@@ -138,4 +138,12 @@ fn only_query_feeds_and_it_sends_csv() {
     assert_eq!(st("ais query a --where x | ais join --stdin b --on k").unwrap()[1], v(&["ais", "join", "--stdin", "b", "--on", "k"]));
     assert_eq!(st("ais query a | ais join b --on k").unwrap_err(), "a later stage reads --stdin, not a FILE");
     assert_eq!(st("ais join a b --on k | ais inspect").unwrap_err(), FEEDS);
+    // diff may end a pipe too: NEW is --stdin, in the slot after OLD.
+    assert_eq!(st("ais query n --where x | ais diff o --key k").unwrap()[1], v(&["ais", "diff", "o", "--stdin", "--key", "k"]));
+    assert_eq!(st("ais query n | ais diff o --stdin --key k").unwrap()[1], v(&["ais", "diff", "o", "--stdin", "--key", "k"]));
+    assert_eq!(st("ais query n | ais diff o").unwrap()[1], v(&["ais", "diff", "o", "--stdin"]));
+    assert_eq!(st("ais query n | ais diff o n2 --key k").unwrap_err(), "a later stage reads --stdin, not a FILE");
+    assert_eq!(st("ais query n | ais diff --stdin o --key k").unwrap_err(), "in a pipe, ais diff reads OLD from a FILE and NEW from --stdin");
+    assert_eq!(st("ais query n | ais diff").unwrap_err(), "in a pipe, ais diff reads OLD from a FILE and NEW from --stdin");
+    assert_eq!(st("ais diff o n --key k | ais inspect").unwrap_err(), FEEDS);
 }

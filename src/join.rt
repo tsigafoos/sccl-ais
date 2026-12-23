@@ -14,13 +14,13 @@ pub struct Joined {
 }
 
 #[never_panics]
-fn cell<'a>(r: &'a [String], c: usize) -> &'a str {
+pub fn cell<'a>(r: &'a [String], c: usize) -> &'a str {
     r.get(c).map_or("", |s| s.as_str())
 }
 
 /// Indices of the rows with a non-empty key, sorted by (key, row).
 #[never_panics]
-fn sorted(rows: &[Vec<String>], k: usize) -> Vec<usize> {
+pub fn sorted(rows: &[Vec<String>], k: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         if !cell(r, k).is_empty() {
@@ -37,7 +37,7 @@ fn sorted(rows: &[Vec<String>], k: usize) -> Vec<usize> {
 
 /// Position in `idx` of the row whose key is `key`, if any (binary search).
 #[never_panics]
-fn find(rows: &[Vec<String>], idx: &[usize], k: usize, key: &str) -> Option<usize> {
+pub fn find(rows: &[Vec<String>], idx: &[usize], k: usize, key: &str) -> Option<usize> {
     let mut lo = 0usize;
     let mut hi = idx.len();
     while lo < hi {
@@ -66,7 +66,7 @@ fn shown_key(key: &str) -> String {
 /// `DUPLICATE_KEY` for the first side that repeats a key: the keys and their 1-based data rows.
 /// At most 20 row numbers in all; a group past that adds only to the "and N more" count.
 #[never_panics]
-fn dups(side: &str, rows: &[Vec<String>], idx: &[usize], k: usize) -> Result<(), String> {
+pub fn dups(side: &str, rows: &[Vec<String>], idx: &[usize], k: usize) -> Result<(), String> {
     let mut msg = String::new();
     let mut shown = 0usize;
     let mut extra = 0usize;

@@ -55,3 +55,21 @@ fn divides_by_a_count_rounding_half_even() {
     assert_eq!(q("1", 0, 2), None);
     assert_eq!(q("1.234", 2, 2), None); // scale below the input's
 }
+
+#[test]
+fn divides_by_a_decimal_rounding_half_even() {
+    let q = |a: &str, b: &str, sc: usize| div(&d(a), &d(b), sc).map(|x| s(&x));
+    assert_eq!(q("1", "3", 2).as_deref(), Some("0.33"));
+    assert_eq!(q("0.05", "10.10", 4).as_deref(), Some("0.0050"));
+    assert_eq!(q("1", "8", 2).as_deref(), Some("0.12")); // 0.125: tie, 2 is even
+    assert_eq!(q("3", "8", 2).as_deref(), Some("0.38")); // 0.375: tie, 7 is odd
+    assert_eq!(q("-1", "-4", 1).as_deref(), Some("0.2"));
+    assert_eq!(q("-1", "4", 1).as_deref(), Some("-0.2"));
+    assert_eq!(q("0", "7", 2).as_deref(), Some("0.00"));
+    assert_eq!(q("123456789012345678901234567890", "0.001", 0).as_deref(), Some("123456789012345678901234567890000"));
+    assert_eq!(q("1", "0.00", 2), None);
+    let p = |a: &str, b: &str| percent(&d(a), &d(b)).map(|x| s(&x));
+    assert_eq!(p("0.05", "10.10").as_deref(), Some("0.50"));
+    assert_eq!(p("-5", "200").as_deref(), Some("-2.50"));
+    assert_eq!(p("1", "0"), None);
+}

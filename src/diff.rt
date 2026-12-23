@@ -1,0 +1,189 @@
+//! `ais diff`: compare two typed tables, OLD and NEW, row by row on one key column. Pure. Keys
+//! match as text with no coercion; an empty key never matches; a key twice on one side is an
+//! error. A changed field of an integer or decimal column gets the exact difference (NEW - OLD)
+//! and the percentage of |OLD|, from `decimal.rt` at 2 places, rounded half-even. A field that
+//! changes to or from empty is a change without arithmetic, never a 0. `--threshold col:N%`
+//! marks a row for review; it never rejects one. The flat result (one line per added or removed
+//! row, one per changed field, `COLS` columns) is capped at 1,000,000 cells.
+
+use crate::decimal;
+use crate::join::{cell, dups, find, sorted, MAX_CELLS};
+
+/// Columns of the flat result: change, key, column, old, new, diff, pct, review.
+pub const COLS: usize = 8;
+
+/// `Added` is a NEW row index, `Removed` an OLD one, `Changed { row }` the NEW row index.
+/// A field is (column, old, new, diff, pct); diff and pct are empty when there is no arithmetic.
+#[derive(Debug, Drop)]
+pub enum Change {
+    Added(usize),
+    Removed(usize),
+    Changed { row: usize, fields: Vec<(String, String, String, String, String)>, review: bool },
+}
+
+#[derive(Debug)]
+pub struct Diff {
+    pub changes: Vec<Change>,
+    /// Matched rows with no changed field.
+    pub same: usize,
+    /// Field changes to or from an empty value (no arithmetic).
+    pub blank: usize,
+    /// Columns on one side only, and rows with an empty key.
+    pub notes: Vec<String>,
+}
+
+/// A column in both OLD and NEW (not the key): its positions, whether it is a number,
+/// its `_currency` partner's positions if any, and its threshold.
+#[derive(Drop)]
+struct Col {
+    name: String,
+    o: usize,
+    n: usize,
+    numeric: bool,
+    cur: Option<(usize, usize)>,
+    limit: Option<decimal::Dec>,
+}
+
+/// Adds `n` lines to the flat result count; refuses past the cap.
+#[never_panics]
+fn grow(out: &mut usize, n: usize) -> Result<(), String> {
+    *out = out.saturating_add(n);
+    if out.saturating_mul(COLS) > MAX_CELLS {
+        return Err(format!("diff result would be more than {MAX_CELLS} cells; at most {MAX_CELLS}"));
+    }
+    Ok(())
+}
+
+/// The difference NEW - OLD and the percentage of |OLD| (None when OLD is 0), for two numbers.
+#[never_panics]
+fn measure(ov: &str, nv: &str) -> Option<(String, Option<decimal::Dec>)> {
+    if let Some(a) = decimal::parse(ov) {
+        if let Some(b) = decimal::parse(nv) {
+            let d = decimal::sub(&b, &a);
+            let mut whole = a;
+            whole.neg = false;
+            let pct = decimal::percent(&d, &whole);
+            return Some((decimal::to_string(&d), pct));
+        }
+    }
+    None
+}
+
+/// The columns both sides share, in OLD's order, with thresholds attached. Notes the one-sided ones.
+#[never_panics]
+fn columns(oh: &[String], nh: &[String], types: &[&str], ko: usize, kn: usize, thresholds: &[(String, String)], notes: &mut Vec<String>) -> Result<Vec<Col>, String> {
+    let mut cols: Vec<Col> = Vec::new();
+    for (o, h) in oh.iter().enumerate() {
+        if o == ko {
+            continue;
+        }
+        let Some(n) = nh.iter().position(|x| x == h) else {
+            notes.push(format!("column {h} is only in OLD; not compared"));
+            continue;
+        };
+        let t = types.get(o).copied().unwrap_or("string");
+        let partner = format!("{h}_currency");
+        let cur = match (oh.iter().position(|x| *x == partner), nh.iter().position(|x| *x == partner)) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+        cols.push(Col { name: h.clone(), o, n, numeric: t == "integer" || t == "decimal", cur, limit: None });
+    }
+    for (n, h) in nh.iter().enumerate() {
+        if n != kn && !oh.contains(h) {
+            notes.push(format!("column {h} is only in NEW; not compared"));
+        }
+    }
+    for (name, pct) in thresholds {
+        let Some(c) = cols.iter_mut().find(|c| c.name == *name) else {
+            return Err(format!("--threshold {name}: not a column of both OLD and NEW"));
+        };
+        if !c.numeric {
+            return Err(format!("--threshold {name}: not a number column"));
+        }
+        let Some(v) = decimal::parse(pct) else { return Err(format!("--threshold {name}:{pct}: say a percentage like 5%")) };
+        if v.neg {
+            return Err(format!("--threshold {name}:{pct}: say a percentage like 5%"));
+        }
+        c.limit = Some(v);
+    }
+    Ok(cols)
+}
+
+/// Compares OLD (`oh`, `or`) with NEW (`nh`, `nr`) on `key`. `types` follows `oh`. `thresholds` are
+/// (column, percentage) pairs: a measured change of at least that much, or a change that cannot be
+/// measured, marks the row for review. Changes come in OLD's order (removed or changed), then the added
+/// rows in NEW's order.
+#[never_panics]
+pub fn diff(oh: &[String], or: &[Vec<String>], nh: &[String], nr: &[Vec<String>], types: &[&str], key: &str, thresholds: &[(String, String)]) -> Result<Diff, String> {
+    let Some(ko) = oh.iter().position(|h| h == key) else { return Err(format!("OLD has no column {key}")) };
+    let Some(kn) = nh.iter().position(|h| h == key) else { return Err(format!("NEW has no column {key}")) };
+    let io = sorted(or, ko);
+    dups("OLD", or, &io, ko)?;
+    let inn = sorted(nr, kn);
+    dups("NEW", nr, &inn, kn)?;
+    let mut notes: Vec<String> = Vec::new();
+    let cols = columns(oh, nh, types, ko, kn, thresholds, &mut notes)?;
+    let (eo, en) = (or.len().saturating_sub(io.len()), nr.len().saturating_sub(inn.len()));
+    if eo > 0 || en > 0 {
+        notes.push(format!("{eo} OLD and {en} NEW row(s) have an empty key; they never match"));
+    }
+    let mut changes: Vec<Change> = Vec::new();
+    let mut out = 0usize;
+    let mut same = 0usize;
+    let mut blank = 0usize;
+    for (i, r) in or.iter().enumerate() {
+        let k = cell(r, ko);
+        let hit = if k.is_empty() { None } else { find(nr, &inn, kn, k) };
+        let Some(j) = hit else {
+            grow(&mut out, 1)?;
+            changes.push(Change::Removed(i));
+            continue;
+        };
+        let n: &[String] = nr.get(j).map_or(&[], |v| v.as_slice());
+        let mut fields: Vec<(String, String, String, String, String)> = Vec::new();
+        let mut review = false;
+        for c in &cols {
+            let (ov, nv) = (cell(r, c.o), cell(n, c.n));
+            if ov == nv {
+                continue;
+            }
+            let empty = ov.is_empty() || nv.is_empty();
+            if empty {
+                blank = blank.saturating_add(1);
+            }
+            let same_cur = c.cur.map_or(true, |(a, b)| cell(r, a) == cell(n, b));
+            let m = if c.numeric && !empty && same_cur { measure(ov, nv) } else { None };
+            let (d, pct) = match m {
+                Some((d, p)) => (d, p),
+                None => (String::new(), None),
+            };
+            if let Some(limit) = &c.limit {
+                review = review || match &pct {
+                    Some(p) => {
+                        let mut a = p.clone();
+                        a.neg = false;
+                        !matches!(decimal::cmp(&a, limit), std::cmp::Ordering::Less)
+                    }
+                    None => true,
+                };
+            }
+            let ps = pct.map_or(String::new(), |p| decimal::to_string(&p));
+            fields.push((c.name.clone(), ov.to_string(), nv.to_string(), d, ps));
+        }
+        if fields.is_empty() {
+            same = same.saturating_add(1);
+        } else {
+            grow(&mut out, fields.len())?;
+            changes.push(Change::Changed { row: j, fields, review });
+        }
+    }
+    for (j, r) in nr.iter().enumerate() {
+        let k = cell(r, kn);
+        if k.is_empty() || find(or, &io, ko, k).is_none() {
+            grow(&mut out, 1)?;
+            changes.push(Change::Added(j));
+        }
+    }
+    Ok(Diff { changes, same, blank, notes })
+}

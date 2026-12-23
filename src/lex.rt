@@ -65,10 +65,10 @@ pub fn raw_prompt(line: &str) -> bool {
     false
 }
 
-/// Splits a lexed line into pipe stages. Every stage must be `ais inspect|transform|query|join`, and only
+/// Splits a lexed line into pipe stages. Every stage must be `ais inspect|transform|query|join|diff`, and only
 /// `ais query` feeds the next one (inspect and transform print reports): it sends CSV, so `--format csv`
 /// is put in and any other format refused. A later stage reads the previous one's output: its FILE
-/// is `--stdin`, put in when absent. `--out` goes on the last stage only.
+/// is `--stdin`, put in when absent (for diff, NEW: the word after OLD). `--out` goes on the last stage only.
 #[never_panics]
 pub fn stages(toks: &[Tok]) -> Result<Vec<Vec<String>>, String> {
     let mut feeding: Vec<Vec<String>> = Vec::new();
@@ -99,21 +99,27 @@ fn stage(words: Vec<String>, piped: bool, feeds: bool) -> Result<Vec<String>, St
     let mut it = words.into_iter();
     let Some(a) = it.next() else { return Err("a pipe needs a command on each side".to_string()) };
     let Some(b) = it.next() else { return Err("pipes join ais data commands only".to_string()) };
-    if a != "ais" || !(b == "inspect" || b == "transform" || b == "query" || b == "join") {
+    if a != "ais" || !(b == "inspect" || b == "transform" || b == "query" || b == "join" || b == "diff") {
         return Err("pipes join ais data commands only".to_string());
     }
     if feeds && b != "query" {
         return Err("only ais query feeds a pipe".to_string());
     }
+    // The FILE slot a pipe fills: diff's NEW comes after OLD.
+    let slot: usize = if b == "diff" { 1 } else { 0 };
     let mut out: Vec<String> = Vec::new();
     out.push(a);
     out.push(b);
-    let mut first = true;
+    let mut pos = 0usize;
     let mut fmt = false;
     let mut after_fmt = false;
     for w in it {
-        if first {
-            first = false;
+        if piped && slot == 1 && pos == 0 && w.starts_with("--") {
+            return Err("in a pipe, ais diff reads OLD from a FILE and NEW from --stdin".to_string());
+        }
+        let at = pos == slot;
+        pos = pos.saturating_add(1);
+        if at {
             if piped && w != "--stdin" {
                 if !w.starts_with("--") {
                     return Err("a later stage reads --stdin, not a FILE".to_string());
@@ -135,7 +141,10 @@ fn stage(words: Vec<String>, piped: bool, feeds: bool) -> Result<Vec<String>, St
         }
         out.push(w);
     }
-    if first && piped {
+    if piped && pos <= slot {
+        if pos < slot {
+            return Err("in a pipe, ais diff reads OLD from a FILE and NEW from --stdin".to_string());
+        }
         out.push("--stdin".to_string());
     }
     if feeds {

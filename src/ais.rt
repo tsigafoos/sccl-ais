@@ -16,6 +16,7 @@ use crate::qr;
 use crate::format;
 use crate::transform;
 use crate::join;
+use crate::diff;
 use crate::query;
 use crate::query_out;
 use crate::records;
@@ -707,11 +708,11 @@ fn query_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, St
     Ok(notes)
 }
 
-/// One input of `join`: typed rows, the held count, the private column names, notes, the `"input"` member,
+/// One input of `join` or `diff`: typed rows, the held count, the private column names, notes, the `"input"` member,
 /// and what it took from the shared budget (raw bytes, cells).
-struct JoinSide { header: Vec<String>, rows: Vec<Vec<String>>, held: usize, restricted: Vec<String>, notes: String, member: String, bytes: u64, cells: usize }
+struct JoinSide { header: Vec<String>, types: Vec<&'static str>, rows: Vec<Vec<String>>, held: usize, restricted: Vec<String>, notes: String, member: String, bytes: u64, cells: usize }
 
-/// Reads one input of a join. `used_bytes` and `used_cells` are what the other input already took: the two
+/// Reads one input of a join or diff. `used_bytes` and `used_cells` are what the other input already took: the two
 /// share 64 MiB and 1,000,000 cells. The raw bytes and the CSV copy are freed before this returns.
 fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str], used_bytes: u64, used_cells: usize) -> Result<JoinSide, String> {
     let size = if file == "--stdin" { input.as_ref().map_or(0, |i| i.1.len() as u64) } else { fs::metadata(file).map_or(0, |m| m.len()) };
@@ -735,7 +736,7 @@ fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str], used_byt
     join::cells_ok(used_cells, cells)?;
     let held = o.input.saturating_sub(o.rows.len());
     let rows: Vec<Vec<String>> = std::mem::take(&mut o.rows).into_iter().map(|(_, c)| c).collect();
-    Ok(JoinSide { header: o.header, rows, held, restricted: o.restricted, notes, member, bytes, cells })
+    Ok(JoinSide { header: o.header, types: o.types, rows, held, restricted: o.restricted, notes, member, bytes, cells })
 }
 
 /// `ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`.
@@ -751,7 +752,7 @@ fn join_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
             return Err(format!("{a}: not a join option (arg {i})"));
         }
     }
-    let JoinSide { header: ah, rows: mut ar, held: a_held, restricted: a_priv, notes: mut notes, member, bytes: a_bytes, cells: a_cells } = join_side(a_file, input, args, 0, 0)?;
+    let JoinSide { header: ah, rows: mut ar, held: a_held, restricted: a_priv, notes: mut notes, member, bytes: a_bytes, cells: a_cells, .. } = join_side(a_file, input, args, 0, 0)?;
     join::held_check("A", a_held)?;
     // B is always a file; as_csv must not treat it as the pipe.
     let mut bargs: Vec<&str> = args.to_vec();
@@ -796,7 +797,102 @@ fn join_outcome(header: Vec<String>, rows: Vec<Vec<String>>) -> transform::Outco
     }
 }
 
-/// One pipe stage, `inspect`, `transform`, `query` or `join`, with the previous stage's output (and its source name) as `--stdin`.
+/// `ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`.
+/// A pipe's `--stdin` is NEW. Read-only: one line per added or removed row and per changed field goes to stdout;
+/// the counts and notes are given back for stderr.
+fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, String> {
+    let usage = "usage: ais diff OLD NEW|--stdin --key KEY [--threshold COL:N%].. [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]";
+    let o_file = args.get(1).filter(|a| !a.starts_with("--")).ok_or(usage)?;
+    let n_file = args.get(2).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or(usage)?;
+    let key = opt(args, "--key");
+    if key.is_empty() { return Err(usage.to_string()); }
+    let mut thresholds: Vec<(String, String)> = Vec::new();
+    let mut in_threshold = false;
+    for (i, a) in args.iter().enumerate().skip(3) {
+        if a.starts_with("--") {
+            if !["--key", "--threshold", "--dates", "--locale", "--input", "--format", "--json"].contains(a) {
+                return Err(format!("{a}: not a diff option (arg {i})"));
+            }
+            in_threshold = *a == "--threshold";
+        } else if in_threshold {
+            let Some((col, pct)) = a.rsplit_once(':') else { return Err(format!("--threshold {a}: say COL:N%, like price:5%")) };
+            thresholds.push((col.to_string(), pct.strip_suffix('%').unwrap_or(pct).to_string()));
+        }
+    }
+    let budget = |e: String| e.replace("join inputs", "diff inputs");
+    let JoinSide { header: oh, types, rows: mut or, held: o_held, restricted: o_priv, mut notes, member, bytes: o_bytes, cells: o_cells } =
+        join_side(o_file, None, args, 0, 0).map_err(budget)?;
+    join::held_check("OLD", o_held)?;
+    // NEW may be the pipe: as_csv and transform read position 1 for that.
+    let mut nargs: Vec<&str> = args.to_vec();
+    if let Some(s) = nargs.get_mut(1) { *s = n_file; }
+    let JoinSide { header: nh, rows: mut nr, held: n_held, restricted: n_priv, notes: n_notes, .. } =
+        join_side(n_file, input, &nargs, o_bytes, o_cells).map_err(budget)?;
+    notes.push_str(&n_notes);
+    join::held_check("NEW", n_held)?;
+    // A column private on either side is withheld on both, so withholding alone never shows as a change.
+    let mut private = o_priv;
+    for p in n_priv { if !private.contains(&p) { private.push(p); } }
+    let unkey = |e: String| e.replace("joined on", "compared on");
+    join::withhold(&oh, &mut or, &private, &key).map_err(unkey)?;
+    join::withhold(&nh, &mut nr, &private, &key).map_err(unkey)?;
+    let d = diff::diff(&oh, &or, &nh, &nr, &types, &key, &thresholds)?;
+    let ko = oh.iter().position(|h| *h == key).unwrap_or(0);
+    let kn = nh.iter().position(|h| *h == key).unwrap_or(0);
+    let (no, nn) = (or.len(), nr.len());
+    let (mut added, mut removed, mut changed, mut review) = (0usize, 0usize, 0usize, 0usize);
+    let table = matches!(opt(args, "--format").as_str(), "" | "table") && !args.contains(&"--json");
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for c in d.changes {
+        match c {
+            diff::Change::Added(j) => {
+                added += 1;
+                let k = nr.get_mut(j).and_then(|r| r.get_mut(kn)).map(std::mem::take).unwrap_or_default();
+                rows.push(vec!["added".into(), k, String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]);
+            }
+            diff::Change::Removed(i) => {
+                removed += 1;
+                let k = or.get_mut(i).and_then(|r| r.get_mut(ko)).map(std::mem::take).unwrap_or_default();
+                rows.push(vec!["removed".into(), k, String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]);
+            }
+            diff::Change::Changed { row, fields, review: r } => {
+                changed += 1;
+                if r { review += 1; }
+                let k = nr.get(row).and_then(|x| x.get(kn)).cloned().unwrap_or_default();
+                for (col, old, new, dv, pct) in fields {
+                    let pct = if table && !pct.is_empty() { format!("{pct}%") } else { pct };
+                    rows.push(vec!["changed".into(), k.clone(), col, old, new, dv, pct, if r { "review".into() } else { String::new() }]);
+                }
+            }
+        }
+    }
+    // The inputs are not needed again: free them before the result is rendered.
+    drop(or);
+    drop(nr);
+    let header: Vec<String> = ["change", "key", "column", "old", "new", "diff", "pct", "review"].iter().map(|h| h.to_string()).collect();
+    let same = d.same;
+    let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
+    match fmt.as_str() {
+        "" | "table" => {
+            let types = vec!["string", "string", "string", "string", "string", "decimal", "decimal", "string"];
+            print!("{}", query::render(&query::Answer { header, types, rows, read: no, matched: nn, notes: Vec::new() }));
+        }
+        "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&join_outcome(header, rows), format::by_name(&fmt).unwrap_or("csv"))),
+        "json" => {
+            let cols: Vec<String> = header.iter().map(|h| inspect::js(h)).collect();
+            let results = format::json(&join_outcome(header, rows));
+            let body = format!("{{\"diff\":{},\"rows\":{{\"old\":{no},\"new\":{nn},\"added\":{added},\"removed\":{removed},\"changed\":{changed},\"review\":{review},\"same\":{same},\"blank_changes\":{}}},\"pct\":\"exact, 2 places, rounded half-even\",\"notes\":{},\"columns\":[{}],\"results\":{}}}\n",
+                inspect::js(&args.join(" ")), d.blank, inspect::jarr(&d.notes), cols.join(","), results.trim_end());
+            print!("{}", with_input(body, &member));
+        }
+        f => return Err(format!("--format {f}: say table, csv, json, jsonl or md")),
+    }
+    for n in &d.notes { notes.push_str(&format!("note: {n}\n")); }
+    notes.push_str(&format!("{no} rows in OLD, {nn} in NEW: {added} added, {removed} removed, {changed} changed ({review} for review), {same} same; {} field change(s) to or from empty, without arithmetic; percentages exact, 2 places, rounded half-even\n", d.blank));
+    Ok(notes)
+}
+
+/// One pipe stage, `inspect`, `transform`, `query`, `join` or `diff`, with the previous stage's output (and its source name) as `--stdin`.
 /// Gives the notes meant for stderr, kept apart so a captured stage's output stays data.
 pub fn data(args: &[&str], input: Option<(&str, Vec<u8>)>, journal: &mut undo::Journal) -> Result<String, String> {
     match args.first().copied() {
@@ -804,6 +900,7 @@ pub fn data(args: &[&str], input: Option<(&str, Vec<u8>)>, journal: &mut undo::J
         Some("transform") => transform_cmd(args, input, journal),
         Some("query") => query_cmd(args, input),
         Some("join") => join_cmd(args, input),
+        Some("diff") => diff_cmd(args, input),
         _ => Err("pipes join ais data commands only".to_string()),
     }
 }
@@ -1380,7 +1477,7 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
 /// Every `ais` subcommand: the arms of `command` below, plus `act` and `ask`, which main.rt
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
-    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "receipts", "papertrail",
+    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "receipts", "papertrail",
     "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "reset"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
@@ -1415,6 +1512,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "transform" => eprint!("{}", transform_cmd(args, None, journal)?),
         "query" => eprint!("{}", query_cmd(args, None)?),
         "join" => eprint!("{}", join_cmd(args, None)?),
+        "diff" => eprint!("{}", diff_cmd(args, None)?),
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let text = fs::read_to_string(format!("{}/receipts.log", vault::ROOT)).unwrap_or_default();
