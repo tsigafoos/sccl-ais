@@ -26,9 +26,13 @@ fn root(vault: &str) -> Result<String, String> {
     Ok(format!("{vault}/sources"))
 }
 
-/// A regular file's bytes, at most `max`: one open, checked on the handle (a symlink to a device or
-/// a FIFO is refused), and read with a bound so a file that grows meanwhile cannot pass the cap.
+/// A regular file's bytes, at most `max`. The path is checked before it is opened, so a FIFO (whose
+/// open would block) or a device is never opened, then again on the handle in case it was swapped;
+/// the read is bounded, so a file that grows meanwhile cannot pass the cap.
 fn read_capped(path: &str, label: &str, max: u64) -> Result<Vec<u8>, String> {
+    if !fs::metadata(path).map_err(|e| format!("{label}: {e}"))?.is_file() {
+        return Err(format!("{label}: not a regular file"));
+    }
     let f = fs::File::open(path).map_err(|e| format!("{label}: {e}"))?;
     let md = f.metadata().map_err(|e| format!("{label}: {e}"))?;
     if !md.is_file() {
@@ -105,6 +109,9 @@ pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::
     }
     text.push_str(&sources::entry_line(&e));
     text.push('\n');
+    if text.len() as u64 > MAX_INDEX {
+        return Err(format!("{name}: index would pass 4 MiB; start a new source name"));
+    }
     let mut changes: Vec<Change> = Vec::new();
     let r = write(&root, name, &e, &bytes, &text, journal, &mut changes);
     // Journal whatever was made, even on failure, so `undo` can clear a half-done add.

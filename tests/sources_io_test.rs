@@ -195,3 +195,26 @@ fn routing_label_and_budget() {
     let used = 64 * 1024 * 1024 - 2;
     assert!(join::bytes_ok(used, ref_size(&v, "p@1").unwrap()).is_err());
 }
+
+#[test]
+fn index_growth_and_fifo() {
+    let (d, mut j) = scratch("grow");
+    let v = format!("{d}/vault");
+    // An index one line short of 4 MiB: the next add would pass the cap, so nothing is written.
+    let one = line("1", "csv", "f", b"q");
+    let pad = format!("{}\n", " ".repeat(4 * 1024 * 1024 - one.len() - 10));
+    plant(&v, "fat", &format!("{one}{pad}"), &[]);
+    let f = format!("{d}/n.csv");
+    fs::write(&f, A).unwrap();
+    assert_eq!(add(&v, "fat", &f, T, &mut j), Err("fat: index would pass 4 MiB; start a new source name".to_string()));
+    assert!(!std::path::Path::new(&format!("{v}/sources/fat/2.csv")).exists());
+    // A FIFO is refused before it is opened (an open would block this test forever).
+    let fifo = format!("{d}/pipe.csv");
+    let ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        assert_eq!(add(&v, "p", &fifo, T, &mut j), Err(format!("{fifo}: not a regular file")));
+        plant(&v, "q", &line("1", "csv", "f", b""), &[]);
+        assert!(std::process::Command::new("mkfifo").arg(format!("{v}/sources/q/1.csv")).status().unwrap().success());
+        assert_eq!(resolve(&v, "q", &Rev::Num(1)), Err("q@1: not a regular file".to_string()));
+    }
+}
