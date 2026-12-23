@@ -1,0 +1,52 @@
+//! Splits a prompt line into words and pipes. Pure. Quotes ('..' and "..") group text into
+//! the current word, with no escapes; `#` at the start of a word begins a comment; `|` is
+//! a pipe outside quotes. `<` and `>` are ordinary characters.
+
+#[derive(Drop)]
+pub enum Tok {
+    Word(String),
+    Pipe,
+}
+
+#[never_panics]
+pub fn lex(line: &str) -> Result<Vec<Tok>, String> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+            in_word = true;
+        } else if c == '#' && !in_word {
+            break;
+        } else if c == '|' || c.is_whitespace() {
+            if in_word {
+                out.push(Tok::Word(word));
+                word = String::new();
+                in_word = false;
+            }
+            if c == '|' {
+                out.push(Tok::Pipe);
+            }
+        } else {
+            word.push(c);
+            in_word = true;
+        }
+    }
+    if let Some(q) = quote {
+        let mut e = String::from("missing closing ");
+        e.push(q);
+        return Err(e);
+    }
+    if in_word {
+        out.push(Tok::Word(word));
+    }
+    Ok(out)
+}

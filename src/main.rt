@@ -26,6 +26,7 @@ mod http;
 mod inspect;
 mod intel;
 mod json;
+mod lex;
 mod lineedit;
 mod link;
 mod missions;
@@ -1558,7 +1559,21 @@ fn main() {
             }
         }
         }
-        let words: Vec<&str> = line.split_whitespace().collect();
+        let toks = match lex::lex(&line) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("rsh: {e}");
+                status = 1;
+                continue;
+            }
+        };
+        if toks.iter().any(|t| matches!(t, lex::Tok::Pipe)) {
+            eprintln!("rsh: pipes join ais data commands only");
+            status = 1;
+            continue;
+        }
+        let owned: Vec<String> = toks.into_iter().filter_map(|t| match t { lex::Tok::Word(w) => Some(w), lex::Tok::Pipe => None }).collect();
+        let words: Vec<&str> = owned.iter().map(|w| w.as_str()).collect();
         if !words.is_empty() {
             status = run(&mut sh, &words);
             // `ais act` writes its own entry as the Agent.
