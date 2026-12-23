@@ -60,7 +60,7 @@ mod zones;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -1390,17 +1390,8 @@ fn main() {
     let stdin = io::stdin();
     let mut history: Vec<String> = if pid1 { load_history() } else { Vec::new() };
     let mut status = 0;
-    // shortcut: mice are found once at start; one plugged in later needs rsh restarted.
-    let mut mice = sys::mouse_open();
-    let mut pointer = mouse::Mouse::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16);
-    for &fd in &mice {
-        for axis in 0..2u16 {
-            if let Some((lo, hi)) = sys::mouse_absrange(fd, axis) {
-                pointer.set_abs_range(axis, lo, hi);
-            }
-        }
-    }
-    let mut keys: Vec<u8> = Vec::new();
+    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false,
+        pointer: mouse::Mouse::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16) };
     loop {
         if pid1 {
             sys::reap();
@@ -1419,11 +1410,8 @@ fn main() {
         // Line editor (arrows, history) when stdin is a terminal; plain lines otherwise.
         if sys::raw(true) {
             let read = {
-                let mut input = stdin.lock();
-                let mut next = || {
-                    if mice.is_empty() && keys.is_empty() { let mut b = [0u8; 1]; return match input.read(&mut b) { Ok(1) => Some(b[0]), _ => None }; }
-                    key_or_mouse(&mut mice, &mut pointer, &mut keys)
-                };
+                mice.rescan();
+                let mut next = || key_or_mouse(&mut mice);
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
                 lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out)
             };
@@ -1460,39 +1448,60 @@ fn main() {
     }
 }
 
-/// The next key byte, serving the mouse while it waits. Stdin is read raw here,
-/// not through std's buffer, so poll sees every byte not yet in `keys`.
-fn key_or_mouse(mice: &mut Vec<i32>, pointer: &mut mouse::Mouse, keys: &mut Vec<u8>) -> Option<u8> {
-    loop {
-        if !keys.is_empty() {
-            return Some(keys.remove(0));
-        }
-        let r = if mice.is_empty() { 1 } else { sys::wait2(0, mice, 100) };
-        if r < 0 {
-            mouse_off(mice);
-        }
-        if r == 1 || r < 0 {
-            match sys::read_fd(0) {
-                Ok(b) if !b.is_empty() => keys.extend_from_slice(&b),
-                _ => return None,
+/// The pointer devices open at the prompt, by fd and N of /dev/input/eventN, and the one pointer they move.
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool }
+
+impl Mice {
+    /// Opens pointer devices plugged in since the last sweep. At most 8, all rsh_wait2 polls.
+    fn rescan(&mut self) {
+        if self.off { return; }
+        let mut skip = 0u32;
+        for &n in &self.ns { skip |= 1u32 << (n & 31); }
+        for (fd, n) in sys::mouse_open(skip, 8 - self.fds.len().min(8)) {
+            for axis in 0..2u16 {
+                if let Some((lo, hi)) = sys::mouse_absrange(fd, axis) { self.pointer.set_abs_range(axis, lo, hi); }
             }
-        } else if r == 2 {
+            self.fds.push(fd);
+            self.ns.push(n);
+        }
+    }
+
+    fn close(&mut self, i: usize) {
+        sys::close(self.fds[i]);
+        self.fds.remove(i);
+        self.ns.remove(i);
+    }
+}
+
+/// The next key byte, serving the mouse while it waits and looking for new mice every 2 s.
+/// Keys are read one byte per read, so bytes the line editor doesn't take stay in the kernel, in order.
+fn key_or_mouse(m: &mut Mice) -> Option<u8> {
+    loop {
+        let r = sys::wait2(0, &m.fds, 2000);
+        if r == 0 {
+            m.rescan();
+        } else if r != 2 {
+            // 1, or -1 (poll failed): a plain blocking read.
+            return match sys::read_fd(0, 1) { Ok(b) if b.len() == 1 => Some(b[0]), _ => None };
+        } else {
             let mut i = 0;
-            while i < mice.len() {
-                match sys::read_fd(mice[i]) {
+            while i < m.fds.len() {
+                match sys::read_fd(m.fds[i], 384) {
                     Ok(b) => {
                         // evdev gives whole 24-byte events; a short tail is dropped.
                         let mut at = 0;
                         while at + 24 <= b.len() {
                             let e = mouse::Event { kind: le(&b, at + 16, 2) as u16, code: le(&b, at + 18, 2) as u16, value: le(&b, at + 20, 4) as i32 };
-                            let ok = match pointer.feed(e) {
+                            let ok = match m.pointer.feed(e) {
                                 mouse::Action::None => true,
-                                mouse::Action::Pointer { x, y } => sys::console_sel(x, y, x, y, 16) >= 0,
-                                mouse::Action::Select { xs, ys, xe, ye } => sys::console_sel(xs, ys, xe, ye, 0) >= 0,
+                                mouse::Action::Pointer { x, y } => sys::console_sel(x, y, x, y, sys::SEL_POINTER) >= 0,
+                                mouse::Action::Select { xs, ys, xe, ye } => sys::console_sel(xs, ys, xe, ye, sys::SEL_CHAR) >= 0,
                                 mouse::Action::Paste => sys::console_paste() >= 0,
                             };
                             if !ok {
-                                mouse_off(mice);
+                                // The console refused: the mouse is off for the session.
+                                while !m.fds.is_empty() { m.close(0); }
+                                m.off = true;
                                 break;
                             }
                             at += 24;
@@ -1500,22 +1509,11 @@ fn key_or_mouse(mice: &mut Vec<i32>, pointer: &mut mouse::Mouse, keys: &mut Vec<
                         i += 1;
                     }
                     Err(-11) => i += 1,
-                    Err(_) => {
-                        sys::close(mice[i]); // unplugged
-                        mice.remove(i);
-                    }
+                    Err(_) => m.close(i), // unplugged
                 }
             }
         }
     }
-}
-
-/// Turns the mouse off for the session (the console refused, or poll failed).
-fn mouse_off(mice: &mut Vec<i32>) {
-    for &fd in mice.iter() {
-        sys::close(fd);
-    }
-    mice.clear();
 }
 
 /// The little-endian number in `n` bytes of `b` at `at` (missing bytes count as 0).

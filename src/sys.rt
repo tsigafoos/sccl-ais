@@ -72,7 +72,7 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_rows() -> i32;
     #[unconfined]
-    safe fn rsh_mouse_open(fds: &mut [i32]) -> i32;
+    safe fn rsh_mouse_open(skip: u32, out: &mut [i32]) -> i32;
     #[unconfined]
     safe fn rsh_mouse_absrange(fd: i32, axis: u32, out: &mut [i32]) -> i32;
     #[unconfined]
@@ -301,13 +301,20 @@ pub fn tcp_recv(fd: i32, ms: u32) -> Result<Vec<u8>, i32> {
 
 // ---- mouse (console pointer, selection and paste)
 
-/// The pointer devices (touchpad, mouse) as open event fds; empty if none.
-pub fn mouse_open() -> Vec<i32> {
-    let mut fds = [0i32; 8];
-    let n = rsh_mouse_open(&mut fds);
+/// TIOCL_SETSEL modes (linux/tiocl.h): TIOCL_SELCHAR selects characters, TIOCL_SELPOINTER shows the pointer.
+pub const SEL_CHAR: u32 = 0;
+pub const SEL_POINTER: u32 = 3;
+
+/// Up to `room` pointer devices (touchpad, mouse) not yet open, as (fd, N of /dev/input/eventN).
+/// Skips each N whose bit is set in `skip`. Empty if none.
+pub fn mouse_open(skip: u32, room: usize) -> Vec<(i32, u32)> {
+    let mut out = vec![0i32; 2 * room.min(8)];
+    let n = rsh_mouse_open(skip, &mut out);
     let mut v = Vec::new();
-    for i in 0..(if n > 0 { n as usize } else { 0 }).min(8) {
-        v.push(fds[i]);
+    let mut i = 0;
+    while i < (if n > 0 { n as usize } else { 0 }) && 2 * i + 1 < out.len() {
+        v.push((out[2 * i], out[2 * i + 1] as u32));
+        i += 1;
     }
     v
 }
@@ -323,9 +330,9 @@ pub fn wait2(fd: i32, mice: &[i32], ms: u32) -> i32 {
     rsh_wait2(fd, mice, ms)
 }
 
-/// One read of `fd`: Ok(empty) at end of file, Err(-11) if nothing waits (non-blocking fd), Err(-errno).
-pub fn read_fd(fd: i32) -> Result<Vec<u8>, i32> {
-    let mut buf = vec![0u8; 384]; // 16 input_events
+/// One read of up to `max` bytes of `fd`: Ok(empty) at end of file, Err(-11) if nothing waits (non-blocking fd), Err(-errno).
+pub fn read_fd(fd: i32, max: usize) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; max];
     let n = rsh_mouse_read(fd, &mut buf);
     if n < 0 {
         return Err(n);
@@ -334,12 +341,12 @@ pub fn read_fd(fd: i32) -> Result<Vec<u8>, i32> {
     Ok(buf)
 }
 
-/// Draws the console pointer (mode 16) or selects characters (mode 0); cells are 1-based. Gives 0, or -errno.
+/// Draws the console pointer (SEL_POINTER) or selects characters (SEL_CHAR); cells are 1-based. Gives 0, or -errno.
 pub fn console_sel(xs: u16, ys: u16, xe: u16, ye: u16, mode: u32) -> i32 {
     rsh_console_sel(xs as u32, ys as u32, xe as u32, ye as u32, mode)
 }
 
-/// Pastes the console selection into the console's input. Gives 0, or -errno.
+/// Pastes the console selection into the console's input, from a child so a big paste can't block rsh. Gives 0, or -errno.
 pub fn console_paste() -> i32 {
     rsh_console_paste()
 }

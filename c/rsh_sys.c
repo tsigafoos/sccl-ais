@@ -826,11 +826,13 @@ int32_t rsh_tcp_connect(const uint8_t *ip, size_t ip_len, uint32_t port, uint32_
 
 static int has_bit(const uint8_t *bits, int n) { return (bits[n / 8] >> (n % 8)) & 1; }
 
-// Opens each /dev/input/eventN (N 0..31) that is a pointer: EV_REL with REL_X,
-// or EV_ABS with ABS_X plus BTN_TOUCH or BTN_LEFT. Gives how many went into fds.
-int32_t rsh_mouse_open(int32_t *fds, size_t max) {
+// Opens each /dev/input/eventN (N 0..31, bit N of `skip` clear) that is a pointer:
+// EV_REL with REL_X, or EV_ABS with ABS_X plus BTN_TOUCH or BTN_LEFT. Each goes into
+// out as the pair (fd, N). Gives how many pairs. Other devices are closed at once.
+int32_t rsh_mouse_open(uint32_t skip, int32_t *out, size_t out_len) {
     int32_t n = 0;
-    for (int i = 0; i < 32 && (size_t)n < max; i++) {
+    for (int i = 0; i < 32 && (size_t)(2 * n + 2) <= out_len; i++) {
+        if ((skip >> i) & 1) continue;
         char path[] = "/dev/input/event\0\0";
         if (i < 10) path[16] = (char)('0' + i);
         else { path[16] = (char)('0' + i / 10); path[17] = (char)('0' + i % 10); }
@@ -844,7 +846,7 @@ int32_t rsh_mouse_open(int32_t *fds, size_t max) {
         sc3(SYS_ioctl, fd, EVIOCGBIT(1, sizeof key), key);
         int relx = has_bit(ev, 2) && has_bit(rel, 0);
         int absx = has_bit(ev, 3) && has_bit(abs, 0) && (has_bit(key, 0x14a) || has_bit(key, 0x110));
-        if (relx || absx) fds[n++] = (int32_t)fd;
+        if (relx || absx) { out[2 * n] = (int32_t)fd; out[2 * n + 1] = i; n++; }
         else sc1(SYS_close, fd);
     }
     return n;
@@ -884,23 +886,35 @@ int32_t rsh_mouse_read(int32_t fd, uint8_t *buf, size_t len) {
 
 static long tty0 = -1;
 
-static int32_t tioclinux(void *arg) {
+static long open_tty0(void) {
     if (tty0 < 0) tty0 = sc4(SYS_openat, AT_FDCWD, "/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC, 0);
-    if (tty0 < 0) return (int32_t)tty0;
-    return (int32_t)sc3(SYS_ioctl, tty0, TIOCLINUX, arg);
+    return tty0;
 }
 
-// TIOCL_SETSEL on the console: mode 16 draws the pointer, 0 selects characters. Cells are 1-based.
+// TIOCL_SETSEL on the console: mode 3 (TIOCL_SELPOINTER) draws the pointer, 0 (TIOCL_SELCHAR)
+// selects characters (linux/tiocl.h). Cells are 1-based.
 int32_t rsh_console_sel(uint32_t xs, uint32_t ys, uint32_t xe, uint32_t ye, uint32_t mode) {
     struct __attribute__((packed)) { char sub; short xs, ys, xe, ye, mode; } s = {
         2, (short)xs, (short)ys, (short)xe, (short)ye, (short)mode};
-    return tioclinux(&s);
+    if (open_tty0() < 0) return (int32_t)tty0;
+    return (int32_t)sc3(SYS_ioctl, tty0, TIOCLINUX, &s);
 }
 
-// TIOCL_PASTESEL: the kernel types the selection into the console's input.
+// TIOCL_PASTESEL: the kernel types the selection into the console's input. That ioctl
+// sleeps while the tty input is full (about 4 KiB) and rsh is its only reader, so a child
+// does it and the caller returns at once; PID 1's reap collects the child. The child runs
+// only this C (default signals, one ioctl, exit), never Rattle code. If fork fails the paste
+// is dropped. Gives 0, or -errno if tty0 won't open.
 int32_t rsh_console_paste(void) {
-    char sub = 3;
-    return tioclinux(&sub);
+    if (open_tty0() < 0) return (int32_t)tty0;
+    long pid = sc0(SYS_fork);
+    if (pid == 0) {
+        char sub = 3;
+        reset_signals();
+        sc3(SYS_ioctl, tty0, TIOCLINUX, &sub);
+        die(0);
+    }
+    return 0;
 }
 
 // The terminal's height in rows, or <= 0 if unknown.
