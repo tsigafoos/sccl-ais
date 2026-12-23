@@ -51,6 +51,7 @@ mod tls12;
 mod tls13;
 mod transform;
 mod trail;
+mod undo;
 mod vault;
 mod wifi;
 mod wizard;
@@ -66,6 +67,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::undo::{absolute, Change};
 
 /// Text as a JSON string, with quotes and escapes.
 fn json_str(text: &str) -> String {
@@ -454,7 +457,7 @@ const SCHEMA: [(&str, &str, &str, &str); 30] = [
     ("edit", "edit FILE", "text", "full-screen editor; ^S save (undo reverts), ^Q quit"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
-    ("undo", "undo [--list]", "text", "reverts the last mkdir, touch, cp or mv"),
+    ("undo", "undo [--list]", "text", "reverts the last journaled change (the last 50 survive a reboot with the vault)"),
     ("uptime", "uptime", "text", "none"),
     ("mem", "mem", "text", "none"),
     ("ps", "ps [-a] [--json]", "text, or json [{pid,ppid,state,rss_kb,name}]", "none"),
@@ -503,29 +506,6 @@ fn schema(args: &[&str]) -> Result<(), String> {
 
 // ---- plan and undo -------------------------------------------------------------
 
-/// One write that `undo` can revert.
-enum Change {
-    /// mkdir made this directory.
-    MadeDir(String),
-    /// touch or cp made this file, which wasn't there.
-    MadeFile(String),
-    /// cp or mv replaced `path`; its old content is kept at `backup`.
-    Replaced { path: String, backup: String },
-    /// mv moved `from` to `to`.
-    Moved { from: String, to: String },
-}
-
-impl Change {
-    fn describe(&self) -> String {
-        match self {
-            Change::MadeDir(p) => format!("created directory {p}"),
-            Change::MadeFile(p) => format!("created file {p}"),
-            Change::Replaced { path, .. } => format!("replaced {path} (old content kept)"),
-            Change::Moved { from, to } => format!("moved {from} -> {to}"),
-        }
-    }
-}
-
 /// One line of a file's history, for `why`.
 struct Event {
     time: String,
@@ -541,15 +521,13 @@ struct Watch {
     stop: Arc<AtomicBool>,
 }
 
-/// The shell's state across lines. All of it lasts until power off.
+/// The shell's state across lines. All of it but the journal lasts until power off.
 struct Shell {
     pid1: bool,
     /// AIS identity after boot (agent codename, sphere), if configured.
     ais: ais::Session,
-    /// Each command's changes, newest last. `undo` pops one command's worth.
-    journal: Vec<(String, Vec<Change>)>,
-    /// Numbers the backup files in /tmp/.rsh-undo.
-    backups: u64,
+    /// Each command's changes and their backups, in /vault/.undo (else /tmp/.rsh-undo).
+    journal: undo::Journal,
     /// Every change to every path, oldest first, for `why`.
     events: Vec<Event>,
     /// `remember`'s notes.
@@ -564,28 +542,6 @@ fn clock() -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60, secs % 60)
 }
 
-/// A path made absolute against the working directory, so `why x` and `why /tmp/x` agree.
-/// Drops `.` parts and resolves `..`, without following symlinks.
-fn absolute(path: &str) -> String {
-    let base = if path.starts_with('/') {
-        String::new()
-    } else {
-        env::current_dir().map(|d| d.as_path().display().to_string()).unwrap_or_default()
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    let full = format!("{base}/{path}");
-    for part in full.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
-    }
-    format!("/{}", parts.join("/"))
-}
-
 /// Notes a change to `path` for `why`.
 fn log_event(sh: &mut Shell, path: &str, what: &str, command: &str) {
     sh.events.push(Event {
@@ -595,8 +551,6 @@ fn log_event(sh: &mut Shell, path: &str, what: &str, command: &str) {
         command: command.to_string(),
     });
 }
-
-const UNDO_DIR: &str = "/tmp/.rsh-undo";
 
 /// What a write command would do, as (op, path, detail) steps, or why it can't.
 fn plan_steps(words: &[&str]) -> Result<Vec<(&'static str, String, String)>, String> {
@@ -683,18 +637,6 @@ fn plan(args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Moves `path` aside into the undo folder, and gives where it went.
-fn back_up(sh: &mut Shell, path: &str) -> Result<String, String> {
-    let _ = fs::create_dir(UNDO_DIR);
-    sh.backups += 1;
-    let backup = format!("{UNDO_DIR}/{}", sh.backups);
-    // A rename is instant and works within one file system; else copy.
-    if fs::rename(path, backup.as_str()).is_err() {
-        fs::copy(path, backup.as_str()).map_err(|e| format!("can't keep {path} for undo: {e}"))?;
-    }
-    Ok(backup)
-}
-
 /// Does mkdir, touch, cp or mv, after checking them with `plan_steps`,
 /// and journals each change so `undo` can revert it.
 fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
@@ -711,7 +653,7 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
                 changes.push(Change::MadeFile(path.clone()));
             }
             "replace" => {
-                let backup = back_up(sh, path)?;
+                let backup = sh.journal.back_up(path)?;
                 changes.push(Change::Replaced { path: path.clone(), backup });
             }
             "write" => {
@@ -740,17 +682,20 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
         }
     }
     if !changes.is_empty() {
-        sh.journal.push((command, changes));
+        sh.journal.push(command, changes);
     }
     Ok(())
 }
 
 /// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
-/// configuration with the access-code seal, or a key file in /tmp. Symlinks and `..` are resolved first.
+/// configuration with the access-code seal, a key file in /tmp, or the undo store. Symlinks and `..` are
+/// resolved first.
 fn secret_path(path: &str) -> bool {
     let r = fs::canonicalize(path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string());
     r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || r == "/vault/net/wifi.conf"
         || r == "/vault/ais.conf" || r.starts_with("/tmp/.ais") || r.ends_with(".key")
+        // The undo store keeps old copies of whatever was overwritten (secrets too) and says what undo restores where.
+        || r.starts_with(undo::VAULT_DIR) || r.starts_with(undo::TMP_DIR)
 }
 
 /// `cat FILE`: shows a text file (first 64 KB). The vault's secrets (API key, configuration with the
@@ -770,45 +715,6 @@ fn cat(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes `text` to `path` atomically and durably, and gives the change for the journal. The text goes
-/// to PATH.rsh-tmp in the same directory, with PATH's mode (0644 if new), is synced and renamed over
-/// PATH, then the directory is synced. An existing PATH is first copied into the undo folder; it stays
-/// in place until the rename. On any failure PATH is untouched and neither copy is left behind.
-fn save_file(sh: &mut Shell, path: &str, text: &str) -> Result<Change, String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let old = match fs::metadata(path) {
-        Ok(m) => Some(m),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{path}: {e}")),
-    };
-    let mode = old.as_ref().map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
-    let backup = if old.is_some() {
-        let _ = fs::create_dir(UNDO_DIR);
-        sh.backups += 1;
-        let b = format!("{UNDO_DIR}/{}", sh.backups);
-        fs::copy(path, b.as_str()).map_err(|e| format!("can't keep {path} for undo: {e}"))?;
-        Some(b)
-    } else {
-        None
-    };
-    let tmp = format!("{path}.rsh-tmp");
-    let _ = fs::remove_file(tmp.as_str()); // a leftover from a crash; create_new never follows a planted link
-    let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp.as_str())
-        .and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() })
-        .and_then(|_| fs::rename(tmp.as_str(), path));
-    if let Err(e) = wrote {
-        let _ = fs::remove_file(tmp.as_str());
-        if let Some(b) = &backup { let _ = fs::remove_file(b.as_str()); }
-        return Err(format!("{path}: {e}"));
-    }
-    let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    if let Ok(d) = fs::File::open(dir) { let _ = d.sync_all(); }
-    Ok(match backup {
-        Some(backup) => Change::Replaced { path: path.to_string(), backup },
-        None => Change::MadeFile(path.to_string()),
-    })
-}
-
 /// `write PATH TEXT..`: puts TEXT (the words joined by spaces) in PATH, journaled like cp:
 /// a new file is removed by `undo`, a replaced one comes back.
 fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
@@ -821,11 +727,11 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     }
     let mut text = words[2..].join(" ");
     if !text.ends_with('\n') { text.push('\n'); }
-    let change = save_file(sh, path, &text)?;
+    let change = sh.journal.save_file(path, &text)?;
     let command = format!("write {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
-    sh.journal.push((command, vec![change]));
+    sh.journal.push(command, vec![change]);
     println!("wrote {} bytes to {path}", text.len());
     Ok(())
 }
@@ -995,14 +901,14 @@ fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m:
 /// removed by it. Gives the line for the status bar; on failure the file and buffer are as they were.
 fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
     let text = ed.text();
-    let change = match save_file(sh, path, &text) {
+    let change = match sh.journal.save_file(path, &text) {
         Ok(c) => c,
         Err(e) => return format!("not saved: {e}"),
     };
     let command = format!("edit {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
-    sh.journal.push((command, vec![change]));
+    sh.journal.push(command, vec![change]);
     ed.mark_saved();
     format!("saved {} bytes to {path} (undo reverts)", text.len())
 }
@@ -1010,34 +916,16 @@ fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
 /// `undo`: reverts the last journaled command. `undo --list` shows the journal.
 fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     if args.first() == Some(&"--list") {
-        if sh.journal.is_empty() {
+        if sh.journal.entries.is_empty() {
             println!("(nothing to undo)");
         }
-        for (i, (cmd, changes)) in sh.journal.iter().enumerate().rev() {
+        for (i, (cmd, changes)) in sh.journal.entries.iter().enumerate().rev() {
             let what: Vec<String> = changes.iter().map(|c| c.describe()).collect();
             println!("{:>3}  {cmd}  [{}]", i + 1, what.join("; "));
         }
         return Ok(());
     }
-    let Some((cmd, changes)) = sh.journal.pop() else {
-        return Err("nothing to undo".to_string());
-    };
-    // Revert newest first.
-    for change in changes.iter().rev() {
-        let done = match change {
-            Change::MadeDir(p) => fs::remove_dir(p.as_str()),
-            Change::MadeFile(p) => fs::remove_file(p.as_str()),
-            Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()),
-            Change::Replaced { path, backup } => {
-                let _ = fs::remove_file(path.as_str());
-                fs::rename(backup.as_str(), path.as_str())
-                    .or_else(|_| fs::copy(backup.as_str(), path.as_str()).map(|_| ()))
-            }
-        };
-        if let Err(e) = done {
-            return Err(format!("couldn't fully undo '{cmd}': {}: {e}", change.describe()));
-        }
-    }
+    let (cmd, changes) = sh.journal.undo()?;
     let undo_cmd = format!("undo of '{cmd}'");
     for change in &changes {
         match change {
@@ -1563,9 +1451,9 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "schema" => schema(args),
         "ais" if args.first() == Some(&"act") => act(sh, &args[1..]),
         "ais" if args.first() == Some(&"ask") => ask(sh, &args[1..]),
-        "ais" => ais::command(args, &mut sh.ais),
+        "ais" => ais::command(args, &mut sh.ais, &mut sh.journal),
         "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "query" | "receipts"
-        | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais),
+        | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais, &mut sh.journal),
         "why" => why(sh, args),
         "remember" => remember(sh, args),
         "recall" => recall(sh, args),
@@ -1611,8 +1499,7 @@ fn main() {
     let mut sh = Shell {
         pid1,
         ais: session,
-        journal: Vec::new(),
-        backups: 0,
+        journal: undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }),
         events: Vec::new(),
         notes: if pid1 { ais::load_notes() } else { BTreeMap::new() },
         watches: Vec::new(),

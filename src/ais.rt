@@ -28,6 +28,7 @@ use crate::report::{self, VaultFacts};
 use crate::trail::{self, Entry};
 use crate::zones;
 use crate::seal;
+use crate::undo;
 use crate::sys;
 use crate::vault;
 use crate::wizard::{self, Io};
@@ -594,8 +595,8 @@ fn read_data(file: &str) -> Result<Vec<u8>, String> {
 }
 
 /// `ais transform FILE [--recipe PATH] [--dates D] [--locale L] [--drop A,B] [--rename old:new,..] [--na blank|keep]
-/// [--private A,B] [--rows N] [--json]`. A preview: nothing is written.
-fn transform_cmd(args: &[&str]) -> Result<(), String> {
+/// [--private A,B] [--rows N] [--json]`. A preview unless --out names a file (written by `deliver`).
+fn transform_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais transform FILE [--out PATH [--format csv|json|md] [--replace] [--skip-held]] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
     let bytes = read_data(file)?;
     let mut r = match opt(args, "--recipe") {
@@ -613,7 +614,7 @@ fn transform_cmd(args: &[&str]) -> Result<(), String> {
         if args.contains(&"--json") { print!("{}", transform::render_json(&o, file, n)); } else { print!("{}", transform::render(&o, file, n)); }
         return Ok(());
     }
-    deliver(&o, file, &bytes, &out, args)
+    deliver(&o, file, &bytes, &out, args, journal)
 }
 
 /// `ais query FILE [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,..] [--sort COL[:desc]]
@@ -650,7 +651,7 @@ fn query_cmd(args: &[&str]) -> Result<(), String> {
 
 /// Output: writes the ready rows to `out`, only when nothing blocks the plan, then files a receipt.
 /// Held rows stop the write unless `--skip-held` says to leave them out; an existing file needs `--replace`.
-fn deliver(o: &transform::Outcome, file: &str, source: &[u8], out: &str, args: &[&str]) -> Result<(), String> {
+fn deliver(o: &transform::Outcome, file: &str, source: &[u8], out: &str, args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     let fmt = match opt(args, "--format") {
         f if f.is_empty() => format::from_path(out).ok_or("say --format csv|json|md (or end the file name in .csv, .json or .md)")?,
         f => format::by_name(&f).ok_or("--format is csv, json or md")?,
@@ -669,7 +670,9 @@ fn deliver(o: &transform::Outcome, file: &str, source: &[u8], out: &str, args: &
     }
     if out == file { return Err("--out must differ from the source file".into()); }
     let text = format::render(o, fmt);
-    vault::write_atomic(out, &text)?;
+    // Like `write`: atomic, durable, and journaled, so `undo` brings back a replaced file (or removes a new one).
+    let change = journal.save_file(out, &text)?;
+    journal.push(format!("ais {} ({} bytes)", args.join(" "), text.len()), vec![change]);
     let sum = seal::hex(&seal::sha256(text.as_bytes()));
     let src = seal::hex(&seal::sha256(source));
     let receipt = format!("{}T{}Z {} {} rows={} held={} sha256={} from={} sha256={}", zones::ymd(now() as i64), trail::hhmm(now()), out, fmt, o.rows.len(), held, sum, file, src);
@@ -1220,7 +1223,7 @@ pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "receipts", "papertrail",
     "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "reset"];
 
-pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
+pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
     match sub {
         "status" => {
@@ -1249,7 +1252,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             println!("Mission {id} debriefed and closed.");
         }
         "inspect" => inspect_cmd(args)?,
-        "transform" => transform_cmd(args)?,
+        "transform" => transform_cmd(args, journal)?,
         "query" => query_cmd(args)?,
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
