@@ -83,7 +83,7 @@ fn http_endpoints_use_the_native_client_and_write_no_files() {
     let files = ["/tmp/.ais-hdr", "/tmp/.ais-req.json"];
     assert!(files.iter().all(|f| fs::metadata(f).is_err()), "left over from an earlier run");
     let link = link::Link { p: provider::get("openai").unwrap(), endpoint: "http://h:11434/v1".into(),
-                            model: "m".into(), key: Some("sk-test".into()), curl: false };
+                            model: "m".into(), key: Some("sk-test".into()) };
     let post = link::call(&link, "/chat/completions", Some("{}")).unwrap();
     assert_eq!(post, (401, r#"{"error":"x"}"#.to_string()));
     let get = link::call(&link, "/models", None).unwrap();
@@ -99,7 +99,7 @@ fn http_endpoints_use_the_native_client_and_write_no_files() {
 #[test]
 fn https_endpoints_use_the_native_client_too() {
     let link = link::Link { p: provider::get("anthropic").unwrap(), endpoint: "https://api.anthropic.com".into(),
-                            model: "m".into(), key: None, curl: false };
+                            model: "m".into(), key: None };
     assert_eq!(link::call(&link, "/v1/models", None).unwrap().0, 401);
     let seen = net::SEEN.with(|s| s.borrow().clone());
     assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("GET", "https://api.anthropic.com/v1/models"));
@@ -120,16 +120,11 @@ fn from_conf_refuses_http_for_https_providers() {
 }
 
 #[test]
-fn from_conf_reads_the_transport() {
+fn from_conf_ignores_link_transport() {
     let mut conf = std::collections::BTreeMap::new();
     conf.insert("provider".to_string(), "ollama".to_string());
     conf.insert("endpoint".to_string(), "http://h:11434/v1".to_string());
     conf.insert("model".to_string(), "m".to_string());
-    assert!(!link::from_conf(&conf).unwrap().curl, "missing means native");
-    conf.insert("link_transport".to_string(), "native".to_string());
-    assert!(!link::from_conf(&conf).unwrap().curl);
-    conf.insert("link_transport".to_string(), "".to_string());
-    assert!(!link::from_conf(&conf).unwrap().curl);
     conf.insert("link_transport".to_string(), "curl".to_string());
-    assert!(link::from_conf(&conf).unwrap().curl);
+    assert!(link::from_conf(&conf).is_ok(), "an old link_transport is ignored");
 }

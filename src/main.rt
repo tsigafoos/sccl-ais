@@ -1284,7 +1284,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
-            println!("          ais link [pair|setup|model|verify|import|forget|curl|native]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
+            println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
         }

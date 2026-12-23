@@ -10,7 +10,7 @@
 #                (default ~/Work/rattle_sample/gnubin:~/.local/bin)
 #
 # The result is dynamic (glibc, libgcc_s, ld-linux). build-initramfs.sh with
-# --curl or --net-tools already ships those libraries; pass the binary as RSH.
+# --net-tools already ships those libraries; pass the binary as RSH.
 # Today it compiles but is not proven: the verdict says "No theorem covers the executable".
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)

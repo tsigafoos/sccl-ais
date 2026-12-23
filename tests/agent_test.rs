@@ -146,14 +146,7 @@ fn clip_keeps_char_boundaries() {
 }
 
 #[test]
-fn curl_output_and_errors() {
-    let (code, body, err) = agent::split_curl("{\"ok\":1}\n@@AIS-HTTP 200");
-    assert_eq!((code, body.as_str(), err.as_str()), (200, "{\"ok\":1}", ""));
-    let (code, body, err) = agent::split_curl("curl: (6) Could not resolve host: api.anthropic.com\n\n@@AIS-HTTP 000");
-    assert_eq!(code, 0);
-    assert_eq!(body, "");
-    assert!(err.contains("Could not resolve host"));
-    assert_eq!(agent::split_curl("garbage").0, 0);
+fn http_errors() {
     let e = agent::http_error(401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#);
     assert_eq!(e, "HTTP 401: the API key was refused (invalid x-api-key)");
     assert_eq!(agent::http_error(529, "not json"), "HTTP 529: the API is overloaded; try again shortly");

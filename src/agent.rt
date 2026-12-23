@@ -381,27 +381,3 @@ pub fn http_error(code: u16, body: &str) -> String {
         None => format!("HTTP {code}: {what}"),
     }
 }
-
-/// Splits curl's output file (body, then `-w` marker and status) into (status, body, curl's own error).
-pub fn split_curl(out: &str) -> (u16, String, String) {
-    const MARK: &str = "\n@@AIS-HTTP ";
-    match out.rfind(MARK) {
-        Some(at) => {
-            let code = out[at + MARK.len()..].trim().parse().unwrap_or(0);
-            let before = &out[..at];
-            // curl's own complaints (stderr) come first, on lines starting "curl: ".
-            let mut errs = String::new();
-            let mut body = before;
-            while body.starts_with("curl: ") {
-                let end = body.find('\n').map(|n| n + 1).unwrap_or(body.len());
-                errs.push_str(body[..end].trim_end());
-                body = &body[end..];
-            }
-            (code, body.to_string(), errs)
-        }
-        None => (0, String::new(), out.trim().to_string()),
-    }
-}
-
-/// curl's `-w` format that ends the output with the marker `split_curl` looks for.
-pub const CURL_WRITE_OUT: &str = "\n@@AIS-HTTP %{http_code}";
