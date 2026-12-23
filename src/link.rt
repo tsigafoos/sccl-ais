@@ -1,7 +1,5 @@
 //! The Intelligence Link's I/O: provider keys in the vault, and HTTP(S) calls.
 //! Model calls use the native client (net::fetch, TLS 1.3/1.2 for https://): the key stays in memory.
-//! Fallback (`ais link curl`, link_transport = curl): the key goes to curl in a 0600 header file in
-//! RAM (/tmp), removed after each call, so it is never on a command line. The request and reply also stay in /tmp.
 
 use std::fs;
 use std::io::Write;
@@ -14,14 +12,9 @@ use crate::provider::{self, Provider};
 use crate::json::{self, Json};
 use crate::net;
 use crate::sys;
-use crate::tls;
 use crate::vault;
 
 pub const KEY_DIR: &str = "/vault/intel";
-const HDR: &str = "/tmp/.ais-hdr";
-const REQ: &str = "/tmp/.ais-req.json";
-const RESP: &str = "/tmp/.ais-resp";
-const CA: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 fn write_private(path: &str, text: &str) -> Result<(), String> {
     let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
@@ -62,13 +55,6 @@ pub struct Link {
     pub endpoint: String,
     pub model: String,
     pub key: Option<String>,
-    /// The curl fallback (link_transport = curl) instead of the native client.
-    pub curl: bool,
-}
-
-/// Whether ais.conf picks the curl fallback (`ais link curl`); native otherwise.
-pub fn wants_curl(conf: &BTreeMap<String, String>) -> bool {
-    conf.get("link_transport").map(|t| t == "curl").unwrap_or(false)
 }
 
 /// The link from ais.conf, or what is missing.
@@ -88,7 +74,7 @@ pub fn from_conf(conf: &BTreeMap<String, String>) -> Result<Link, String> {
     if p.key_needed && key.is_none() {
         return Err(format!("no {} key yet; run: ais link pair (phone) or ais link setup", p.name));
     }
-    Ok(Link { p, endpoint, model, key, curl: wants_curl(conf) })
+    Ok(Link { p, endpoint, model, key })
 }
 
 /// The key file the Controller can drop on a FAT partition (the stick's boot partition).
@@ -182,77 +168,16 @@ pub fn import_dropped() -> Option<Result<(Vec<&'static str>, String), String>> {
     None
 }
 
-fn curl() -> Option<&'static str> {
-    ["/bin/curl", "/sbin/curl", "/usr/bin/curl"].into_iter().find(|p| fs::metadata(p).is_ok())
-}
-
-pub const NO_CURL: &str = "curl is not in this image (build-initramfs.sh --curl)";
-const NO_CURL_CALL: &str = "curl is not in this image (build-initramfs.sh --curl); back to native: ais link native";
-
-/// Whether the curl fallback can run here.
-pub fn has_curl() -> bool {
-    curl().is_some()
-}
-
 /// One HTTP(S) call: GET when `body` is None, else POST. Gives (status, body).
 /// Status 0 means no HTTP answer; the error then says why.
 pub fn call(link: &Link, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
     let beta = if link.p.id == "anthropic" && agent::uses_fallback(&link.model) { Some(agent::FALLBACK_BETA) } else { None };
     let headers = provider::headers(link.p, link.key.as_deref(), beta);
-    if !link.curl {
-        let url = format!("{}{path}", link.endpoint);
-        let method = if body.is_some() { "POST" } else { "GET" };
-        let (code, bytes) = net::fetch(method, &url, &headers, body.map(|b| b.as_bytes()))
-            .map_err(|e| format!("no answer from {}: {e}", link.endpoint))?;
-        return Ok((code, String::from_utf8_lossy(&bytes).into_owned()));
-    }
-    let curl = curl().ok_or(NO_CURL_CALL)?;
-    let https = link.endpoint.starts_with("https://");
-    // TLS needs the right time. A machine whose hardware clock the kernel can't read boots in 1970.
-    if https && net::now_secs() < tls::TIME_FLOOR as u64 {
-        let _ = net::sync_clock();
-    }
     let url = format!("{}{path}", link.endpoint);
-    let mut args: Vec<&str> = vec![curl, "-sS", "--connect-timeout", "20", "--max-time", "600", "-H", "@/tmp/.ais-hdr",
-                                   "-w", agent::CURL_WRITE_OUT];
-    if https && fs::metadata(CA).is_ok() {
-        args.push("--cacert");
-        args.push(CA);
-    }
-    if body.is_some() {
-        args.extend_from_slice(&["-X", "POST", "--data-binary", "@/tmp/.ais-req.json"]);
-    }
-    args.push(&url);
-    let mut words: Vec<u8> = Vec::new();
-    for a in &args {
-        words.extend_from_slice(a.as_bytes());
-        words.push(0);
-    }
-    words.push(0);
-
-    write_private(HDR, &headers)?;
-    if let Some(b) = body {
-        if let Err(e) = write_private(REQ, b) {
-            let _ = fs::remove_file(HDR);
-            return Err(e);
-        }
-    }
-    let _ = std::io::stdout().flush();
-    let st = sys::run_to(&words, RESP);
-    let _ = fs::remove_file(HDR);
-    let _ = fs::remove_file(REQ);
-    let out = fs::read_to_string(RESP).unwrap_or_default();
-    let _ = fs::remove_file(RESP);
-    let (code, text, errs) = agent::split_curl(&out);
-    if code == 0 {
-        if https && net::now_secs() < tls::TIME_FLOOR as u64 {
-            return Err("the clock is not set (it thinks it is 1970), so the certificate can't be checked. \
-                        Connect to the internet and run: ais net time".to_string());
-        }
-        let why = if !errs.is_empty() { errs } else { format!("curl ended with status {st}") };
-        return Err(format!("no answer from {}: {why}", link.endpoint));
-    }
-    Ok((code, text))
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let (code, bytes) = net::fetch(method, &url, &headers, body.map(|b| b.as_bytes()))
+        .map_err(|e| format!("no answer from {}: {e}", link.endpoint))?;
+    Ok((code, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// The model ids the provider offers (GET .../models), in its order.

@@ -63,8 +63,6 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "link", "status"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "link", "setup"], no, no), Class::Irreversible);
     assert_eq!(classify(&["ais", "link", "forget"], no, no), Class::Irreversible);
-    assert_eq!(classify(&["ais", "link", "curl"], no, no), Class::Irreversible);
-    assert_eq!(classify(&["ais", "link", "native"], no, no), Class::Irreversible);
     assert_eq!(classify(&["ais", "ask", "anything"], no, no), Class::Unknown);
     assert_eq!(classify(&["write", "/tmp/new.txt", "hi"], no, no), Class::Reversible);
     assert_eq!(classify(&["write", "/tmp/old.txt", "hi"], |_| true, no), Class::Overwrite);

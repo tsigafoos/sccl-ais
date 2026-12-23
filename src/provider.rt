@@ -159,7 +159,7 @@ XAI_API_KEY=
 OLLAMA_API_KEY=
 ";
 
-/// Header lines for curl's `-H @file` (the key never appears on a command line).
+/// Header lines for a call (the key never appears on a command line).
 #[never_panics]
 pub fn headers(p: &Provider, key: Option<&str>, beta: Option<&str>) -> String {
     let mut h = String::from("content-type: application/json\n");

@@ -30,7 +30,7 @@ executable." The other modules, then a whole-program theorem, are the next piece
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
 execve, mount, sockets), which the verdict lists as 30 axioms; the Linux kernel; and the outside tools the image
-carries (curl as a one-release fallback for model calls, wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
+carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
 **How it was built.** The author directed the design and tested every piece on real hardware; much of
@@ -62,7 +62,7 @@ rsh:/# exit
 
 ## Status
 
-- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (over curl; native model calls not yet run on the device) all pass.
+- **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
 - **Partly proven:** 18 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
@@ -110,7 +110,7 @@ rsh:/# exit
 | Other `src/*.rt` (25 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 30 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
-| Kernel, curl, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
+| Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
 Wycheproof test vectors: C2SP/wycheproof, Apache-2.0.
@@ -229,8 +229,7 @@ Any small `.txt` holding a bare key with a known prefix (sk-ant-, sk-, xai-) wor
 
 Keys live only in the vault, one file per provider (`/vault/intel/PROVIDER.key`, 0600), never in `ais.conf` or the
 image. `ais link` (status), `ais link setup` (at the keyboard), `ais link model` (pick again from the live list),
-`ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`,
-`ais link curl` and `ais link native` (the model-call transport).
+`ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`.
 
 A claude.ai, ChatGPT or Grok chat subscription is not an API key, and those providers don't allow other apps to use
 one. Anthropic's Max, Ultra and Team plans include monthly API credits you can claim in a Console account.
@@ -240,13 +239,11 @@ its reason and goes through the same discretion gate as `ais act` (PROCEED runs,
 refused), and lands in the papertrail as `agent`. Output it reads goes back to the model, capped at 16 KB per action;
 25 rounds of actions at most per request.
 
-Model calls use AIS's own HTTP client, written in Rattle: plain `http://` (Ollama on your network) and `https://`
+Model calls use the native client, written in Rattle: plain `http://` (Ollama on your network) and `https://`
 (TLS 1.3 and 1.2, `src/tls.rt`) alike, so the key stays in memory. A native call can't be stopped with Ctrl-C; it gives
-up after 600 s. Use an IP address or a full host name for http:// endpoints. Cloud providers need https://. `ais link status` shows the transport.
+up after 600 s. Use an IP address or a full host name for http:// endpoints. An https:// endpoint must be a host name, not an IP address. Cloud providers need https://.
 
-For one release, `ais link curl` switches model calls back to curl (`ais link native` returns); it needs an image built
-with `--curl`, which ships the host's curl and CA bundle. On that path the key reaches curl through a 0600 header file
-in RAM, removed after each call, so it is never on a command line. Requests
+Requests
 use `anthropic-version: 2026-10-21`, prompt caching on the system prompt and tool, and server-side fallback when a
 model declines (Opus, Sonnet). The machine's clock must be right for TLS. Spec:
 docs/specs/2026-12-21-ais-intelligence-link-design.md.
