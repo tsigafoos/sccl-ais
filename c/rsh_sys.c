@@ -917,6 +917,31 @@ int32_t rsh_console_paste(void) {
     return 0;
 }
 
+// Ctrl+Shift+C and Ctrl+Shift+V on the console. Linux sends ^C for both Ctrl+C and
+// Ctrl+Shift+C, so the shift+ctrl keymap (table KG_SHIFT|KG_CTRL = 1|4) gets KEY_C (46)
+// and KEY_V (47) bound to function strings 250 and 251, which the default keymap leaves
+// empty (defkeymap.c sets 0..29 only). linux/kd.h: KDSKBSENT 0x4B49, KDSKBENT 0x4B47;
+// linux/keyboard.h: K(KT_FN 1, n). Keymaps are global to all VTs. Gives 0, or -errno.
+#define KDSKBENT 0x4B47
+#define KDSKBSENT 0x4B49
+
+static int32_t bind_key(uint8_t keycode, uint8_t func, const char *seq) {
+    struct { uint8_t func; char s[512]; } ks;
+    zero(&ks, sizeof ks);
+    ks.func = func;
+    for (size_t i = 0; seq[i] && i < 511; i++) ks.s[i] = seq[i];
+    long r = sc3(SYS_ioctl, tty0, KDSKBSENT, &ks);
+    if (r < 0) return (int32_t)r; // string not set: leave the key as ^C
+    struct { uint8_t table, index; uint16_t value; } ke = {1 | 4, keycode, (1 << 8) | func};
+    return (int32_t)sc3(SYS_ioctl, tty0, KDSKBENT, &ke);
+}
+
+int32_t rsh_console_keys(void) {
+    if (open_tty0() < 0) return (int32_t)tty0;
+    int32_t r = bind_key(46, 250, "\x1b[27;6;99~");
+    return r < 0 ? r : bind_key(47, 251, "\x1b[27;6;118~");
+}
+
 // The terminal's height in rows, or <= 0 if unknown.
 int32_t rsh_rows(void) {
     struct { unsigned short rows, cols, xpixel, ypixel; } size = {0, 0, 0, 0};

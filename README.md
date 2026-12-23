@@ -29,7 +29,7 @@ partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. R
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 37 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 38 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -109,7 +109,7 @@ rsh:/# exit
 | `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks. |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
 | Other `src/*.rt` (24 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 37 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 38 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -127,7 +127,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 37 C imports, as axioms
+src/sys.rt              the 38 C imports, as axioms
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
@@ -294,6 +294,10 @@ on the screen, and a right or middle click (or a two-finger click on a touchpad)
 as on any Linux console. rsh reads the pointer devices (evdev) and tells the console where (`TIOCLINUX`, as gpm
 does). The mouse works only while rsh waits at the prompt, not while a program runs. A mouse plugged in later is
 found within about 2 seconds at the prompt. No wheel scrollback (Linux has none on the console).
+
+Ctrl+Shift+V pastes; selecting copies (Ctrl+Shift+C also works). Plain Ctrl+C is unchanged: it drops the line at
+the prompt and interrupts a running command. rsh binds the two keys in the console keymap at start; while a program
+runs, they send it `ESC[27;6;99~` and `ESC[27;6;118~` (not ^C).
 
 ## AIS (Agent in Shell)
 

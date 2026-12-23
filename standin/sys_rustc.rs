@@ -77,7 +77,7 @@ pub fn random(n: usize) -> Option<Vec<u8>> { let mut b = vec![0u8; n]; if unsafe
 pub fn tcp_connect(ip: [u8; 4], port: u16, ms: u32) -> i32 { unsafe { rsh_tcp_connect(ip.as_ptr(), 4, port as u32, ms) } }
 pub fn tcp_recv(fd: i32, ms: u32) -> Result<Vec<u8>, i32> { let mut b = vec![0u8; 16384]; let n = unsafe { rsh_tcp_read(fd, b.as_mut_ptr(), b.len(), ms) }; if n < 0 { return Err(n); } b.truncate(n as usize); Ok(b) }
 pub fn rows() -> usize { let n = unsafe { rsh_rows() }; if n > 0 { n as usize } else { 25 } }
-// The stand-in has no mouse (no TIOCLINUX under X): these are no-ops.
+// The stand-in has no mouse (no TIOCLINUX under X) and leaves the console keymap alone: these are no-ops.
 pub const SEL_CHAR: u32 = 0;
 pub const SEL_POINTER: u32 = 3;
 pub fn mouse_open(_skip: u32, _room: usize) -> Vec<(i32, u32)> { Vec::new() }
@@ -86,3 +86,4 @@ pub fn wait2(_fd: i32, _mice: &[i32], _ms: u32) -> i32 { 1 } // stdin is always 
 pub fn read_fd(fd: i32, max: usize) -> Result<Vec<u8>, i32> { let mut b = vec![0u8; max]; let n = unsafe { rsh_mouse_read(fd, b.as_mut_ptr(), b.len()) }; if n < 0 { return Err(n); } b.truncate(n as usize); Ok(b) }
 pub fn console_sel(_xs: u16, _ys: u16, _xe: u16, _ye: u16, _mode: u32) -> i32 { -1 }
 pub fn console_paste() -> i32 { -1 }
+pub fn console_keys() -> bool { false }

@@ -1390,6 +1390,7 @@ fn main() {
     let stdin = io::stdin();
     let mut history: Vec<String> = if pid1 { load_history() } else { Vec::new() };
     let mut status = 0;
+    let _ = sys::console_keys(); // Ctrl+Shift+C/V; on failure (not a VT) the keys stay as they were
     let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false,
         pointer: mouse::Mouse::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16) };
     loop {
@@ -1413,7 +1414,7 @@ fn main() {
                 mice.rescan();
                 let mut next = || key_or_mouse(&mut mice);
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
-                lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out)
+                lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out, &mut || { let _ = sys::console_paste(); })
             };
             sys::raw(false);
             match read {
