@@ -112,11 +112,11 @@ fn column_cap() {
 #[test]
 fn cell_cap() {
     let mut s = wide(1024);
-    for _ in 0..1953 { s.push_str("{}\n"); } // 1954 × 1024 = 2,000,896 cells
-    assert_eq!(read(s.as_bytes(), Kind::Jsonl).err().unwrap(), "more than 2000000 cells (rows × columns); at most 2000000");
+    for _ in 0..976 { s.push_str("{}\n"); } // 977 × 1024 = 1,000,448 cells
+    assert_eq!(read(s.as_bytes(), Kind::Jsonl).err().unwrap(), "line 977: more than 1000000 cells (rows × columns); at most 1000000");
     let mut ok = wide(1024);
-    for _ in 0..1952 { ok.push_str("{}\n"); } // 1953 × 1024 = 1,999,872 cells
-    assert_eq!(read(ok.as_bytes(), Kind::Jsonl).unwrap().rows.len(), 1953);
+    for _ in 0..975 { ok.push_str("{}\n"); } // 976 × 1024 = 999,424 cells
+    assert_eq!(read(ok.as_bytes(), Kind::Jsonl).unwrap().rows.len(), 976);
 }
 
 #[test]
@@ -124,7 +124,27 @@ fn json_document_cap() {
     let mut big = String::from("[{\"a\":\"");
     big.push_str(&"x".repeat(MAX_JSON));
     big.push_str("\"}]");
-    assert_eq!(read(big.as_bytes(), Kind::Json).err().unwrap(), "JSON over 16 MiB; at most 16 MiB (JSONL has no such cap)");
+    assert_eq!(read(big.as_bytes(), Kind::Json).err().unwrap(), "JSON over 2 MiB; at most 2 MiB (JSONL has no such cap)");
+}
+
+#[test]
+fn empty_records_count_as_one_cell() {
+    let ok = "{}\n".repeat(MAX_CELLS);
+    assert_eq!(read(ok.as_bytes(), Kind::Jsonl).unwrap().rows.len(), MAX_CELLS);
+    let over = "{}\n".repeat(MAX_CELLS + 1);
+    // Each record counts at the width so far, as it will be padded: one wide record, then 1-key records.
+    let mut narrow = wide(1024);
+    for _ in 0..2000 { narrow.push_str("{\"k0\":1}\n"); }
+    assert_eq!(read(narrow.as_bytes(), Kind::Jsonl).err().unwrap(), "line 977: more than 1000000 cells (rows × columns); at most 1000000");
+    assert_eq!(read(over.as_bytes(), Kind::Jsonl).err().unwrap(), "line 1000001: more than 1000000 cells (rows × columns); at most 1000000");
+}
+
+#[test]
+fn json_value_budget() {
+    // A JSONL line has no size cap; json::parse stops at MAX_NODES values instead of building the tree.
+    let arr = |n: usize| format!("{{\"a\":[{}]}}\n", vec!["0"; n].join(","));
+    assert_eq!(read(arr(json::MAX_NODES - 2).as_bytes(), Kind::Jsonl).unwrap().rows.len(), 1);
+    assert_eq!(read(arr(json::MAX_NODES - 1).as_bytes(), Kind::Jsonl).err().unwrap(), "line 1: more than 1000000 values; at most 1000000");
 }
 
 #[test]

@@ -93,12 +93,12 @@ rsh:/# exit
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
-| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all its functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
+| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
-| `src/records.rt`: Records | **Proven memory safe; 12 of 13 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 1 have no no-panic contract yet. Check it: `boot/prove.sh records json`. |
+| `src/records.rt`: Records | **Proven memory safe; 12 of 13 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 1 has no no-panic contract yet. Check it: `boot/prove.sh records json`. |
 | `src/query.rt`: `ais query` | **Proven memory safe; 27 of 32 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 5 have no no-panic contract yet. Check it: `boot/prove.sh query decimal`. |
 | `src/rsa.rt`: RSA signature verification | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh rsa bignum sha2`. Tested against Wycheproof (1434 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/sha2.rt`: SHA-256, SHA-384 and SHA-512 (FIPS 180-4), plus HMAC (RFC 2104) and HKDF (RFC 5869) over SHA-256 and SHA-384 | **Proven never to panic**: all 21 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Tested against the RFC 4231 and RFC 5869 vectors. Check it: `boot/prove.sh sha2`. |
@@ -295,8 +295,8 @@ Access codes are read by their own prompts and never enter the history.
 
 Words at the prompt can be quoted: `'a b'` and `"a b"` each make one word, with no escapes and no expansion, and
 quoting can start mid-word (`a"b c"d` is `ab cd`). `''` is an empty word, `#` at the start of a word begins a
-comment, and `|` outside quotes is a pipe (see Pipes). `<` and `>` are
-ordinary characters. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` prompts. This is `src/lex.rt`, proven never to panic.
+comment, and `|` outside quotes is a pipe (see Pipes). `<` and `>` are ordinary characters: there is no
+redirection. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` prompts. This is `src/lex.rt`, proven never to panic.
 
 ## Pipes
 
@@ -309,8 +309,10 @@ query, and it always sends CSV. `--format csv` is put in, and any other `--forma
 query is refused. The last stage keeps its own format, and only it may take `--out`. Each stage's output is
 captured (at most 64 MiB) and becomes the next stage's `--stdin`. A later stage with no FILE gets `--stdin` put
 in, and a later stage that names a FILE is refused. Later stages name their source after the pipe's first FILE,
-so a `transform --out` receipt says `from=suppliers.csv`. Any other command in a pipe, a program included, gives
-`pipes join ais data commands only`. The first stage that fails stops the chain: `stage 2 (ais query): ...`.
+so a `transform --out` receipt says `from=pipe:suppliers.csv`; its source sha256 is that of the CSV the
+previous stage sent, not of suppliers.csv. A later stage always reads that CSV as comma-delimited: no format
+detection, no delimiter guessing, and `--input` other than `csv` is refused. Any other command in a pipe, a program included, gives
+`pipes join ais data commands only`. The first stage that fails stops the chain: what it printed is shown, then `stage 2 (ais query): ...`.
 `--stdin` outside a pipe gives `--stdin needs a pipe`. Query counts and notes go to stderr after the output,
 never into the next stage. Private columns stay withheld: the first query sends `(withheld)`, so the real values
 never enter the pipe. The Agent pipes the same way, with `|` as its own word (`ais act A | B`): each stage is
@@ -380,6 +382,11 @@ writing anything; ambiguous rows stay held until the recipe decides.
 (`--skip-held` writes the ready rows anyway, `--replace` overwrites). The write is atomic and journaled like
 `write`, so `undo` brings back a replaced file or removes a new one. Each write files a receipt (rows, sha256 of
 output and source) in `/vault/receipts.log`; `ais receipts` lists them.
+Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, and at most 1,000,000 cells
+(data rows × columns, a short row counted at the header's width), refused while reading: `more than 1000000 cells
+(rows × columns); at most 1000000`. Measured on a host build (`rustc -O`), the peak at the cap is about 290 MB
+(64 MiB of text in 100,000 rows × 10 columns, through query); a refused 64 MiB file peaks at about 150 MB. rsh is
+PID 1 on 457 MiB, and running out of memory there is a kernel panic.
 `ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only. `--format table|csv|json|jsonl|md`.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
@@ -391,9 +398,12 @@ order. A missing key is an empty cell, `null` is `NA`, and both are counted: `s.
 key(s) left empty, 1 null(s) as NA` on stderr, and an `"input"` member in `--json`. Bad JSON names its line
 (`line 3: unexpected ...`); when the format was detected, not given, the error adds `(use --input csv if this is
 CSV)`. Line breaks inside values and names become spaces, with a note. A name that appears twice after flattening
-(`{"a.b":1,"a":{"b":2}}`) is refused: `key a.b appears twice after flattening`. Limits, so a hostile file cannot
-exhaust memory: at most 1024 columns (`more than 1024 columns; at most 1024`), at most 2,000,000 cells (rows × columns; about 50 MB),
-and a JSON document (not JSONL) at most 16 MiB. The records become CSV text before the usual
+(`{"a.b":1,"a":{"b":2}}`) is refused: `key a.b appears twice after flattening`. Limits: at most 1024 columns (`more
+than 1024 columns; at most 1024`), at most 1,000,000 cells as for CSV, counted as each record is read at the width so far (a record with no keys,
+`{}`, counts as one),
+a JSON document (not JSONL) at most 2 MiB, and at most 1,000,000 values in one document or JSONL line (`more than
+1000000 values; at most 1000000`). Measured at these caps (host build), a 64 MiB JSONL file peaks at about 285 MB
+through query, and refused files (60 MB of `{}` lines, one 64 MiB JSONL line of `[0,0,..]`) at about 85 MB and 130 MB. The records become CSV text before the usual
 typing, so a JSONL column types exactly like the same CSV column. This is `src/records.rt`, partly proven.
 
 `--format jsonl` (or `ndjson`) writes one object per line, every value a JSON string exactly as the cell reads

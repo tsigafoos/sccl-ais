@@ -8,11 +8,13 @@ pub struct Options {
     pub dates: String,
     /// Extra column names to treat as restricted.
     pub private: Vec<String>,
+    /// The delimiter when it is known (a pipe sends comma CSV); `None` detects it.
+    pub delimiter: Option<char>,
 }
 
 impl Options {
     pub fn default() -> Options {
-        Options { locale: "auto".to_string(), dates: "auto".to_string(), private: Vec::new() }
+        Options { locale: "auto".to_string(), dates: "auto".to_string(), private: Vec::new(), delimiter: None }
     }
 }
 
@@ -75,15 +77,14 @@ pub fn split(line: &str, delim: char) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    // No Vec<char>: it costs 4 bytes per byte of a 64 MiB line.
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
         if quoted {
             if c == '"' {
-                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                if chars.peek() == Some(&'"') {
                     cur.push('"');
-                    i += 1;
+                    chars.next();
                 } else {
                     quoted = false;
                 }
@@ -93,14 +94,16 @@ pub fn split(line: &str, delim: char) -> Vec<String> {
         } else if c == '"' {
             quoted = true;
         } else if c == delim {
-            out.push(cur);
-            cur = String::new();
+            out.push(std::mem::take(&mut cur));
+            // A line of 64M commas would be 1.5 GB of empty Strings: stop one past the cap, which read_table refuses.
+            if out.len() > MAX_CELLS { return out; }
         } else {
             cur.push(c);
         }
-        i += 1;
     }
     out.push(cur);
+    // A Vec grows to 4 slots at least: a 1-field row would hold 96 bytes for 24.
+    out.shrink_to_fit();
     out
 }
 
@@ -238,7 +241,7 @@ fn infer(name: &str, cells: &[&str], delim: char, opts: &Options) -> (Kind, Stri
     // Money and plain decimals: pick the separator.
     let money: Vec<_> = cells.iter().map(|c| money_parts(c)).collect();
     let is_money = money.iter().all(|m| m.is_some());
-    let amounts: Vec<String> = if is_money { money.iter().map(|m| m.as_ref().map(|x| x.0.clone()).unwrap_or_default()).collect() } else { cells.iter().map(|c| c.to_string()).collect() };
+    let amounts: Vec<&str> = if is_money { money.iter().map(|m| m.as_ref().map(|x| x.0.as_str()).unwrap_or("")).collect() } else { cells.to_vec() };
     let sep = match opts.locale.as_str() {
         "dot" => Some('.'),
         "comma" => Some(','),
@@ -280,21 +283,36 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
 }
 
-/// UTF-8 check, BOM strip, blank lines skipped, delimiter detected, lines split.
-pub fn read_table(bytes: &[u8]) -> Result<Table, String> {
+/// Data rows × columns (a short row counts as the header's width). PID 1 has 457 MiB: at this cap
+/// inspect, transform and query peak at about 290 MB on a host build (measured; 2M cells reached 440 MB).
+pub const MAX_CELLS: usize = 1_000_000;
+
+/// UTF-8 check, BOM strip, blank lines skipped, delimiter detected (unless given), lines split.
+/// Refuses more than MAX_CELLS cells as it reads, before the table is built.
+pub fn read_table(bytes: &[u8], given: Option<char>) -> Result<Table, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8 (byte {}); convert the file first", e.valid_up_to()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() { return Err("the file is empty".to_string()); }
-    let delimiter = detect_delimiter(&lines);
-    let header = split(lines[0], delimiter).into_iter().map(|h| h.trim().to_string()).collect();
-    let rows = lines[1..].iter().map(|l| split(l, delimiter)).collect();
+    let mut lines = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.trim().is_empty());
+    let delimiter = match given { Some(d) => d, None => detect_delimiter(&lines.clone().take(50).collect::<Vec<&str>>()) };
+    let Some(first) = lines.next() else { return Err("the file is empty".to_string()) };
+    let header: Vec<String> = split(first, delimiter).into_iter().map(|h| h.trim().to_string()).collect();
+    let too_many = || format!("more than {MAX_CELLS} cells (rows × columns); at most {MAX_CELLS}");
+    // Data rows only, as records counts them; the header is one more row of names.
+    if header.len() > MAX_CELLS { return Err(too_many()); }
+    let mut cells: usize = 0;
+    let mut rows = Vec::new();
+    for l in lines {
+        let r = split(l, delimiter);
+        cells = cells.saturating_add(r.len().max(header.len()));
+        if cells > MAX_CELLS { return Err(too_many()); }
+        rows.push(r);
+    }
     Ok(Table { delimiter, header, rows })
 }
 
 /// Reads `bytes` (a whole file) and reports what it means.
 pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
-    let Table { delimiter: delim, header, rows } = read_table(bytes)?;
+    let Table { delimiter: delim, header, rows } = read_table(bytes, opts.delimiter)?;
     let width = header.len();
     let mut notes = Vec::new();
     let mut ragged = Vec::new();
@@ -307,10 +325,10 @@ pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
     let mut columns = Vec::new();
     let mut held: Vec<Held> = Vec::new();
     for (ci, name) in header.iter().enumerate() {
-        let cells: Vec<String> = rows.iter().map(|r| r.get(ci).map(|c| c.trim().to_string()).unwrap_or_default()).collect();
+        let cells: Vec<&str> = rows.iter().map(|r| r.get(ci).map(|c| c.trim()).unwrap_or("")).collect();
         let empty = cells.iter().filter(|c| c.is_empty()).count();
-        let na = cells.iter().filter(|c| NA.contains(&c.as_str())).count();
-        let present: Vec<&str> = cells.iter().map(|c| c.as_str()).filter(|c| !c.is_empty() && !NA.contains(c)).collect();
+        let na = cells.iter().filter(|c| NA.contains(c)).count();
+        let present: Vec<&str> = cells.iter().copied().filter(|c| !c.is_empty() && !NA.contains(c)).collect();
         let (kind, detail, separator, issues) = infer(name, &present, delim, opts);
         let restricted = restricted_name(name) || opts.private.iter().any(|p| p.eq_ignore_ascii_case(name));
         let mut samples: Vec<String> = Vec::new();
@@ -319,14 +337,14 @@ pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
         let filled = present.len();
         let typed = kind != Kind::Text && kind != Kind::Empty;
         for (ri, c) in cells.iter().enumerate() {
-            let missing = c.is_empty() || NA.contains(&c.as_str());
+            let missing = c.is_empty() || NA.contains(c);
             if missing && typed && !restricted && filled * 10 >= cells.len() * 9 {
-                held.push(Held { row: ri + 1, column: name.clone(), code: "MISSING_VALUE".to_string(), value: c.clone(), choices: vec!["supply".to_string(), "hold".to_string()] });
+                held.push(Held { row: ri + 1, column: name.clone(), code: "MISSING_VALUE".to_string(), value: c.to_string(), choices: vec!["supply".to_string(), "hold".to_string()] });
             }
             if kind == Kind::Date && !missing && (detail == "unknown" || detail == "mixed") {
                 if let Some((a, b, _, false)) = date_parts(c) {
                     if a <= 12 && b <= 12 && a != b {
-                        held.push(Held { row: ri + 1, column: name.clone(), code: "DATE_ORDER_UNKNOWN".to_string(), value: c.clone(), choices: vec!["DMY".to_string(), "MDY".to_string(), "hold".to_string()] });
+                        held.push(Held { row: ri + 1, column: name.clone(), code: "DATE_ORDER_UNKNOWN".to_string(), value: c.to_string(), choices: vec!["DMY".to_string(), "MDY".to_string(), "hold".to_string()] });
                     }
                 }
             }

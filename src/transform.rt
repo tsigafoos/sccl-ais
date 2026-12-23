@@ -19,11 +19,13 @@ pub struct Recipe {
     pub na: String,
     /// Extra columns to treat as restricted.
     pub private: Vec<String>,
+    /// The delimiter when it is known (a pipe sends comma CSV); `None` detects it.
+    pub delimiter: Option<char>,
 }
 
 impl Recipe {
     pub fn default() -> Recipe {
-        Recipe { dates: "auto".into(), locale: "auto".into(), drop: Vec::new(), rename: Vec::new(), na: "blank".into(), private: Vec::new() }
+        Recipe { dates: "auto".into(), locale: "auto".into(), drop: Vec::new(), rename: Vec::new(), na: "blank".into(), private: Vec::new(), delimiter: None }
     }
 
     /// Reads recipe text: `dates=dmy`, `locale=comma`, `drop=a,b`, `rename=old:new,old2:new2`, `na=keep`,
@@ -128,9 +130,9 @@ fn bool_word(s: &str) -> &'static str {
 
 /// Applies `recipe` to `bytes`. Never writes; the caller decides what to do with the outcome.
 pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
-    let opts = Options { locale: recipe.locale.clone(), dates: recipe.dates.clone(), private: recipe.private.clone() };
+    let opts = Options { locale: recipe.locale.clone(), dates: recipe.dates.clone(), private: recipe.private.clone(), delimiter: recipe.delimiter };
     let report = inspect::inspect(bytes, &opts)?;
-    let table = inspect::read_table(bytes)?;
+    let table = inspect::read_table(bytes, recipe.delimiter)?;
     for d in &recipe.drop {
         if !table.header.iter().any(|h| h == d) { return Err(format!("drop: no column named {d}")); }
     }
@@ -169,13 +171,15 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
         }
         plan.push((ci, col.kind.clone(), col.detail.clone(), col.separator.clone(), name.clone()));
     }
-    let held_rows: Vec<usize> = held.iter().map(|h| h.row).collect();
+    let held_rows: Vec<usize> = held.iter().map(|h| h.row).collect(); // sorted by inspect
+    let input = table.rows.len();
     let mut rows = Vec::new();
     let mut first_change: Vec<Option<(String, String)>> = vec![None; plan.len()];
-    for (ri, cells) in table.rows.iter().enumerate() {
+    // Consumed, so each source row is freed as its output row is made.
+    for (ri, cells) in table.rows.into_iter().enumerate() {
         let rowno = ri + 1;
-        if held_rows.contains(&rowno) { continue; }
-        let mut out = Vec::new();
+        if held_rows.binary_search(&rowno).is_ok() { continue; }
+        let mut out = Vec::with_capacity(header.len());
         let mut bad = false;
         for (pi, (ci, kind, detail, sep, _)) in plan.iter().enumerate() {
             let raw = cells.get(*ci).map(|c| c.trim().to_string()).unwrap_or_default();
@@ -233,7 +237,7 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
     }
     changes.extend(dropped.into_iter().map(|d| d.1));
     held.sort_by(|a, b| a.row.cmp(&b.row));
-    Ok(Outcome { header, types, rows, changes, held, blockers, restricted, input: table.rows.len() })
+    Ok(Outcome { header, types, rows, changes, held, blockers, restricted, input })
 }
 
 /// The preview: rules per column with one before/after, the first `n` output rows, held rows, summary.

@@ -112,7 +112,8 @@ fn write(v: &Json, out: &mut String) {
 pub fn parse(text: &str) -> Result<Json, String> {
     let b = text.as_bytes();
     let mut i = 0;
-    let v = value(b, &mut i, 0)?;
+    let mut nodes = 0;
+    let v = value(b, &mut i, 0, &mut nodes)?;
     skip_ws(b, &mut i);
     if i != b.len() {
         return Err(format!("unexpected text at byte {i}"));
@@ -122,6 +123,9 @@ pub fn parse(text: &str) -> Result<Json, String> {
 
 /// Deepest nesting accepted, so hostile input can't exhaust the stack.
 const MAX_DEPTH: usize = 64;
+/// Most values in one document: a JSONL line has no size cap, and a 64 MiB `[0,0,..]` was 540 MB as a tree.
+/// At this cap one line is refused at about 130 MB peak (measured, the 64 MiB file included).
+pub const MAX_NODES: usize = 1_000_000;
 
 #[never_panics]
 fn skip_ws(b: &[u8], i: &mut usize) {
@@ -130,9 +134,13 @@ fn skip_ws(b: &[u8], i: &mut usize) {
     }
 }
 
-fn value(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
+fn value(b: &[u8], i: &mut usize, depth: usize, nodes: &mut usize) -> Result<Json, String> {
     if depth > MAX_DEPTH {
         return Err("nested too deeply".to_string());
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_NODES {
+        return Err(format!("more than {MAX_NODES} values; at most {MAX_NODES}"));
     }
     skip_ws(b, i);
     let Some(&c) = b.get(*i) else { return Err("unexpected end".to_string()) };
@@ -149,7 +157,7 @@ fn value(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
                 skip_ws(b, i);
                 if b.get(*i) != Some(&b':') { return Err(format!("expected : at byte {}", *i)); }
                 *i += 1;
-                let v = value(b, i, depth + 1)?;
+                let v = value(b, i, depth + 1, nodes)?;
                 m.push((k, v));
                 skip_ws(b, i);
                 match b.get(*i) {
@@ -165,7 +173,7 @@ fn value(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
             skip_ws(b, i);
             if b.get(*i) == Some(&b']') { *i += 1; return Ok(Json::Arr(a)); }
             loop {
-                a.push(value(b, i, depth + 1)?);
+                a.push(value(b, i, depth + 1, nodes)?);
                 skip_ws(b, i);
                 match b.get(*i) {
                     Some(b',') => { *i += 1; }

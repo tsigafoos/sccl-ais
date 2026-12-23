@@ -1258,8 +1258,9 @@ fn agent_stages(words: &[&str]) -> Result<Option<Vec<Vec<String>>>, String> {
 }
 
 /// Runs `ais` data stages in-process, with no fork: each stage's output is captured and becomes the
-/// next one's `--stdin`. The first failing stage stops the chain. Gives the last output and the notes.
-fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), String> {
+/// next one's `--stdin`. The first failing stage stops the chain. Gives the last output and the notes;
+/// on failure, what the failing stage printed (its preview) and the error.
+fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), (String, String)> {
     const MAX: u64 = 64 * 1024 * 1024;
     let mut input = String::new();
     let mut notes = String::new();
@@ -1270,8 +1271,9 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
         let what = format!("stage {} (ais {})", i + 1, args.first().copied().unwrap_or(""));
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
-        if sys::capture(PIPE_OUT) != 0 { return Err(format!("{what}: cannot capture its output")); }
-        let r = ais::data(&args, if i == 0 { None } else { Some((src, input.as_bytes())) }, &mut sh.journal);
+        if sys::capture(PIPE_OUT) != 0 { return Err((String::new(), format!("{what}: cannot capture its output"))); }
+        let fed = if i == 0 { None } else { Some((src, std::mem::take(&mut input).into_bytes())) };
+        let r = ais::data(&args, fed, &mut sh.journal);
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         sys::uncapture();
@@ -1279,8 +1281,11 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
         let out = if len > MAX { Err(format!("output is {len} bytes; at most 64 MiB")) }
             else { fs::read_to_string(PIPE_OUT).map_err(|e| format!("output: {e}")) };
         let _ = fs::remove_file(PIPE_OUT);
-        notes.push_str(&r.map_err(|e| format!("{what}: {e}"))?);
-        input = out.map_err(|e| format!("{what}: {e}"))?;
+        match r {
+            Ok(n) => notes.push_str(&n),
+            Err(e) => return Err((out.unwrap_or_default(), format!("{what}: {e}"))),
+        }
+        input = out.map_err(|e| (String::new(), format!("{what}: {e}")))?;
     }
     Ok((input, notes))
 }
@@ -1289,7 +1294,7 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
 fn run_pipe(sh: &mut Shell, stages: &[Vec<String>]) -> i32 {
     match pipeline(sh, stages) {
         Ok((out, notes)) => { print!("{out}"); eprint!("{notes}"); 0 }
-        Err(e) => { eprintln!("rsh: {e}"); 1 }
+        Err((out, e)) => { print!("{out}"); eprintln!("rsh: {e}"); 1 }
     }
 }
 
@@ -1343,7 +1348,7 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
     if let Some(st) = staged {
         let (out, status) = match pipeline(sh, &st) {
             Ok((o, n)) => (format!("{o}{n}"), 0),
-            Err(e) => (format!("rsh: {e}\n"), 1),
+            Err((o, e)) => (format!("{o}rsh: {e}\n"), 1),
         };
         print!("{out}");
         if !out.is_empty() && !out.ends_with('\n') { println!(); }
