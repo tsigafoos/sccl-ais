@@ -705,6 +705,27 @@ void rsh_uncapture(void) {
     saved_out = saved_err = -1;
 }
 
+// on=1: stdin becomes /dev/null (the station's Terminal: nothing it runs may read the console's
+// keys); on=0 puts the saved stdin back. Returns 0, or -errno.
+static long saved_in = -1;
+
+int32_t rsh_stdin_null(uint32_t on) {
+    if (!on) {
+        if (saved_in < 0) return 0;
+        sc2(SYS_dup2, saved_in, 0);
+        sc1(SYS_close, saved_in);
+        saved_in = -1;
+        return 0;
+    }
+    if (saved_in >= 0) return -22;
+    long fd = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return (int32_t)fd;
+    saved_in = sc1(SYS_dup, 0);
+    sc2(SYS_dup2, fd, 0);
+    sc1(SYS_close, fd);
+    return 0;
+}
+
 // Sets the system clock (CLOCK_REALTIME) to t[0] seconds + t[1] nanoseconds since 1970.
 // Returns 0, or -errno.
 int32_t rsh_set_clock(const uint64_t *t, size_t len) {
@@ -933,21 +954,29 @@ int32_t rsh_console_paste(void) {
 #define KDSKBENT 0x4B47
 #define KDSKBSENT 0x4B49
 
-static int32_t bind_key(uint8_t keycode, uint8_t func, const char *seq) {
+static int32_t bind_key(uint8_t table, uint8_t keycode, uint8_t func, const char *seq) {
     struct { uint8_t func; char s[512]; } ks;
     zero(&ks, sizeof ks);
     ks.func = func;
     for (size_t i = 0; seq[i] && i < 511; i++) ks.s[i] = seq[i];
     long r = sc3(SYS_ioctl, tty0, KDSKBSENT, &ks);
     if (r < 0) return (int32_t)r; // string not set: leave the key as ^C
-    struct { uint8_t table, index; uint16_t value; } ke = {1 | 4, keycode, (1 << 8) | func};
+    struct { uint8_t table, index; uint16_t value; } ke = {table, keycode, (1 << 8) | func};
     return (int32_t)sc3(SYS_ioctl, tty0, KDSKBENT, &ke);
 }
 
+// The station resizes with Ctrl+arrows, which the console otherwise sends as plain arrows: the
+// ctrl keymap (table KG_CTRL = 4) gets KEY_UP 103, KEY_DOWN 108, KEY_RIGHT 106 and KEY_LEFT 105
+// bound to function strings 252..255 holding xterm's ESC[1;5A..D (the editors read them as arrows).
 int32_t rsh_console_keys(void) {
     if (open_tty0() < 0) return (int32_t)tty0;
-    int32_t r = bind_key(46, 250, "\x1b[27;6;99~");
-    return r < 0 ? r : bind_key(47, 251, "\x1b[27;6;118~");
+    int32_t r = bind_key(1 | 4, 46, 250, "\x1b[27;6;99~");
+    if (r >= 0) r = bind_key(1 | 4, 47, 251, "\x1b[27;6;118~");
+    if (r >= 0) r = bind_key(4, 103, 252, "\x1b[1;5A");
+    if (r >= 0) r = bind_key(4, 108, 253, "\x1b[1;5B");
+    if (r >= 0) r = bind_key(4, 106, 254, "\x1b[1;5C");
+    if (r >= 0) r = bind_key(4, 105, 255, "\x1b[1;5D");
+    return r;
 }
 
 // The terminal's height in rows, or <= 0 if unknown.

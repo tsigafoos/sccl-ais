@@ -90,7 +90,8 @@ fn agent_cannot_edit() {
         let refuse = body.find("if interactive(words)").unwrap_or_else(|| panic!("{f} does not refuse edit"));
         assert!(refuse < body.find("run(sh, words)").unwrap(), "{f} refuses edit too late");
     }
-    assert!(between(MAIN, "fn interactive(", "\n}\n").contains("Some(&\"edit\")"));
+    let list = between(MAIN, "fn interactive(", "\n}\n");
+    assert!(list.contains("Some(&\"edit\")") && list.contains("Some(&\"station\")"));
 }
 
 #[test]

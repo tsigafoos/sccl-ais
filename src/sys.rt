@@ -56,6 +56,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_uncapture();
     #[unconfined]
+    safe fn rsh_stdin_null(on: u32) -> i32;
+    #[unconfined]
     safe fn rsh_set_clock(t: &[u64]) -> i32;
     #[unconfined]
     safe fn rsh_tcp_listen(port: u32) -> i32;
@@ -249,6 +251,12 @@ pub fn uncapture() {
     rsh_uncapture()
 }
 
+/// Points stdin at /dev/null (true) until called with false, so nothing run meanwhile (a program or
+/// a prompt) reads the console's keys. Gives 0, or -errno.
+pub fn stdin_null(on: bool) -> i32 {
+    rsh_stdin_null(if on { 1 } else { 0 })
+}
+
 /// Sets the system clock to `secs` + `nanos` since 1970 (UTC). Gives 0, or -errno.
 pub fn set_clock(secs: u64, nanos: u32) -> i32 {
     rsh_set_clock(&[secs, nanos as u64])
@@ -354,7 +362,7 @@ pub fn console_paste() -> i32 {
 }
 
 /// Binds Ctrl+Shift+C and Ctrl+Shift+V on the console to ESC[27;6;99~ and ESC[27;6;118~
-/// (plain Ctrl+C stays ^C). False if not a VT or not allowed.
+/// (plain Ctrl+C stays ^C), and Ctrl+arrows to ESC[1;5A..D. False if not a VT or not allowed.
 pub fn console_keys() -> bool {
     rsh_console_keys() == 0
 }

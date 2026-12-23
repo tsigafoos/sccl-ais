@@ -314,3 +314,39 @@ fn compose_never_leaves_the_screen_with_bad_rects() {
     for (y, x) in moves(&f) { assert!(y <= 12 && x <= 60, "{y};{x}"); }
     for s in screen(&f).iter().rev().skip(1) { assert!(s.chars().count() <= 10, "{s}"); }
 }
+
+#[test]
+fn inner_size_leaves_title_and_separator() {
+    assert_eq!(inner(r(0, 0, 40, 30), 100), (39, 29)); // a panel to its right: one column for `│`
+    assert_eq!(inner(r(40, 0, 60, 18), 100), (60, 17));
+    assert_eq!(inner(r(0, 0, 0, 0), 100), (0, 0));
+}
+
+#[test]
+fn terminal_refuses_interactive_commands() {
+    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "ais act ls", "exit"] {
+        let w: Vec<&str> = line.split(' ').collect();
+        assert!(refused(&w).is_some(), "{line}");
+    }
+    for line in ["ls", "ais orient", "ais", "cat edit", "echo station", "ais query f"] {
+        let w: Vec<&str> = line.split(' ').collect();
+        assert!(refused(&w).is_none(), "{line}");
+    }
+    assert!(refused(&[]).is_none());
+}
+
+#[test]
+fn captured_output_is_cut_at_1_mib() {
+    assert_eq!(shown_output(b"hello\n", 6), "hello\n");
+    assert_eq!(shown_output(b"a\xffb", 3), "a?b");
+    let big = vec![b'x'; MAX_SHOWN + 10];
+    let s = shown_output(&big[..MAX_SHOWN + 1], (MAX_SHOWN + 10) as u64);
+    assert!(s.starts_with("xxx"));
+    assert_eq!(s.matches('x').count(), MAX_SHOWN);
+    assert!(s.ends_with("\n(output cut: 1048586 bytes; the first 1 MiB is shown)"), "{}", &s[s.len() - 80..]);
+    // A char split at the cut is one `?`.
+    let mut u = vec![b'y'; MAX_SHOWN - 1];
+    u.extend_from_slice("é".as_bytes());
+    let s = shown_output(&u, u.len() as u64);
+    assert!(s.contains("y?\n(output cut"), "{}", &s[s.len() - 60..]);
+}

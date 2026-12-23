@@ -443,6 +443,71 @@ impl Scroll {
     }
 }
 
+/// The text area of a panel at `r` on a `cols`-wide screen: (width, height). The title takes a row,
+/// and a panel with another to its right ends in a `│` column.
+#[never_panics]
+pub fn inner(r: Rect, cols: u16) -> (u16, u16) {
+    let sep = (r.x as u32).saturating_add(r.w as u32) < cols as u32;
+    let w = if sep { r.w.saturating_sub(1) } else { r.w };
+    (w, r.h.saturating_sub(1))
+}
+
+/// Why the Terminal panel won't run `words`, if it won't.
+#[never_panics]
+pub fn refused(words: &[&str]) -> Option<&'static str> {
+    let first = words.first().copied().unwrap_or("");
+    let second = words.get(1).copied().unwrap_or("");
+    match (first, second) {
+        ("edit", _) => Some("edit takes the whole screen: use the Nano panel, or leave the station (Ctrl+Q)"),
+        ("station", _) => Some("this is the station"),
+        ("ais", "ask") => Some("ais ask runs in the Agent panel (Ctrl+O to focus it)"),
+        ("ais", "act") => Some("ais act needs Control at the console: leave the station (Ctrl+Q) to use it"),
+        ("exit", _) => Some("leave the station with Ctrl+Q first"),
+        _ => None,
+    }
+}
+
+/// A Terminal command's output shown at most (the rest is cut, with a note).
+pub const MAX_SHOWN: usize = 1_048_576;
+
+/// The captured output to show: the first MAX_SHOWN bytes of `bytes` as text (bad UTF-8, and a char
+/// split at the cut, show as `?`), and a note if the command wrote `total` bytes, more than that.
+#[never_panics]
+pub fn shown_output(bytes: &[u8], total: u64) -> String {
+    let keep = bytes.get(..MAX_SHOWN.min(bytes.len())).unwrap_or(bytes);
+    let mut s = String::new();
+    let mut rest = keep;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(t) => {
+                s.push_str(t);
+                break;
+            }
+            Err(e) => {
+                let good = e.valid_up_to();
+                if let Some(ok) = rest.get(..good) {
+                    if let Ok(t) = std::str::from_utf8(ok) {
+                        s.push_str(t);
+                    }
+                }
+                s.push('?');
+                let bad = match e.error_len() {
+                    Some(n) => n,
+                    None => rest.len(), // cut short at the end
+                };
+                rest = rest.get(good.saturating_add(bad.max(1))..).unwrap_or(&[]);
+            }
+        }
+    }
+    if total > MAX_SHOWN as u64 {
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(&format!("(output cut: {total} bytes; the first 1 MiB is shown)"));
+    }
+    s
+}
+
 /// The first `n` chars of `s`, masked, padded with spaces to `n`.
 #[never_panics]
 fn cell_text(s: &str, n: usize) -> String {
@@ -518,7 +583,6 @@ pub fn compose(panels: &[(Slot, Rect, String, Vec<String>, bool)], status: &str,
         let h = r.h.min(body.saturating_sub(r.y)) as usize;
         let x = r.x.saturating_add(1);
         let y = (r.y as usize).saturating_add(1);
-        // A panel with another to its right ends in a `│` column.
         let sep = (r.x as usize).saturating_add(w) < cols as usize;
         let tw = if sep { w.saturating_sub(1) } else { w };
         let head = cell_text(&format!(" {title}"), w);
