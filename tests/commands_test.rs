@@ -83,6 +83,17 @@ fn help_lists_every_command() {
 }
 
 #[test]
+fn agent_cannot_edit() {
+    // The Agent can't type: both of its ways to act refuse `edit` before running anything.
+    for f in ["fn act(", "fn agent_act("] {
+        let body = between(MAIN, f, "\n}\n");
+        let refuse = body.find("if interactive(words)").unwrap_or_else(|| panic!("{f} does not refuse edit"));
+        assert!(refuse < body.find("run(sh, words)").unwrap(), "{f} refuses edit too late");
+    }
+    assert!(between(MAIN, "fn interactive(", "\n}\n").contains("Some(&\"edit\")"));
+}
+
+#[test]
 fn agent_can_fetch() {
     assert!(between(MAIN, "const AGENT_COMMANDS", "\";").contains("ais net get URL"));
 }
