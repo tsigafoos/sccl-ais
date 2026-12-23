@@ -66,3 +66,14 @@ fn tabs_and_redirects_are_plain() {
 fn unicode() {
     assert_eq!(l("é '漢 字'|ü"), v(&["é", "漢 字", "|", "ü"]));
 }
+
+#[test]
+fn raw_prompt_detects_ais_ask_act() {
+    assert!(raw_prompt("ais ask don't do that"));
+    assert!(raw_prompt("  ais\tact #12 a | b"));
+    assert!(raw_prompt("ais ask"));
+    assert!(!raw_prompt("ais"));
+    assert!(!raw_prompt("ais query x | y"));
+    assert!(!raw_prompt("echo ais ask"));
+    assert!(!raw_prompt(""));
+}

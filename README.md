@@ -93,7 +93,7 @@ rsh:/# exit
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
-| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments | **Proven never to panic**: the function is `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
+| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments | **Proven never to panic**: both functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -294,7 +294,7 @@ Access codes are read by their own prompts and never enter the history.
 Words at the prompt can be quoted: `'a b'` and `"a b"` each make one word, with no escapes and no expansion, and
 quoting can start mid-word (`a"b c"d` is `ab cd`). `''` is an empty word, `#` at the start of a word begins a
 comment, and `|` outside quotes is a pipe (for now only `ais` data commands will join pipes). `<` and `>` are
-ordinary characters. This is `src/lex.rt`, proven never to panic.
+ordinary characters. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` prompts. This is `src/lex.rt`, proven never to panic.
 
 ## Mouse
 

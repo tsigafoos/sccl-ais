@@ -1559,26 +1559,32 @@ fn main() {
             }
         }
         }
-        let toks = match lex::lex(&line) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("rsh: {e}");
+        let raw: Vec<&str> = line.split_whitespace().collect();
+        let lexed: Vec<String>;
+        let words: Vec<&str> = if lex::raw_prompt(&line) {
+            raw.clone() // ais ask / ais act: quotes, # and | are literal
+        } else {
+            let toks = match lex::lex(&line) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("rsh: {e}");
+                    status = 1;
+                    continue;
+                }
+            };
+            if toks.iter().any(|t| matches!(t, lex::Tok::Pipe)) {
+                eprintln!("rsh: pipes join ais data commands only");
                 status = 1;
                 continue;
             }
+            lexed = toks.into_iter().filter_map(|t| match t { lex::Tok::Word(w) => Some(w), lex::Tok::Pipe => None }).collect();
+            lexed.iter().map(|w| w.as_str()).collect()
         };
-        if toks.iter().any(|t| matches!(t, lex::Tok::Pipe)) {
-            eprintln!("rsh: pipes join ais data commands only");
-            status = 1;
-            continue;
-        }
-        let owned: Vec<String> = toks.into_iter().filter_map(|t| match t { lex::Tok::Word(w) => Some(w), lex::Tok::Pipe => None }).collect();
-        let words: Vec<&str> = owned.iter().map(|w| w.as_str()).collect();
-        if !words.is_empty() {
+        if words.iter().any(|w| !w.is_empty()) {
             status = run(&mut sh, &words);
             // `ais act` writes its own entry as the Agent.
             if sh.ais.agent.is_some() && !(words[0] == "ais" && words.get(1) == Some(&"act")) {
-                ais::log("controller", &words, "", &status.to_string());
+                ais::log("controller", &raw, "", &status.to_string());
             }
         }
     }

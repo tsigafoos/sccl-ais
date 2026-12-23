@@ -50,3 +50,17 @@ pub fn lex(line: &str) -> Result<Vec<Tok>, String> {
     }
     Ok(out)
 }
+
+/// True when the line starts `ais ask` or `ais act`: the rest is a prompt taken literally.
+#[never_panics]
+pub fn raw_prompt(line: &str) -> bool {
+    let mut it = line.split_whitespace();
+    if let Some(a) = it.next() {
+        if a == "ais" {
+            if let Some(b) = it.next() {
+                return b == "ask" || b == "act";
+            }
+        }
+    }
+    false
+}
