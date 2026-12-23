@@ -28,6 +28,7 @@ mod json;
 mod lineedit;
 mod link;
 mod missions;
+mod mouse;
 mod net;
 mod p256;
 mod pair;
