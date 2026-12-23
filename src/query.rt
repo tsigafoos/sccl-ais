@@ -53,7 +53,7 @@ enum Tok {
 const MAX_DEPTH: usize = 64;
 const OPS: &[&str] = &["=", "!=", "<", "<=", ">", ">=", "contains", "starts-with"];
 /// Options `ais query` reads elsewhere (file typing and output), passed over here.
-const ELSEWHERE: &[&str] = &["--json", "--format", "--dates", "--locale"];
+const ELSEWHERE: &[&str] = &["--json", "--format", "--dates", "--locale", "--input"];
 
 impl Query {
     #[never_panics]

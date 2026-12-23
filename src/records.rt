@@ -1,0 +1,325 @@
+//! Records: JSONL (NDJSON), a JSON array of objects, or one JSON object as a table of text cells,
+//! for `ais inspect|transform|query`. Pure. Nested objects flatten to dotted names (`price.amount`);
+//! arrays stay as JSON text; numbers keep their text (json.rt never makes them floats). A missing
+//! key becomes an empty cell and `null` becomes `NA`, counted apart. The table goes on as CSV text,
+//! so the CSV path's typing is reused unchanged.
+
+use crate::json::{self, Json};
+
+#[derive(Drop)]
+pub enum Kind {
+    Csv,
+    Json,
+    Jsonl,
+}
+
+pub struct Table {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub missing: usize,
+    pub nulls: usize,
+    pub notes: Vec<String>,
+}
+
+pub const MAX_COLUMNS: usize = 1024;
+/// Rows × columns, as in the CSV reader (`inspect::MAX_CELLS`), counted as records are read; a record
+/// with no cells (`{}`) counts as one, else 20M of them pass and peak over 1 GB.
+pub const MAX_CELLS: usize = 1_000_000;
+/// A JSON document (not JSONL) is parsed whole into a tree, so it is held to 2 MiB.
+pub const MAX_JSON: usize = 2 * 1024 * 1024;
+
+/// One record by column number: `None` when the key is absent, `Some(None)` for `null`.
+type Rec = Vec<Option<Option<String>>>;
+
+/// The records so far: the header (first-seen order), each name's column number sorted by name (a
+/// BTreeMap proves alone but not in the whole crate), and the cells used.
+#[derive(Drop)]
+struct Acc {
+    header: Vec<String>,
+    index: Vec<(String, usize)>,
+    recs: Vec<Rec>,
+    cells: usize,
+    notes: Vec<String>,
+}
+
+/// By the first non-space character: `[` is a JSON array; `{` is JSONL when the first line closes
+/// its object, else one (pretty-printed) JSON object; anything else is CSV.
+#[never_panics]
+pub fn detect(bytes: &[u8]) -> Kind {
+    let Ok(text) = std::str::from_utf8(bytes) else { return Kind::Csv };
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    if t.starts_with('[') {
+        return Kind::Json;
+    }
+    if !t.starts_with('{') {
+        return Kind::Csv;
+    }
+    let first = match t.lines().next() {
+        Some(l) => l,
+        None => "",
+    };
+    if first.trim_end().ends_with('}') { Kind::Jsonl } else { Kind::Json }
+}
+
+/// The records in `bytes` as a table: the union of their names in first-seen order.
+/// No `#[never_panics]`: json.rt's `parse` and Json's derived drop have no no-panic contract yet.
+pub fn read(bytes: &[u8], kind: Kind) -> Result<Table, String> {
+    let Ok(text) = std::str::from_utf8(bytes) else { return Err("not UTF-8; convert the file first".to_string()) };
+    let text = text.trim_start_matches('\u{feff}');
+    let mut acc = Acc { header: Vec::new(), index: Vec::new(), recs: Vec::new(), cells: 0, notes: Vec::new() };
+    match kind {
+        Kind::Csv => return Err("CSV is not JSON".to_string()),
+        Kind::Jsonl => {
+            let mut n: usize = 0;
+            for line in text.lines() {
+                n = n.saturating_add(1);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match json::parse(line) {
+                    Ok(v) => record(&v, &mut acc).map_err(|e| format!("line {n}: {e}"))?,
+                    Err(e) => return Err(format!("line {n}: {e}")),
+                }
+            }
+        }
+        Kind::Json => {
+            if bytes.len() > MAX_JSON {
+                return Err("JSON over 2 MiB; at most 2 MiB (JSONL has no such cap)".to_string());
+            }
+            match json::parse(text) {
+                Ok(Json::Arr(items)) => {
+                    let mut n: usize = 0;
+                    for item in &items {
+                        n = n.saturating_add(1);
+                        record(item, &mut acc).map_err(|e| format!("item {n}: {e}"))?;
+                    }
+                }
+                Ok(v) => {
+                    if !matches!(v, Json::Obj(_)) {
+                        return Err("not a JSON object or an array of objects".to_string());
+                    }
+                    record(&v, &mut acc)?;
+                }
+                Err(e) => return Err(format!("JSON: {e}")),
+            }
+        }
+    }
+    if acc.recs.is_empty() {
+        return Err("no JSON records".to_string());
+    }
+    table(acc)
+}
+
+/// Adds `v` to the records; an error if it is not an object or breaks a limit.
+#[never_panics]
+fn record(v: &Json, acc: &mut Acc) -> Result<(), String> {
+    let Json::Obj(m) = v else { return Err("not a JSON object".to_string()) };
+    // Sized to the columns so far (a Vec grows to 4 slots at least, 128 bytes for a 1-key record),
+    // so the record is counted below at the full width, as table() will pad it.
+    let mut rec: Rec = Vec::with_capacity(acc.header.len());
+    flatten("", m, &mut rec, acc)?;
+    // At least one cell: `{}` still costs a row, and 20M of them uncounted peaked over 1 GB.
+    acc.cells = acc.cells.saturating_add(acc.header.len().max(1));
+    if acc.cells > MAX_CELLS {
+        return Err(too_many_cells());
+    }
+    acc.recs.push(rec);
+    Ok(())
+}
+
+/// `m`'s members into `rec`, nested objects under `prefix.`. Notes arrays and line breaks once per name.
+#[never_panics]
+fn flatten(prefix: &str, m: &[(String, Json)], rec: &mut Rec, acc: &mut Acc) -> Result<(), String> {
+    for (k, v) in m {
+        let mut name = String::from(prefix);
+        if !prefix.is_empty() {
+            name.push('.');
+        }
+        // A line break in a name would split the CSV header line, as in a value.
+        if k.contains('\n') || k.contains('\r') {
+            let k = spaces(k);
+            note(&mut acc.notes, format!("key {k}: line breaks in names became spaces"));
+            name.push_str(&k);
+        } else {
+            name.push_str(k);
+        }
+        let cell = match v {
+            Json::Obj(inner) => {
+                flatten(&name, inner, rec, acc)?;
+                continue;
+            }
+            Json::Arr(_) => {
+                note(&mut acc.notes, format!("{name}: arrays kept as JSON text"));
+                Some(v.text())
+            }
+            Json::Null => None,
+            Json::Bool(b) => Some(if *b { "true".to_string() } else { "false".to_string() }),
+            Json::Num(t) => Some(t.clone()),
+            Json::Str(s) => {
+                // The CSV reader splits lines before fields, so a line break in a cell would split the row.
+                if s.contains('\n') || s.contains('\r') {
+                    note(&mut acc.notes, format!("{name}: line breaks in values became spaces"));
+                    Some(spaces(s))
+                } else {
+                    Some(s.clone())
+                }
+            }
+        };
+        put(name, cell, rec, acc)?;
+    }
+    Ok(())
+}
+
+/// `cell` into `rec` under `name`'s column, adding the column if new. Refuses a name seen twice in
+/// one record (`{"a.b":1,"a":{"b":2}}`) and more than MAX_COLUMNS columns.
+#[never_panics]
+fn put(name: String, cell: Option<String>, rec: &mut Rec, acc: &mut Acc) -> Result<(), String> {
+    let i = match find(&acc.index, &name) {
+        Ok(i) => i,
+        Err(at) => {
+            let i = acc.header.len();
+            if i >= MAX_COLUMNS {
+                return Err(format!("more than {MAX_COLUMNS} columns; at most {MAX_COLUMNS}"));
+            }
+            if at > acc.index.len() {
+                return Err("column index out of order".to_string());
+            }
+            acc.index.insert(at, (name.clone(), i));
+            acc.header.push(name.clone());
+            i
+        }
+    };
+    while rec.len() <= i {
+        rec.push(None);
+    }
+    if let Some(slot) = rec.get_mut(i) {
+        if slot.is_some() {
+            return Err(clean(&format!("key {name} appears twice after flattening")));
+        }
+        *slot = Some(cell);
+    }
+    Ok(())
+}
+
+/// Binary search of the sorted index: `name`'s column, or where it goes.
+#[never_panics]
+fn find(index: &[(String, usize)], name: &str) -> Result<usize, usize> {
+    let mut lo: usize = 0;
+    let mut hi = index.len();
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let Some((k, c)) = index.get(mid) else { return Err(lo) };
+        if k.as_str() == name {
+            return Ok(*c);
+        }
+        if k.as_str() < name {
+            lo = mid.saturating_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    Err(lo)
+}
+
+#[never_panics]
+fn too_many_cells() -> String {
+    format!("more than {MAX_CELLS} cells (rows × columns); at most {MAX_CELLS}")
+}
+
+#[never_panics]
+fn spaces(s: &str) -> String {
+    s.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+/// `t` with control characters written as `\u{..}`, so a name cannot drive the terminal.
+#[never_panics]
+fn clean(t: &str) -> String {
+    let mut o = String::new();
+    for c in t.chars() {
+        if c.is_control() {
+            o.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+#[never_panics]
+fn note(notes: &mut Vec<String>, n: String) {
+    let n = clean(&n);
+    if !notes.contains(&n) {
+        notes.push(n);
+    }
+}
+
+/// The records as rows of the full header: absent is an empty cell, `null` is `NA`.
+#[never_panics]
+fn table(acc: Acc) -> Result<Table, String> {
+    let n = acc.header.len();
+    match acc.recs.len().checked_mul(n) {
+        Some(c) if c <= MAX_CELLS => {}
+        _ => return Err(too_many_cells()),
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut missing: usize = 0;
+    let mut nulls: usize = 0;
+    for rec in acc.recs {
+        let mut row: Vec<String> = Vec::with_capacity(n);
+        for slot in rec {
+            match slot {
+                None => {
+                    missing = missing.saturating_add(1);
+                    row.push(String::new());
+                }
+                Some(None) => {
+                    nulls = nulls.saturating_add(1);
+                    row.push("NA".to_string());
+                }
+                Some(Some(v)) => row.push(v),
+            }
+        }
+        while row.len() < n {
+            missing = missing.saturating_add(1);
+            row.push(String::new());
+        }
+        rows.push(row);
+    }
+    Ok(Table { header: acc.header, rows, missing, nulls, notes: acc.notes })
+}
+
+/// RFC 4180. Fields are quoted when they hold a quote, a line break or any delimiter the CSV
+/// reader might pick (`,` `;` tab `|`), so its delimiter detection always finds the comma.
+#[never_panics]
+pub fn to_csv(t: &Table) -> String {
+    let mut s = String::new();
+    line(&t.header, &mut s);
+    for r in &t.rows {
+        line(r, &mut s);
+    }
+    s
+}
+
+#[never_panics]
+fn line(cells: &[String], s: &mut String) {
+    let mut first = true;
+    for c in cells {
+        if !first {
+            s.push(',');
+        }
+        first = false;
+        if c.chars().any(|ch| matches!(ch, ',' | ';' | '\t' | '|' | '"' | '\n' | '\r')) {
+            s.push('"');
+            for ch in c.chars() {
+                if ch == '"' {
+                    s.push('"');
+                }
+                s.push(ch);
+            }
+            s.push('"');
+        } else {
+            s.push_str(c);
+        }
+    }
+    s.push('\n');
+}

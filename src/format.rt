@@ -1,10 +1,10 @@
-//! Format: an `Outcome`'s ready rows as CSV, JSON or Markdown. Pure; writing is the caller's job.
+//! Format: an `Outcome`'s ready rows as CSV, JSON, JSONL or Markdown. Pure; writing is the caller's job.
 //! Values are written exactly as transform produced them: no rounding, no reformatting.
 
 use crate::transform::Outcome;
 
 pub fn by_name(name: &str) -> Option<&'static str> {
-    match name { "csv" => Some("csv"), "json" => Some("json"), "md" | "markdown" => Some("md"), _ => None }
+    match name { "csv" => Some("csv"), "json" => Some("json"), "jsonl" | "ndjson" => Some("jsonl"), "md" | "markdown" => Some("md"), _ => None }
 }
 
 /// The format for `path` by its extension, if it has a known one.
@@ -13,7 +13,7 @@ pub fn from_path(path: &str) -> Option<&'static str> {
 }
 
 pub fn render(o: &Outcome, format: &str) -> String {
-    match format { "json" => json(o), "md" => markdown(o), _ => csv(o) }
+    match format { "json" => json(o), "jsonl" => jsonl(o), "md" => markdown(o), _ => csv(o) }
 }
 
 /// RFC 4180: comma-delimited, CRLF-free, fields quoted when they hold a comma, quote or line break.
@@ -45,6 +45,17 @@ pub fn json(o: &Outcome) -> String {
         rows.push(format!("  {{{}}}", fields.join(",")));
     }
     format!("[\n{}\n]\n", rows.join(",\n"))
+}
+
+/// JSONL (NDJSON): one object per line, every value a JSON string, exactly as the cell reads.
+pub fn jsonl(o: &Outcome) -> String {
+    use crate::inspect::js;
+    let mut s = String::new();
+    for (_, r) in &o.rows {
+        let fields: Vec<String> = o.header.iter().zip(r).map(|(h, v)| format!("{}:{}", js(h), js(v))).collect();
+        s += &format!("{{{}}}\n", fields.join(","));
+    }
+    s
 }
 
 /// JSON's number grammar: -?(0|[1-9]\d*)(\.\d+)?

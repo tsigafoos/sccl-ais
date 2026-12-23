@@ -98,3 +98,29 @@ fn count_per_unit() {
     assert_eq!(col(&run("pack\n12/case\n6/case\n"), "pack").kind, Kind::QuantityPerUnit);
     assert_eq!(per_unit("12/04"), None);
 }
+
+#[test]
+fn csv_cell_cap() {
+    let refused = "more than 1000000 cells (rows × columns); at most 1000000";
+    let header: String = (0..1000).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",") + "\n";
+    let row = "1,".repeat(999) + "1\n";
+    let ok = header.clone() + &row.repeat(1000); // 1000 rows × 1000 columns = 1,000,000 cells
+    assert_eq!(read_table(ok.as_bytes(), None).unwrap().rows.len(), 1000);
+    let over = header.clone() + &row.repeat(1001);
+    assert_eq!(read_table(over.as_bytes(), None).err().unwrap(), refused);
+    // A short row counts as the header's width.
+    let short = header + &"1\n".repeat(1001);
+    assert_eq!(read_table(short.as_bytes(), None).err().unwrap(), refused);
+    // One line of commas stops at the cap instead of building millions of cells.
+    let commas = ",".repeat(3 * MAX_CELLS);
+    assert_eq!(read_table(commas.as_bytes(), None).err().unwrap(), refused);
+    assert_eq!(inspect(over_cap().as_bytes(), &Options::default()).err().unwrap(), refused);
+}
+
+fn over_cap() -> String { "a\n".to_string() + &"1\n".repeat(MAX_CELLS + 1) }
+
+#[test]
+fn given_delimiter_skips_detection() {
+    assert_eq!(read_table(b"a;b\n1;2\n", None).unwrap().header, vec!["a", "b"]);
+    assert_eq!(read_table(b"a;b\n1;2\n", Some(',')).unwrap().header, vec!["a;b"]);
+}

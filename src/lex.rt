@@ -1,0 +1,151 @@
+//! Splits a prompt line into words and pipes. Pure. Quotes ('..' and "..") group text into
+//! the current word, with no escapes; `#` at the start of a word begins a comment; `|` is
+//! a pipe outside quotes. `<` and `>` are ordinary characters.
+
+#[derive(Drop)]
+pub enum Tok {
+    Word(String),
+    Pipe,
+}
+
+#[never_panics]
+pub fn lex(line: &str) -> Result<Vec<Tok>, String> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+            in_word = true;
+        } else if c == '#' && !in_word {
+            break;
+        } else if c == '|' || c.is_whitespace() {
+            if in_word {
+                out.push(Tok::Word(word));
+                word = String::new();
+                in_word = false;
+            }
+            if c == '|' {
+                out.push(Tok::Pipe);
+            }
+        } else {
+            word.push(c);
+            in_word = true;
+        }
+    }
+    if let Some(q) = quote {
+        let mut e = String::from("missing closing ");
+        e.push(q);
+        return Err(e);
+    }
+    if in_word {
+        out.push(Tok::Word(word));
+    }
+    Ok(out)
+}
+
+/// True when the line starts `ais ask` or `ais act`: the rest is a prompt taken literally.
+#[never_panics]
+pub fn raw_prompt(line: &str) -> bool {
+    let mut it = line.split_whitespace();
+    if let Some(a) = it.next() {
+        if a == "ais" {
+            if let Some(b) = it.next() {
+                return b == "ask" || b == "act";
+            }
+        }
+    }
+    false
+}
+
+/// Splits a lexed line into pipe stages. Every stage must be `ais inspect|transform|query`, and only
+/// `ais query` feeds the next one (inspect and transform print reports): it sends CSV, so `--format csv`
+/// is put in and any other format refused. A later stage reads the previous one's output: its FILE
+/// is `--stdin`, put in when absent. `--out` goes on the last stage only.
+#[never_panics]
+pub fn stages(toks: &[Tok]) -> Result<Vec<Vec<String>>, String> {
+    let mut feeding: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    for t in toks {
+        match t {
+            Tok::Word(w) => cur.push(w.clone()),
+            Tok::Pipe => {
+                feeding.push(cur);
+                cur = Vec::new();
+            }
+        }
+    }
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut piped = false;
+    for s in feeding {
+        out.push(stage(s, piped, true)?);
+        piped = true;
+    }
+    out.push(stage(cur, piped, false)?);
+    Ok(out)
+}
+
+/// One stage's words, checked. `piped` puts `--stdin` in the FILE slot when it is empty;
+/// `feeds` (output goes to a next stage) allows only a CSV query.
+#[never_panics]
+fn stage(words: Vec<String>, piped: bool, feeds: bool) -> Result<Vec<String>, String> {
+    let mut it = words.into_iter();
+    let Some(a) = it.next() else { return Err("a pipe needs a command on each side".to_string()) };
+    let Some(b) = it.next() else { return Err("pipes join ais data commands only".to_string()) };
+    if a != "ais" || !(b == "inspect" || b == "transform" || b == "query") {
+        return Err("pipes join ais data commands only".to_string());
+    }
+    if feeds && b != "query" {
+        return Err("only ais query feeds a pipe".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    out.push(a);
+    out.push(b);
+    let mut first = true;
+    let mut fmt = false;
+    let mut after_fmt = false;
+    for w in it {
+        if first {
+            first = false;
+            if piped && w != "--stdin" {
+                if !w.starts_with("--") {
+                    return Err("a later stage reads --stdin, not a FILE".to_string());
+                }
+                out.push("--stdin".to_string());
+            }
+        }
+        if feeds {
+            if w == "--json" || (after_fmt && w != "csv") {
+                return Err("a query that feeds a pipe sends CSV; drop --format".to_string());
+            }
+            if w == "--out" {
+                return Err("--out goes on the last stage only".to_string());
+            }
+            after_fmt = w == "--format";
+            if after_fmt {
+                fmt = true;
+            }
+        }
+        out.push(w);
+    }
+    if first && piped {
+        out.push("--stdin".to_string());
+    }
+    if feeds {
+        if after_fmt {
+            return Err("a query that feeds a pipe sends CSV; drop --format".to_string());
+        }
+        if !fmt {
+            out.push("--format".to_string());
+            out.push("csv".to_string());
+        }
+    }
+    Ok(out)
+}

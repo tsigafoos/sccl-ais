@@ -22,10 +22,10 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 20 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer) are proven never to panic, and 2 more
-partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer) are proven never to panic, and 3 more
+partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 20 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -93,10 +93,12 @@ rsh:/# exit
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
+| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
+| `src/records.rt`: Records | **Proven memory safe; 12 of 13 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 1 has no no-panic contract yet. Check it: `boot/prove.sh records json`. |
 | `src/query.rt`: `ais query` | **Proven memory safe; 27 of 32 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 5 have no no-panic contract yet. Check it: `boot/prove.sh query decimal`. |
 | `src/rsa.rt`: RSA signature verification | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh rsa bignum sha2`. Tested against Wycheproof (1434 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/sha2.rt`: SHA-256, SHA-384 and SHA-512 (FIPS 180-4), plus HMAC (RFC 2104) and HKDF (RFC 5869) over SHA-256 and SHA-384 | **Proven never to panic**: all 21 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Tested against the RFC 4231 and RFC 5869 vectors. Check it: `boot/prove.sh sha2`. |
@@ -129,6 +131,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
 src/sys.rt              the 38 C imports, as axioms
+src/records.rt          JSON/JSONL records to a table (partly proven)
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
@@ -288,6 +291,33 @@ Up/Down walk the command history (kept in `/vault/history`, 500 lines, across bo
 Backspace/Delete, Ctrl-A/E (line start/end), Ctrl-U (clear to start), Ctrl-C (drop the line), Ctrl-D (end).
 Access codes are read by their own prompts and never enter the history.
 
+## Quoting
+
+Words at the prompt can be quoted: `'a b'` and `"a b"` each make one word, with no escapes and no expansion, and
+quoting can start mid-word (`a"b c"d` is `ab cd`). `''` is an empty word, `#` at the start of a word begins a
+comment, and `|` outside quotes is a pipe (see Pipes). `<` and `>` are ordinary characters: there is no
+redirection. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` prompts. This is `src/lex.rt`, proven never to panic.
+
+## Pipes
+
+`|` joins `ais inspect`, `ais transform` and `ais query`, and nothing else, in-process (no fork):
+
+    ais query suppliers.csv --where 'on_hand > 10' | ais query --select sku,on_hand | ais inspect
+
+Only `ais query` feeds a pipe (inspect and transform print reports, not data): every stage but the last is a
+query, and it always sends CSV. `--format csv` is put in, and any other `--format`, or `--json`, on a feeding
+query is refused. The last stage keeps its own format, and only it may take `--out`. Each stage's output is
+captured (at most 64 MiB) and becomes the next stage's `--stdin`. A later stage with no FILE gets `--stdin` put
+in, and a later stage that names a FILE is refused. Later stages name their source after the pipe's first FILE,
+so a `transform --out` receipt says `from=pipe:suppliers.csv`; its source sha256 is that of the CSV the
+previous stage sent, not of suppliers.csv. A later stage always reads that CSV as comma-delimited: no format
+detection, no delimiter guessing, and `--input` other than `csv` is refused. Any other command in a pipe, a program included, gives
+`pipes join ais data commands only`. The first stage that fails stops the chain: what it printed is shown, then `stage 2 (ais query): ...`.
+`--stdin` outside a pipe gives `--stdin needs a pipe`. Query counts and notes go to stderr after the output,
+never into the next stage. Private columns stay withheld: the first query sends `(withheld)`, so the real values
+never enter the pipe. The Agent pipes the same way, with `|` as its own word (`ais act A | B`): each stage is
+classed on its own, and the strictest disposition wins. The split and checks are `stages` in `src/lex.rt`, proven never to panic.
+
 ## Mouse
 
 A touchpad, USB mouse or wireless dongle works at the prompt (the touchpad is tested on the Surface; USB mouse
@@ -343,16 +373,44 @@ stops all Agent actions until `ais resume-ops` (access code). `remember`/`recall
 Short forms: `orient`, `mission`, `sitrep`, `debrief`, `papertrail`, `discretion`, `standing-orders`,
 `quartermaster`, `clearance`.
 `ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]` reads a
-CSV/TSV/semicolon file and reports each column's meaning (identifier, integer, decimal, money, quantity per
+CSV/TSV/semicolon file (or JSON/JSONL, below) and reports each column's meaning (identifier, integer, decimal, money, quantity per
 unit, date, boolean, text), missing values, restricted columns and rows it would hold back. It never writes.
 `ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename old:new] [--na keep]`
 previews the clean, typed result (ISO dates, dot decimals, money and quantities split into value + unit) without
 writing anything; ambiguous rows stay held until the recipe decides.
-`--out PATH [--format csv|json|md]` writes the ready rows, but only when nothing is blocked or held
+`--out PATH [--format csv|json|jsonl|md]` writes the ready rows, but only when nothing is blocked or held
 (`--skip-held` writes the ready rows anyway, `--replace` overwrites). The write is atomic and journaled like
 `write`, so `undo` brings back a replaced file or removes a new one. Each write files a receipt (rows, sha256 of
 output and source) in `/vault/receipts.log`; `ais receipts` lists them.
-`ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only.
+Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, and at most 1,000,000 cells
+(data rows × columns, a short row counted at the header's width), refused while reading: `more than 1000000 cells
+(rows × columns); at most 1000000`. Measured on a host build (`rustc -O`), the peak at the cap is about 290 MB
+(64 MiB of text in 100,000 rows × 10 columns, through query); a refused 64 MiB file peaks at about 150 MB. rsh is
+PID 1 on 457 MiB, and running out of memory there is a kernel panic.
+`ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only. `--format table|csv|json|jsonl|md`.
+
+JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
+objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first
+line closes its object (else one pretty-printed object), anything else is CSV; `--input csv|json|jsonl` overrides.
+Nested objects flatten to dotted names (`price.amount`); arrays stay as JSON text, with a note; numbers keep their
+digits (`000731`, 30-digit integers, no floating point). Names are the union of every record's keys, in first-seen
+order. A missing key is an empty cell, `null` is `NA`, and both are counted: `s.jsonl: jsonl, 4 records, 6 missing
+key(s) left empty, 1 null(s) as NA` on stderr, and an `"input"` member in `--json`. Bad JSON names its line
+(`line 3: unexpected ...`); when the format was detected, not given, the error adds `(use --input csv if this is
+CSV)`. Line breaks inside values and names become spaces, with a note. A name that appears twice after flattening
+(`{"a.b":1,"a":{"b":2}}`) is refused: `key a.b appears twice after flattening`. Limits: at most 1024 columns (`more
+than 1024 columns; at most 1024`), at most 1,000,000 cells as for CSV, counted as each record is read at the width so far (a record with no keys,
+`{}`, counts as one),
+a JSON document (not JSONL) at most 2 MiB, and at most 1,000,000 values in one document or JSONL line (`more than
+1000000 values; at most 1000000`). Measured at these caps (host build), a 64 MiB JSONL file peaks at about 285 MB
+through query, and refused files (60 MB of `{}` lines, one 64 MiB JSONL line of `[0,0,..]`) at about 85 MB and 130 MB. The records become CSV text before the usual
+typing, so a JSONL column types exactly like the same CSV column. This is `src/records.rt`, partly proven.
+
+`--format jsonl` (or `ndjson`) writes one object per line, every value a JSON string exactly as the cell reads
+(`{"sku":"000731","qty":"3"}`), for the last stage of a pipe, `ais query` and `transform --out`. A query that feeds
+a pipe still sends CSV:
+
+    ais query s.jsonl --where 'qty > 2' | ais query --where 'price.amount > 6' --format jsonl
 Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.

@@ -157,6 +157,29 @@ pub fn decide(class: Class, ctx: Context) -> Disposition {
     }
 }
 
+/// How strict a disposition is: PROCEED, then ESCALATE (Control may still approve), then the refusals.
+fn strictness(d: Disposition) -> u8 {
+    match d {
+        Disposition::Proceed => 0,
+        Disposition::Escalate => 1,
+        Disposition::Investigate => 2,
+        Disposition::Reconsider => 3,
+        Disposition::Requisition => 4,
+        Disposition::StandDown => 5,
+    }
+}
+
+/// Class and disposition for `words`; with `|` words, each stage is classed on its own and the strictest wins.
+pub fn decide_pipe(words: &[&str], ctx: Context, exists: fn(&str) -> bool, installed: fn(&str) -> bool) -> (Class, Disposition) {
+    let mut best: Option<(Class, Disposition)> = None;
+    for stage in words.split(|w| *w == "|") {
+        let c = classify(stage, exists, installed);
+        let d = decide(c, ctx);
+        if best.map_or(true, |(_, b)| strictness(d) > strictness(b)) { best = Some((c, d)); }
+    }
+    best.unwrap_or((Class::Unknown, decide(Class::Unknown, ctx)))
+}
+
 /// The discretion report lines (label, value), as in Tim's example.
 pub fn report(class: Class, ctx: Context, mission: Option<&str>) -> Vec<(&'static str, String)> {
     let d = decide(class, ctx);
