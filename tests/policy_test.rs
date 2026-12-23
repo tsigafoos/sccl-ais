@@ -92,6 +92,7 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "sources", "add"], no, no), Class::Unknown);
     assert_eq!(classify(&["ais", "sources"], yes, no), Class::Observe);
     assert_eq!(classify(&["ais", "sources", "show", "p"], yes, no), Class::Observe);
+    assert_eq!(classify(&["ais", "trace", "2026-04-03"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "query", "p@latest"], yes, no), Class::Observe);
     assert_eq!(classify(&["ais", "query", "f.csv", "--where", "price", ">", "1"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "join", "a.csv", "b.csv", "--on", "k"], no, no), Class::Observe);

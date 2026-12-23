@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 26 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 27 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, prompt line lexer, table join, table diff, source refs) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 26 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 27 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -97,6 +97,7 @@ rsh:/# exit
 | `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 33 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type). |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
+| `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
@@ -453,7 +454,7 @@ writing anything; ambiguous rows stay held until the recipe decides.
 `--out PATH [--format csv|json|jsonl|md]` writes the ready rows, but only when nothing is blocked or held
 (`--skip-held` writes the ready rows anyway, `--replace` overwrites). The write is atomic and journaled like
 `write`, so `undo` brings back a replaced file or removes a new one. Each write files a receipt (rows, sha256 of
-output and source) in `/vault/receipts.log`; `ais receipts` lists them.
+output and source, and the lineage for `ais trace`) in `/vault/receipts.log`; `ais receipts` lists them.
 Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, and at most 1,000,000 cells
 (data rows × columns, a short row counted at the header's width), refused while reading: `more than 1000000 cells
 (rows × columns); at most 1000000`. Measured on a host build (`rustc -O`), the peak at the cap is about 290 MB
@@ -508,6 +509,17 @@ stderr. Both inputs are read the way `ais join` reads them, and share its one bu
 - `NAME@N` or `NAME@latest` works as FILE in `ais inspect`, `transform`, `query`, `join` and `diff`. The file is checked against its recorded SHA-256 (`NAME@N: file does not match its recorded sha256`), and receipts say `from=NAME@N` (in a pipe too), with `@latest` resolved to its number. Any FILE word that is a valid NAME, `@`, and a valid rev is a source ref; to mean a file with such a name, write a path: `./data@2`. Each revision is a regular file read with the 64 MiB cap, and in `join` and `diff` it counts toward the shared 64 MiB budget.
 - Without the vault mounted (no `/vault/ais.conf`): `sources need the vault`. A secret (a path the vault keeps from the Agent, such as `*.key`) can't be added, and a revision at a secret path is never read. The index is capped at 4 MiB; one bad index shows as an error on its own line in `ais sources`. Control characters in listed fields show as `?`. Past revision 4294967295: `NAME: revision limit reached`.
 - For the Agent, `add` is a journaled write like `transform --out`: a new NAME is reversible, adding to an existing one is an overwrite. Listing and reading are reads.
+
+### ais trace
+
+`ais trace VALUE`
+
+- Shows where VALUE, in an output delivered by `ais transform --out`, came from: the output file, row and column; the source file (or `NAME@N`), its row and cells; the recipe file and its sha256; each step applied to the column (rename, dates, locale, na, the type), or `(copied unchanged)`; and the change made to that cell when it is the one recorded for its column.
+- At delivery, with the vault there, `deliver` writes the lineage to `/vault/lineage/<output sha256>.jsonl` (atomic; metadata, so not journaled): a head line, one line per output column, one line per recorded cell change (the first changed cell of each column), and the output-row to source-row map, 10,000 rows per line. The receipt gains ` lineage=<output sha256>`, and records the output and a plain-path source as absolute paths. A record over 4 MiB is cut to its head line: the delivery still succeeds, the receipt says ` lineage=-`, and trace says `no lineage recorded (too big)`.
+- VALUE must equal a cell exactly, as the output's own CSV, JSON, JSONL or Markdown reads back (JSON `null` reads as `NA`). Trace reads the newest 200 receipts, newest first. It searches only outputs that still match their receipt's sha256 and have a lineage record. Other outputs get a note: `OUT changed since delivery; skipped`, `OUT missing; skipped`, `OUT not searched (too big for trace)` (over 64 MiB, or a JSON array over the JSON reader's 2 MiB), or `OUT: relative path from an older receipt; not checked`. Receipts from before trace have no record, so their outputs are not searched; a line after the result says `N older outputs not searched (no lineage record)`. It prints at most 20 hits, then `… and N more`. No hit: `VALUE: not found in delivered outputs (newest 200 receipts)`.
+- Private columns: the record keeps the recipe's `private` columns and the restricted output columns. A private quantity column's `NAME_qty` and `NAME_unit` are kept too. A cell in one of them is never a hit, so a VALUE found only in private cells reads as not found. In the source row, private columns (by name, as inspect finds them, or named in the recipe) show as `(withheld)`.
+- The source is read again: `NAME@N` through `ais sources` (SHA-256 checked), a path compared with the receipt's source sha256. Its row is shown only when it still matches (`sha256 ok`); otherwise `changed since delivery`, or `missing`. A pipe's input is not kept, so its cells can't be shown. Hits are gathered first, a line at a time, and each output is let go before any record or source is read; only the source rows the hits need are kept. Measured on a host build against a 61 MB, 1,000,000-cell CSV source and its CSV output: trace peaked at 121 MB (10 columns) and 131 MB (2 columns), where `transform` of the same source peaked at 182 MB and 255 MB.
+- Control characters show as `?`. Outputs, sources and receipts.log are read with the 64 MiB cap; a secret path is never read. Without the vault: `trace needs the vault`. For the Agent, trace is a read, like `ais query`.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
 objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first

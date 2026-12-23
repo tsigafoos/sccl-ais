@@ -1,0 +1,557 @@
+//! `ais trace`: where a delivered value came from. Pure: the lineage record format
+//! (`/vault/lineage/<out sha256>.jsonl`, written by `deliver`), lookups in it, and the receipt line.
+//! Record lines are read by a small parser for exactly the flat objects `to_text` writes, not by
+//! json::parse, so that every function here is proven never to panic. The I/O is in lineage_io.rt.
+
+/// Line 1: the delivery. `private` is every column made private: the recipe's (source names) and
+/// the restricted output columns, so trace neither shows them in the source row nor confirms a
+/// value found in them.
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Head {
+    pub out: String,
+    pub out_sha256: String,
+    pub from: String,
+    pub src_sha256: String,
+    pub recipe: String,
+    pub recipe_sha256: String,
+    pub time: String,
+    pub private: Vec<String>,
+}
+
+/// One output column: its source column and the recipe steps applied (none if no value changed).
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Col {
+    pub out: String,
+    pub src: String,
+    pub steps: Vec<String>,
+}
+
+/// A per-cell exception: output data row (from 1), output column, and the change made there.
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Cell {
+    pub row: usize,
+    pub col: String,
+    pub rule: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// `rows[i]` is the source data row (from 1) of output data row `i + 1`.
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Lineage {
+    pub head: Head,
+    pub cols: Vec<Col>,
+    pub cells: Vec<Cell>,
+    pub rows: Vec<usize>,
+}
+
+/// The fields of one `receipts.log` line. `lineage` is empty when the receipt has none.
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Receipt {
+    pub time: String,
+    pub out: String,
+    pub format: String,
+    pub out_sha256: String,
+    pub from: String,
+    pub src_sha256: String,
+    pub lineage: String,
+}
+
+/// Row numbers per `rows` line.
+const CHUNK: usize = 10_000;
+
+#[never_panics]
+fn write_str(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[never_panics]
+fn write_strs(v: &[String], out: &mut String) {
+    out.push('[');
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_str(x, out);
+    }
+    out.push(']');
+}
+
+/// `,"key":"value"`
+#[never_panics]
+fn field(key: &str, v: &str, out: &mut String) {
+    out.push_str(",\"");
+    out.push_str(key);
+    out.push_str("\":");
+    write_str(v, out);
+}
+
+/// The whole record, one object per line, each line ending in a newline.
+#[never_panics]
+pub fn to_text(l: &Lineage) -> String {
+    let mut o = String::new();
+    let h = &l.head;
+    o.push_str("{\"kind\":\"head\"");
+    field("out", &h.out, &mut o);
+    field("out_sha256", &h.out_sha256, &mut o);
+    field("from", &h.from, &mut o);
+    field("src_sha256", &h.src_sha256, &mut o);
+    field("recipe", &h.recipe, &mut o);
+    field("recipe_sha256", &h.recipe_sha256, &mut o);
+    field("time", &h.time, &mut o);
+    o.push_str(",\"private\":");
+    write_strs(&h.private, &mut o);
+    o.push_str("}\n");
+    for c in l.cols.iter() {
+        o.push_str("{\"kind\":\"col\"");
+        field("out", &c.out, &mut o);
+        field("src", &c.src, &mut o);
+        o.push_str(",\"steps\":");
+        write_strs(&c.steps, &mut o);
+        o.push_str("}\n");
+    }
+    for c in l.cells.iter() {
+        o.push_str("{\"kind\":\"cell\",\"row\":");
+        o.push_str(&c.row.to_string());
+        field("col", &c.col, &mut o);
+        field("rule", &c.rule, &mut o);
+        field("before", &c.before, &mut o);
+        field("after", &c.after, &mut o);
+        o.push_str("}\n");
+    }
+    for (i, n) in l.rows.iter().enumerate() {
+        if i % CHUNK == 0 {
+            if i > 0 {
+                o.push_str("]}\n");
+            }
+            o.push_str("{\"kind\":\"rows\",\"start\":");
+            o.push_str(&i.saturating_add(1).to_string());
+            o.push_str(",\"src\":[");
+        } else {
+            o.push(',');
+        }
+        o.push_str(&n.to_string());
+    }
+    if !l.rows.is_empty() {
+        o.push_str("]}\n");
+    }
+    o
+}
+
+#[never_panics]
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while let Some(&c) = b.get(*i) {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            *i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+}
+
+/// After white space, consumes `c` if it is next.
+#[never_panics]
+fn eat(b: &[u8], i: &mut usize, c: u8) -> bool {
+    skip_ws(b, i);
+    if b.get(*i).copied() == Some(c) {
+        *i = i.saturating_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+#[never_panics]
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(c.wrapping_sub(b'A').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+/// A JSON string starting at `*i` (after white space).
+/// shortcut: `\u` escapes only below 0x80 (all `write_str` emits); widen if other writers appear.
+#[never_panics]
+fn string(b: &[u8], i: &mut usize) -> Option<String> {
+    if !eat(b, i, b'"') {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let c = b.get(*i).copied()?;
+        *i = i.saturating_add(1);
+        match c {
+            b'"' => break,
+            b'\\' => {
+                let e = b.get(*i).copied()?;
+                *i = i.saturating_add(1);
+                match e {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'u' => {
+                        let mut v: u32 = 0;
+                        for _ in 0..4 {
+                            let h = hex_val(b.get(*i).copied()?)?;
+                            *i = i.saturating_add(1);
+                            v = v.checked_mul(16)?.checked_add(u32::from(h))?;
+                        }
+                        if v >= 0x80 {
+                            return None;
+                        }
+                        out.push(u8::try_from(v).ok()?);
+                    }
+                    _ => return None,
+                }
+            }
+            c if c < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A JSON whole number (digits only, no leading zero), or None (also past u32).
+#[never_panics]
+fn number(b: &[u8], i: &mut usize) -> Option<usize> {
+    skip_ws(b, i);
+    let start = *i;
+    while b.get(*i).is_some_and(|c| c.is_ascii_digit()) {
+        *i = i.saturating_add(1);
+    }
+    let d = b.get(start..*i)?;
+    if d.is_empty() || (d.len() > 1 && d.first().copied() == Some(b'0')) {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for &c in d.iter() {
+        n = n.checked_mul(10)?.checked_add(u32::from(c.wrapping_sub(b'0')))?;
+    }
+    usize::try_from(n).ok()
+}
+
+/// A JSON array of strings.
+#[never_panics]
+fn strings(b: &[u8], i: &mut usize) -> Option<Vec<String>> {
+    if !eat(b, i, b'[') {
+        return None;
+    }
+    let mut v: Vec<String> = Vec::new();
+    if eat(b, i, b']') {
+        return Some(v);
+    }
+    loop {
+        v.push(string(b, i)?);
+        if eat(b, i, b']') {
+            return Some(v);
+        }
+        if !eat(b, i, b',') {
+            return None;
+        }
+    }
+}
+
+/// A JSON array of row numbers, each 1 or more.
+#[never_panics]
+fn numbers(b: &[u8], i: &mut usize) -> Option<Vec<usize>> {
+    if !eat(b, i, b'[') {
+        return None;
+    }
+    let mut v: Vec<usize> = Vec::new();
+    if eat(b, i, b']') {
+        return Some(v);
+    }
+    loop {
+        let n = number(b, i)?;
+        if n == 0 {
+            return None;
+        }
+        v.push(n);
+        if eat(b, i, b']') {
+            return Some(v);
+        }
+        if !eat(b, i, b',') {
+            return None;
+        }
+    }
+}
+
+/// Every key any record line may hold, with a bit each in `seen`.
+#[derive(Drop)]
+struct Raw {
+    seen: u32,
+    kind: String,
+    out: String,
+    out_sha256: String,
+    from: String,
+    src_sha256: String,
+    recipe: String,
+    recipe_sha256: String,
+    time: String,
+    private: Vec<String>,
+    src: String,
+    src_rows: Vec<usize>,
+    steps: Vec<String>,
+    row: usize,
+    start: usize,
+    col: String,
+    rule: String,
+    before: String,
+    after: String,
+}
+
+const K_KIND: u32 = 1;
+const K_OUT: u32 = 2;
+const K_OUT_SHA: u32 = 4;
+const K_FROM: u32 = 8;
+const K_SRC_SHA: u32 = 16;
+const K_RECIPE: u32 = 32;
+const K_RECIPE_SHA: u32 = 64;
+const K_TIME: u32 = 128;
+const K_PRIVATE: u32 = 256;
+const K_SRC: u32 = 512;
+const K_STEPS: u32 = 1024;
+const K_ROW: u32 = 2048;
+const K_START: u32 = 4096;
+const K_COL: u32 = 8192;
+const K_RULE: u32 = 16384;
+const K_BEFORE: u32 = 32768;
+const K_AFTER: u32 = 65536;
+
+const HEAD_KEYS: u32 = K_KIND | K_OUT | K_OUT_SHA | K_FROM | K_SRC_SHA | K_RECIPE | K_RECIPE_SHA | K_TIME | K_PRIVATE;
+const COL_KEYS: u32 = K_KIND | K_OUT | K_SRC | K_STEPS;
+const CELL_KEYS: u32 = K_KIND | K_ROW | K_COL | K_RULE | K_BEFORE | K_AFTER;
+const ROWS_KEYS: u32 = K_KIND | K_START | K_SRC;
+
+/// One record line as its raw keys, or None if it is not a flat object of known keys, each once.
+#[never_panics]
+fn raw_line(line: &str) -> Option<Raw> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    if !eat(b, &mut i, b'{') {
+        return None;
+    }
+    let mut r = Raw {
+        seen: 0,
+        kind: String::new(),
+        out: String::new(),
+        out_sha256: String::new(),
+        from: String::new(),
+        src_sha256: String::new(),
+        recipe: String::new(),
+        recipe_sha256: String::new(),
+        time: String::new(),
+        private: Vec::new(),
+        src: String::new(),
+        src_rows: Vec::new(),
+        steps: Vec::new(),
+        row: 0,
+        start: 0,
+        col: String::new(),
+        rule: String::new(),
+        before: String::new(),
+        after: String::new(),
+    };
+    if !eat(b, &mut i, b'}') {
+        loop {
+            let key = string(b, &mut i)?;
+            if !eat(b, &mut i, b':') {
+                return None;
+            }
+            let bit = match key.as_str() {
+                "kind" => { r.kind = string(b, &mut i)?; K_KIND }
+                "out" => { r.out = string(b, &mut i)?; K_OUT }
+                "out_sha256" => { r.out_sha256 = string(b, &mut i)?; K_OUT_SHA }
+                "from" => { r.from = string(b, &mut i)?; K_FROM }
+                "src_sha256" => { r.src_sha256 = string(b, &mut i)?; K_SRC_SHA }
+                "recipe" => { r.recipe = string(b, &mut i)?; K_RECIPE }
+                "recipe_sha256" => { r.recipe_sha256 = string(b, &mut i)?; K_RECIPE_SHA }
+                "time" => { r.time = string(b, &mut i)?; K_TIME }
+                "private" => { r.private = strings(b, &mut i)?; K_PRIVATE }
+                // A string in a col line, row numbers in a rows line.
+                "src" => {
+                    skip_ws(b, &mut i);
+                    if b.get(i).copied() == Some(b'[') {
+                        r.src_rows = numbers(b, &mut i)?;
+                    } else {
+                        r.src = string(b, &mut i)?;
+                    }
+                    K_SRC
+                }
+                "steps" => { r.steps = strings(b, &mut i)?; K_STEPS }
+                "row" => { r.row = number(b, &mut i)?; K_ROW }
+                "start" => { r.start = number(b, &mut i)?; K_START }
+                "col" => { r.col = string(b, &mut i)?; K_COL }
+                "rule" => { r.rule = string(b, &mut i)?; K_RULE }
+                "before" => { r.before = string(b, &mut i)?; K_BEFORE }
+                "after" => { r.after = string(b, &mut i)?; K_AFTER }
+                _ => return None,
+            };
+            if r.seen & bit != 0 {
+                return None;
+            }
+            r.seen |= bit;
+            if eat(b, &mut i, b'}') {
+                break;
+            }
+            if !eat(b, &mut i, b',') {
+                return None;
+            }
+        }
+    }
+    skip_ws(b, &mut i);
+    if i != b.len() {
+        return None;
+    }
+    Some(r)
+}
+
+/// True for 64 lowercase hex digits (a sha256 as `seal::hex` writes it), or for "" when `empty` allows it.
+#[never_panics]
+pub fn sha_ok(s: &str, empty: bool) -> bool {
+    if s.is_empty() {
+        return empty;
+    }
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// The head of a record from its first line, or None if it is not a well-formed head
+/// (both sha256 fields 64 lowercase hex; the recipe's too, or empty with no recipe).
+#[never_panics]
+pub fn parse_head(line: &str) -> Option<Head> {
+    let h = raw_line(line)?;
+    if h.seen != HEAD_KEYS || h.kind != "head" || !sha_ok(&h.out_sha256, false) || !sha_ok(&h.src_sha256, false)
+        || !sha_ok(&h.recipe_sha256, h.recipe.is_empty())
+    {
+        return None;
+    }
+    Some(Head {
+        out: h.out,
+        out_sha256: h.out_sha256,
+        from: h.from,
+        src_sha256: h.src_sha256,
+        recipe: h.recipe,
+        recipe_sha256: h.recipe_sha256,
+        time: h.time,
+        private: h.private,
+    })
+}
+
+/// The record in `text`, or None if the first line is not a head or any line is malformed
+/// (rows lines must follow on: each `start` one past the rows so far).
+#[never_panics]
+pub fn parse(text: &str) -> Option<Lineage> {
+    let mut lines = text.lines();
+    let mut l = Lineage {
+        head: parse_head(lines.next()?)?,
+        cols: Vec::new(),
+        cells: Vec::new(),
+        rows: Vec::new(),
+    };
+    for line in lines {
+        let r = raw_line(line)?;
+        match r.kind.as_str() {
+            "col" if r.seen == COL_KEYS && r.src_rows.is_empty() => {
+                l.cols.push(Col { out: r.out, src: r.src, steps: r.steps });
+            }
+            "cell" if r.seen == CELL_KEYS && r.row > 0 => {
+                l.cells.push(Cell { row: r.row, col: r.col, rule: r.rule, before: r.before, after: r.after });
+            }
+            "rows" if r.seen == ROWS_KEYS && r.src.is_empty() && r.start == l.rows.len().saturating_add(1) => {
+                l.rows.extend(r.src_rows);
+            }
+            _ => return None,
+        }
+    }
+    Some(l)
+}
+
+/// The source data row of output data row `out_row` (both from 1).
+#[never_panics]
+pub fn src_row(l: &Lineage, out_row: usize) -> Option<usize> {
+    l.rows.get(out_row.checked_sub(1)?).copied()
+}
+
+/// The exception recorded for the cell at output row `out_row`, column `col`, if any.
+#[never_panics]
+pub fn cell_change<'a>(l: &'a Lineage, out_row: usize, col: &str) -> Option<&'a Cell> {
+    l.cells.iter().find(|c| c.row == out_row && c.col == col)
+}
+
+/// The output column named `out_name`.
+#[never_panics]
+pub fn col<'a>(l: &'a Lineage, out_name: &str) -> Option<&'a Col> {
+    l.cols.iter().find(|c| c.out == out_name)
+}
+
+/// The recipe steps for an output column from source column `src`, normalised to `out_type`:
+/// rename, dates, locale, na and the type. None when no value of the column was changed.
+#[never_panics]
+pub fn steps_for(rename: &[(String, String)], dates: &str, locale: &str, na: &str, src: &str, out_type: &str, changed: bool) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if !changed {
+        return v;
+    }
+    if let Some((a, b)) = rename.iter().find(|(a, _)| a == src) {
+        v.push(format!("rename {a}->{b}"));
+    }
+    if out_type == "date" {
+        v.push(format!("dates {dates}->ISO"));
+    }
+    if out_type == "decimal" {
+        v.push(format!("locale {locale}"));
+    }
+    v.push(format!("na {na}"));
+    v.push(format!("type {out_type}"));
+    v
+}
+
+/// A receipt line as `deliver` writes it:
+/// `TIME OUT FORMAT rows=N held=N sha256=HEX from=LABEL sha256=HEX[ lineage=HEX]`.
+/// OUT and LABEL may hold spaces; None if the line is not of that shape.
+#[never_panics]
+pub fn receipt_fields(line: &str) -> Option<Receipt> {
+    let (time, rest) = line.split_once(' ')?;
+    let (before, after) = rest.split_once(" rows=")?;
+    let (out, format) = before.rsplit_once(' ')?;
+    let (_rows, after) = after.split_once(" held=")?;
+    let (_held, after) = after.split_once(" sha256=")?;
+    let (out_sha256, after) = after.split_once(" from=")?;
+    let (after, lineage) = match after.rsplit_once(" lineage=") {
+        Some((a, l)) if !l.contains(' ') => (a, l),
+        _ => (after, ""),
+    };
+    let (from, src_sha256) = after.rsplit_once(" sha256=")?;
+    // The lineage field names a file: only a sha256, or `-` (too big; only the head was kept).
+    if time.is_empty() || out.is_empty() || !sha_ok(out_sha256, false) || !sha_ok(src_sha256, false) || !(lineage == "-" || sha_ok(lineage, true)) {
+        return None;
+    }
+    Some(Receipt {
+        time: time.to_string(),
+        out: out.to_string(),
+        format: format.to_string(),
+        out_sha256: out_sha256.to_string(),
+        from: from.to_string(),
+        src_sha256: src_sha256.to_string(),
+        lineage: lineage.to_string(),
+    })
+}

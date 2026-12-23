@@ -29,7 +29,7 @@ fn root(vault: &str) -> Result<String, String> {
 /// A regular file's bytes, at most `max`. The path is checked before it is opened, so a FIFO (whose
 /// open would block) or a device is never opened, then again on the handle in case it was swapped;
 /// the read is bounded, so a file that grows meanwhile cannot pass the cap.
-fn read_capped(path: &str, label: &str, max: u64) -> Result<Vec<u8>, String> {
+pub fn read_capped(path: &str, label: &str, max: u64) -> Result<Vec<u8>, String> {
     if !fs::metadata(path).map_err(|e| format!("{label}: {e}"))?.is_file() {
         return Err(format!("{label}: not a regular file"));
     }
