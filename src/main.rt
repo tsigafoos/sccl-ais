@@ -435,7 +435,7 @@ fn health(args: &[&str]) -> Result<(), String> {
 // ---- schema ------------------------------------------------------------------
 
 /// Each builtin: name, usage, what it prints, and what it changes.
-const SCHEMA: [(&str, &str, &str, &str); 27] = [
+const SCHEMA: [(&str, &str, &str, &str); 29] = [
     ("hello", "hello", "text", "none"),
     ("echo", "echo WORD..", "text", "none"),
     ("ls", "ls [-1] [-c N] [--json] [DIR]", "text, or json [{name,path,type,size}]", "none"),
@@ -443,10 +443,12 @@ const SCHEMA: [(&str, &str, &str, &str); 27] = [
      "text paths, or json [{name,path,type,size}]", "none"),
     ("cd", "cd [DIR]", "none", "changes the working directory"),
     ("pwd", "pwd", "text", "none"),
+    ("cat", "cat FILE", "text (first 64 KB)", "none; the vault's secrets are refused"),
     ("mkdir", "mkdir DIR", "none", "creates a directory; undoable"),
     ("touch", "touch FILE", "none", "creates an empty file if missing; undoable"),
     ("cp", "cp FROM TO", "none", "writes TO, keeping its old content for undo"),
     ("mv", "mv FROM TO", "none", "renames FROM to TO, keeping a replaced TO for undo"),
+    ("write", "write PATH TEXT..", "none", "replaces PATH with TEXT; undoable"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
     ("undo", "undo [--list]", "text", "reverts the last mkdir, touch, cp or mv"),
@@ -464,9 +466,9 @@ const SCHEMA: [(&str, &str, &str, &str); 27] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|inspect|transform|query|receipts|mission|debrief|papertrail|discretion|act|standdown|resume-ops|status|sitrep|reset",
-     "text reports",
-     "act: runs CMD as the Agent through the discretion gate; mission/debrief/standdown write /vault; reset reruns the wizard"),
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|receipts|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME]",
+     "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
+     "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("help", "help", "text", "none"),
     ("exit", "exit", "none", "powers the machine off when PID 1"),
     ("(program)", "NAME ARGS..", "whatever the program prints",
@@ -1117,11 +1119,17 @@ fn gate(d: policy::Disposition, words: &[&str]) -> Result<&'static str, String> 
     match d {
         policy::Disposition::Proceed => Ok(d.name()),
         policy::Disposition::Escalate => {
-            if ais::approve() {
-                Ok("ESCALATE/approved")
-            } else {
+            if !ais::approve() {
                 ais::log("agent", words, "ESCALATE/denied", "-");
-                Err("denied by Control".to_string())
+                return Err("denied by Control".to_string());
+            }
+            // Conditions may have changed while Control was deciding (standdown, a new file): ask again.
+            match ais::discretion(words).0 {
+                policy::Disposition::Proceed | policy::Disposition::Escalate => Ok("ESCALATE/approved"),
+                again => {
+                    ais::log("agent", words, &format!("ESCALATE/approved/{}", again.name()), "-");
+                    Err(format!("approved, but now {}: not carried out", again.name()))
+                }
             }
         }
         _ => {
@@ -1148,7 +1156,7 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
         Ok(t) => t,
         Err(e) => {
             println!("Not carried out.");
-            let why = if d == policy::Disposition::Escalate {
+            let why = if e == "denied by Control" {
                 "Control denied this action. Do not attempt it another way; report back.".to_string()
             } else {
                 format!("{e}.\n{report}")
@@ -1186,7 +1194,8 @@ agent:    ais orient | whoami | controller | sphere | standing-orders | clearanc
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
           ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]
-network:  ais net (status) | ais net time (set the clock from the internet)
+network:  ais net (status) | ais net time (set the clock from the internet) | ais net get URL (fetch a page; Control approves)
+          curl, wget and other network programs are not issued: use ais net get
 ";
 
 /// `ais ask WHAT YOU NEED`: the Agent works the request through the Claude API, acting only via the gate.
@@ -1285,6 +1294,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
+            println!("network:  ais net [status] | up [IF] | time | resolve HOST | get URL | scan | join | forget NAME | tailscale [status|up|..]");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
         }
