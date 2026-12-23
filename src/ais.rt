@@ -454,7 +454,7 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             }
             Some(other) => return Err(format!("unknown: ais net tailscale {other}; try: status | up | down | logout | ip | ping HOST")),
         },
-        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | scan | join | forget NAME | resolve HOST | tailscale")),
+        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | time | resolve HOST | get URL | scan | join | forget NAME | tailscale")),
     }
     Ok(())
 }
@@ -520,7 +520,11 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     let class = policy::classify(words, exists, installed);
     let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
     let d = policy::decide(class, ctx);
-    (d, policy::render(&policy::report(class, ctx, mission.as_deref())))
+    // The full command (URL included) heads the report Control approves; control bytes shown as '.'.
+    let shown: String = words.join(" ").chars().map(|c| if c.is_control() { '.' } else { c }).collect();
+    let mut lines = vec![("Command", shown)];
+    lines.extend(policy::report(class, ctx, mission.as_deref()));
+    (d, policy::render(&lines))
 }
 
 /// Asks the Controller `Approve? [y/N]`. Only y or yes approves.
@@ -1210,6 +1214,12 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
 }
 
 /// `ais SUBCOMMAND ..` (everything but `act`, which main.rt runs through the gate).
+/// Every `ais` subcommand: the arms of `command` below, plus `act` and `ask`, which main.rt
+/// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
+pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
+    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "receipts", "papertrail",
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "reset"];
+
 pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
     match sub {
@@ -1285,7 +1295,7 @@ pub fn command(args: &[&str], session: &mut Session) -> Result<(), String> {
             session.agent = fresh.get("agent").cloned();
             session.sphere = fresh.get("sphere").cloned();
         }
-        other => return Err(format!("unknown subcommand {other}; try: ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills | mission | debrief | papertrail | discretion | act | standdown | resume-ops | status | sitrep | net | link | ask | reset")),
+        other => return Err(format!("unknown subcommand {other}; try: ais {}", SUBCOMMANDS.join(" | "))),
     }
     Ok(())
 }
