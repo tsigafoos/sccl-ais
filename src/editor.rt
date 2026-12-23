@@ -25,6 +25,8 @@ pub enum Key {
     Find,
     Paste,
     Esc,
+    /// A byte or sequence with no key: changes nothing.
+    Ignore,
 }
 
 /// What the caller must do after a key.
@@ -286,11 +288,13 @@ impl Editor {
     #[never_panics]
     pub fn key(&mut self, k: Key) -> Effect {
         // Vertical moves (and keys that move nothing) keep the remembered column.
-        let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc);
+        let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc | Key::Ignore);
+        if matches!(k, Key::Char(_) | Key::Tab | Key::Enter | Key::Backspace | Key::Delete) {
+            self.sel = None; // every edit drops the selection
+        }
         let page = self.rows.saturating_sub(1).max(1);
         let effect = match k {
             Key::Char(c) => {
-                self.sel = None;
                 self.insert(c);
                 Effect::None
             }
@@ -365,6 +369,7 @@ impl Editor {
                 self.sel = None;
                 Effect::None
             }
+            Key::Ignore => Effect::None,
         };
         if !keep_want {
             self.want = self.cx;
@@ -481,8 +486,13 @@ impl Editor {
     }
 }
 
-/// One key from the front of `bytes`, and how many bytes it used. None: an incomplete escape
-/// sequence or UTF-8 char, so wait for more. Bytes and sequences with no key give `Esc`.
+/// Longest escape sequence `decode` waits for; past it the bytes are dropped as `Ignore`.
+const MAX_SEQ: usize = 32;
+
+/// One key from the front of `bytes`, and how many bytes it used. None: incomplete, so wait for
+/// more. A lone ESC is incomplete too: the caller flushes it as `Esc` after a short timeout, and
+/// bounds its buffer. Bytes and sequences with no key give `Ignore`, consumed whole.
+/// `\r\n` in one buffer is one Enter.
 #[never_panics]
 pub fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
     let b = *bytes.first()?;
@@ -491,27 +501,36 @@ pub fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
         0x11 => Key::Quit,
         0x06 => Key::Find,
         0x7f | 0x08 => Key::Backspace,
+        0x0d if matches!(bytes.get(1), Some(&0x0a)) => return Some((Key::Enter, 2)),
         0x0d | 0x0a => Key::Enter,
         0x09 => Key::Tab,
         0x1b => return escape(bytes),
-        b if b < 0x20 => Key::Esc,
+        b if b < 0x20 => Key::Ignore,
         b if b < 0x80 => Key::Char(b as char),
         _ => return utf8(bytes),
     };
     Some((key, 1))
 }
 
-/// `ESC [ X`, `ESC O X`, `ESC [ n ~` and `ESC [ n;m;k ~`, as lineedit reads them.
+/// `ESC [` (CSI) or `ESC O` (SS3): parameter bytes 0x30-0x3f and intermediate bytes 0x20-0x2f up
+/// to a final byte 0x40-0x7e. Known keys as lineedit reads them; anything else is `Ignore`.
 #[never_panics]
 fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
-    let Some(&k) = bytes.get(1) else { return Some((Key::Esc, 1)) };
+    let k = *bytes.get(1)?;
     if k != b'[' && k != b'O' {
-        return Some((Key::Esc, 1));
+        return Some((Key::Esc, 1)); // ESC then a plain byte: the ESC alone
     }
     let mut ps: Vec<u32> = vec![0];
+    let mut plain = true; // only digits and ';' so far
     let mut i = 2usize;
     loop {
+        if i >= MAX_SEQ {
+            return Some((Key::Ignore, i));
+        }
         let c = *bytes.get(i)?;
+        if !(0x20..=0x7e).contains(&c) {
+            return Some((Key::Ignore, i)); // broken sequence: drop it, keep the byte
+        }
         i = i.saturating_add(1);
         if c == b';' {
             ps.push(0);
@@ -519,7 +538,12 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
             if let Some(p) = ps.last_mut() {
                 *p = p.saturating_mul(10).saturating_add((c.wrapping_sub(b'0')) as u32);
             }
+        } else if c < 0x40 {
+            plain = false;
         } else {
+            if !plain {
+                return Some((Key::Ignore, i));
+            }
             let num = ps.first().copied().unwrap_or(0);
             let key = match c {
                 b'A' => Key::Up,
@@ -536,16 +560,16 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
                     6 => Key::PgDn,
                     // Ctrl+Shift+V, as rsh's console keymap sends it (xterm modifyOtherKeys form).
                     27 if matches!(ps.as_slice(), [27, 6, 118]) => Key::Paste,
-                    _ => Key::Esc,
+                    _ => Key::Ignore,
                 },
-                _ => Key::Esc,
+                _ => Key::Ignore,
             };
             return Some((key, i));
         }
     }
 }
 
-/// A multi-byte UTF-8 char; an invalid byte gives `Esc` and is dropped.
+/// A multi-byte UTF-8 char; an invalid byte gives `Ignore` and is dropped.
 #[never_panics]
 fn utf8(bytes: &[u8]) -> Option<(Key, usize)> {
     let b = *bytes.first()?;
@@ -554,10 +578,10 @@ fn utf8(bytes: &[u8]) -> Option<(Key, usize)> {
     match std::str::from_utf8(head) {
         Ok(s) => match s.chars().next() {
             Some(c) => Some((Key::Char(c), n)),
-            None => Some((Key::Esc, 1)),
+            None => Some((Key::Ignore, 1)),
         },
         Err(e) => {
-            if e.error_len().is_some() || bytes.len() >= n { Some((Key::Esc, 1)) } else { None }
+            if e.error_len().is_some() || bytes.len() >= n { Some((Key::Ignore, 1)) } else { None }
         }
     }
 }

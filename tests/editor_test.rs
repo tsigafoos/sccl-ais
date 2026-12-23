@@ -238,7 +238,7 @@ fn dec(b: &[u8]) -> Option<(String, usize)> {
             Key::Left => "Left".into(), Key::Right => "Right".into(), Key::Up => "Up".into(), Key::Down => "Down".into(),
             Key::Home => "Home".into(), Key::End => "End".into(), Key::PgUp => "PgUp".into(), Key::PgDn => "PgDn".into(),
             Key::Tab => "Tab".into(), Key::Save => "Save".into(), Key::Quit => "Quit".into(), Key::Find => "Find".into(),
-            Key::Paste => "Paste".into(), Key::Esc => "Esc".into(),
+            Key::Paste => "Paste".into(), Key::Esc => "Esc".into(), Key::Ignore => "Ignore".into(),
         };
         (s, n)
     })
@@ -256,7 +256,6 @@ fn decode_keys() {
     one(b"\r", "Enter");
     one(b"\n", "Enter");
     one(b"\t", "Tab");
-    one(b"\x1b", "Esc");
     one(b"\x1b[A", "Up");
     one(b"\x1b[B", "Down");
     one(b"\x1b[C", "Right");
@@ -271,7 +270,7 @@ fn decode_keys() {
     one(b"\x1b[5~", "PgUp");
     one(b"\x1b[6~", "PgDn");
     one(b"\x1b[27;6;118~", "Paste");
-    one(b"\x1b[27;6;99~", "Esc"); // copy: selecting has already copied
+    one(b"\x1b[27;6;99~", "Ignore"); // copy: selecting has already copied
     one("é".as_bytes(), "Char(é)");
     one("漢".as_bytes(), "Char(漢)");
     one("😀".as_bytes(), "Char(😀)");
@@ -279,14 +278,103 @@ fn decode_keys() {
     assert_eq!(dec(b"\x1b[Axyz"), Some(("Up".into(), 3)));
     assert_eq!(dec(b"ab"), Some(("Char(a)".into(), 1)));
     assert_eq!(dec(b"\x1bx"), Some(("Esc".into(), 1)));
-    // incomplete: wait for more
+    assert_eq!(dec(b"\r\nx"), Some(("Enter".into(), 2)));
+    assert_eq!(dec(b"\r"), Some(("Enter".into(), 1)));
+    // unknown sequences are ignored, consumed whole
+    one(b"\x1b[<0;10;5M", "Ignore");
+    one(b"\x1b[?1;2c", "Ignore");
+    one(b"\x1b[1;5Z", "Ignore");
+    one(b"\x1b[ q", "Ignore");
+    assert_eq!(dec(b"\x1b[?1;2cA"), Some(("Ignore".into(), 7)));
+    assert_eq!(dec(b"\x1b[12\x01"), Some(("Ignore".into(), 4))); // broken: the control byte stays
+    // a runaway sequence is cut at 32 bytes, so None never lasts
+    let mut long = b"\x1b[".to_vec();
+    long.extend(std::iter::repeat(b'1').take(40));
+    assert_eq!(dec(&long), Some(("Ignore".into(), 32)));
+    assert_eq!(dec(&long[..31]), None);
+    // incomplete: wait for more (a lone ESC too: the caller flushes it after a timeout)
+    assert_eq!(dec(b"\x1b"), None);
     assert_eq!(dec(b""), None);
     assert_eq!(dec(b"\x1b["), None);
     assert_eq!(dec(b"\x1b[27;6"), None);
     assert_eq!(dec(&"漢".as_bytes()[..2]), None);
     // invalid UTF-8 is dropped a byte at a time
-    assert_eq!(dec(&[0xff, b'a']), Some(("Esc".into(), 1)));
-    assert_eq!(dec(&[0x80]), Some(("Esc".into(), 1)));
-    assert_eq!(dec(&[0xe6, b'a', b'b']), Some(("Esc".into(), 1)));
-    assert_eq!(dec(&[0x01]), Some(("Esc".into(), 1)));
+    assert_eq!(dec(&[0xff, b'a']), Some(("Ignore".into(), 1)));
+    assert_eq!(dec(&[0x80]), Some(("Ignore".into(), 1)));
+    assert_eq!(dec(&[0xe6, b'a', b'b']), Some(("Ignore".into(), 1)));
+    assert_eq!(dec(&[0x01]), Some(("Ignore".into(), 1)));
+}
+
+#[test]
+fn ignore_changes_nothing() {
+    let mut e = ed("abcdef\nab\nabcdef");
+    e.key(Key::End);
+    e.key(Key::Down);
+    e.select(1, 1, 2, 1);
+    assert!(matches!(e.key(Key::Ignore), Effect::None));
+    assert!(e.selection().is_some());
+    assert!(!e.dirty());
+    e.key(Key::Down); // remembered column survives Ignore
+    assert_eq!(e.cursor(), (7, 3));
+}
+
+#[test]
+fn every_edit_clears_selection() {
+    for k in [Key::Tab, Key::Enter, Key::Backspace, Key::Delete] {
+        let mut e = ed("abc\ndef");
+        e.key(Key::Right);
+        e.select(1, 1, 3, 2);
+        e.key(k);
+        assert_eq!(e.selection(), None);
+    }
+}
+
+#[test]
+fn delete_all_keeps_final_newline() {
+    let mut e = ed("a\n");
+    e.key(Key::Delete);
+    assert_eq!(e.text(), "\n");
+    assert!(e.dirty());
+}
+
+#[test]
+fn backspace_at_start_does_nothing() {
+    let mut e = ed("ab\ncd");
+    e.key(Key::Backspace);
+    assert_eq!(e.text(), "ab\ncd");
+    assert!(!e.dirty());
+    assert_eq!(e.cursor(), (1, 1));
+}
+
+#[test]
+fn enter_at_column_zero() {
+    let mut e = ed("ab\ncd");
+    e.key(Key::Down);
+    e.key(Key::Enter);
+    assert_eq!(e.text(), "ab\n\ncd");
+    assert_eq!(e.cursor(), (1, 3));
+}
+
+#[test]
+fn join_after_multibyte_line() {
+    let mut e = ed("é漢\nxy");
+    e.key(Key::Down);
+    e.key(Key::Backspace);
+    assert_eq!(e.text(), "é漢xy");
+    assert_eq!(e.cursor(), (3, 1));
+    typ(&mut e, "ü");
+    assert_eq!(e.text(), "é漢üxy");
+}
+
+#[test]
+fn left_right_reset_want() {
+    let mut e = ed("abcdef\nabcdef");
+    e.key(Key::End);
+    e.key(Key::Left);
+    e.key(Key::Down);
+    assert_eq!(e.cursor(), (6, 2));
+    e.key(Key::Home);
+    e.key(Key::Right);
+    e.key(Key::Up);
+    assert_eq!(e.cursor(), (2, 1));
 }
