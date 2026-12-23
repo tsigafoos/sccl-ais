@@ -71,7 +71,7 @@ rsh:/# exit
 | Group | Commands |
 |---|---|
 | Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
-| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 changes are kept, older backups are deleted. The undo store counts as a secret: `cat` and the Agent can't touch it |
+| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
 | System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) |
 | For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
 | Memory | `remember KEY VALUE..`, `recall [KEY] [--json]`, `forget KEY` (until power off) |

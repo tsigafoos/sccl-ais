@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::undo::{absolute, Change};
+use crate::undo::{absolute, secret_path, Change};
 
 /// Text as a JSON string, with quotes and escapes.
 fn json_str(text: &str) -> String {
@@ -687,17 +687,6 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
-/// configuration with the access-code seal, a key file in /tmp, or the undo store. Symlinks and `..` are
-/// resolved first.
-fn secret_path(path: &str) -> bool {
-    let r = fs::canonicalize(path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string());
-    r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || r == "/vault/net/wifi.conf"
-        || r == "/vault/ais.conf" || r.starts_with("/tmp/.ais") || r.ends_with(".key")
-        // The undo store keeps old copies of whatever was overwritten (secrets too) and says what undo restores where.
-        || r.starts_with(undo::VAULT_DIR) || r.starts_with(undo::TMP_DIR)
-}
-
 /// `cat FILE`: shows a text file (first 64 KB). The vault's secrets (API key, configuration with the
 /// access-code seal, key files in /tmp) are refused, whatever path names them.
 fn cat(args: &[&str]) -> Result<(), String> {
@@ -1262,6 +1251,16 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
         println!("Not carried out: {w} is a secret.");
         ais::log("agent", words, "REFUSED-SECRET", "-");
         return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
+    }
+    // Nor may it undo a change that touched one (moving a key back out, say), or list a journal naming one.
+    if words.first() == Some(&"undo") {
+        let entries = &sh.journal.entries;
+        let shown = if words.get(1) == Some(&"--list") { &entries[..] } else { &entries[entries.len().saturating_sub(1)..] };
+        if shown.iter().any(|(_, c)| undo::names_secret(c)) {
+            println!("Not carried out: the journal names a secret.");
+            ais::log("agent", words, "REFUSED-SECRET", "-");
+            return ("That undo touches the Controller's secrets, which are never yours. Do not try another way; report back.".to_string(), true);
+        }
     }
     if interactive(words) {
         println!("Not carried out: {NO_EDIT}.");

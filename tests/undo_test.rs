@@ -2,7 +2,10 @@
 #[path = "../src/undo.rt"] mod undo;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use undo::{Change, Journal, KEEP};
+
+const DIR: &str = "/vault/.undo";
 
 fn sample() -> Vec<Change> {
     vec![
@@ -13,11 +16,23 @@ fn sample() -> Vec<Change> {
     ]
 }
 
+/// A fresh scratch folder for one test.
+fn scratch(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("undo_test_{}_{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir.display().to_string()
+}
+
+fn journal(store: &str) -> String {
+    fs::read_to_string(format!("{store}/journal.jsonl")).unwrap_or_default()
+}
+
 #[test]
 fn journal_line_round_trips() {
     let line = undo::encode("cp a \"b\"", &sample());
     assert!(!line.contains('\n'), "one line per entry: {line}");
-    assert_eq!(undo::decode(&line), Some(("cp a \"b\"".to_string(), sample())));
+    assert_eq!(undo::decode(&line, DIR), Some(("cp a \"b\"".to_string(), sample())));
     assert_eq!(line.split("\"kind\"").count(), 5);
     assert!(line.starts_with("{\"command\":\"cp a \\\"b\\\"\",\"changes\":[{\"kind\":\"made_dir\",\"path\":\"/a/new dir\"}"), "{line}");
 }
@@ -36,10 +51,34 @@ fn corrupt_lines_are_skipped() {
         "",
         good.as_str(),
     ].join("\n");
-    let (entries, bad) = undo::parse(&text);
+    let (entries, bad) = undo::parse(text.as_bytes(), DIR);
     assert_eq!(entries.len(), 2);
     assert_eq!(bad, 6);
-    assert_eq!(undo::parse(""), (vec![], 0));
+    assert_eq!(undo::parse(b"", DIR), (vec![], 0));
+    // A line that isn't UTF-8 is skipped, not read lossily.
+    let mut bytes = good.clone().into_bytes();
+    bytes.extend_from_slice(b"\n{\"command\":\"\xff\",\"changes\":[{\"kind\":\"made_dir\",\"path\":\"/d\"}]}\n");
+    assert_eq!(undo::parse(&bytes, DIR).1, 1);
+}
+
+#[test]
+fn unsafe_paths_are_refused() {
+    let line = |c: &str| format!("{{\"command\":\"x\",\"changes\":[{c}]}}");
+    for c in [
+        "{\"kind\":\"made_file\",\"path\":\"/tmp/../vault/ais.conf\"}",
+        "{\"kind\":\"made_file\",\"path\":\"relative/x\"}",
+        "{\"kind\":\"made_dir\",\"path\":\"\"}",
+        "{\"kind\":\"moved\",\"from\":\"/a\",\"to\":\"/b/..\"}",
+        "{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/etc/passwd\"}",
+        "{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/vault/.undo/../ais.conf\"}",
+        "{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/vault/.undo/1a\"}",
+        "{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/vault/.undo/+1\"}",
+        "{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/vault/.undo\"}",
+        "{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/vault/.undo2/1\"}",
+    ] {
+        assert_eq!(undo::decode(&line(c), DIR), None, "{c}");
+    }
+    assert!(undo::decode(&line("{\"kind\":\"replaced\",\"path\":\"/a\",\"backup\":\"/vault/.undo/12\"}"), DIR).is_some());
 }
 
 #[test]
@@ -55,14 +94,49 @@ fn trim_keeps_the_newest_and_names_dropped_backups() {
     assert!(undo::trim(&mut entries, KEEP).is_empty());
 }
 
-/// The journal on disk: survives reopening, undo restores and deletes backups, the 50 cap deletes old backups.
+#[test]
+fn secret_paths_however_spelt() {
+    for p in ["/vault/./.undo/x", "/vault//.undo", "/vault/.undo", "/vault/x/../.undo/journal.jsonl",
+              "/nonexistent/../vault/.undo/3", "/tmp/.rsh-undo/1", "/vault/secrets/k", "/vault/ais.conf", "a.key"] {
+        assert!(undo::secret_path(p), "{p}");
+    }
+    for p in ["/vault/.undone", "/vault/notes", "/tmp/x"] {
+        assert!(!undo::secret_path(p), "{p}");
+    }
+    // Relative, and through a dangling symlink (the target doesn't exist yet).
+    let dir = scratch("secret");
+    std::env::set_current_dir("/tmp").unwrap();
+    assert!(undo::secret_path(".rsh-undo/x"));
+    assert!(undo::secret_path("./.rsh-undo"));
+    std::os::unix::fs::symlink("/vault/.undo/new", format!("{dir}/link")).unwrap();
+    std::os::unix::fs::symlink("/tmp", format!("{dir}/t")).unwrap();
+    assert!(undo::secret_path(&format!("{dir}/link")));
+    assert!(undo::secret_path(&format!("{dir}/t/.rsh-undo/9")));
+    assert!(!undo::secret_path(&format!("{dir}/t/other")));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn agent_undo_of_a_secret_is_flagged() {
+    assert!(undo::names_secret(&[Change::Moved { from: "/tmp/k".into(), to: "/vault/secrets/apikey".into() }]));
+    assert!(undo::names_secret(&[Change::Replaced { path: "/vault/ais.conf".into(), backup: "/vault/.undo/1".into() }]));
+    assert!(undo::names_secret(&[Change::MadeDir("/a".into()), Change::MadeFile("/vault/intel/x".into())]));
+    // The backup itself always lies in the store: only where it goes back to counts.
+    assert!(!undo::names_secret(&[Change::Replaced { path: "/vault/notes.md".into(), backup: "/vault/.undo/1".into() }]));
+    // main.rt's agent_act checks it before running `undo` for the Agent.
+    let main = include_str!("../src/main.rt");
+    let act = &main[main.find("fn agent_act(").unwrap()..];
+    let act = &act[..act.find("\n}\n").unwrap()];
+    assert!(act.contains("words.first() == Some(&\"undo\")") && act.contains("undo::names_secret"));
+}
+
+/// The journal on disk: survives reopening, undo restores and deletes backups, the 50 cap deletes old
+/// backups, orphans are pruned.
 #[test]
 fn journal_survives_reopen() {
-    let dir = std::env::temp_dir().join(format!("undo_test_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let store = dir.join("store").display().to_string();
-    let file = dir.join("f.txt").display().to_string();
+    let dir = scratch("reopen");
+    let store = format!("{dir}/store");
+    let file = format!("{dir}/f.txt");
     fs::write(&file, "old\n").unwrap();
 
     let mut j = Journal::open(&store);
@@ -70,7 +144,7 @@ fn journal_survives_reopen() {
     j.push(format!("write {file} (4 bytes)"), vec![change]);
     assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
 
-    // A torn last line and a restart: one skipped, the write still undoable, numbering continues.
+    // A torn last line and a restart: one skipped, the write still undoable.
     let mut f = fs::OpenOptions::new().append(true).open(format!("{store}/journal.jsonl")).unwrap();
     std::io::Write::write_all(&mut f, b"{\"command\":\"tor").unwrap();
     drop(f);
@@ -80,12 +154,13 @@ fn journal_survives_reopen() {
     assert_eq!(cmd, format!("write {file} (4 bytes)"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
     assert!(!std::path::Path::new(&format!("{store}/1")).exists(), "backup deleted after undo");
-    assert_eq!(fs::read_to_string(format!("{store}/journal.jsonl")).unwrap(), "");
+    assert_eq!(journal(&store), "");
     assert!(Journal::open(&store).undo().is_err());
 
-    // 52 overwrites: only 50 entries and 50 backups remain, numbered on from the highest.
+    // 52 overwrites: only 50 entries and 50 backups remain. A stray backup is an orphan, pruned at open.
     fs::write(format!("{store}/9"), "stray").unwrap();
     let mut j = Journal::open(&store);
+    assert!(!std::path::Path::new(&format!("{store}/9")).exists());
     for i in 0..52 {
         let c = j.save_file(&file, &format!("v{i}\n")).unwrap();
         j.push(format!("write {i}"), vec![c]);
@@ -93,8 +168,89 @@ fn journal_survives_reopen() {
     let j = Journal::open(&store);
     assert_eq!(j.entries.len(), 50);
     assert_eq!(j.entries[0].0, "write 2");
-    assert_eq!(j.entries[0].1, vec![Change::Replaced { path: file.clone(), backup: format!("{store}/12") }]);
+    assert_eq!(j.entries[0].1, vec![Change::Replaced { path: file.clone(), backup: format!("{store}/3") }]);
     let backups = fs::read_dir(&store).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "journal.jsonl").count();
-    assert_eq!(backups, 51); // 50 kept + the stray 9
+    assert_eq!(backups, 50);
+    // Numbering goes on past the highest backup the journal names.
+    let mut j = Journal::open(&store);
+    let c = j.save_file(&file, "next\n").unwrap();
+    assert_eq!(c, Change::Replaced { path: file.clone(), backup: format!("{store}/53") });
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn push_after_a_tear_keeps_both() {
+    let dir = scratch("tear");
+    let store = format!("{dir}/store");
+    let mut j = Journal::open(&store);
+    j.push("mkdir a".into(), vec![Change::MadeDir(format!("{dir}/a"))]);
+    let mut f = fs::OpenOptions::new().append(true).open(format!("{store}/journal.jsonl")).unwrap();
+    std::io::Write::write_all(&mut f, b"{\"command\":\"tor").unwrap();
+    drop(f);
+    let mut j = Journal::open(&store); // rewrites at once, without the torn tail
+    assert!(journal(&store).ends_with('\n'));
+    j.push("mkdir b".into(), vec![Change::MadeDir(format!("{dir}/b"))]);
+    let j = Journal::open(&store);
+    assert_eq!(j.entries.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), vec!["mkdir a", "mkdir b"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn failed_rewrite_reverts_nothing() {
+    let dir = scratch("rewrite");
+    let store = format!("{dir}/store");
+    let file = format!("{dir}/f.txt");
+    fs::write(&file, "old\n").unwrap();
+    let mut j = Journal::open(&store);
+    let c = j.save_file(&file, "new\n").unwrap();
+    j.push("write f".into(), vec![c]);
+    let before = journal(&store);
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o500)).unwrap();
+    let r = j.undo();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.unwrap_err().starts_with("nothing undone"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+    assert_eq!(j.entries.len(), 1);
+    assert_eq!(journal(&store), before);
+    assert!(j.undo().is_ok());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn missing_backup_keeps_the_file_and_the_rest() {
+    let dir = scratch("missing");
+    let store = format!("{dir}/store");
+    let file = format!("{dir}/f.txt");
+    fs::write(&file, "old\n").unwrap();
+    let mut j = Journal::open(&store);
+    let c = j.save_file(&file, "new\n").unwrap();
+    let Change::Replaced { backup, .. } = &c else { panic!() };
+    fs::remove_file(backup).unwrap();
+    j.push("write f; mkdir d".into(), vec![c.clone(), Change::MadeDir(format!("{dir}/d"))]);
+    fs::create_dir(format!("{dir}/d")).unwrap();
+    let e = j.undo().unwrap_err();
+    assert!(e.contains("couldn't fully undo"), "{e}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new\n", "the current file is not deleted");
+    assert!(!std::path::Path::new(&format!("{dir}/d")).exists(), "the newer change was reverted");
+    // Only the change not yet reverted stays, in memory and on disk.
+    assert_eq!(j.entries, vec![("write f; mkdir d".to_string(), vec![c])]);
+    assert_eq!(Journal::open(&store).entries, j.entries);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn oversized_or_binary_journal_loads_what_it_can() {
+    let dir = scratch("big");
+    let store = format!("{dir}/store");
+    fs::create_dir_all(&store).unwrap();
+    let good = undo::encode("mkdir d", &[Change::MadeDir("/d".into())]);
+    let mut bytes = format!("{good}\n{good}\n").into_bytes();
+    bytes.extend_from_slice(b"\xff\xfe garbage\n");
+    bytes.extend(std::iter::repeat(b'x').take(5 << 20)); // one huge line past the cap
+    fs::write(format!("{store}/journal.jsonl"), &bytes).unwrap();
+    let j = Journal::open(&store);
+    assert_eq!(j.entries.len(), 2);
+    assert_eq!(journal(&store), format!("{good}\n{good}\n"), "rewritten without the junk");
     fs::remove_dir_all(&dir).unwrap();
 }

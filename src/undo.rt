@@ -3,10 +3,11 @@
 //! /tmp/.rsh-undo, which lasts until power off. journal.jsonl holds one JSON line per command:
 //!   {"command":..,"changes":[{"kind":"made_dir|made_file|replaced|moved","path":..,"backup":..,"from":..,"to":..}]}
 //! and the backups are the numbered files beside it. `encode`, `decode`, `parse` and `trim` do no I/O.
+//! Also here: `secret_path`, which keeps the store (and the vault's other secrets) from the Agent.
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use crate::json::{self, Json};
@@ -16,6 +17,8 @@ pub const TMP_DIR: &str = "/tmp/.rsh-undo";
 /// shortcut: only the newest 50 commands stay undoable (older backups are deleted) so the vault can't
 /// fill up; raise it, or cap by bytes, if 50 proves too few.
 pub const KEEP: usize = 50;
+/// The most of journal.jsonl read at start (50 entries need far less); the rest is dropped with a warning.
+pub const MAX_BYTES: u64 = 4 << 20;
 
 /// One write that `undo` can revert.
 #[derive(Clone, PartialEq, Debug)]
@@ -67,6 +70,53 @@ pub fn absolute(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Where `path` really leads: absolute, with symlinks resolved in the longest part that exists (a
+/// dangling link is followed to its target), and the part that doesn't exist yet appended.
+pub fn resolve(path: &str) -> String {
+    let full = if path.starts_with('/') { path.to_string() } else { format!("{}/{path}", absolute(".")) };
+    resolve_in(&full, 0)
+}
+
+fn resolve_in(full: &str, depth: u32) -> String {
+    let parts: Vec<&str> = full.split('/').filter(|p| !p.is_empty()).collect();
+    for n in (1..=parts.len()).rev() {
+        let head = format!("/{}", parts[..n].join("/"));
+        let tail = parts[n..].join("/");
+        if let Ok(real) = fs::canonicalize(head.as_str()) {
+            return absolute(&format!("{}/{tail}", real.display()));
+        }
+        if depth < 8 {
+            if let Ok(target) = fs::read_link(head.as_str()) {
+                let t = target.display().to_string();
+                let base = if t.starts_with('/') { t } else { format!("/{}/{t}", parts[..n - 1].join("/")) };
+                return resolve_in(&format!("{base}/{tail}"), depth + 1);
+            }
+        }
+    }
+    absolute(full)
+}
+
+/// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
+/// configuration with the access-code seal, a key file in /tmp, or the undo store (it keeps old
+/// copies of whatever was overwritten, secrets too, and says what undo restores where). However the
+/// path is spelt: `.`, `..`, `//`, relative, or through symlinks.
+pub fn secret_path(path: &str) -> bool {
+    let r = resolve(path);
+    let under = |d: &str| r == d || r.starts_with(&format!("{d}/"));
+    r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || r == "/vault/net/wifi.conf"
+        || r == "/vault/ais.conf" || r.starts_with("/tmp/.ais") || r.ends_with(".key")
+        || under(VAULT_DIR) || under(TMP_DIR)
+}
+
+/// True when undoing these changes would touch a secret (so the Agent may not, nor see them listed).
+pub fn names_secret(changes: &[Change]) -> bool {
+    changes.iter().any(|c| match c {
+        Change::MadeDir(p) | Change::MadeFile(p) => secret_path(p),
+        Change::Replaced { path, .. } => secret_path(path),
+        Change::Moved { from, to } => secret_path(from) || secret_path(to),
+    })
+}
+
 /// One journal line (no newline) for `command` and its changes.
 pub fn encode(command: &str, changes: &[Change]) -> String {
     let items = changes.iter().map(|c| match c {
@@ -80,19 +130,31 @@ pub fn encode(command: &str, changes: &[Change]) -> String {
     json::obj(vec![("command", json::s(command)), ("changes", Json::Arr(items))]).text()
 }
 
-/// A journal line read back, or None if it isn't a whole, well-formed one.
-pub fn decode(line: &str) -> Option<Entry> {
+/// The number of a backup file: `name` is exactly DIR/<digits>.
+pub fn backup_number(dir: &str, name: &str) -> Option<u64> {
+    let n = name.strip_prefix(dir)?.strip_prefix('/')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    n.parse().ok()
+}
+
+/// A journal line read back, or None if it isn't a whole, well-formed one: every path absolute with
+/// no `..`, and every backup a numbered file in `dir`.
+pub fn decode(line: &str, dir: &str) -> Option<Entry> {
     let v = json::parse(line).ok()?;
     let command = v.get("command")?.str()?.to_string();
     let Some(Json::Arr(items)) = v.get("changes") else { return None };
     let mut changes = Vec::new();
     for c in items {
-        let text = |k: &str| c.get(k).and_then(|x| x.str()).filter(|t| !t.is_empty()).map(|t| t.to_string());
+        let text = |k: &str| c.get(k).and_then(|x| x.str()).map(|t| t.to_string());
+        let path = |k: &str| text(k).filter(|p| p.starts_with('/') && !p.split('/').any(|part| part == ".."));
         changes.push(match c.s("kind") {
-            "made_dir" => Change::MadeDir(text("path")?),
-            "made_file" => Change::MadeFile(text("path")?),
-            "replaced" => Change::Replaced { path: text("path")?, backup: text("backup")? },
-            "moved" => Change::Moved { from: text("from")?, to: text("to")? },
+            "made_dir" => Change::MadeDir(path("path")?),
+            "made_file" => Change::MadeFile(path("path")?),
+            "replaced" => {
+                let backup = text("backup").filter(|b| backup_number(dir, b).is_some())?;
+                Change::Replaced { path: path("path")?, backup }
+            }
+            "moved" => Change::Moved { from: path("from")?, to: path("to")? },
             _ => return None,
         });
     }
@@ -100,12 +162,13 @@ pub fn decode(line: &str) -> Option<Entry> {
 }
 
 /// The entries in a journal file, oldest first, and how many lines were skipped as unreadable
-/// (a line torn by a power cut, say).
-pub fn parse(text: &str) -> (Vec<Entry>, usize) {
+/// (torn by a power cut, not UTF-8, or not a valid entry).
+pub fn parse(bytes: &[u8], dir: &str) -> (Vec<Entry>, usize) {
     let mut entries = Vec::new();
     let mut bad = 0;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        match decode(line) {
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
+        match std::str::from_utf8(line).ok().and_then(|l| decode(l, dir)) {
             Some(e) => entries.push(e),
             None => bad += 1,
         }
@@ -125,13 +188,14 @@ pub fn trim(entries: &mut Vec<Entry>, keep: usize) -> Vec<String> {
     gone
 }
 
-/// Writes `text` to `path` through PATH.rsh-tmp with `mode`: synced, renamed over PATH, then the
-/// directory synced. On failure PATH is untouched and the temporary file is removed.
-fn write_synced(path: &str, text: &str, mode: u32) -> io::Result<()> {
+/// Writes `data` to `path` through PATH.rsh-tmp with `mode`: synced, renamed over PATH (a symlink at
+/// PATH is replaced, not followed), then the directory synced. On failure PATH is untouched and the
+/// temporary file is removed.
+fn write_synced(path: &str, data: &[u8], mode: u32) -> io::Result<()> {
     let tmp = format!("{path}.rsh-tmp");
     let _ = fs::remove_file(tmp.as_str()); // a leftover from a crash; create_new never follows a planted link
     let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp.as_str())
-        .and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() })
+        .and_then(|mut f| { f.write_all(data)?; f.sync_all() })
         .and_then(|_| fs::rename(tmp.as_str(), path));
     if wrote.is_err() {
         let _ = fs::remove_file(tmp.as_str());
@@ -147,30 +211,75 @@ fn sync_dir(path: &str) {
     if let Ok(d) = fs::File::open(dir) { let _ = d.sync_all(); }
 }
 
+/// Reverts one change. A backup comes back by rename, or across file systems by an atomic copy.
+fn revert(change: &Change) -> io::Result<()> {
+    match change {
+        Change::MadeDir(p) => fs::remove_dir(p.as_str()),
+        Change::MadeFile(p) => fs::remove_file(p.as_str()),
+        Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()).map(|_| sync_dir(from)),
+        Change::Replaced { path, backup } => fs::rename(backup.as_str(), path.as_str()).map(|_| sync_dir(path))
+            .or_else(|_| {
+                let mode = fs::metadata(backup.as_str())?.permissions().mode() & 0o7777;
+                write_synced(path, &fs::read(backup.as_str())?, mode)
+            }),
+    }
+}
+
 /// The journal and its backup folder.
 pub struct Journal {
     /// Each command's changes, newest last. `undo` pops one command's worth.
     pub entries: Vec<Entry>,
     dir: String,
-    /// The highest backup number in `dir`; the next backup is one more.
+    /// The highest backup number in use; the next backup is one more.
     last: u64,
 }
 
 impl Journal {
-    /// The journal kept in `dir` (empty if there is none yet). Unreadable lines are skipped, with
-    /// one warning.
+    /// The journal kept in `dir` (empty if there is none yet). At most MAX_BYTES are read; unreadable
+    /// lines are skipped with one warning, and then the file is rewritten without them (so a torn last
+    /// line can't swallow the next entry). Backup files no entry names are deleted.
     pub fn open(dir: &str) -> Journal {
-        let (entries, bad) = parse(&fs::read_to_string(format!("{dir}/journal.jsonl")).unwrap_or_default());
-        if bad > 0 {
-            eprintln!("rsh: skipped {bad} unreadable line(s) in {dir}/journal.jsonl; those changes can't be undone");
+        let file = format!("{dir}/journal.jsonl");
+        let mut bytes = Vec::new();
+        let read = fs::File::open(file.as_str()).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes));
+        let usable = match &read {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => {
+                eprintln!("rsh: {file}: {e}; nothing from earlier can be undone");
+                false
+            }
+        };
+        let over = bytes.len() as u64 > MAX_BYTES;
+        if over {
+            bytes.truncate(MAX_BYTES as usize);
+            eprintln!("rsh: {file} is over {MAX_BYTES} bytes; only the start was read");
         }
-        let mut last = 0;
-        if let Ok(list) = fs::read_dir(dir) {
-            for e in list.flatten() {
-                if let Some(n) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) { last = last.max(n); }
+        let (entries, bad) = parse(&bytes, dir);
+        if bad > 0 {
+            eprintln!("rsh: skipped {bad} unreadable line(s) in {file}; those changes can't be undone");
+        }
+        let mut j = Journal { entries, dir: dir.to_string(), last: 0 };
+        if !usable { return j; }
+        let mut named: Vec<u64> = Vec::new();
+        for (_, changes) in &j.entries {
+            for c in changes {
+                if let Change::Replaced { backup, .. } = c { named.extend(backup_number(dir, backup)); }
             }
         }
-        Journal { entries, dir: dir.to_string(), last }
+        j.last = named.iter().copied().max().unwrap_or(0);
+        if let Ok(list) = fs::read_dir(dir) {
+            for e in list.flatten() {
+                let name = format!("{dir}/{}", e.file_name().to_string_lossy());
+                let Some(n) = backup_number(dir, &name) else { continue };
+                // An orphan (its entry was dropped or never written): delete it, else number past it.
+                if named.contains(&n) || fs::remove_file(name.as_str()).is_err() { j.last = j.last.max(n); }
+            }
+        }
+        if bad > 0 || over || (!bytes.is_empty() && !bytes.ends_with(b"\n")) {
+            let _ = j.rewrite();
+        }
+        j
     }
 
     fn file(&self) -> String {
@@ -186,7 +295,7 @@ impl Journal {
 
     /// Deletes a backup file, if it is one of ours.
     fn remove_backup(&self, backup: &str) {
-        if backup.starts_with(&format!("{}/", self.dir)) { let _ = fs::remove_file(backup); }
+        if backup_number(&self.dir, backup).is_some() { let _ = fs::remove_file(backup); }
     }
 
     /// Moves `path` aside into the undo folder (copies it, across file systems), and gives where it went.
@@ -219,7 +328,7 @@ impl Journal {
         } else {
             None
         };
-        if let Err(e) = write_synced(path, text, mode) {
+        if let Err(e) = write_synced(path, text.as_bytes(), mode) {
             if let Some(b) = &backup { let _ = fs::remove_file(b.as_str()); }
             return Err(format!("{path}: {e}"));
         }
@@ -229,8 +338,9 @@ impl Journal {
         })
     }
 
-    /// Journals one command's changes, with absolute paths: the line is appended to journal.jsonl and
-    /// synced before this returns. Past KEEP entries the oldest are dropped, with their backups.
+    /// Journals one command's changes, with absolute paths: the store is synced (so the backups' names
+    /// are on disk), then the line is appended to journal.jsonl and synced before this returns. Past
+    /// KEEP entries the oldest are dropped, with their backups.
     pub fn push(&mut self, command: String, changes: Vec<Change>) {
         let changes: Vec<Change> = changes.into_iter().map(|c| match c {
             Change::MadeDir(p) => Change::MadeDir(absolute(&p)),
@@ -241,6 +351,7 @@ impl Journal {
         let line = format!("{}\n", encode(&command, &changes));
         let file = self.file();
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir.as_str());
+        sync_dir(&file);
         let saved = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(file.as_str())
             .and_then(|mut f| { f.write_all(line.as_bytes())?; f.sync_all() });
         match saved {
@@ -251,43 +362,42 @@ impl Journal {
         if self.entries.len() > KEEP {
             let gone = trim(&mut self.entries, KEEP);
             // The journal stops naming the backups before they are deleted.
-            if self.rewrite() {
+            if self.rewrite().is_ok() {
                 for b in &gone { self.remove_backup(b); }
             }
         }
     }
 
-    /// Writes journal.jsonl afresh from `entries`, atomically. False (with a warning) if it failed.
-    fn rewrite(&self) -> bool {
+    /// Writes journal.jsonl afresh from `entries`, atomically.
+    fn rewrite(&self) -> Result<(), String> {
         let text: String = self.entries.iter().map(|(cmd, cs)| format!("{}\n", encode(cmd, cs))).collect();
-        match write_synced(&self.file(), &text, 0o600) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("rsh: {}: {e}", self.file());
-                false
-            }
-        }
+        write_synced(&self.file(), text.as_bytes(), 0o600).map_err(|e| {
+            eprintln!("rsh: {}: {e}", self.file());
+            format!("{}: {e}", self.file())
+        })
     }
 
-    /// Reverts the newest entry, newest change first, and drops it from the journal (the file is
-    /// rewritten first, so a power cut never leaves it to be reverted twice). Its backups are deleted
-    /// once it is fully reverted; on failure they stay, as the entry is partly reverted.
+    /// Reverts the newest entry, newest change first. The journal is rewritten without it first, so a
+    /// power cut never leaves it to be reverted twice; if that fails nothing is reverted. If a change
+    /// can't be reverted, the ones not yet reverted go back in the journal. Backups of reverted changes
+    /// are deleted.
     pub fn undo(&mut self) -> Result<Entry, String> {
         let Some((cmd, changes)) = self.entries.pop() else {
             return Err("nothing to undo".to_string());
         };
-        self.rewrite();
-        for change in changes.iter().rev() {
-            let done = match change {
-                Change::MadeDir(p) => fs::remove_dir(p.as_str()),
-                Change::MadeFile(p) => fs::remove_file(p.as_str()),
-                Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()),
-                // Rename replaces PATH in one step; nothing is deleted if the backup is missing.
-                Change::Replaced { path, backup } => fs::rename(backup.as_str(), path.as_str())
-                    .or_else(|_| fs::copy(backup.as_str(), path.as_str()).map(|_| ())),
-            };
-            if let Err(e) = done {
-                return Err(format!("couldn't fully undo '{cmd}': {}: {e}", change.describe()));
+        if let Err(e) = self.rewrite() {
+            self.entries.push((cmd, changes));
+            return Err(format!("nothing undone: can't update the journal: {e}"));
+        }
+        for i in (0..changes.len()).rev() {
+            if let Err(e) = revert(&changes[i]) {
+                let why = format!("couldn't fully undo '{}': {}: {e}; the rest stays in the journal", cmd, changes[i].describe());
+                for c in &changes[i + 1..] {
+                    if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
+                }
+                self.entries.push((cmd, changes[..=i].to_vec()));
+                let _ = self.rewrite();
+                return Err(why);
             }
         }
         for c in &changes {
