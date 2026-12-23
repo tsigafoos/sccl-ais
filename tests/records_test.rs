@@ -112,11 +112,11 @@ fn column_cap() {
 #[test]
 fn cell_cap() {
     let mut s = wide(1024);
-    for _ in 0..(MAX_CELLS / 1024) { s.push_str("{}\n"); }
-    assert_eq!(read(s.as_bytes(), Kind::Jsonl).err().unwrap(), "more than 16777216 cells (rows × columns); at most 16777216");
+    for _ in 0..1953 { s.push_str("{}\n"); } // 1954 × 1024 = 2,000,896 cells
+    assert_eq!(read(s.as_bytes(), Kind::Jsonl).err().unwrap(), "more than 2000000 cells (rows × columns); at most 2000000");
     let mut ok = wide(1024);
-    for _ in 0..(MAX_CELLS / 1024 - 1) { ok.push_str("{}\n"); }
-    assert_eq!(read(ok.as_bytes(), Kind::Jsonl).unwrap().rows.len(), 16384);
+    for _ in 0..1952 { ok.push_str("{}\n"); } // 1953 × 1024 = 1,999,872 cells
+    assert_eq!(read(ok.as_bytes(), Kind::Jsonl).unwrap().rows.len(), 1953);
 }
 
 #[test]

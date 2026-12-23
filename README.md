@@ -392,7 +392,7 @@ key(s) left empty, 1 null(s) as NA` on stderr, and an `"input"` member in `--jso
 (`line 3: unexpected ...`); when the format was detected, not given, the error adds `(use --input csv if this is
 CSV)`. Line breaks inside values and names become spaces, with a note. A name that appears twice after flattening
 (`{"a.b":1,"a":{"b":2}}`) is refused: `key a.b appears twice after flattening`. Limits, so a hostile file cannot
-exhaust memory: at most 1024 columns (`more than 1024 columns; at most 1024`), at most 16M cells (rows × columns),
+exhaust memory: at most 1024 columns (`more than 1024 columns; at most 1024`), at most 2,000,000 cells (rows × columns; about 50 MB),
 and a JSON document (not JSONL) at most 16 MiB. The records become CSV text before the usual
 typing, so a JSONL column types exactly like the same CSV column. This is `src/records.rt`, partly proven.
 

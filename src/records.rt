@@ -22,8 +22,8 @@ pub struct Table {
 }
 
 pub const MAX_COLUMNS: usize = 1024;
-/// Rows × columns: every cell is a String, so this bounds the table's memory (PID 1 must not run out).
-pub const MAX_CELLS: usize = 16 * 1024 * 1024;
+/// Rows × columns: every cell is a String (24 bytes even empty), so 2M cells is about 50 MB; PID 1 has 457 MiB.
+pub const MAX_CELLS: usize = 2_000_000;
 /// A JSON document (not JSONL) is parsed whole into a tree, so it is held to 16 MiB.
 pub const MAX_JSON: usize = 16 * 1024 * 1024;
 
