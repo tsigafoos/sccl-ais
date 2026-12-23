@@ -1,0 +1,541 @@
+//! The station: a full-screen workspace of three panels (Agent, Nano, Terminal) in a split grid.
+//! Pure: the layout and its saved form, the station's keys, panel scrollback and the frame.
+//! The caller (`station` in main.rt) does all I/O. Rects are 0-based; the frame's cells are 1-based.
+
+use crate::editor::Key;
+
+/// The smallest screen the station draws on; smaller shows `screen too small`.
+pub const MIN_COLS: u16 = 40;
+pub const MIN_ROWS: u16 = 12;
+
+const SPLIT_X: u8 = 40;
+const SPLIT_Y: u8 = 60;
+const SPLIT_LO: u8 = 20;
+const SPLIT_HI: u8 = 80;
+const STEP: u8 = 5;
+
+/// A panel's scrollback: at most this many lines and bytes (PID 1 has 457 MiB); the oldest go first.
+pub const MAX_LINES: usize = 2_000;
+pub const MAX_BYTES: usize = 1_048_576;
+
+const TOO_SMALL: &str = "screen too small";
+
+const HINTS: &str = "^O focus  ^W close  ^P open  ^X max  ^arrows size  ^Q quit";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Slot {
+    Agent,
+    Nano,
+    Terminal,
+}
+
+impl Slot {
+    #[never_panics]
+    fn index(self) -> usize {
+        match self {
+            Slot::Agent => 0,
+            Slot::Nano => 1,
+            Slot::Terminal => 2,
+        }
+    }
+
+    #[never_panics]
+    fn at(i: usize) -> Slot {
+        match i {
+            1 => Slot::Nano,
+            2 => Slot::Terminal,
+            _ => Slot::Agent,
+        }
+    }
+
+    /// The name in station.conf.
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self {
+            Slot::Agent => "agent",
+            Slot::Nano => "nano",
+            Slot::Terminal => "terminal",
+        }
+    }
+
+    /// The panel's title.
+    #[never_panics]
+    pub fn title(self) -> &'static str {
+        match self {
+            Slot::Agent => "Agent",
+            Slot::Nano => "Nano",
+            Slot::Terminal => "Terminal",
+        }
+    }
+
+    #[never_panics]
+    fn named(s: &str) -> Option<Slot> {
+        match s {
+            "agent" => Some(Slot::Agent),
+            "nano" => Some(Slot::Nano),
+            "terminal" => Some(Slot::Terminal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// The workspace: `split_x` is the Agent panel's width in % of the screen, `split_y` Nano's height in
+/// % of the right column; `open` is indexed Agent, Nano, Terminal (the Agent is always open);
+/// `file` is Nano's file (empty: a scratch buffer).
+#[derive(Debug, PartialEq)]
+pub struct Layout {
+    pub split_x: u8,
+    pub split_y: u8,
+    pub open: [bool; 3],
+    pub max: Option<Slot>,
+    pub focus: Slot,
+    pub file: String,
+}
+
+#[never_panics]
+fn clamp_split(v: u32) -> u8 {
+    if v < SPLIT_LO as u32 {
+        SPLIT_LO
+    } else if v > SPLIT_HI as u32 {
+        SPLIT_HI
+    } else {
+        (v & 0xff) as u8
+    }
+}
+
+/// A split from station.conf: a number is clamped, anything else is the default.
+#[never_panics]
+fn split_value(v: &str, default: u8) -> u8 {
+    match v.parse::<u32>() {
+        Ok(n) => clamp_split(n),
+        Err(_) => default,
+    }
+}
+
+/// `s` with control chars shown as `?`.
+#[never_panics]
+fn mask(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+impl Layout {
+    /// No saved layout: only the Agent panel, the overview's minimal first run.
+    #[never_panics]
+    pub fn first_run() -> Layout {
+        Layout { split_x: SPLIT_X, split_y: SPLIT_Y, open: [true, false, false], max: None, focus: Slot::Agent, file: String::new() }
+    }
+
+    /// station.conf (`key=value` lines, `#` comments). Bad values give the defaults, splits are
+    /// clamped, the Agent is always open, and a maximized panel must be open. Focus starts on the
+    /// maximized panel, else the Agent.
+    #[never_panics]
+    pub fn from_conf(text: &str) -> Layout {
+        let mut l = Layout::first_run();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let eq = match line.find('=') {
+                Some(e) => e,
+                None => continue,
+            };
+            let key = line.get(..eq).unwrap_or("").trim();
+            let val = line.get(eq.saturating_add(1)..).unwrap_or("").trim();
+            match key {
+                "split_x" => l.split_x = split_value(val, SPLIT_X),
+                "split_y" => l.split_y = split_value(val, SPLIT_Y),
+                "open" => {
+                    let mut open = [true, false, false];
+                    for name in val.split(',') {
+                        if let Some(s) = Slot::named(name.trim()) {
+                            if let Some(o) = open.get_mut(s.index()) {
+                                *o = true;
+                            }
+                        }
+                    }
+                    l.open = open;
+                }
+                "max" => l.max = Slot::named(val),
+                "file" => l.file = mask(val),
+                _ => {}
+            }
+        }
+        if let Some(m) = l.max {
+            if !l.is_open(m) {
+                l.max = None;
+            }
+        }
+        l.focus = match l.max {
+            Some(m) => m,
+            None => Slot::Agent,
+        };
+        l
+    }
+
+    /// station.conf text, as `from_conf` reads it.
+    #[never_panics]
+    pub fn to_conf(&self) -> String {
+        let mut open: Vec<&str> = Vec::new();
+        for i in 0..3usize {
+            let s = Slot::at(i);
+            if self.is_open(s) {
+                open.push(s.name());
+            }
+        }
+        let max = match self.max {
+            Some(m) => m.name(),
+            None => "",
+        };
+        format!(
+            "# AIS station layout. Managed by rsh.\nsplit_x={}\nsplit_y={}\nopen={}\nmax={max}\nfile={}\n",
+            self.split_x,
+            self.split_y,
+            open.join(","),
+            mask(&self.file)
+        )
+    }
+
+    #[never_panics]
+    pub fn is_open(&self, s: Slot) -> bool {
+        self.open.get(s.index()).copied().unwrap_or(false)
+    }
+
+    /// The open panel after `from`, in the order Agent, Nano, Terminal.
+    #[never_panics]
+    fn next_open(&self, from: Slot) -> Slot {
+        let mut i = from.index();
+        for _ in 0..3usize {
+            i = if i >= 2 { 0 } else { i.saturating_add(1) };
+            if self.is_open(Slot::at(i)) {
+                return Slot::at(i);
+            }
+        }
+        Slot::Agent
+    }
+}
+
+/// `n` × `pct` / 100, at most `n`.
+#[never_panics]
+fn part(n: u16, pct: u8) -> u16 {
+    let v = (n as u32).saturating_mul(pct as u32).checked_div(100).unwrap_or(0);
+    if v > n as u32 { n } else { (v & 0xffff) as u16 }
+}
+
+/// Where each open panel goes. The status bar takes the last row; closed panels give their space
+/// to the others; a maximized panel takes it all. Nothing on a screen under 40x12.
+#[never_panics]
+pub fn rects(l: &Layout, cols: u16, rows: u16) -> Vec<(Slot, Rect)> {
+    let mut out: Vec<(Slot, Rect)> = Vec::new();
+    if cols < MIN_COLS || rows < MIN_ROWS {
+        return out;
+    }
+    let h = rows.saturating_sub(1);
+    if let Some(m) = l.max {
+        if l.is_open(m) {
+            out.push((m, Rect { x: 0, y: 0, w: cols, h }));
+            return out;
+        }
+    }
+    let nano = l.is_open(Slot::Nano);
+    let term = l.is_open(Slot::Terminal);
+    if !nano && !term {
+        out.push((Slot::Agent, Rect { x: 0, y: 0, w: cols, h }));
+        return out;
+    }
+    let aw = part(cols, clamp_split(l.split_x as u32));
+    let rw = cols.saturating_sub(aw);
+    out.push((Slot::Agent, Rect { x: 0, y: 0, w: aw, h }));
+    if nano && term {
+        let nh = part(h, clamp_split(l.split_y as u32));
+        out.push((Slot::Nano, Rect { x: aw, y: 0, w: rw, h: nh }));
+        out.push((Slot::Terminal, Rect { x: aw, y: nh, w: rw, h: h.saturating_sub(nh) }));
+    } else if nano {
+        out.push((Slot::Nano, Rect { x: aw, y: 0, w: rw, h }));
+    } else {
+        out.push((Slot::Terminal, Rect { x: aw, y: 0, w: rw, h }));
+    }
+    out
+}
+
+/// What a key does at the station level.
+pub enum Cmd {
+    FocusNext,
+    Close,
+    OpenAll,
+    Maximize,
+    Wider,
+    Narrower,
+    Taller,
+    Shorter,
+    Quit,
+    Pass(Key),
+}
+
+/// The station's keys; every other key passes to the focused panel.
+#[never_panics]
+pub fn command(k: Key) -> Cmd {
+    match k {
+        Key::Ctrl('o') => Cmd::FocusNext,
+        Key::Ctrl('w') => Cmd::Close,
+        Key::Ctrl('p') => Cmd::OpenAll,
+        Key::Ctrl('x') => Cmd::Maximize,
+        Key::Ctrl('→') => Cmd::Wider,
+        Key::Ctrl('←') => Cmd::Narrower,
+        // The border between Nano and the Terminal moves with the arrow.
+        Key::Ctrl('↓') => Cmd::Taller,
+        Key::Ctrl('↑') => Cmd::Shorter,
+        Key::Quit => Cmd::Quit,
+        other => Cmd::Pass(other),
+    }
+}
+
+#[never_panics]
+fn grow(v: u8) -> u8 {
+    clamp_split((v as u32).saturating_add(STEP as u32))
+}
+
+#[never_panics]
+fn shrink(v: u8) -> u8 {
+    clamp_split((v as u32).saturating_sub(STEP as u32))
+}
+
+/// Applies a station command (`Quit` and `Pass` change nothing here).
+#[never_panics]
+pub fn apply(l: &mut Layout, c: &Cmd) {
+    match c {
+        Cmd::FocusNext => {
+            l.focus = l.next_open(l.focus);
+            // A maximized station shows the focused panel.
+            if l.max.is_some() {
+                l.max = Some(l.focus);
+            }
+        }
+        Cmd::Close => {
+            if !matches!(l.focus, Slot::Agent) {
+                if let Some(o) = l.open.get_mut(l.focus.index()) {
+                    *o = false;
+                }
+                if let Some(m) = l.max {
+                    if m.index() == l.focus.index() {
+                        l.max = None;
+                    }
+                }
+                l.focus = l.next_open(l.focus);
+            }
+        }
+        Cmd::OpenAll => {
+            l.open = [true, true, true];
+            l.max = None;
+        }
+        Cmd::Maximize => {
+            l.max = if l.max.is_some() { None } else { Some(l.focus) };
+        }
+        Cmd::Wider => l.split_x = grow(l.split_x),
+        Cmd::Narrower => l.split_x = shrink(l.split_x),
+        Cmd::Taller => l.split_y = grow(l.split_y),
+        Cmd::Shorter => l.split_y = shrink(l.split_y),
+        Cmd::Quit | Cmd::Pass(_) => {}
+    }
+}
+
+/// A panel's scrollback lines, masked, capped at MAX_LINES and MAX_BYTES (oldest dropped).
+pub struct Scroll {
+    lines: Vec<String>,
+    bytes: usize,
+}
+
+/// One line as shown: tabs to spaces (every 4 columns), `\r` dropped, other control chars `?`,
+/// cut at MAX_BYTES.
+#[never_panics]
+fn shown_line(s: &str) -> String {
+    let mut out = String::new();
+    let mut d = 0usize;
+    for c in s.chars() {
+        if out.len() >= MAX_BYTES.saturating_sub(4) {
+            break;
+        }
+        if c == '\r' {
+            continue;
+        }
+        if c == '\t' {
+            let n = 4usize.saturating_sub(d % 4);
+            for _ in 0..n {
+                out.push(' ');
+            }
+            d = d.saturating_add(n);
+        } else {
+            out.push(if c.is_control() { '?' } else { c });
+            d = d.saturating_add(1);
+        }
+    }
+    out
+}
+
+impl Scroll {
+    #[never_panics]
+    pub fn new() -> Scroll {
+        Scroll { lines: Vec::new(), bytes: 0 }
+    }
+
+    /// Appends `text`, one line per `\n` (a final `\n` adds no empty line).
+    #[never_panics]
+    pub fn push(&mut self, text: &str) {
+        let body = match text.strip_suffix('\n') {
+            Some(b) => b,
+            None => text,
+        };
+        for part in body.split('\n') {
+            let l = shown_line(part);
+            self.bytes = self.bytes.saturating_add(l.len()).saturating_add(1);
+            self.lines.push(l);
+            // Trim in bulk, so a huge push costs linear time and twice the cap at most.
+            if self.lines.len() > MAX_LINES.saturating_mul(2) || self.bytes > MAX_BYTES.saturating_mul(2) {
+                self.trim();
+            }
+        }
+        self.trim();
+    }
+
+    /// Drops the oldest lines until both caps hold.
+    #[never_panics]
+    fn trim(&mut self) {
+        let mut n = 0usize;
+        let mut bytes = self.bytes;
+        let mut left = self.lines.len();
+        for l in self.lines.iter() {
+            if left <= MAX_LINES && bytes <= MAX_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_sub(l.len().saturating_add(1));
+            left = left.saturating_sub(1);
+            n = n.saturating_add(1);
+        }
+        if n > 0 {
+            let kept: Vec<String> = self.lines.iter().skip(n).cloned().collect();
+            self.lines = kept;
+            self.bytes = bytes;
+        }
+    }
+
+    /// The last `h` lines.
+    #[never_panics]
+    pub fn tail(&self, h: usize) -> Vec<String> {
+        self.lines.iter().skip(self.lines.len().saturating_sub(h)).cloned().collect()
+    }
+
+    #[never_panics]
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    #[never_panics]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// The first `n` chars of `s`, masked, padded with spaces to `n`.
+#[never_panics]
+fn cell_text(s: &str, n: usize) -> String {
+    let mut out = String::new();
+    let mut k = 0usize;
+    for c in s.chars() {
+        if k >= n {
+            break;
+        }
+        out.push(if c.is_control() { '?' } else { c });
+        k = k.saturating_add(1);
+    }
+    while k < n {
+        out.push(' ');
+        k = k.saturating_add(1);
+    }
+    out
+}
+
+/// An input line `prompt` + `text` in `w` columns, scrolled so the end shows; and the cursor's
+/// 0-based column in it.
+#[never_panics]
+pub fn input_line(prompt: &str, text: &str, w: u16) -> (String, u16) {
+    let w = w as usize;
+    let p = prompt.chars().count();
+    let t = text.chars().count();
+    // Room for the text and the cursor cell after it.
+    let room = w.saturating_sub(p).saturating_sub(1);
+    let skip = t.saturating_sub(room);
+    let mut s = String::from(prompt);
+    for c in text.chars().skip(skip) {
+        s.push(c);
+    }
+    let col = p.saturating_add(t.saturating_sub(skip)).min(w.saturating_sub(1));
+    (cell_text(&s, w), (col & 0xffff) as u16)
+}
+
+/// The status bar: `ROLE: <role>` left, the focused panel and the key hints right, in `cols`.
+#[never_panics]
+pub fn status_bar(role: &str, focus: Slot, cols: u16) -> String {
+    let left = format!(" ROLE: {role}");
+    let right = format!("{}  {HINTS} ", focus.title());
+    let n = cols as usize;
+    let used = left.chars().count().saturating_add(right.chars().count());
+    if used >= n {
+        return cell_text(&format!("{left}  {right}"), n);
+    }
+    let mut s = left;
+    for _ in 0..n.saturating_sub(used) {
+        s.push(' ');
+    }
+    s.push_str(&right);
+    s
+}
+
+/// The whole frame: per panel a title bar (the focused one in reverse video, the others dim) and its
+/// lines, clipped to the panel's rect and the screen; the status bar on the last row, one cell short
+/// of the edge so the screen never scrolls. Panels pass the lines to show, top first.
+#[never_panics]
+pub fn compose(panels: &[(Slot, Rect, String, Vec<String>, bool)], status: &str, cols: u16, rows: u16) -> String {
+    let mut s = String::from("\x1b[?25l\x1b[0m");
+    if cols < MIN_COLS || rows < MIN_ROWS {
+        s.push_str("\x1b[H\x1b[2J");
+        s.push_str(&cell_text(TOO_SMALL, (cols as usize).saturating_sub(1)));
+        return s;
+    }
+    let body = rows.saturating_sub(1);
+    for (_, r, title, lines, focused) in panels.iter() {
+        if r.x >= cols || r.y >= body || r.w == 0 || r.h == 0 {
+            continue;
+        }
+        let w = r.w.min(cols.saturating_sub(r.x)) as usize;
+        let h = r.h.min(body.saturating_sub(r.y)) as usize;
+        let x = r.x.saturating_add(1);
+        let y = (r.y as usize).saturating_add(1);
+        // A panel with another to its right ends in a `│` column.
+        let sep = (r.x as usize).saturating_add(w) < cols as usize;
+        let tw = if sep { w.saturating_sub(1) } else { w };
+        let head = cell_text(&format!(" {title}"), w);
+        let style = if *focused { "\x1b[7m" } else { "\x1b[2;7m" };
+        s.push_str(&format!("\x1b[{y};{x}H{style}{head}\x1b[0m"));
+        for i in 1..h {
+            let text = match lines.get(i.saturating_sub(1)) {
+                Some(l) => l.as_str(),
+                None => "",
+            };
+            s.push_str(&format!("\x1b[{};{x}H{}", y.saturating_add(i), cell_text(text, tw)));
+            if sep {
+                s.push_str("\x1b[2m│\x1b[0m");
+            }
+        }
+    }
+    let st = cell_text(status, (cols as usize).saturating_sub(1));
+    s.push_str(&format!("\x1b[{rows};1H\x1b[7m{st}\x1b[0m"));
+    s
+}

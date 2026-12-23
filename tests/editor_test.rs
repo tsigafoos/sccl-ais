@@ -396,3 +396,52 @@ fn left_right_reset_want() {
     e.key(Key::Up);
     assert_eq!(e.cursor(), (2, 1));
 }
+
+#[test]
+fn decode_station_keys() {
+    let one = |b: &[u8], s: &str| assert_eq!(dec(b), Some((s.to_string(), b.len())), "{b:?}");
+    one(&[0x0f], "Ctrl(o)");
+    one(&[0x17], "Ctrl(w)");
+    one(&[0x10], "Ctrl(p)");
+    one(&[0x18], "Ctrl(x)");
+    one(b"\x1b[1;5A", "Ctrl(↑)");
+    one(b"\x1b[1;5B", "Ctrl(↓)");
+    one(b"\x1b[1;5C", "Ctrl(→)");
+    one(b"\x1b[1;5D", "Ctrl(←)");
+    one(b"\x1b[1;2C", "Right"); // other modifiers stay plain arrows
+}
+
+#[test]
+fn ctrl_arrows_move_like_arrows_in_the_editor() {
+    let mut e = ed("abc\ndef");
+    e.key(Key::Ctrl('→'));
+    e.key(Key::Ctrl('↓'));
+    assert_eq!(e.cursor(), (2, 2));
+    e.key(Key::Ctrl('←'));
+    e.key(Key::Ctrl('↑'));
+    assert_eq!(e.cursor(), (1, 1));
+    assert!(!e.dirty());
+}
+
+#[test]
+fn lines_render_into_a_panel() {
+    let mut e = ed("one\ntwo\tx\n\x1bz");
+    let (l, c) = e.lines(6, 2);
+    assert_eq!(l, vec!["one".to_string(), "two x".to_string()]);
+    assert_eq!(c, (1, 1));
+    // The cursor scrolls the view: down two lines in a 2-row panel shows lines 2 and 3.
+    e.key(Key::Down);
+    e.key(Key::Down);
+    let (l, c) = e.lines(6, 2);
+    assert_eq!(l, vec!["two x".to_string(), "?z".to_string()]);
+    assert_eq!(c, (1, 2));
+    // Width clips and scrolls horizontally with the cursor.
+    let mut w = ed("abcdefghij");
+    w.key(Key::End);
+    let (l, c) = w.lines(4, 1);
+    assert_eq!(l, vec!["hij".to_string()]);
+    assert_eq!(c, (4, 1));
+    // Zero sizes are clamped to one cell.
+    let (l, _) = w.lines(0, 0);
+    assert_eq!(l.len(), 1);
+}

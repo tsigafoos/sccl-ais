@@ -28,7 +28,8 @@ pub enum Key {
     Esc,
     /// Shift+Tab.
     BackTab,
-    /// Ctrl plus a letter the table editor uses (n, d, r, k, e); the text editor ignores them.
+    /// Ctrl plus a letter the table editor uses (n, d, r, k, e) or the station uses (o, w, p, x, n),
+    /// or Ctrl plus an arrow (`←` `→` `↑` `↓`); the text editor ignores the letters.
     Ctrl(char),
     /// A byte or sequence with no key: changes nothing.
     Ignore,
@@ -292,6 +293,7 @@ impl Editor {
     /// Apply one key; the effect says what the caller must do next.
     #[never_panics]
     pub fn key(&mut self, k: Key) -> Effect {
+        let k = unmod(k);
         // Vertical moves (and keys that move nothing) keep the remembered column.
         let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc | Key::Ignore | Key::BackTab | Key::Ctrl(_));
         if matches!(k, Key::Char(_) | Key::Tab | Key::Enter | Key::Backspace | Key::Delete) {
@@ -476,6 +478,16 @@ impl Editor {
             .collect()
     }
 
+    /// The view in a `w` × `h` panel, and the cursor's 1-based cell in it: the view is resized
+    /// (and scrolled so the cursor shows) first, so `edit`'s full-screen view is not involved.
+    #[never_panics]
+    pub fn lines(&mut self, w: u16, h: u16) -> (Vec<String>, (u16, u16)) {
+        self.rows = h.max(1) as usize;
+        self.cols = w.max(1) as usize;
+        self.scroll();
+        (self.view(), self.cursor())
+    }
+
     /// The cursor's 1-based screen cell.
     #[never_panics]
     pub fn cursor(&self) -> (u16, u16) {
@@ -490,6 +502,18 @@ impl Editor {
         let modified = if self.dirty { "  [modified]" } else { "" };
         let s = format!("{name}  Ln {}, Col {}{modified}  ^S save  ^Q quit  ^F find", self.cy.saturating_add(1), self.cx.saturating_add(1));
         take(&s, self.cols)
+    }
+}
+
+/// Ctrl+arrow as its plain arrow: the station resizes with Ctrl+arrows, the editors just move.
+#[never_panics]
+pub fn unmod(k: Key) -> Key {
+    match k {
+        Key::Ctrl('←') => Key::Left,
+        Key::Ctrl('→') => Key::Right,
+        Key::Ctrl('↑') => Key::Up,
+        Key::Ctrl('↓') => Key::Down,
+        other => other,
     }
 }
 
@@ -516,6 +540,11 @@ pub fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
         0x12 => Key::Ctrl('r'),
         0x0b => Key::Ctrl('k'),
         0x05 => Key::Ctrl('e'),
+        // The station's keys (the editors ignore them).
+        0x0f => Key::Ctrl('o'),
+        0x17 => Key::Ctrl('w'),
+        0x10 => Key::Ctrl('p'),
+        0x18 => Key::Ctrl('x'),
         0x1b => return escape(bytes),
         b if b < 0x20 => Key::Ignore,
         b if b < 0x80 => Key::Char(b as char),
@@ -557,7 +586,13 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
                 return Some((Key::Ignore, i));
             }
             let num = ps.first().copied().unwrap_or(0);
+            // Ctrl+arrows (xterm's `1;5` modifier) resize the station; the editors read them as arrows.
+            let ctrl = matches!(ps.as_slice(), [1, 5]);
             let key = match c {
+                b'A' if ctrl => Key::Ctrl('↑'),
+                b'B' if ctrl => Key::Ctrl('↓'),
+                b'C' if ctrl => Key::Ctrl('→'),
+                b'D' if ctrl => Key::Ctrl('←'),
                 b'A' => Key::Up,
                 b'B' => Key::Down,
                 b'C' => Key::Right,

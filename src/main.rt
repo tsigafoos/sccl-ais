@@ -51,6 +51,7 @@ mod seal;
 mod sha2;
 mod skills;
 mod sntp;
+mod station;
 mod sys;
 mod tailscale;
 mod tls;
