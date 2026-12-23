@@ -1530,7 +1530,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "ais" if args.first() == Some(&"act") => act(sh, &args[1..]),
         "ais" if args.first() == Some(&"ask") => ask(sh, &args[1..]),
         "ais" => ais::command(args, &mut sh.ais, &mut sh.journal),
-        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "query" | "join" | "receipts"
+        "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "query" | "receipts"
         | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais, &mut sh.journal),
         "why" => why(sh, args),
         "remember" => remember(sh, args),

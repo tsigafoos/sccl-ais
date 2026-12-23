@@ -744,11 +744,13 @@ fn join_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
         }
     }
     let (ah, mut ar, a_held, a_priv, mut notes, member) = join_side(a_file, input, args)?;
+    join::held_check("A", a_held)?;
     // B is always a file; as_csv must not treat it as the pipe.
     let mut bargs: Vec<&str> = args.to_vec();
     if let Some(s) = bargs.get_mut(1) { *s = b_file; }
     let (bh, mut br, b_held, b_priv, b_notes, _) = join_side(b_file, None, &bargs)?;
     notes.push_str(&b_notes);
+    join::held_check("B", b_held)?;
     join::withhold(&ah, &mut ar, &a_priv, &key)?;
     join::withhold(&bh, &mut br, &b_priv, &key)?;
     let j = join::join(&ah, &ar, &bh, &br, &key, args.contains(&"--left"))?;

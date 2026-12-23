@@ -398,12 +398,14 @@ inputs are read the way `ais query` reads them (CSV, JSON or JSONL, typed by `tr
 1,000,000 cells each).
 
 - Keys match exactly, as text: `000731` never matches `731`. An empty key never matches; such rows count as unmatched.
-- A key that appears twice on either side gives `DUPLICATE_KEY in A` (or `B`) with the key and its data row numbers (at most 20), and nothing is written.
+- A key that appears twice on either side gives `DUPLICATE_KEY in A` (or `B`) with the key (control characters shown as `?`) and its data row numbers (20 in all, then `… and N more`), and nothing is written.
 - The key column appears once, then A's other columns, then B's. A name found in both gets an `a.` or `b.` prefix.
 - Rows come in A's order. By default only matched rows are kept; `--left` keeps the A rows with no match, with empty B cells.
 - The counts are matched, A only and B only (and held rows per input). Private columns stay withheld (`(withheld)`), and a private column cannot be the key.
 - It may be the last stage of a pipe, where the previous query is A: `ais query a.csv --where 'on_hand > 10' | ais join --stdin b.csv --on sku`. It cannot feed a pipe.
-- Memory is O(rows): rows are sorted by index and each output row is built once. The logic is `src/join.rt`, proven never to panic.
+- Held rows block a join: an input with any gives `A has N held row(s); settle them with ais transform first` (or `B`), and nothing is written, so the row numbers in `DUPLICATE_KEY` are always the file's data rows. A column name that is still taken after the prefix gives `column a.n already exists`.
+- The result is capped at 1,000,000 cells (rows x columns), counted before any row is built: a bigger one gives `join result would be more than 1000000 cells; at most 1000000`. With both inputs at their own 1,000,000-cell cap and a 988,000-cell result, a host run peaked at about 190 MB. The logic is `src/join.rt`, proven never to panic.
+- Bare `join` is still the coreutils program; only `ais join` is this command.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
 objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first

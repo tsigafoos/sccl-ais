@@ -48,11 +48,48 @@ fn duplicate_on_a_and_on_b() {
 }
 
 #[test]
-fn duplicate_rows_capped_at_20() {
+fn duplicate_rows_capped_at_20_in_total() {
     let rows: Vec<Vec<String>> = (0..30).map(|_| s(&["d"])).collect();
     let e = join(&s(&["k"]), &rows, &s(&["k"]), &[], "k", false).unwrap_err();
     assert!(e.starts_with("DUPLICATE_KEY in A: key d at rows 1, 2, "));
-    assert!(e.contains(", 20 (and 10 more rows)"));
+    assert!(e.ends_with(", 20 \u{2026} and 10 more"));
+    // Many groups: 15 pairs = 30 rows; the 11th group starts past 20 and gets no empty "at rows".
+    let rows: Vec<Vec<String>> = (0..30).map(|i| s(&[&format!("k{:02}", i / 2)])).collect();
+    let e = join(&s(&["k"]), &rows, &s(&["k"]), &[], "k", false).unwrap_err();
+    assert!(e.ends_with("\u{2026} and 10 more"));
+    assert!(!e.contains("at rows ;") && !e.contains("at rows \u{2026}") && !e.contains("k10"));
+}
+
+#[test]
+fn control_characters_in_a_key_are_masked() {
+    let e = join(&s(&["k"]), &t(&[&["a\x1b[2Jb"], &["a\x1b[2Jb"]]), &s(&["k"]), &[], "k", false).unwrap_err();
+    assert_eq!(e, "DUPLICATE_KEY in A: key a?[2Jb at rows 1, 2");
+}
+
+#[test]
+fn prefixed_name_collision_is_refused() {
+    // A has n and a.n; B has n: A's n would become a.n again.
+    let e = join(&s(&["k", "n", "a.n"]), &[], &s(&["k", "n"]), &[], "k", false).unwrap_err();
+    assert_eq!(e, "column a.n already exists");
+}
+
+#[test]
+fn held_rows_block_a_join() {
+    assert_eq!(held_check("A", 2).unwrap_err(), "A has 2 held row(s); settle them with ais transform first");
+    assert!(held_check("B", 0).is_ok());
+}
+
+#[test]
+fn output_is_capped_at_a_million_cells() {
+    // 1M A rows (key only) x B with 2 extra columns = 3 cells per row with --left: refused before building.
+    let ar: Vec<Vec<String>> = (0..400_000).map(|i| vec![i.to_string()]).collect();
+    let br = t(&[&["x", "1", "2"]]);
+    let e = join(&s(&["k"]), &ar, &s(&["k", "p", "q"]), &br, "k", true).unwrap_err();
+    assert_eq!(e, "join result would be more than 1000000 cells; at most 1000000");
+    // Without --left nothing matches, so it is fine.
+    assert!(join(&s(&["k"]), &ar, &s(&["k", "p", "q"]), &br, "k", false).unwrap().rows.is_empty());
+    // Exactly at the cap is allowed: 333_333 rows x 3 = 999_999.
+    assert!(join(&s(&["k"]), &ar[..333_333], &s(&["k", "p", "q"]), &br, "k", true).is_ok());
 }
 
 #[test]
