@@ -36,7 +36,8 @@ pub fn csv_table(rows: &[Vec<String>], delim: char, bom: bool, crlf: bool) -> St
     let mut s = String::from(if bom { "\u{feff}" } else { "" });
     for (i, r) in rows.iter().enumerate() {
         if i == 0 || full(r) {
-            let l = csv_line(r, delim);
+            // A lone empty header cell would be a blank line, which readers skip: quote it.
+            let l = if i == 0 && r.len() == 1 && !full(r) { "\"\"\n".to_string() } else { csv_line(r, delim) };
             if crlf {
                 s.push_str(l.strip_suffix('\n').unwrap_or(&l));
                 s.push_str("\r\n");

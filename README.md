@@ -368,7 +368,7 @@ only: no formulas, types, sorting, find or formatting.
 | Key | Does |
 |---|---|
 | Arrows, Home/End, PgUp/PgDn, Tab/Shift+Tab | move (Tab wraps to the next row) |
-| Enter | edit the cell; Enter again commits it, Esc cancels |
+| Enter | edit the cell; Enter again commits it, Esc cancels (^S and ^Q keep the typed text) |
 | Ctrl+N / Ctrl+D | insert a row below / delete the row (the only data row is emptied instead) |
 | Ctrl+R / Ctrl+K | insert a column to the right / delete the column (never the last one) |
 | Ctrl+E | rename the column (edits its header cell) |

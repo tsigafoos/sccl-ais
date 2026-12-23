@@ -343,10 +343,28 @@ fn save_and_quit_mid_edit() {
     assert_eq!(x.rows()[1][0], "19");
     x.mark_saved();
     x.key(Key::Enter);
-    typ(&mut x, "z");
-    assert!(matches!(x.key(Key::Quit), Effect::Quit)); // edit dropped, nothing unsaved
-    assert_eq!(x.rows()[1][0], "19");
+    assert!(matches!(x.key(Key::Quit), Effect::Quit)); // the text is unchanged: nothing unsaved
+    x.key(Key::Enter);
+    typ(&mut x, "1234");
+    assert!(matches!(x.key(Key::Quit), Effect::AskSave)); // typed text is kept, and asked about
+    assert_eq!(x.rows()[1][0], "191234");
+    x.mark_saved();
     x.key(Key::Ctrl('n'));
     x.key(Key::Enter);
-    assert!(matches!(x.key(Key::Quit), Effect::AskSave));
+    assert!(matches!(x.key(Key::Quit), Effect::AskSave)); // the new row is unsaved
+}
+
+#[test]
+fn empty_header_of_one_column_kept() {
+    let c = inspect::read_cells("", "f.csv").unwrap();
+    let mut x = Grid::new(c.rows, 80, 10);
+    x.key(Key::Enter);
+    typ(&mut x, "milk");
+    x.key(Key::Enter);
+    let out = format::csv_table(x.rows(), ',', false, false);
+    assert_eq!(out, "\"\"\nmilk\n");
+    assert_eq!(inspect::read_cells(&out, "f.csv").unwrap().rows, t(&[&[""], &["milk"]]));
+    let rt = inspect::read_table(out.as_bytes(), None).unwrap();
+    assert_eq!(rt.header, vec![""]);
+    assert_eq!(rt.rows, t(&[&["milk"]]));
 }

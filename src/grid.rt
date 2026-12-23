@@ -250,15 +250,15 @@ impl Grid {
     pub fn key(&mut self, k: Key) -> Effect {
         self.note = None;
         if self.edit.is_some() {
-            // Mid-edit only text, Backspace, Enter, Esc, ^S (commit, then save) and ^Q (drop, then quit).
+            // Mid-edit only text, Backspace, Enter, Esc, ^S (commit, then save) and ^Q (commit, then quit or ask).
             match k {
                 Key::Save => {
                     self.commit();
                     return Effect::Save;
                 }
                 Key::Quit => {
-                    self.edit = None;
-                    self.header = false;
+                    // Typed text is kept (commit writes it only if it differs), and then asked about.
+                    self.commit();
                     return if self.modified { Effect::AskSave } else { Effect::Quit };
                 }
                 Key::Char(ch) => {
