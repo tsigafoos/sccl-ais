@@ -15,6 +15,7 @@ use crate::provider;
 use crate::qr;
 use crate::format;
 use crate::transform;
+use crate::join;
 use crate::query;
 use crate::query_out;
 use crate::records;
@@ -706,13 +707,78 @@ fn query_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, St
     Ok(notes)
 }
 
-/// One pipe stage, `inspect`, `transform` or `query`, with the previous stage's output (and its source name) as `--stdin`.
+/// One input of `join`: typed rows, the held count, the private column names, notes and the `"input"` member.
+type Side = (Vec<String>, Vec<Vec<String>>, usize, Vec<String>, String, String);
+
+fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str]) -> Result<Side, String> {
+    let (file, raw) = read_data(file, input)?;
+    let (csv, notes, member) = as_csv(&raw, file, args)?;
+    let mut r = transform::Recipe::default();
+    if piped(args) { r.delimiter = Some(','); }
+    for key in ["dates", "locale"] {
+        let v = opt(args, &format!("--{key}"));
+        if !v.is_empty() { r.set(key, &v)?; }
+    }
+    let mut o = transform::transform(csv.as_deref().unwrap_or(&raw), &r)?;
+    drop(csv);
+    drop(raw);
+    if !o.blockers.is_empty() {
+        return Err(format!("{file}: {}; settle it with --dates or --locale", o.blockers.join("; ")));
+    }
+    let held = o.input.saturating_sub(o.rows.len());
+    let rows: Vec<Vec<String>> = std::mem::take(&mut o.rows).into_iter().map(|(_, c)| c).collect();
+    Ok((o.header, rows, held, o.restricted, notes, member))
+}
+
+/// `ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`.
+/// A pipe's `--stdin` is A. Read-only: the joined table goes to stdout; the counts and notes are given back for stderr.
+fn join_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, String> {
+    let usage = "usage: ais join A|--stdin B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]";
+    let a_file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or(usage)?;
+    let b_file = args.get(2).filter(|a| !a.starts_with("--")).ok_or(usage)?;
+    let key = opt(args, "--on");
+    if key.is_empty() { return Err(usage.to_string()); }
+    for (i, a) in args.iter().enumerate().skip(3) {
+        if a.starts_with("--") && !["--on", "--left", "--dates", "--locale", "--input", "--format", "--json"].contains(a) {
+            return Err(format!("{a}: not a join option (arg {i})"));
+        }
+    }
+    let (ah, mut ar, a_held, a_priv, mut notes, member) = join_side(a_file, input, args)?;
+    // B is always a file; as_csv must not treat it as the pipe.
+    let mut bargs: Vec<&str> = args.to_vec();
+    if let Some(s) = bargs.get_mut(1) { *s = b_file; }
+    let (bh, mut br, b_held, b_priv, b_notes, _) = join_side(b_file, None, &bargs)?;
+    notes.push_str(&b_notes);
+    join::withhold(&ah, &mut ar, &a_priv, &key)?;
+    join::withhold(&bh, &mut br, &b_priv, &key)?;
+    let j = join::join(&ah, &ar, &bh, &br, &key, args.contains(&"--left"))?;
+    let types = vec!["string"; j.header.len()];
+    let a = query::Answer { header: j.header, types, rows: j.rows, read: ar.len(), matched: j.matched, notes: Vec::new() };
+    let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
+    match fmt.as_str() {
+        "" | "table" => print!("{}", query::render(&a)),
+        "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&query_out::answer_outcome(&a), format::by_name(&fmt).unwrap_or("csv"))),
+        "json" => {
+            let cols: Vec<String> = a.header.iter().map(|h| inspect::js(h)).collect();
+            let body = format!("{{\"join\":{},\"rows\":{{\"a\":{},\"b\":{},\"matched\":{},\"left_only\":{},\"right_only\":{},\"held_a\":{a_held},\"held_b\":{b_held}}},\"columns\":[{}],\"results\":{}}}\n",
+                inspect::js(&args.join(" ")), ar.len(), br.len(), j.matched, j.left_only, j.right_only, cols.join(","), format::json(&query_out::answer_outcome(&a)).trim_end());
+            print!("{}", with_input(body, &member));
+        }
+        f => return Err(format!("--format {f}: say table, csv, json, jsonl or md")),
+    }
+    notes.push_str(&format!("{} rows in A, {} in B: {} matched, {} A only, {} B only, {} held (A), {} held (B)\n",
+        ar.len(), br.len(), j.matched, j.left_only, j.right_only, a_held, b_held));
+    Ok(notes)
+}
+
+/// One pipe stage, `inspect`, `transform`, `query` or `join`, with the previous stage's output (and its source name) as `--stdin`.
 /// Gives the notes meant for stderr, kept apart so a captured stage's output stays data.
 pub fn data(args: &[&str], input: Option<(&str, Vec<u8>)>, journal: &mut undo::Journal) -> Result<String, String> {
     match args.first().copied() {
         Some("inspect") => inspect_cmd(args, input),
         Some("transform") => transform_cmd(args, input, journal),
         Some("query") => query_cmd(args, input),
+        Some("join") => join_cmd(args, input),
         _ => Err("pipes join ais data commands only".to_string()),
     }
 }
@@ -1289,7 +1355,7 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
 /// Every `ais` subcommand: the arms of `command` below, plus `act` and `ask`, which main.rt
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
-    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "receipts", "papertrail",
+    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "receipts", "papertrail",
     "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "reset"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
@@ -1323,6 +1389,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "inspect" => eprint!("{}", inspect_cmd(args, None)?),
         "transform" => eprint!("{}", transform_cmd(args, None, journal)?),
         "query" => eprint!("{}", query_cmd(args, None)?),
+        "join" => eprint!("{}", join_cmd(args, None)?),
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let text = fs::read_to_string(format!("{}/receipts.log", vault::ROOT)).unwrap_or_default();

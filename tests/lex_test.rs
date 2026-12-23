@@ -134,4 +134,8 @@ fn only_query_feeds_and_it_sends_csv() {
     assert_eq!(st("ais query a | ais query --format json").unwrap()[1], v(&["ais", "query", "--stdin", "--format", "json"]));
     assert_eq!(st("ais query a | ais transform --out b.csv").unwrap()[1], v(&["ais", "transform", "--stdin", "--out", "b.csv"]));
     assert_eq!(st("ais query a --out b.csv | ais inspect").unwrap_err(), "--out goes on the last stage only");
+    // join may end a pipe (A is --stdin) but never feeds one.
+    assert_eq!(st("ais query a --where x | ais join --stdin b --on k").unwrap()[1], v(&["ais", "join", "--stdin", "b", "--on", "k"]));
+    assert_eq!(st("ais query a | ais join b --on k").unwrap_err(), "a later stage reads --stdin, not a FILE");
+    assert_eq!(st("ais join a b --on k | ais inspect").unwrap_err(), FEEDS);
 }

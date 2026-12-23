@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 22 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer, table join) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 22 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -93,6 +93,7 @@ rsh:/# exit
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
+| `src/join.rt`: `ais join` | **Proven never to panic**: all 6 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
@@ -300,11 +301,11 @@ redirection. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` pr
 
 ## Pipes
 
-`|` joins `ais inspect`, `ais transform` and `ais query`, and nothing else, in-process (no fork):
+`|` joins `ais inspect`, `ais transform`, `ais query` and `ais join`, and nothing else, in-process (no fork):
 
     ais query suppliers.csv --where 'on_hand > 10' | ais query --select sku,on_hand | ais inspect
 
-Only `ais query` feeds a pipe (inspect and transform print reports, not data): every stage but the last is a
+Only `ais query` feeds a pipe (inspect, transform and join print their results): every stage but the last is a
 query, and it always sends CSV. `--format csv` is put in, and any other `--format`, or `--json`, on a feeding
 query is refused. The last stage keeps its own format, and only it may take `--out`. Each stage's output is
 captured (at most 64 MiB) and becomes the next stage's `--stdin`. A later stage with no FILE gets `--stdin` put
@@ -388,6 +389,21 @@ Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, 
 (64 MiB of text in 100,000 rows × 10 columns, through query); a refused 64 MiB file peaks at about 150 MB. rsh is
 PID 1 on 457 MiB, and running out of memory there is a kernel panic.
 `ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only. `--format table|csv|json|jsonl|md`.
+
+### ais join
+
+`ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`
+matches the rows of two tables on one key column. Read-only: the table goes to stdout, the counts to stderr. Both
+inputs are read the way `ais query` reads them (CSV, JSON or JSONL, typed by `transform`, at most 64 MiB and
+1,000,000 cells each).
+
+- Keys match exactly, as text: `000731` never matches `731`. An empty key never matches; such rows count as unmatched.
+- A key that appears twice on either side gives `DUPLICATE_KEY in A` (or `B`) with the key and its data row numbers (at most 20), and nothing is written.
+- The key column appears once, then A's other columns, then B's. A name found in both gets an `a.` or `b.` prefix.
+- Rows come in A's order. By default only matched rows are kept; `--left` keeps the A rows with no match, with empty B cells.
+- The counts are matched, A only and B only (and held rows per input). Private columns stay withheld (`(withheld)`), and a private column cannot be the key.
+- It may be the last stage of a pipe, where the previous query is A: `ais query a.csv --where 'on_hand > 10' | ais join --stdin b.csv --on sku`. It cannot feed a pipe.
+- Memory is O(rows): rows are sorted by index and each output row is built once. The logic is `src/join.rt`, proven never to panic.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
 objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first

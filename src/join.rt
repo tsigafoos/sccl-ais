@@ -1,0 +1,185 @@
+//! `ais join`: match two typed tables on one key column, exactly. Pure. Keys are compared as
+//! text with no coercion, so `000731` never matches `731`. An empty key never matches. A key
+//! that appears twice on one side is an error and nothing is joined. Memory is O(rows): rows are
+//! sorted by index, not copied, and each output row is built once.
+
+#[derive(Debug)]
+pub struct Joined {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub matched: usize,
+    pub left_only: usize,
+    pub right_only: usize,
+}
+
+#[never_panics]
+fn cell<'a>(r: &'a [String], c: usize) -> &'a str {
+    r.get(c).map_or("", |s| s.as_str())
+}
+
+/// Indices of the rows with a non-empty key, sorted by (key, row).
+#[never_panics]
+fn sorted(rows: &[Vec<String>], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if !cell(r, k).is_empty() {
+            idx.push(i);
+        }
+    }
+    idx.sort_by(|&x, &y| {
+        let a = rows.get(x).map_or("", |r| cell(r, k));
+        let b = rows.get(y).map_or("", |r| cell(r, k));
+        a.cmp(b).then(x.cmp(&y))
+    });
+    idx
+}
+
+/// Position in `idx` of the row whose key is `key`, if any (binary search).
+#[never_panics]
+fn find(rows: &[Vec<String>], idx: &[usize], k: usize, key: &str) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = idx.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let at = idx.get(mid).copied().unwrap_or(0);
+        let here = rows.get(at).map_or("", |r| cell(r, k));
+        match here.cmp(key) {
+            std::cmp::Ordering::Equal => return Some(at),
+            std::cmp::Ordering::Less => lo = mid.saturating_add(1),
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+/// `DUPLICATE_KEY` for the first side that repeats a key: the keys and their 1-based data rows, at most 20 rows.
+#[never_panics]
+fn dups(side: &str, rows: &[Vec<String>], idx: &[usize], k: usize) -> Result<(), String> {
+    let mut msg = String::new();
+    let mut shown = 0usize;
+    let mut extra = 0usize;
+    let mut i = 0usize;
+    while i < idx.len() {
+        let a = idx.get(i).copied().unwrap_or(0);
+        let key = rows.get(a).map_or("", |r| cell(r, k));
+        let mut j = i.saturating_add(1);
+        while j < idx.len() && rows.get(idx.get(j).copied().unwrap_or(0)).map_or("", |r| cell(r, k)) == key {
+            j = j.saturating_add(1);
+        }
+        if j > i.saturating_add(1) {
+            msg.push_str(if msg.is_empty() { " key " } else { "; key " });
+            msg.push_str(key);
+            msg.push_str(" at rows ");
+            let mut first = true;
+            for p in i..j {
+                if shown >= 20 {
+                    extra = extra.saturating_add(1);
+                } else {
+                    if !first {
+                        msg.push_str(", ");
+                    }
+                    first = false;
+                    msg.push_str(&idx.get(p).copied().unwrap_or(0).saturating_add(1).to_string());
+                    shown = shown.saturating_add(1);
+                }
+            }
+        }
+        i = j;
+    }
+    if msg.is_empty() {
+        return Ok(());
+    }
+    let mut e = String::from("DUPLICATE_KEY in ");
+    e.push_str(side);
+    e.push(':');
+    e.push_str(&msg);
+    if extra > 0 {
+        e.push_str(&format!(" (and {extra} more rows)"));
+    }
+    Err(e)
+}
+
+/// Replaces every non-empty cell of a private column with `(withheld)`. A private key cannot be joined on.
+#[never_panics]
+pub fn withhold(header: &[String], rows: &mut Vec<Vec<String>>, restricted: &[String], key: &str) -> Result<(), String> {
+    for (c, h) in header.iter().enumerate() {
+        if restricted.contains(h) {
+            if h == key {
+                return Err(format!("RESTRICTED: {h} is private; it cannot be joined on"));
+            }
+            for r in rows.iter_mut() {
+                if let Some(v) = r.get_mut(c) {
+                    if !v.is_empty() {
+                        *v = "(withheld)".to_string();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Joins A to B on `key`. The key column comes once, in A's place; A's other columns follow, then B's.
+/// A name in both A and B gets `a.` or `b.`. Rows come in A's order; with `left`, an A row with no match
+/// is kept with empty B cells. `left_only` and `right_only` count the A and B rows that matched nothing
+/// (an empty key counts there), whether or not they are kept.
+#[never_panics]
+pub fn join(ah: &[String], ar: &[Vec<String>], bh: &[String], br: &[Vec<String>], key: &str, left: bool) -> Result<Joined, String> {
+    let Some(ka) = ah.iter().position(|h| h == key) else { return Err(format!("A has no column {key}")) };
+    let Some(kb) = bh.iter().position(|h| h == key) else { return Err(format!("B has no column {key}")) };
+    let ia = sorted(ar, ka);
+    dups("A", ar, &ia, ka)?;
+    let ib = sorted(br, kb);
+    dups("B", br, &ib, kb)?;
+    let mut header: Vec<String> = Vec::new();
+    header.push(key.to_string());
+    for (c, h) in ah.iter().enumerate() {
+        if c != ka {
+            header.push(if bh.contains(h) { format!("a.{h}") } else { h.clone() });
+        }
+    }
+    let mut bcols = 0usize;
+    for (c, h) in bh.iter().enumerate() {
+        if c != kb {
+            header.push(if ah.contains(h) { format!("b.{h}") } else { h.clone() });
+            bcols = bcols.saturating_add(1);
+        }
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut matched = 0usize;
+    let mut left_only = 0usize;
+    for r in ar {
+        let k = cell(r, ka);
+        let hit = if k.is_empty() { None } else { find(br, &ib, kb, k) };
+        if hit.is_none() {
+            left_only = left_only.saturating_add(1);
+            if !left {
+                continue;
+            }
+        } else {
+            matched = matched.saturating_add(1);
+        }
+        let mut o: Vec<String> = Vec::new();
+        o.push(k.to_string());
+        for c in 0..ah.len() {
+            if c != ka {
+                o.push(cell(r, c).to_string());
+            }
+        }
+        let b: &[String] = hit.and_then(|i| br.get(i)).map_or(&[], |v| v.as_slice());
+        if hit.is_some() {
+            for c in 0..bh.len() {
+                if c != kb {
+                    o.push(cell(b, c).to_string());
+                }
+            }
+        } else {
+            for _ in 0..bcols {
+                o.push(String::new());
+            }
+        }
+        rows.push(o);
+    }
+    let right_only = br.len().saturating_sub(matched);
+    Ok(Joined { header, rows, matched, left_only, right_only })
+}
