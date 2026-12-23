@@ -103,11 +103,12 @@ fn esc_restores() {
     x.key(Key::Esc);
     assert_eq!(x.rows()[1][0], "1");
     assert!(!x.modified());
-    // keys other than text, Backspace, Enter and Esc do nothing mid-edit
+    // moves and structure keys do nothing mid-edit
     x.key(Key::Enter);
     x.key(Key::Down);
-    assert!(matches!(x.key(Key::Quit), Effect::None));
+    x.key(Key::Ctrl('n'));
     x.key(Key::Esc);
+    assert_eq!(x.rows().len(), 3);
     assert_eq!(at(&x), "ROW 1/2 COL 1/3");
 }
 
@@ -241,47 +242,111 @@ fn tiny_screen_does_not_panic() {
 
 /// `edit FILE.csv`'s path: read the cells, edit nothing, write them back.
 fn round_trip(src: &str) -> (char, String) {
-    let (d, rows) = inspect::read_cells(src).unwrap();
-    let x = Grid::new(rows, 80, 10);
-    (d, x.rows().iter().map(|r| format::csv_line(r, d)).collect())
+    let c = inspect::read_cells(src, "f.csv").unwrap();
+    let x = Grid::new(c.rows, 80, 10);
+    (c.delimiter, format::csv_table(x.rows(), c.delimiter, c.bom, c.crlf))
 }
 
 #[test]
 fn csv_round_trips_through_the_grid() {
     let src = "name,note,qty\n\"Smith, J\",\"said \"\"hi\"\"\nthen left\",3\nplain,,4\n";
-    let (d, rows) = inspect::read_cells(src).unwrap();
-    assert_eq!(d, ',');
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[1], vec!["Smith, J", "said \"hi\"\nthen left", "3"]);
+    let c = inspect::read_cells(src, "f.csv").unwrap();
+    assert_eq!(c.delimiter, ',');
+    assert_eq!(c.rows.len(), 3);
+    assert_eq!(c.rows[1], vec!["Smith, J", "said \"hi\"\nthen left", "3"]);
     assert_eq!(round_trip(src), (',', src.to_string()));
     // the delimiter is kept, and a comma needs no quotes under it
-    let semi = "a;b;c\n\"x;y\";1,5;\n;;\n";
+    let semi = "a;b;c\n\"x;y\";1,5;\n";
     assert_eq!(round_trip(semi), (';', semi.to_string()));
-    // one column: an empty cell is a blank line, and stays a row
-    let one = "h\n1\n\n3\n";
-    assert_eq!(round_trip(one), (',', one.to_string()));
+    // header only, and a new (empty) file, come back as they were
+    assert_eq!(round_trip("a,b\n").1, "a,b\n");
+    assert_eq!(round_trip("").1, "");
     // an edit writes the new cell quoted only as needed
-    let (d, rows) = inspect::read_cells("a,b\n1,2\n").unwrap();
-    let mut x = Grid::new(rows, 80, 10);
+    let c = inspect::read_cells("a,b\n1,2\n", "f.csv").unwrap();
+    let mut x = Grid::new(c.rows, 80, 10);
     x.key(Key::Enter);
     x.key(Key::Backspace);
     typ(&mut x, "x,y");
     x.key(Key::Enter);
-    let out: String = x.rows().iter().map(|r| format::csv_line(r, d)).collect();
-    assert_eq!(out, "a,b\n\"x,y\",2\n");
+    assert_eq!(format::csv_table(x.rows(), ',', false, false), "a,b\n\"x,y\",2\n");
+}
+
+#[test]
+fn blank_rows_are_skipped() {
+    // a trailing blank line: ais's own reader still sees 1 row after a save
+    let (_, out) = round_trip("a,b\n1,2\n\n");
+    assert_eq!(out, "a,b\n1,2\n");
+    assert_eq!(inspect::read_table(out.as_bytes(), None).unwrap().rows.len(), 1);
+    // blank lines and rows of empty cells are not written
+    assert_eq!(round_trip("a;b\n\n1;2\n;\n").1, "a;b\n1;2\n");
+    // the only data row emptied: header alone
+    let mut x = Grid::new(t(&[&["a", "b"], &["1", "2"]]), 80, 10);
+    x.key(Key::Ctrl('d'));
+    assert_eq!(format::csv_table(x.rows(), ',', false, false), "a,b\n");
+}
+
+#[test]
+fn bom_and_crlf_kept() {
+    let src = "\u{feff}a;b\r\n1;\"x\r\ny\"\r\n2;3\r\n";
+    let c = inspect::read_cells(src, "f.csv").unwrap();
+    assert!(c.bom && c.crlf);
+    assert_eq!(c.rows, t(&[&["a", "b"], &["1", "x\r\ny"], &["2", "3"]]));
+    assert_eq!(round_trip(src).1, src);
+    // mixed line ends: LF
+    let c = inspect::read_cells("a\r\nb\n", "f.csv").unwrap();
+    assert!(!c.bom && !c.crlf);
+}
+
+#[test]
+fn stray_quotes_refused() {
+    let msg = "f.csv: quotes the table editor cannot read safely; use edit --text f.csv";
+    for bad in ["n,len,q\npipe,12\" long,3\n", "a,5\" x, 3\",b\n", "\"ab\"c,d\n", "a,\"open\n"] {
+        assert_eq!(inspect::read_cells(bad, "f.csv").err().as_deref(), Some(msg), "{bad:?}");
+    }
+    assert!(inspect::read_cells("\"a\",\"\"\n\"b\"\"c\",d", "f.csv").is_ok());
 }
 
 #[test]
 fn read_cells_limits() {
-    assert_eq!(inspect::read_cells("").unwrap().1.len(), 0);
-    assert_eq!(inspect::read_cells("\u{feff}a,b\r\n1,2\r\n").unwrap().1, t(&[&["a", "b"], &["1", "2"]]));
+    assert_eq!(inspect::read_cells("", "f.csv").unwrap().rows.len(), 0);
     // 1,000 rows of 1,000 cells, plus the header row: one row too many
     let line = vec!["x"; 1000].join(",") + "\n";
-    assert!(inspect::read_cells(&line.repeat(1000)).is_ok());
-    let e = inspect::read_cells(&line.repeat(1001)).err().unwrap();
-    assert!(e.contains("1000000 cells"), "{e}");
+    assert!(inspect::read_cells(&line.repeat(1000), "f.csv").is_ok());
+    let e = inspect::read_cells(&line.repeat(1001), "f.csv").err().unwrap();
+    assert_eq!(e, "f.csv: more than 1,000,000 cells; too big for the table editor");
     // ragged rows count at the widest row
     let mut ragged = vec!["x"; 2000].join(",") + "\n";
     ragged.push_str(&"y\n".repeat(500));
-    assert!(inspect::read_cells(&ragged).is_err());
+    assert!(inspect::read_cells(&ragged, "f.csv").is_err());
+}
+
+#[test]
+fn cell_limit_on_insert() {
+    let row: Vec<String> = (0..1000).map(|_| String::new()).collect();
+    let mut x = Grid::new(vec![row; 1000], 80, 10);
+    x.key(Key::Ctrl('n'));
+    assert_eq!(x.rows().len(), 1000);
+    assert!(x.status().contains("1,000,000"), "{}", x.status());
+    x.key(Key::Ctrl('r'));
+    assert_eq!(x.rows()[0].len(), 1000);
+    assert!(!x.modified());
+    x.key(Key::Right); // the note goes with the next key
+    assert!(!x.status().contains("1,000,000"));
+}
+
+#[test]
+fn save_and_quit_mid_edit() {
+    let mut x = abc();
+    x.key(Key::Enter);
+    typ(&mut x, "9");
+    assert!(matches!(x.key(Key::Save), Effect::Save)); // commits, then saves
+    assert_eq!(x.rows()[1][0], "19");
+    x.mark_saved();
+    x.key(Key::Enter);
+    typ(&mut x, "z");
+    assert!(matches!(x.key(Key::Quit), Effect::Quit)); // edit dropped, nothing unsaved
+    assert_eq!(x.rows()[1][0], "19");
+    x.key(Key::Ctrl('n'));
+    x.key(Key::Enter);
+    assert!(matches!(x.key(Key::Quit), Effect::AskSave));
 }

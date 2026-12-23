@@ -738,7 +738,7 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
 fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     let (as_text, path) = match *args {
         ["--text", p] => (true, p),
-        [p] => (false, p),
+        [p] if p != "--text" => (false, p),
         _ => return Err("usage: edit [--text] FILE".to_string()),
     };
     let table = !as_text && path.to_lowercase().ends_with(".csv");
@@ -775,7 +775,7 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{path}: {e}")),
     };
-    let cells = if table { Some(inspect::read_cells(&text).map_err(|e| format!("{path}: {e}{bigger}"))?) } else { None };
+    let cells = if table { Some(inspect::read_cells(&text, path)?) } else { None };
     if !sys::raw(true) {
         return Err("edit needs the console".to_string());
     }
@@ -784,9 +784,10 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     mice.rescan();
     out("\x1b[?1049h");
     match cells {
-        Some((delim, cells)) => {
-            let mut g = grid::Grid::new(cells, cols as usize - 1, rows as usize);
-            grid_loop(sh, &real, delim, &mut g, &mut mice);
+        Some(c) => {
+            let shape = (c.delimiter, c.bom, c.crlf);
+            let mut g = grid::Grid::new(c.rows, cols as usize - 1, rows as usize);
+            grid_loop(sh, &real, shape, &mut g, &mut mice);
         }
         None => {
             let mut ed = editor::Editor::new(&text, rows - 1, cols);
@@ -932,8 +933,8 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
 }
 
 /// The table editor's loop: keys as in `edit_loop`; the console's size is checked before each frame.
-/// Saves write RFC 4180 CSV with the file's own delimiter. `real` is the file saved.
-fn grid_loop(sh: &mut Shell, real: &str, delim: char, g: &mut grid::Grid, m: &mut Mice) {
+/// Saves write RFC 4180 CSV with the file's own delimiter, BOM and line ends (`shape`). `real` is the file saved.
+fn grid_loop(sh: &mut Shell, real: &str, shape: (char, bool, bool), g: &mut grid::Grid, m: &mut Mice) {
     let mut pend: Vec<u8> = Vec::new();
     let mut msg: Option<String> = None;
     let mut size = (0usize, 0usize);
@@ -957,12 +958,12 @@ fn grid_loop(sh: &mut Shell, real: &str, delim: char, g: &mut grid::Grid, m: &mu
         }
         match g.key(k) {
             editor::Effect::Quit => return,
-            editor::Effect::Save => msg = Some(grid_save(sh, real, delim, g)),
+            editor::Effect::Save => msg = Some(grid_save(sh, real, shape, g)),
             editor::Effect::AskSave => {
                 grid_draw(g, Some("Save changes? (y/n/Esc)"), size);
                 match next_ev(m, &mut pend) {
                     Ev::Key(editor::Key::Char('y' | 'Y')) => {
-                        let said = grid_save(sh, real, delim, g);
+                        let said = grid_save(sh, real, shape, g);
                         if !g.modified() { return; }
                         msg = Some(said); // the save failed: stay, with the error shown
                     }
@@ -985,8 +986,8 @@ fn grid_draw(g: &grid::Grid, msg: Option<&str>, (cols, rows): (usize, usize)) {
     out(&s);
 }
 
-fn grid_save(sh: &mut Shell, path: &str, delim: char, g: &mut grid::Grid) -> String {
-    let text: String = g.rows().iter().map(|r| format::csv_line(r, delim)).collect();
+fn grid_save(sh: &mut Shell, path: &str, (delim, bom, crlf): (char, bool, bool), g: &mut grid::Grid) -> String {
+    let text = format::csv_table(g.rows(), delim, bom, crlf);
     match journal_save(sh, path, &text) {
         Ok(said) => {
             g.mark_saved();

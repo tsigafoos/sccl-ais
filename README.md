@@ -375,11 +375,14 @@ only: no formulas, types, sorting, find or formatting.
 | Ctrl+S, Ctrl+Q | save and quit, as in `edit` (quit asks once if unsaved) |
 
 A column shows at most 24 chars, cut with `…`; the cell keeps its full text, and wide tables scroll sideways.
-Control characters show as `?` and are stored unchanged. Limits: 1 MiB and 1,000,000 cells (rows × widest
-row); bigger files are refused with a pointer to `ais query`. A save writes RFC 4180 CSV with the file's own
-delimiter (`,` `;` tab or `|`), quoting only cells that need it, through the same journaled save as `edit`, so
-the file mode is kept and `undo` reverts it. A BOM is dropped and CRLF line ends become LF; ragged rows are
-padded to the widest, and a quoted cell may hold line breaks. The Agent cannot use it, as with `edit`.
+Control characters show as `?` and are stored unchanged. Limits: 1 MiB (bigger files are refused with a
+pointer to `ais query`) and 1,000,000 cells (rows × widest row); ^N and ^R refuse to grow past that. A save
+writes RFC 4180 CSV with the file's own delimiter (`,` `;` tab or `|`), quoting only cells that need it,
+through the same journaled save as `edit`, so the file mode is kept and `undo` reverts it. A BOM is kept, and
+CRLF line ends are kept when every record had them (else LF). Ragged rows are padded to the widest, a quoted
+cell may hold line breaks, and blank lines and rows of empty cells are not saved (readers skip them). A stray
+quote (a `"` inside a field, text after a closing quote, or a quote never closed) is refused: open such a file
+with `edit --text`. The Agent cannot use it, as with `edit`.
 
 ## AIS (Agent in Shell)
 

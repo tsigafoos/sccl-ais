@@ -25,6 +25,29 @@ pub fn csv(o: &Outcome) -> String {
     s
 }
 
+/// The table editor's save: `rows` (row 0 the header) as CSV with `delim`, a BOM and CRLF line ends
+/// if the file had them. Data rows whose cells are all empty are left out, as readers skip blank
+/// lines; a table with nothing in it at all is the empty file.
+pub fn csv_table(rows: &[Vec<String>], delim: char, bom: bool, crlf: bool) -> String {
+    let full = |r: &Vec<String>| r.iter().any(|c| !c.is_empty());
+    if !rows.iter().any(full) {
+        return String::new();
+    }
+    let mut s = String::from(if bom { "\u{feff}" } else { "" });
+    for (i, r) in rows.iter().enumerate() {
+        if i == 0 || full(r) {
+            let l = csv_line(r, delim);
+            if crlf {
+                s.push_str(l.strip_suffix('\n').unwrap_or(&l));
+                s.push_str("\r\n");
+            } else {
+                s.push_str(&l);
+            }
+        }
+    }
+    s
+}
+
 /// One CSV line ending in `\n`: cells joined by `delim`, quoted only when they hold it, a quote or a line break.
 pub fn csv_line(cells: &[String], delim: char) -> String {
     let field = |v: &str| if v.contains([delim, '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() };

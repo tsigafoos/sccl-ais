@@ -7,6 +7,11 @@ use crate::editor::{Effect, Key};
 /// A column shows at most this many chars; longer text is cut with `…` (the cell keeps it all).
 const CELL: usize = 24;
 
+/// The most cells (rows, header included, × columns) ^N and ^R grow the table to: PID 1 has 457 MiB.
+const MAX_CELLS: usize = 1_000_000;
+
+const FULL: &str = "not added: the table editor holds at most 1,000,000 cells";
+
 const HELP: &str = "^S save  ^Q quit  Enter edit  Esc cancel  ^N row+  ^D row-  ^R col+  ^K col-  ^E rename";
 
 /// The cells and the view. `r` is the cursor's row in `rows` (1 or more: never the header), `c` its
@@ -25,6 +30,8 @@ pub struct Grid {
     edit: Option<String>,
     /// The edit is on the cursor column's header cell (^E).
     header: bool,
+    /// A refusal shown on the status line until the next key.
+    note: Option<&'static str>,
 }
 
 /// Chars of `s`, counted no further than one past a column, so a 1 MiB cell costs nothing.
@@ -114,6 +121,7 @@ impl Grid {
             modified: false,
             edit: None,
             header: false,
+            note: None,
         };
         g.resize(width, height);
         g
@@ -240,9 +248,19 @@ impl Grid {
     /// Apply one key; the effect says what the caller must do next.
     #[never_panics]
     pub fn key(&mut self, k: Key) -> Effect {
+        self.note = None;
         if self.edit.is_some() {
-            // Mid-edit only text, Backspace, Enter and Esc count.
+            // Mid-edit only text, Backspace, Enter, Esc, ^S (commit, then save) and ^Q (drop, then quit).
             match k {
+                Key::Save => {
+                    self.commit();
+                    return Effect::Save;
+                }
+                Key::Quit => {
+                    self.edit = None;
+                    self.header = false;
+                    return if self.modified { Effect::AskSave } else { Effect::Quit };
+                }
                 Key::Char(ch) => {
                     if let Some(b) = self.edit.as_mut() {
                         b.push(ch);
@@ -327,7 +345,9 @@ impl Grid {
             }
             Key::Ctrl('n') => {
                 let at = self.r.saturating_add(1);
-                if at <= self.rows.len() {
+                if self.rows.len().saturating_add(1).saturating_mul(self.cols) > MAX_CELLS {
+                    self.note = Some(FULL);
+                } else if at <= self.rows.len() {
                     self.rows.insert(at, blank(self.cols));
                     self.r = at;
                     self.modified = true;
@@ -339,15 +359,19 @@ impl Grid {
                 Effect::None
             }
             Key::Ctrl('r') => {
-                let at = self.c.saturating_add(1);
-                for row in self.rows.iter_mut() {
-                    if at <= row.len() {
-                        row.insert(at, String::new());
+                if self.rows.len().saturating_mul(self.cols.saturating_add(1)) > MAX_CELLS {
+                    self.note = Some(FULL);
+                } else {
+                    let at = self.c.saturating_add(1);
+                    for row in self.rows.iter_mut() {
+                        if at <= row.len() {
+                            row.insert(at, String::new());
+                        }
                     }
+                    self.cols = self.cols.saturating_add(1);
+                    self.c = at;
+                    self.modified = true;
                 }
-                self.cols = self.cols.saturating_add(1);
-                self.c = at;
-                self.modified = true;
                 Effect::None
             }
             Key::Ctrl('k') => {
@@ -373,6 +397,9 @@ impl Grid {
     /// `ROW r/R  COL c/C  name  [modified]`, or the text being typed; clipped to the width.
     #[never_panics]
     pub fn status(&self) -> String {
+        if let Some(n) = self.note {
+            return fit(n, self.width);
+        }
         let name = shown(self.cell(0, self.c));
         if let Some(b) = &self.edit {
             let head = format!("EDIT {name}: ");
