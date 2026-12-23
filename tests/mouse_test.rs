@@ -71,8 +71,9 @@ fn touchpad_first_contact_moves_nothing() {
     assert!(matches!(syn(&mut m), Action::None));
     m.feed(ev(1, 0x14a, 1));
     m.feed(ev(3, 0, 100)); // a new finger: a jump again moves nothing
-    assert!(matches!(syn(&mut m), Action::None));
     m.feed(ev(3, 1, 400));
+    assert!(matches!(syn(&mut m), Action::None));
+    assert!(matches!(syn(&mut m), Action::None));
     m.feed(ev(3, 1, 350)); // -50/500 of half of 25 rows = -1.25 rows
     assert!(matches!(syn(&mut m), Action::Pointer { x: 43, y: 12 }));
 }
@@ -116,5 +117,59 @@ fn extreme_values_clamp() {
     syn(&mut m);
     m.feed(ev(3, 0, i32::MAX));
     m.feed(ev(3, 1, i32::MIN));
+    // x: the full range moves half the screen (+40 cells from 1); y: inverted range gives range 1, so a huge jump clamps.
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 41, y: 1 }));
+}
+
+#[test]
+fn slow_touchpad_strokes_add_up() {
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 0, 4000);
+    m.feed(ev(1, 0x14a, 1));
+    m.feed(ev(3, 0, 1000));
     syn(&mut m);
+    // 6 counts alone is 0 sixteenths (6*640/4000); 100 of them is 600*640/4000 = 96 sixteenths = 6 cells.
+    let mut x = 1000;
+    let mut cx = 41;
+    for _ in 0..100 { x += 6; m.feed(ev(3, 0, x)); if let Action::Pointer { x: px, .. } = syn(&mut m) { cx = px; } }
+    assert_eq!(cx, 47);
+    m.feed(ev(3, 0, x));
+    m.feed(ev(2, 0, 0));
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(3, 0, x + 6));
+    assert!(matches!(syn(&mut m), Action::None));
+}
+
+#[test]
+fn abs_before_touch_in_one_frame() {
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 0, 1000);
+    m.feed(ev(3, 0, 100));
+    m.feed(ev(1, 0x14a, 1));
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(3, 0, 150));
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 43, y: 13 }));
+}
+
+#[test]
+fn left_up_without_down_is_none() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x110, 0));
+    assert!(matches!(syn(&mut m), Action::None));
+}
+
+#[test]
+fn zero_screen_and_flat_abs_range() {
+    let mut z = Mouse::new(0, 0);
+    assert!(matches!(rel(&mut z, 500, 500), Action::None));
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 5, 5);
+    m.set_abs_range(1, 9, 3);
+    m.feed(ev(1, 0x14a, 1));
+    m.feed(ev(3, 0, 0));
+    m.feed(ev(3, 1, 0));
+    syn(&mut m);
+    m.feed(ev(3, 0, 1000));
+    m.feed(ev(3, 1, -1000));
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 80, y: 1 }));
 }

@@ -42,6 +42,10 @@ pub struct Mouse {
     touching: bool,
     prev_x: Option<i32>,
     prev_y: Option<i32>,
+    rem_x: i64,
+    rem_y: i64,
+    pend_x: Option<i32>,
+    pend_y: Option<i32>,
     x_min: i32,
     x_max: i32,
     y_min: i32,
@@ -66,7 +70,7 @@ impl Mouse {
             last_x: cell(px), last_y: cell(py),
             left: false, start_x: 1, start_y: 1,
             paste: false, left_changed: false, touching: false,
-            prev_x: None, prev_y: None,
+            prev_x: None, prev_y: None, rem_x: 0, rem_y: 0, pend_x: None, pend_y: None,
             x_min: 0, x_max: 1, y_min: 0, y_max: 1,
         }
     }
@@ -97,8 +101,11 @@ impl Mouse {
         let prev = if axis == 0 { self.prev_x } else { self.prev_y };
         if axis == 0 { self.prev_x = Some(v); } else { self.prev_y = Some(v); }
         if let Some(p) = prev {
-            let d = (v as i64 - p as i64).saturating_mul(size * 8) / range;
-            if axis == 0 { self.shift(d, 0); } else { self.shift(0, d); }
+            // Keep the division remainder (in 1/range sixteenths) so slow strokes still add up.
+            let rem = if axis == 0 { self.rem_x } else { self.rem_y };
+            let acc = (v as i64 - p as i64).saturating_mul(size * 8).saturating_add(rem);
+            let d = acc / range;
+            if axis == 0 { self.rem_x = acc % range; self.shift(d, 0); } else { self.rem_y = acc % range; self.shift(0, d); }
         }
     }
 
@@ -112,13 +119,16 @@ impl Mouse {
             let d = (v as i64) * 2;
             if e.code == 0 { self.shift(d, 0); } else if e.code == 1 { self.shift(0, d); }
         } else if e.kind == EV_ABS {
-            if self.touching && e.code <= 1 { self.touch_move(e.code, v); }
+            // Applied at SYN, so the order of ABS and BTN_TOUCH within a frame does not matter.
+            if e.code == 0 { self.pend_x = Some(v); } else if e.code == 1 { self.pend_y = Some(v); }
         } else if e.kind == EV_KEY {
             let down = v != 0;
             if e.code == BTN_TOUCH {
                 self.touching = down;
                 self.prev_x = None;
                 self.prev_y = None;
+                self.rem_x = 0;
+                self.rem_y = 0;
             } else if e.code == BTN_LEFT {
                 if down != self.left {
                     self.left = down;
@@ -139,6 +149,11 @@ impl Mouse {
 
     #[never_panics]
     fn frame(&mut self) -> Action {
+        let (ax, ay) = (self.pend_x.take(), self.pend_y.take());
+        if self.touching {
+            if let Some(v) = ax { self.touch_move(0, v); }
+            if let Some(v) = ay { self.touch_move(1, v); }
+        }
         let (x, y) = (cell(self.px), cell(self.py));
         let moved = x != self.last_x || y != self.last_y;
         let changed = self.left_changed;
@@ -148,6 +163,7 @@ impl Mouse {
         self.left_changed = false;
         self.paste = false;
         if paste {
+            // Paste wins over a left release in the same frame; the final Select is dropped on purpose.
             Action::Paste
         } else if changed || (self.left && moved) {
             Action::Select { xs: self.start_x, ys: self.start_y, xe: x, ye: y }
