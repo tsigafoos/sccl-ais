@@ -973,14 +973,16 @@ fn deliver(o: &transform::Outcome, r: &transform::Recipe, recipe: (&str, &str), 
     journal.push(format!("ais {} ({} bytes)", args.join(" "), text.len()), vec![change]);
     let sum = seal::hex(&seal::sha256(text.as_bytes()));
     // From a pipe, `src` hashes the CSV the previous stage sent, not FILE's bytes: say so.
-    let from = if piped(args) { format!("pipe:{file}") } else { file.to_string() };
+    // Absolute, so trace finds the files again from any working directory (a source ref stays NAME@N).
+    let from = if piped(args) { format!("pipe:{file}") } else if sources::parse_ref(file).is_some() { file.to_string() } else { undo::absolute(file) };
+    let abs = undo::absolute(out);
     let time = format!("{}T{}Z", zones::ymd(now() as i64), trail::hhmm(now()));
-    let mut receipt = format!("{time} {out} {fmt} rows={} held={} sha256={} from={} sha256={}", o.rows.len(), held, sum, from, src);
+    let mut receipt = format!("{time} {abs} {fmt} rows={} held={} sha256={} from={} sha256={}", o.rows.len(), held, sum, from, src);
     println!("DELIVERED {out}  {fmt}  {} rows  held {held}", o.rows.len());
     println!("sha256 {sum}");
     if fs::metadata(vault::ROOT).map(|m| m.is_dir()).unwrap_or(false) {
         // Lineage for `ais trace`; the delivery stands even if it can't be kept.
-        let head = lineage::Head { out: out.to_string(), out_sha256: sum.clone(), from: from.clone(), src_sha256: src.to_string(),
+        let head = lineage::Head { out: abs.clone(), out_sha256: sum.clone(), from: from.clone(), src_sha256: src.to_string(),
             recipe: recipe.0.to_string(), recipe_sha256: recipe.1.to_string(), time, private: r.private.clone() };
         match lineage_io::write(vault::ROOT, &lineage_io::record(o, r, head)) {
             Ok(true) => receipt.push_str(&format!(" lineage={sum}")),

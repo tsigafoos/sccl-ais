@@ -136,7 +136,10 @@ fn receipts() {
     assert_eq!(r.src_sha256, src);
     let big = format!("2026-12-23T10:05Z o.csv csv rows=3 held=0 sha256={sha} from=a.csv sha256={src} lineage=-");
     assert_eq!(receipt_fields(&big).unwrap().lineage, "-");
-    for bad in ["", "junk", "2026 o.csv csv rows=3", &format!("t o csv rows=1 held=0 sha256={sha} from=a.csv"), &format!("t o csv held=0 sha256={sha} from=a sha256={src}")] {
+    let up = sha.to_uppercase();
+    for bad in ["", "junk", "2026 o.csv csv rows=3", &format!("t o csv rows=1 held=0 sha256={sha} from=a.csv"), &format!("t o csv held=0 sha256={sha} from=a sha256={src}"),
+        &format!("t o csv rows=1 held=0 sha256={up} from=a sha256={src}"), &format!("t o csv rows=1 held=0 sha256=abc from=a sha256={src}"),
+        &format!("t o csv rows=1 held=0 sha256={sha} from=a sha256={src} lineage=../../x")] {
         assert_eq!(receipt_fields(bad), None, "{bad}");
     }
 }
@@ -148,4 +151,22 @@ fn steps() {
     assert_eq!(steps_for(&ren, "dmy", "auto", "blank", "date", "date", false), Vec::<String>::new());
     assert_eq!(steps_for(&[], "auto", "comma", "keep", "price", "decimal", true), vec![s("locale comma"), s("na keep"), s("type decimal")]);
     assert_eq!(steps_for(&[], "auto", "auto", "blank", "ok", "boolean", true), vec![s("na blank"), s("type boolean")]);
+}
+
+#[test]
+fn shas_checked() {
+    assert!(sha_ok(&"0a".repeat(32), false));
+    assert!(sha_ok("", true));
+    for bad in ["", "ab", &"AB".repeat(32), &"g0".repeat(32), &"a".repeat(65)] {
+        assert!(!sha_ok(bad, false), "{bad}");
+    }
+    let good = sample();
+    for f in [|h: &mut Head| h.out_sha256 = "x".into(), |h: &mut Head| h.src_sha256 = "AB".repeat(32), |h: &mut Head| h.src_sha256.clear(),
+        |h: &mut Head| h.recipe_sha256.clear(), |h: &mut Head| h.recipe_sha256 = "../x".into()] {
+        let mut l = good.clone();
+        f(&mut l.head);
+        assert_eq!(parse(&to_text(&l)), None);
+        assert_eq!(parse_head(to_text(&l).lines().next().unwrap()), None);
+    }
+    assert_eq!(parse_head(to_text(&good).lines().next().unwrap()), Some(good.head.clone()));
 }

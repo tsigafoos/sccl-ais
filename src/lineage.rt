@@ -3,8 +3,9 @@
 //! Record lines are read by a small parser for exactly the flat objects `to_text` writes, not by
 //! json::parse, so that every function here is proven never to panic. The I/O is in lineage_io.rt.
 
-/// Line 1: the delivery. `private` is every source column the recipe made private, so trace can
-/// withhold them in the source row (inspect finds the others again from the source).
+/// Line 1: the delivery. `private` is every column made private: the recipe's (source names) and
+/// the restricted output columns, so trace neither shows them in the source row nor confirms a
+/// value found in them.
 #[derive(Debug, Clone, PartialEq, Drop)]
 pub struct Head {
     pub out: String,
@@ -424,26 +425,44 @@ fn raw_line(line: &str) -> Option<Raw> {
     Some(r)
 }
 
+/// True for 64 lowercase hex digits (a sha256 as `seal::hex` writes it), or for "" when `empty` allows it.
+#[never_panics]
+pub fn sha_ok(s: &str, empty: bool) -> bool {
+    if s.is_empty() {
+        return empty;
+    }
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// The head of a record from its first line, or None if it is not a well-formed head
+/// (both sha256 fields 64 lowercase hex; the recipe's too, or empty with no recipe).
+#[never_panics]
+pub fn parse_head(line: &str) -> Option<Head> {
+    let h = raw_line(line)?;
+    if h.seen != HEAD_KEYS || h.kind != "head" || !sha_ok(&h.out_sha256, false) || !sha_ok(&h.src_sha256, false)
+        || !sha_ok(&h.recipe_sha256, h.recipe.is_empty())
+    {
+        return None;
+    }
+    Some(Head {
+        out: h.out,
+        out_sha256: h.out_sha256,
+        from: h.from,
+        src_sha256: h.src_sha256,
+        recipe: h.recipe,
+        recipe_sha256: h.recipe_sha256,
+        time: h.time,
+        private: h.private,
+    })
+}
+
 /// The record in `text`, or None if the first line is not a head or any line is malformed
 /// (rows lines must follow on: each `start` one past the rows so far).
 #[never_panics]
 pub fn parse(text: &str) -> Option<Lineage> {
     let mut lines = text.lines();
-    let h = raw_line(lines.next()?)?;
-    if h.seen != HEAD_KEYS || h.kind != "head" {
-        return None;
-    }
     let mut l = Lineage {
-        head: Head {
-            out: h.out,
-            out_sha256: h.out_sha256,
-            from: h.from,
-            src_sha256: h.src_sha256,
-            recipe: h.recipe,
-            recipe_sha256: h.recipe_sha256,
-            time: h.time,
-            private: h.private,
-        },
+        head: parse_head(lines.next()?)?,
         cols: Vec::new(),
         cells: Vec::new(),
         rows: Vec::new(),
@@ -522,7 +541,8 @@ pub fn receipt_fields(line: &str) -> Option<Receipt> {
         _ => (after, ""),
     };
     let (from, src_sha256) = after.rsplit_once(" sha256=")?;
-    if time.is_empty() || out.is_empty() || out_sha256.contains(' ') || src_sha256.contains(' ') {
+    // The lineage field names a file: only a sha256, or `-` (too big; only the head was kept).
+    if time.is_empty() || out.is_empty() || !sha_ok(out_sha256, false) || !sha_ok(src_sha256, false) || !(lineage == "-" || sha_ok(lineage, true)) {
         return None;
     }
     Some(Receipt {

@@ -155,7 +155,11 @@ fn too_big() {
     for i in 0..700_000 { big.push_str(&format!("{}\n", 1_000_000 + i)); }
     fs::write(&a, &big).unwrap();
     let out = deliver(&d, &a, &a, big.as_bytes(), &Recipe::default(), ("", ""), "big.csv", "csv");
-    assert_eq!(fs::read_dir(format!("{d}/vault/lineage")).map(|r| r.count()).unwrap_or(0), 0);
+    // Only the head is kept, so trace still knows the private columns.
+    let sum = sha(&fs::read(&out).unwrap());
+    let rec = fs::read_to_string(format!("{d}/vault/lineage/{sum}.jsonl")).unwrap();
+    assert_eq!(rec.lines().count(), 1);
+    assert!(rec.starts_with("{\"kind\":\"head\""));
     let t = lineage_io::trace(&format!("{d}/vault"), "1000000").unwrap();
     assert_eq!(t, format!("1000000 in {out}  row 1  column n   (delivered {T}, sha256 {})\n  no lineage recorded (too big)\n", &sha(&fs::read(&out).unwrap())[..12]));
 }
@@ -194,6 +198,54 @@ fn record_replaced() {
     deliver(&d, &b, &b, SRC.as_bytes(), &recipe(), ("", ""), "o2.csv", "csv");
     let t = lineage_io::trace(&format!("{d}/vault"), "A1").unwrap();
     assert!(t.contains(&format!("  source  {b}  row 1   sha256 ok\n")), "{t}");
-    assert!(t.contains(&format!("A1 in {o1}  row 1  column sku   (delivered {T}, sha256 ")), "{t}");
-    assert!(t.ends_with("  lineage record replaced by a later delivery\n"), "{t}");
+    assert!(!t.contains(&format!("A1 in {o1}")), "{t}");
+    assert!(t.ends_with(&format!("{o1}: lineage record replaced by a later delivery; not searched\n")), "{t}");
+}
+
+#[test]
+fn private_column_not_confirmed() {
+    let (d, _) = scratch("private");
+    let a = format!("{d}/a.csv");
+    // `email` is private by name; `who` only by the recipe, renamed to `buyer` on the way out.
+    let src = "sku,email,who\nA1,a@x.org,ann\nB2,b@x.org,A1\n";
+    fs::write(&a, src).unwrap();
+    let mut r = Recipe::default();
+    r.set("private", "who").unwrap();
+    r.set("rename", "who:buyer").unwrap();
+    deliver(&d, &a, &a, src.as_bytes(), &r, ("", ""), "o.csv", "csv");
+    let v = format!("{d}/vault");
+    assert_eq!(lineage_io::trace(&v, "a@x.org").unwrap(), "a@x.org: in a private column; not traced\n");
+    assert_eq!(lineage_io::trace(&v, "ann").unwrap(), "ann: in a private column; not traced\n");
+    // A1 is in sku (traced) and in the private buyer column (not counted, never named).
+    let t = lineage_io::trace(&v, "A1").unwrap();
+    assert_eq!(t.matches(" in ").count(), 1, "{t}");
+    assert!(t.contains("column sku"), "{t}");
+    assert!(!t.contains("buyer"), "{t}");
+    assert!(t.contains("  cells   sku=A1  email=(withheld)  who=(withheld)\n"), "{t}");
+}
+
+#[test]
+fn paths_missing_and_too_big() {
+    let (d, _) = scratch("paths");
+    let a = format!("{d}/a.csv");
+    fs::write(&a, SRC).unwrap();
+    let out = deliver(&d, &a, &a, SRC.as_bytes(), &recipe(), ("", ""), "o.csv", "csv");
+    fs::remove_file(&a).unwrap();
+    let v = format!("{d}/vault");
+    let t = lineage_io::trace(&v, "A1").unwrap();
+    assert!(t.contains(&format!("  source  {a}  row 1   missing\n")), "{t}");
+    fs::remove_file(&out).unwrap();
+    assert_eq!(lineage_io::trace(&v, "A1").unwrap(), format!("A1: not found in delivered outputs (newest 200 receipts)\n{out} missing; skipped\n"));
+    // An older receipt with a relative path.
+    let log = format!("{v}/receipts.log");
+    let mut all = fs::read_to_string(&log).unwrap();
+    all.push_str(&format!("{T} o.csv csv rows=1 held=0 sha256={} from=a.csv sha256={}\n", "ab".repeat(32), "cd".repeat(32)));
+    fs::write(&log, all).unwrap();
+    assert!(lineage_io::trace(&v, "A1").unwrap().contains("o.csv: relative path from an older receipt; not checked\n"));
+    // A JSON array output past the JSON reader's 2 MiB.
+    let mut big = String::from("n,k\n");
+    for i in 0..100_000 { big.push_str(&format!("{},abcdefghij\n", 1_000_000 + i)); }
+    fs::write(&a, &big).unwrap();
+    let j = deliver(&d, &a, &a, big.as_bytes(), &Recipe::default(), ("", ""), "big.json", "json");
+    assert!(lineage_io::trace(&v, "abcdefghij").unwrap().contains(&format!("{j} not searched (too big for trace)\n")));
 }

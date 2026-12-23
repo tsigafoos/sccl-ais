@@ -196,7 +196,7 @@ pub fn boolean(s: &str) -> bool {
 
 // ---- inference ---------------------------------------------------------------------
 
-fn restricted_name(name: &str) -> bool {
+pub fn restricted_name(name: &str) -> bool {
     let n = name.to_lowercase();
     ["note", "comment", "private", "internal", "email", "phone", "ssn", "password", "secret"].iter().any(|w| n.contains(w))
 }
