@@ -1269,7 +1269,9 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
     let mut input = String::new();
     let mut notes = String::new();
     // Later stages name their source after the pipe's first FILE (`ais query FILE ..`).
-    let src = stages.first().and_then(|s| s.get(2)).map(|f| f.as_str()).unwrap_or("--stdin");
+    // A source ref is named by its number (`p@latest` -> `p@3`), as `read_data` names it.
+    let src_label = sources_io::label(vault::ROOT, stages.first().and_then(|s| s.get(2)).map(|f| f.as_str()).unwrap_or("--stdin"));
+    let src = src_label.as_str();
     for (i, s) in stages.iter().enumerate() {
         let args: Vec<&str> = s.iter().skip(1).map(|w| w.as_str()).collect();
         let what = format!("stage {} (ais {})", i + 1, args.first().copied().unwrap_or(""));

@@ -611,7 +611,7 @@ fn inspect_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, 
 fn read_data(file: &str, input: Option<(&str, Vec<u8>)>) -> Result<(String, Vec<u8>), String> {
     const MAX: u64 = 64 * 1024 * 1024;
     if file == "--stdin" { return input.map(|(n, b)| (n.to_string(), b)).ok_or_else(|| "--stdin needs a pipe".to_string()); }
-    if let Some((name, rev)) = sources::parse_ref(file) { return sources_io::resolve(vault::ROOT, &name, &rev); }
+    if let Some(r) = sources_io::read_ref(vault::ROOT, file) { return r; }
     let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
     if len > MAX { return Err(format!("{file}: {len} bytes; at most 64 MiB")); }
     fs::read(file).map(|b| (file.to_string(), b)).map_err(|e| format!("{file}: {e}"))
@@ -733,11 +733,13 @@ struct JoinSide { header: Vec<String>, types: Vec<&'static str>, rows: Vec<Vec<S
 /// Reads one input of a join or diff. `used_bytes` and `used_cells` are what the other input already took: the two
 /// share 64 MiB and 1,000,000 cells. The raw bytes and the CSV copy are freed before this returns.
 fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str], used_bytes: u64, used_cells: usize) -> Result<JoinSide, String> {
-    let size = if file == "--stdin" { input.as_ref().map_or(0, |i| i.1.len() as u64) } else { fs::metadata(file).map_or(0, |m| m.len()) };
+    let size = if file == "--stdin" { input.as_ref().map_or(0, |i| i.1.len() as u64) } else { sources_io::ref_size(vault::ROOT, file).unwrap_or_else(|| fs::metadata(file).map_or(0, |m| m.len())) };
     join::bytes_ok(used_bytes, size)?;
     let (label, raw) = read_data(file, input)?;
     let file = label.as_str();
     let bytes = raw.len() as u64;
+    // Again on what was read: a file that grew, or a source ref, cannot pass the shared budget.
+    join::bytes_ok(used_bytes, bytes)?;
     let (csv, notes, member) = as_csv(&raw, file, args)?;
     let mut r = transform::Recipe::default();
     if piped(args) { r.delimiter = Some(','); }

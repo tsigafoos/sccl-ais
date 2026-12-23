@@ -3,9 +3,10 @@
 //! Writes go through the undo journal, so `undo` reverts an `add`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 
 use crate::inspect;
+use crate::join::shown_key as shown;
 use crate::records;
 use crate::seal;
 use crate::sources::{self, Entry, Rev};
@@ -13,23 +14,44 @@ use crate::undo::{self, Change};
 
 /// The most a source file may hold (as `read_data`).
 const MAX: u64 = 64 * 1024 * 1024;
+/// The most an index.jsonl may hold.
+const MAX_INDEX: u64 = 4 * 1024 * 1024;
 
-/// VAULT/sources, or the error when there is no vault.
+/// VAULT/sources, or the error when the vault is not mounted. Mounted means VAULT/ais.conf is there,
+/// the same test as `ais::configured`: an unmounted /vault is an empty folder on the RAM rootfs.
 fn root(vault: &str) -> Result<String, String> {
-    if !fs::metadata(vault).map(|m| m.is_dir()).unwrap_or(false) {
+    if !fs::metadata(format!("{vault}/ais.conf")).map(|m| m.is_file()).unwrap_or(false) {
         return Err("sources need the vault".to_string());
     }
     Ok(format!("{vault}/sources"))
 }
 
-/// The text of NAME's index.jsonl, empty if there is none yet.
+/// A regular file's bytes, at most `max`: one open, checked on the handle (a symlink to a device or
+/// a FIFO is refused), and read with a bound so a file that grows meanwhile cannot pass the cap.
+fn read_capped(path: &str, label: &str, max: u64) -> Result<Vec<u8>, String> {
+    let f = fs::File::open(path).map_err(|e| format!("{label}: {e}"))?;
+    let md = f.metadata().map_err(|e| format!("{label}: {e}"))?;
+    if !md.is_file() {
+        return Err(format!("{label}: not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("{label}: more than {} MiB; at most {} MiB", max / (1024 * 1024), max / (1024 * 1024)));
+    }
+    Ok(bytes)
+}
+
+/// The text of NAME's index.jsonl (at most 4 MiB, UTF-8), empty if there is none yet.
 fn index_text(root: &str, name: &str) -> Result<String, String> {
     let path = format!("{root}/{name}/index.jsonl");
-    match fs::read_to_string(&path) {
-        Ok(t) => Ok(t),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("{path}: {e}")),
+    if let Err(e) = fs::symlink_metadata(&path) {
+        if e.kind() == io::ErrorKind::NotFound {
+            return Ok(String::new());
+        }
     }
+    let bytes = read_capped(&path, &path, MAX_INDEX)?;
+    String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8"))
 }
 
 fn short(sha: &str) -> &str {
@@ -59,14 +81,11 @@ pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::
         return Err(format!("{name}: a source name is 1-64 of a-z, 0-9, _ and -, starting with a letter or digit"));
     }
     let root = root(vault)?;
-    let md = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?;
-    if !md.is_file() {
-        return Err(format!("{file}: not a regular file"));
+    // A secret stays out of the sources, so no `NAME@rev` can show it to the Agent.
+    if undo::secret_path(file) {
+        return Err(format!("{file}: a secret; it can't be a source"));
     }
-    if md.len() > MAX {
-        return Err(format!("{file}: {} bytes; at most 64 MiB", md.len()));
-    }
-    let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let bytes = read_capped(file, file, MAX)?;
     let sha = seal::hex(&seal::sha256(&bytes));
     let mut text = index_text(&root, name)?;
     let entries = sources::parse_index(&text);
@@ -75,8 +94,12 @@ pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::
             return Ok(format!("unchanged: {name}@{}\n", e.rev));
         }
     }
+    let rev = sources::next_rev(&entries);
+    if entries.iter().any(|x| x.rev >= rev) {
+        return Err(format!("{name}: revision limit reached"));
+    }
     let (rows, columns) = summary(&bytes);
-    let e = Entry { rev: sources::next_rev(&entries), sha256: sha, time: time.to_string(), file: file.to_string(), ext: sources::ext_of(file), rows, columns };
+    let e = Entry { rev, sha256: sha, time: time.to_string(), file: file.to_string(), ext: sources::ext_of(file), rows, columns };
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -115,9 +138,15 @@ pub fn list(vault: &str) -> Result<String, String> {
     names.sort();
     let mut out = String::new();
     for n in &names {
-        let entries = sources::parse_index(&index_text(&root, n)?);
-        if let Some(e) = sources::pick(&entries, &Rev::Latest) {
-            out.push_str(&format!("{n}  @{}  {}  {}\n", e.rev, e.time, short(&e.sha256)));
+        match index_text(&root, n) {
+            Ok(t) => {
+                let entries = sources::parse_index(&t);
+                if let Some(e) = sources::pick(&entries, &Rev::Latest) {
+                    out.push_str(&format!("{n}  @{}  {}  {}\n", e.rev, shown(&e.time), shown(short(&e.sha256))));
+                }
+            }
+            // One bad index costs only its own line.
+            Err(e) => out.push_str(&format!("{n}  error: {}\n", shown(&e))),
         }
     }
     if out.is_empty() {
@@ -136,16 +165,15 @@ pub fn show(vault: &str, name: &str) -> Result<String, String> {
     entries.sort_by(|a, b| b.rev.cmp(&a.rev));
     let mut out = String::new();
     for e in &entries {
-        out.push_str(&format!("@{}  {}  {}  {} rows  {}\n", e.rev, e.time, short(&e.sha256), e.rows, e.file));
+        out.push_str(&format!("@{}  {}  {}  {} rows  {}\n", e.rev, shown(&e.time), shown(short(&e.sha256)), e.rows, shown(&e.file)));
     }
-    let cols = entries.first().map(|e| e.columns.join(", ")).unwrap_or_default();
+    let cols = shown(&entries.first().map(|e| e.columns.join(", ")).unwrap_or_default());
     out.push_str(&format!("columns: {}\n", if cols.is_empty() { "none" } else { &cols }));
     Ok(out)
 }
 
-/// `NAME@rev` as a data source: the label `NAME@N` and the revision's bytes, checked against
-/// the SHA-256 the index recorded.
-pub fn resolve(vault: &str, name: &str, rev: &Rev) -> Result<(String, Vec<u8>), String> {
+/// Where `NAME@rev` is kept: its label `NAME@N`, its path, and the SHA-256 the index recorded.
+fn locate(vault: &str, name: &str, rev: &Rev) -> Result<(String, String, String), String> {
     let root = root(vault)?;
     let entries = sources::parse_index(&index_text(&root, name)?);
     let Some(e) = sources::pick(&entries, rev) else {
@@ -160,13 +188,41 @@ pub fn resolve(vault: &str, name: &str, rev: &Rev) -> Result<(String, Vec<u8>), 
         return Err(format!("{label}: bad ext in the index"));
     }
     let path = format!("{root}/{name}/{}.{}", e.rev, e.ext);
-    let len = fs::metadata(&path).map_err(|err| format!("{label}: {err}"))?.len();
-    if len > MAX {
-        return Err(format!("{label}: {len} bytes; at most 64 MiB"));
+    // A planted `.key` revision is a secret by the vault's rule: never read out.
+    if undo::secret_path(&path) {
+        return Err(format!("{label}: a secret; it can't be read as a source"));
     }
-    let bytes = fs::read(&path).map_err(|err| format!("{label}: {err}"))?;
-    if seal::hex(&seal::sha256(&bytes)) != e.sha256 {
+    Ok((label, path, e.sha256.clone()))
+}
+
+/// `NAME@rev` as a data source: the label `NAME@N` and the revision's bytes, checked against
+/// the SHA-256 the index recorded.
+pub fn resolve(vault: &str, name: &str, rev: &Rev) -> Result<(String, Vec<u8>), String> {
+    let (label, path, sha) = locate(vault, name, rev)?;
+    let bytes = read_capped(&path, &label, MAX)?;
+    if seal::hex(&seal::sha256(&bytes)) != sha {
         return Err(format!("{label}: file does not match its recorded sha256"));
     }
     Ok((label, bytes))
+}
+
+/// `read_data`'s route for a FILE word: None for a plain path, else the source revision it names.
+pub fn read_ref(vault: &str, file: &str) -> Option<Result<(String, Vec<u8>), String>> {
+    let (name, rev) = sources::parse_ref(file)?;
+    Some(resolve(vault, &name, &rev))
+}
+
+/// A pipe's source name: `NAME@N` for a source ref (so `@latest` shows its number), else `file`.
+pub fn label(vault: &str, file: &str) -> String {
+    match sources::parse_ref(file) {
+        Some((name, rev)) => locate(vault, &name, &rev).map(|l| l.0).unwrap_or_else(|_| file.to_string()),
+        None => file.to_string(),
+    }
+}
+
+/// The size of the revision a source ref names, for the join/diff byte budget before it is read.
+pub fn ref_size(vault: &str, file: &str) -> Option<u64> {
+    let (name, rev) = sources::parse_ref(file)?;
+    let (_, path, _) = locate(vault, &name, &rev).ok()?;
+    fs::metadata(&path).ok().map(|m| m.len())
 }
