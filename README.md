@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 25 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 26 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, prompt line lexer, table join, table diff, source refs) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, prompt line lexer, table join, table diff, source refs) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 25 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 26 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -94,6 +94,7 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 40 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
+| `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 33 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type). |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
@@ -407,6 +408,17 @@ Terminal runs a typed line as the prompt would and shows its output under `> lin
 run can read the console's keys), at most 1 MiB of output is shown (the rest is cut, with a note), and Ctrl+C
 stops a program. It refuses `edit`, `station`, `ais ask` (use the Agent panel), `ais act` (it needs Control at
 the console) and `exit`. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`.
+
+The Agent panel is `ais ask` in a panel: Enter sends the line (the first starts a conversation, later ones
+answer the Agent), and the reply is added to the panel, with `[<agent name> is working]` in the input line
+meanwhile. Ctrl+N starts a new conversation. The panel runs no commands: when the Agent asks for one it shows
+`(the Agent asked to run commands; use ais act in the shell)` and tells the Agent so. Errors (AIS not
+configured, the link down) go into the panel.
+
+On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one and Nano's file) is written
+to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens it,
+Nano's file included; `station FILE` opens FILE in Nano. Bad values in the file fall back to the defaults.
+
 On the console, rsh binds Ctrl+arrows to xterm's `ESC[1;5A..D` (with Ctrl+Shift+C/V); elsewhere in rsh they
 move like plain arrows. The Agent cannot open the station (`ais act station` is refused: it cannot type).
 `src/station.rt` (layout, keys, scrollback, the frame) is pure and proven never to panic:

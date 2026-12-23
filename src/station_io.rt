@@ -1,0 +1,28 @@
+//! The station's layout in the vault, `ROOT/station.conf`: read when the station opens, written
+//! when it closes. The text format is `station::Layout`'s (`conf` lines).
+
+use std::fs;
+
+use crate::station::Layout;
+use crate::vault;
+
+fn path(root: &str) -> String {
+    format!("{root}/station.conf")
+}
+
+/// The saved layout; the first-run layout if there is none (or it can't be read).
+pub fn load(root: &str) -> Layout {
+    match fs::read_to_string(path(root)) {
+        Ok(t) => Layout::from_conf(&t),
+        Err(_) => Layout::first_run(),
+    }
+}
+
+/// Saves the layout atomically. Without the vault (no `root` directory) nothing is written: Ok(false).
+pub fn save(root: &str, l: &Layout) -> Result<bool, String> {
+    if !fs::metadata(root).map(|m| m.is_dir()).unwrap_or(false) {
+        return Ok(false);
+    }
+    vault::write_atomic(&path(root), &l.to_conf())?;
+    Ok(true)
+}

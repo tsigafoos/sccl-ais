@@ -52,6 +52,7 @@ mod sha2;
 mod skills;
 mod sntp;
 mod station;
+mod station_io;
 mod sys;
 mod tailscale;
 mod tls;
@@ -962,6 +963,8 @@ struct Station {
     msg: Option<String>,
     /// Shown in place of the Agent's input line while a turn runs.
     working: Option<String>,
+    /// The Agent panel's conversation, between turns.
+    talk: Option<Talk>,
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
@@ -975,7 +978,8 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     if args.len() > 1 {
         return Err("usage: station [FILE]".to_string());
     }
-    let mut layout = station::Layout::first_run();
+    // The saved layout, else the minimal first run.
+    let mut layout = station_io::load(vault::ROOT);
     let mut msg = None;
     // `station FILE` opens FILE in Nano; plain `station` reopens the saved layout's file.
     let wanted = match args.first() { Some(p) => p.to_string(), None => layout.file.clone() };
@@ -1016,12 +1020,17 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         ask: None,
         msg,
         working: None,
+        talk: None,
     };
     station_loop(sh, &mut st, &mut mice);
     out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l");
     sys::raw(false);
     while !mice.fds.is_empty() { mice.close(0); }
-    Ok(())
+    st.layout.file = st.path.clone();
+    match station_io::save(vault::ROOT, &st.layout) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("the layout was not saved: {e}")),
+    }
 }
 
 fn station_size() -> (u16, u16) {
@@ -1210,14 +1219,49 @@ fn station_key(sh: &mut Shell, st: &mut Station, k: editor::Key) {
     }
 }
 
-fn agent_send(_sh: &mut Shell, st: &mut Station, text: &str) {
+/// Enter in the Agent panel: the first line starts a conversation (`ais ask`'s), later lines answer.
+/// The reply, or the error, goes into the panel; actions the model asks for are not run.
+fn agent_send(sh: &mut Shell, st: &mut Station, text: &str) {
     if text.is_empty() { return; }
     st.agent.push(&format!("> {text}"));
-    st.agent.push("(the Agent panel is not connected yet)");
+    let mut t = match st.talk.take() {
+        Some(mut t) => {
+            t.convo.reply(text);
+            t
+        }
+        None => {
+            let opened = if ais::configured() { talk_open(text) } else { Err("AIS is not configured".to_string()) };
+            match opened {
+                Ok(t) => t,
+                Err(e) => {
+                    st.agent.push(&format!("error: {e}"));
+                    return;
+                }
+            }
+        }
+    };
+    st.working = Some(format!("[{} is working]", t.name));
+    station_draw(st);
+    let (cols, rows) = station_size();
+    let width = station::rects(&st.layout, cols, rows).iter()
+        .find(|(s, _)| *s == station::Slot::Agent)
+        .map(|(_, r)| station::inner(*r, cols).0 as usize)
+        .unwrap_or(40);
+    let r = talk_turns(sh, &mut t, &mut Say::Panel(&mut st.agent, width));
+    st.working = None;
+    match r {
+        Ok(true) => st.talk = Some(t),
+        Ok(false) => st.agent.push(&format!("(conversation over: {}; type to start a new one)", t.usage_line())),
+        Err(e) => st.agent.push(&format!("error: {e} (type to start a new conversation)")),
+    }
 }
 
+/// Ctrl+N in the Agent panel: the next line starts a new conversation.
 fn agent_new(st: &mut Station) {
-    st.agent.push("(new conversation)");
+    match st.talk.take() {
+        Some(t) => st.agent.push(&format!("(new conversation; the last one: {})", t.usage_line())),
+        None => st.agent.push("(new conversation)"),
+    }
 }
 
 /// The Terminal panel runs `line` as the prompt would, its output captured and shown under `> line`.
@@ -1854,55 +1898,109 @@ fn ask(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     if task.trim().is_empty() {
         return Err("usage: ais ask WHAT YOU NEED".to_string());
     }
+    let mut t = talk_open(&task)?;
+    while talk_turns(sh, &mut t, &mut Say::Out)? {
+        // The Controller may answer; Enter ends the conversation.
+        print!("\x1b[2mReply to {} (Enter to finish):\x1b[0m ", t.name);
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        let line = line.trim();
+        if line.is_empty() { break; }
+        t.convo.reply(line);
+    }
+    println!("\x1b[2m({})\x1b[0m", t.usage_line());
+    Ok(())
+}
+
+/// One conversation with the Agent, `ais ask`'s or the station's Agent panel's.
+struct Talk {
+    link: link::Link,
+    model: String,
+    name: String,
+    convo: agent::Conversation,
+    usage: agent::Usage,
+}
+
+impl Talk {
+    fn usage_line(&self) -> String {
+        format!("{}, {}", self.usage.show(), self.model)
+    }
+}
+
+/// Where a conversation's words go: the prompt (which may run the Agent's actions through the gate),
+/// or the station's Agent panel, wrapped to its width (which runs none).
+enum Say<'a> { Out, Panel(&'a mut station::Scroll, usize) }
+
+impl Say<'_> {
+    fn line(&mut self, s: &str) {
+        match self {
+            Say::Out => println!("{s}"),
+            Say::Panel(sc, _) => sc.push(s),
+        }
+    }
+}
+
+/// What the model is told when it asks for actions from the station's Agent panel.
+const PANEL_NO_ACT: &str = "Not run: the Controller is talking to you from the station's Agent panel, which runs no commands. Answer from what you know, or tell the Controller which command to run with ais act.";
+
+/// Starts a conversation on `task` with the configured link, briefed as `ais ask` briefs it.
+fn talk_open(task: &str) -> Result<Talk, String> {
     let conf = vault::read_conf().unwrap_or_default();
     let link = link::from_conf(&conf)?;
     let model = link.model.clone();
     let name = conf.get("agent").cloned().unwrap_or_else(|| "Agent".to_string());
     let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
     let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &skills::briefing(&ais::skill_list()), &ais::local_now());
-    let mut convo = agent::Conversation::on(link.p.wire, link.p.id, &model, &system, &task);
-    let mut usage = agent::Usage::default();
+    let convo = agent::Conversation::on(link.p.wire, link.p.id, &model, &system, task);
+    Ok(Talk { link, model, name, convo, usage: agent::Usage::default() })
+}
+
+/// The model's turns until it waits for the Controller (true) or the conversation is over (false):
+/// declined, cut off, or too many rounds of actions.
+fn talk_turns(sh: &mut Shell, t: &mut Talk, say: &mut Say) -> Result<bool, String> {
+    let name = t.name.clone();
     let mut round = 0;
     loop {
-        print!("\x1b[2m[{name} is working]\x1b[0m");
-        let _ = io::stdout().flush();
-        let reply = agent::Conversation::body(&convo);
-        let reply = link::chat(&link, &reply);
-        print!("\r\x1b[K");
+        if matches!(say, Say::Out) {
+            print!("\x1b[2m[{name} is working]\x1b[0m");
+            let _ = io::stdout().flush();
+        }
+        let reply = agent::Conversation::body(&t.convo);
+        let reply = link::chat(&t.link, &reply);
+        if matches!(say, Say::Out) { print!("\r\x1b[K"); }
         let reply = reply?;
-        usage.add(&reply);
-        let turn = convo.absorb(&reply);
+        t.usage.add(&reply);
+        let turn = t.convo.absorb(&reply);
         if !turn.text.trim().is_empty() {
-            for l in wizard::wrap(&format!("{name}: {}", turn.text.trim()), sys::columns().saturating_sub(1).max(40)) {
-                println!("{l}");
+            let width = match say { Say::Out => sys::columns().saturating_sub(1).max(40), Say::Panel(_, w) => (*w).max(10) };
+            for l in wizard::wrap(&format!("{name}: {}", turn.text.trim()), width) {
+                say.line(&l);
             }
         }
-        if !turn.model.is_empty() && turn.model != model {
-            println!("(answered by {} after a fallback)", turn.model);
+        if !turn.model.is_empty() && turn.model != t.model {
+            say.line(&format!("(answered by {} after a fallback)", turn.model));
         }
         match turn.step {
-            agent::Step::Done => {
-                // The Controller may answer; Enter ends the conversation.
-                print!("\x1b[2mReply to {name} (Enter to finish):\x1b[0m ");
-                let _ = io::stdout().flush();
-                let mut line = String::new();
-                let _ = io::stdin().read_line(&mut line);
-                let line = line.trim();
-                if line.is_empty() { break; }
-                convo.reply(line);
-                round = 0;
-            }
-            agent::Step::Refused => { println!("{name} declines this request."); break; }
-            agent::Step::Cut => { println!("(the reply hit the token limit and was cut off)"); break; }
+            agent::Step::Done => return Ok(true),
+            agent::Step::Refused => { say.line(&format!("{name} declines this request.")); return Ok(false); }
+            agent::Step::Cut => { say.line("(the reply hit the token limit and was cut off)"); return Ok(false); }
             agent::Step::Act(actions) => {
                 if round >= agent::MAX_ROUNDS {
-                    println!("(stopped: {} rounds of actions without a report)", agent::MAX_ROUNDS);
-                    break;
+                    say.line(&format!("(stopped: {} rounds of actions without a report)", agent::MAX_ROUNDS));
+                    return Ok(false);
                 }
                 let mut done: Vec<(String, String, bool)> = Vec::new();
+                if !matches!(say, Say::Out) {
+                    say.line("(the Agent asked to run commands; use ais act in the shell)");
+                }
                 for a in actions {
                     if let Some(p) = a.problem {
                         done.push((a.id, p, true));
+                        continue;
+                    }
+                    if !matches!(say, Say::Out) {
+                        done.push((a.id, PANEL_NO_ACT.to_string(), true));
                         continue;
                     }
                     println!("\n{name} proposes: {}{}", a.words.join(" "),
@@ -1912,12 +2010,10 @@ fn ask(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
                     done.push((a.id, out, err));
                 }
                 round += 1;
-                if round >= agent::MAX_ROUNDS { convo.wrap_up(&done); } else { convo.results(&done); }
+                if round >= agent::MAX_ROUNDS { t.convo.wrap_up(&done); } else { t.convo.results(&done); }
             }
         }
     }
-    println!("\x1b[2m({}, {model})\x1b[0m", usage.show());
-    Ok(())
 }
 
 /// Runs one line. Gives its status.
