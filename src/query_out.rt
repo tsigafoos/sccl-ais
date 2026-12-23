@@ -11,6 +11,7 @@ use crate::transform;
 pub fn answer_outcome(a: &Answer) -> transform::Outcome {
     transform::Outcome {
         header: a.header.clone(),
+        src: Vec::new(),
         types: a.types.clone(),
         rows: a.rows.iter().map(|r| (0, r.clone())).collect(),
         changes: Vec::new(),

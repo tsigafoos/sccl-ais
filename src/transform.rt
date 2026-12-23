@@ -69,10 +69,14 @@ pub struct Change {
     pub rule: String,
     pub before: String,
     pub after: String,
+    /// The output data row (from 1) of the example, or 0 when no value of the column was changed.
+    pub row: usize,
 }
 
 pub struct Outcome {
     pub header: Vec<String>,
+    /// Per output column: the source column it was made from.
+    pub src: Vec<String>,
     /// Per output column: "string", "integer", "decimal", "date" or "boolean" (how Format writes it).
     pub types: Vec<&'static str>,
     /// (source row number from 1, cells).
@@ -143,6 +147,7 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
     let mut held: Vec<Held> = report.held;
     let mut header = Vec::new();
     let mut types: Vec<&'static str> = Vec::new();
+    let mut src = Vec::new();
     let mut changes = Vec::new();
     let mut dropped: Vec<(usize, Change)> = Vec::new();
     let mut restricted = Vec::new();
@@ -150,7 +155,7 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
     let mut plan: Vec<(usize, Kind, String, String, String)> = Vec::new(); // (index, kind, detail, separator, output name)
     for (ci, col) in report.columns.iter().enumerate() {
         if recipe.drop.contains(&col.name) {
-            dropped.push((ci, Change { column: col.name.clone(), rule: "dropped".into(), before: String::new(), after: String::new() }));
+            dropped.push((ci, Change { column: col.name.clone(), rule: "dropped".into(), before: String::new(), after: String::new(), row: 0 }));
             continue;
         }
         let name = recipe.rename.iter().find(|(a, _)| *a == col.name).map(|(_, b)| b.clone()).unwrap_or(col.name.clone());
@@ -161,6 +166,8 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
         if col.issues.iter().any(|i| i == "MIXED_UNITS") {
             blockers.push(format!("{}: more than one unit; split the file or convert by hand first", col.name));
         }
+        let width = if matches!(col.kind, Kind::Money | Kind::QuantityPerUnit) { 2 } else { 1 };
+        for _ in 0..width { src.push(col.name.clone()); }
         match col.kind {
             Kind::Money => { header.push(name.clone()); header.push(format!("{name}_currency")); types.extend(["decimal", "string"]); }
             Kind::QuantityPerUnit => { header.push(format!("{name}_qty")); header.push(format!("{name}_unit")); types.extend(["integer", "string"]); }
@@ -174,13 +181,16 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
     let held_rows: Vec<usize> = held.iter().map(|h| h.row).collect(); // sorted by inspect
     let input = table.rows.len();
     let mut rows = Vec::new();
-    let mut first_change: Vec<Option<(String, String)>> = vec![None; plan.len()];
+    let mut first_change: Vec<Option<(String, String, usize)>> = vec![None; plan.len()];
+    // This row's first changes, kept only if the row is written (its output row number is then known).
+    let mut pending: Vec<(usize, String, String)> = Vec::new();
     // Consumed, so each source row is freed as its output row is made.
     for (ri, cells) in table.rows.into_iter().enumerate() {
         let rowno = ri + 1;
         if held_rows.binary_search(&rowno).is_ok() { continue; }
         let mut out = Vec::with_capacity(header.len());
         let mut bad = false;
+        pending.clear();
         for (pi, (ci, kind, detail, sep, _)) in plan.iter().enumerate() {
             let raw = cells.get(*ci).map(|c| c.trim().to_string()).unwrap_or_default();
             let missing = raw.is_empty() || inspect::NA.contains(&raw.as_str());
@@ -210,11 +220,12 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
             };
             if !missing && first_change[pi].is_none() && !bad {
                 let after = vals.join(" + ");
-                if after != raw { first_change[pi] = Some((raw.clone(), after)); }
+                if after != raw { pending.push((pi, raw.clone(), after)); }
             }
             out.append(&mut vals);
         }
         if bad { continue; }
+        for (pi, before, after) in pending.drain(..) { first_change[pi] = Some((before, after, rows.len() + 1)); }
         rows.push((rowno, out));
     }
     for (pi, (ci, kind, detail, sep, name)) in plan.iter().enumerate() {
@@ -232,12 +243,13 @@ pub fn transform(bytes: &[u8], recipe: &Recipe) -> Result<Outcome, String> {
             _ => "text, kept".into(),
         };
         if *name != col.name { rule = format!("{rule}; renamed {name}"); }
-        let (before, after) = if col.restricted { ("(withheld)".to_string(), "(withheld)".to_string()) } else { first_change[pi].clone().unwrap_or_default() };
-        changes.push(Change { column: col.name.clone(), rule, before, after });
+        let (before, after, row) = first_change[pi].clone().unwrap_or_default();
+        let (before, after) = if col.restricted { ("(withheld)".to_string(), "(withheld)".to_string()) } else { (before, after) };
+        changes.push(Change { column: col.name.clone(), rule, before, after, row });
     }
     changes.extend(dropped.into_iter().map(|d| d.1));
     held.sort_by(|a, b| a.row.cmp(&b.row));
-    Ok(Outcome { header, types, rows, changes, held, blockers, restricted, input })
+    Ok(Outcome { header, src, types, rows, changes, held, blockers, restricted, input })
 }
 
 /// The preview: rules per column with one before/after, the first `n` output rows, held rows, summary.

@@ -1,0 +1,265 @@
+//! `ais trace` on disk: the lineage record `deliver` writes to VAULT/lineage/<out sha256>.jsonl,
+//! and the search through the newest receipts. The format and lookups are in lineage.rt.
+//! The record is metadata about a delivery, not user data: written atomically, not journaled.
+
+use std::fs;
+
+use crate::inspect;
+use crate::join::shown_key as shown;
+use crate::lineage::{self, Cell, Col, Head, Lineage, Receipt};
+use crate::records;
+use crate::seal;
+use crate::sources;
+use crate::sources_io::{self, read_capped};
+use crate::transform::{Outcome, Recipe};
+use crate::undo;
+use crate::vault;
+
+/// The most a lineage record may hold; a bigger one is not written.
+pub const MAX_RECORD: usize = 4 * 1024 * 1024;
+/// The most an output, a source or receipts.log may hold to be read (as `read_data`).
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Receipts read, newest first, and hits printed.
+const NEWEST: usize = 200;
+const HITS: usize = 20;
+
+/// The record of a delivery: per output column its source column and the recipe steps, the
+/// first changed cell of each column (a private column's values are already withheld in its
+/// `Change`), and each output row's source row.
+pub fn record(o: &Outcome, r: &Recipe, head: Head) -> Lineage {
+    let src_of = |i: usize| o.src.get(i).map(|s| s.as_str()).unwrap_or("");
+    let change_of = |s: &str| o.changes.iter().find(|c| c.column == s && c.rule != "dropped");
+    let cols = o.header.iter().enumerate().map(|(i, h)| {
+        let src = src_of(i);
+        let changed = change_of(src).is_some_and(|c| c.row > 0);
+        let ty = o.types.get(i).copied().unwrap_or("string");
+        Col { out: h.clone(), src: src.to_string(), steps: lineage::steps_for(&r.rename, &r.dates, &r.locale, &r.na, src, ty, changed) }
+    }).collect();
+    let cells = o.changes.iter().filter(|c| c.row > 0 && c.rule != "dropped").filter_map(|c| {
+        // The change is shown on the first output column made from its source column.
+        let i = (0..o.header.len()).find(|&i| src_of(i) == c.column)?;
+        Some(Cell { row: c.row, col: o.header.get(i)?.clone(), rule: c.rule.clone(), before: c.before.clone(), after: c.after.clone() })
+    }).collect();
+    Lineage { head, cols, cells, rows: o.rows.iter().map(|(s, _)| *s).collect() }
+}
+
+/// Writes `l` to VAULT/lineage/<out sha256>.jsonl. Ok(false), and nothing written, past 4 MiB.
+pub fn write(vault: &str, l: &Lineage) -> Result<bool, String> {
+    let text = lineage::to_text(l);
+    if text.len() > MAX_RECORD {
+        return Ok(false);
+    }
+    let dir = format!("{vault}/lineage");
+    fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    vault::write_atomic(&format!("{dir}/{}.jsonl", l.head.out_sha256), &text)?;
+    Ok(true)
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// A delimited file's cells as transform read them (JSON and JSONL through `records` first).
+fn table(bytes: &[u8]) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let csv = match records::detect(bytes) {
+        records::Kind::Csv => None,
+        k => Some(records::to_csv(&records::read(bytes, k).ok()?).into_bytes()),
+    };
+    let t = inspect::read_table(csv.as_deref().unwrap_or(bytes), None).ok()?;
+    Some((t.header, t.rows))
+}
+
+/// An output's header and data rows, parsed as `format` wrote them. Row numbers count every data
+/// line, as `Outcome.rows` did (a CSV row of one empty cell is an empty line).
+fn output_cells(bytes: &[u8], fmt: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    match fmt {
+        "json" | "jsonl" => {
+            let t = records::read(bytes, records::detect(bytes)).ok()?;
+            Some((t.header, t.rows))
+        }
+        "md" => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let cells = |l: &str| -> Vec<String> {
+                let l = l.strip_prefix("| ").unwrap_or(l);
+                let l = l.strip_suffix(" |").unwrap_or(l);
+                l.split(" | ").map(|c| c.replace("\\|", "|")).collect()
+            };
+            let mut lines = text.lines();
+            let header = cells(lines.next()?);
+            lines.next()?;
+            Some((header, lines.map(cells).collect()))
+        }
+        _ => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let mut lines = text.lines();
+            let header = inspect::split(lines.next()?, ',');
+            Some((header, lines.map(|l| inspect::split(l, ',')).collect()))
+        }
+    }
+}
+
+/// The source of a delivery: its sha256 checked against the receipt's, and when it matches, its
+/// header, rows and restricted columns (inspect's own, plus the recipe's `private`).
+struct Source {
+    status: &'static str,
+    table: Option<(Vec<String>, Vec<Vec<String>>, Vec<String>)>,
+}
+
+fn source(vault: &str, label: &str, sha: &str, private: &[String]) -> Source {
+    let gone = Source { status: "changed since delivery", table: None };
+    if label.starts_with("pipe:") {
+        return Source { status: "(a pipe's input; not kept)", table: None };
+    }
+    let bytes = if sources::parse_ref(label).is_some() {
+        // Checked against the sources index (SHA-256) as it is read.
+        match sources_io::read_ref(vault, label) {
+            Some(Ok((_, b))) => b,
+            _ => return gone,
+        }
+    } else {
+        if undo::secret_path(label) {
+            return gone;
+        }
+        match read_capped(label, label, MAX_FILE) {
+            Ok(b) => b,
+            Err(_) => return gone,
+        }
+    };
+    if seal::hex(&seal::sha256(&bytes)) != sha {
+        return gone;
+    }
+    let mut opts = inspect::Options::default();
+    opts.private = private.to_vec();
+    let csv = match records::detect(&bytes) {
+        records::Kind::Csv => None,
+        k => records::read(&bytes, k).ok().map(|t| records::to_csv(&t).into_bytes()),
+    };
+    let restricted: Vec<String> = match inspect::inspect(csv.as_deref().unwrap_or(&bytes), &opts) {
+        Ok(rep) => rep.columns.into_iter().filter(|c| c.restricted).map(|c| c.name).collect(),
+        // Not readable as a table: no cells to show.
+        Err(_) => return Source { status: "sha256 ok", table: None },
+    };
+    drop(csv);
+    Source { status: "sha256 ok", table: table(&bytes).map(|(h, rows)| (h, rows, restricted)) }
+}
+
+/// `ais trace VALUE`: every cell equal to VALUE in the outputs of the newest 200 receipts whose
+/// output is unchanged since delivery, with its source row, recipe and steps. At most 20 hits.
+pub fn trace(vault: &str, value: &str) -> Result<String, String> {
+    if !fs::metadata(format!("{vault}/ais.conf")).map(|m| m.is_file()).unwrap_or(false) {
+        return Err("trace needs the vault".to_string());
+    }
+    let log = format!("{vault}/receipts.log");
+    let text = match fs::metadata(&log) {
+        Ok(_) => String::from_utf8(read_capped(&log, &log, MAX_FILE)?).map_err(|_| format!("{log}: not UTF-8"))?,
+        Err(_) => String::new(),
+    };
+    let receipts: Vec<Receipt> = text.lines().rev().take(NEWEST).filter_map(lineage::receipt_fields).collect();
+    drop(text);
+    let v = shown(value);
+    let mut out = String::new();
+    let mut hits = 0usize;
+    // (path, matched a receipt) per output looked at; (path, sha) searched.
+    let mut paths: Vec<(String, bool)> = Vec::new();
+    let mut done: Vec<(String, String)> = Vec::new();
+    for r in receipts.iter() {
+        if undo::secret_path(&r.out) || done.iter().any(|(p, s)| *p == r.out && *s == r.out_sha256) {
+            continue;
+        }
+        let bytes = read_capped(&r.out, &r.out, MAX_FILE).ok().filter(|b| seal::hex(&seal::sha256(b)) == r.out_sha256);
+        let matched = bytes.is_some();
+        match paths.iter_mut().find(|(p, _)| *p == r.out) {
+            Some(p) => p.1 |= matched,
+            None => paths.push((r.out.clone(), matched)),
+        }
+        let Some(bytes) = bytes else { continue };
+        done.push((r.out.clone(), r.out_sha256.clone()));
+        let Some((header, rows)) = output_cells(&bytes, &r.format) else { continue };
+        drop(bytes);
+        // Read on the first hit only.
+        let mut rec: Option<Result<Lineage, &'static str>> = None;
+        let mut src: Option<Source> = None;
+        for (ri, row) in rows.iter().enumerate() {
+            for (ci, cell) in row.iter().enumerate() {
+                if cell != value {
+                    continue;
+                }
+                hits = hits.saturating_add(1);
+                if hits > HITS {
+                    continue;
+                }
+                let c = header.get(ci).map(|h| h.as_str()).unwrap_or("");
+                let rown = ri.saturating_add(1);
+                out.push_str(&format!("{v} in {}  row {rown}  column {}   (delivered {}, sha256 {})\n", shown(&r.out), shown(c), shown(&r.time), short(&r.out_sha256)));
+                let l = rec.get_or_insert_with(|| load(vault, r));
+                let l = match l {
+                    Ok(l) => l,
+                    Err(why) => {
+                        out.push_str(&format!("  {why}\n"));
+                        continue;
+                    }
+                };
+                let s = lineage::src_row(l, rown);
+                let srow = s.map(|n| n.to_string()).unwrap_or_else(|| "?".to_string());
+                let so = src.get_or_insert_with(|| source(vault, &l.head.from, &l.head.src_sha256, &l.head.private));
+                out.push_str(&format!("  source  {}  row {srow}   {}\n", shown(&l.head.from), so.status));
+                if let (Some((h, rows, restricted)), Some(n)) = (&so.table, s) {
+                    if let Some(sr) = rows.get(n.saturating_sub(1)) {
+                        let cells: Vec<String> = h.iter().enumerate().map(|(i, name)| {
+                            let x = sr.get(i).map(|x| x.as_str()).unwrap_or("");
+                            let x = if restricted.contains(name) && !x.is_empty() { "(withheld)" } else { x };
+                            format!("{}={}", shown(name), shown(x))
+                        }).collect();
+                        out.push_str(&format!("  cells   {}\n", cells.join("  ")));
+                    }
+                }
+                if l.head.recipe.is_empty() {
+                    out.push_str("  recipe  (default recipe)\n");
+                } else {
+                    out.push_str(&format!("  recipe  {}  sha256 {}\n", shown(&l.head.recipe), short(&l.head.recipe_sha256)));
+                }
+                if let Some(col) = lineage::col(l, c) {
+                    let steps = if col.steps.is_empty() { "(copied unchanged)".to_string() } else { col.steps.iter().map(|s| shown(s)).collect::<Vec<_>>().join("; ") };
+                    out.push_str(&format!("  steps   {} <- {}: {steps}\n", shown(c), shown(&col.src)));
+                }
+                if let Some(ch) = lineage::cell_change(l, rown, c) {
+                    out.push_str(&format!("  change  {}: {} -> {}\n", shown(&ch.rule), shown(&ch.before), shown(&ch.after)));
+                }
+            }
+        }
+    }
+    if hits > HITS {
+        out.push_str(&format!("\u{2026} and {} more\n", hits.saturating_sub(HITS)));
+    }
+    if hits == 0 {
+        out.push_str(&format!("{v}: not found in delivered outputs (newest {NEWEST} receipts)\n"));
+    }
+    for (p, matched) in paths.iter() {
+        if !matched {
+            out.push_str(&format!("{} changed since delivery; skipped\n", shown(p)));
+        }
+    }
+    Ok(out)
+}
+
+/// The receipt's lineage record, or why there is none to show.
+fn load(vault: &str, r: &Receipt) -> Result<Lineage, &'static str> {
+    match r.lineage.as_str() {
+        "" => return Err("no lineage recorded"),
+        "-" => return Err("no lineage recorded (too big)"),
+        _ => {}
+    }
+    // The name is the output's sha256, which the receipt also holds: anything else is not ours.
+    if r.lineage != r.out_sha256 {
+        return Err("no lineage recorded");
+    }
+    let path = format!("{vault}/lineage/{}.jsonl", r.lineage);
+    let bytes = read_capped(&path, &path, MAX_RECORD as u64).map_err(|_| "lineage record unreadable")?;
+    let text = String::from_utf8(bytes).map_err(|_| "lineage record unreadable")?;
+    let l = lineage::parse(&text).ok_or("lineage record unreadable")?;
+    // Named by the output's sha256, so a later delivery of the same bytes from another source replaces it.
+    if l.head.from != r.from || l.head.src_sha256 != r.src_sha256 {
+        return Err("lineage record replaced by a later delivery");
+    }
+    Ok(l)
+}

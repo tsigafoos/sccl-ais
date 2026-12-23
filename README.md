@@ -454,7 +454,7 @@ writing anything; ambiguous rows stay held until the recipe decides.
 `--out PATH [--format csv|json|jsonl|md]` writes the ready rows, but only when nothing is blocked or held
 (`--skip-held` writes the ready rows anyway, `--replace` overwrites). The write is atomic and journaled like
 `write`, so `undo` brings back a replaced file or removes a new one. Each write files a receipt (rows, sha256 of
-output and source) in `/vault/receipts.log`; `ais receipts` lists them.
+output and source, and the lineage for `ais trace`) in `/vault/receipts.log`; `ais receipts` lists them.
 Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, and at most 1,000,000 cells
 (data rows × columns, a short row counted at the header's width), refused while reading: `more than 1000000 cells
 (rows × columns); at most 1000000`. Measured on a host build (`rustc -O`), the peak at the cap is about 290 MB
@@ -509,6 +509,16 @@ stderr. Both inputs are read the way `ais join` reads them, and share its one bu
 - `NAME@N` or `NAME@latest` works as FILE in `ais inspect`, `transform`, `query`, `join` and `diff`. The file is checked against its recorded SHA-256 (`NAME@N: file does not match its recorded sha256`), and receipts say `from=NAME@N` (in a pipe too), with `@latest` resolved to its number. Any FILE word that is a valid NAME, `@`, and a valid rev is a source ref; to mean a file with such a name, write a path: `./data@2`. Each revision is a regular file read with the 64 MiB cap, and in `join` and `diff` it counts toward the shared 64 MiB budget.
 - Without the vault mounted (no `/vault/ais.conf`): `sources need the vault`. A secret (a path the vault keeps from the Agent, such as `*.key`) can't be added, and a revision at a secret path is never read. The index is capped at 4 MiB; one bad index shows as an error on its own line in `ais sources`. Control characters in listed fields show as `?`. Past revision 4294967295: `NAME: revision limit reached`.
 - For the Agent, `add` is a journaled write like `transform --out`: a new NAME is reversible, adding to an existing one is an overwrite. Listing and reading are reads.
+
+### ais trace
+
+`ais trace VALUE`
+
+- Shows where VALUE, in an output delivered by `ais transform --out`, came from: the output file, row and column; the source file (or `NAME@N`), its row and cells; the recipe file and its sha256; each step applied to the column (rename, dates, locale, na, the type), or `(copied unchanged)`; and the change made to that cell when it is the one recorded for its column.
+- At delivery, with the vault there, `deliver` writes the lineage to `/vault/lineage/<output sha256>.jsonl` (atomic; metadata, so not journaled): a head line, one line per output column, one line per recorded cell change (the first changed cell of each column), and the output-row to source-row map, 10,000 rows per line. The receipt gains ` lineage=<output sha256>`. A record over 4 MiB is not written: the delivery still succeeds, the receipt says ` lineage=-`, and trace says `no lineage recorded (too big)`. Receipts from before trace say `no lineage recorded`.
+- VALUE must equal a cell exactly, as the output's own CSV, JSON, JSONL or Markdown reads back (JSON `null` reads as `NA`; a JSON array output over 2 MiB, the JSON reader's cap, is not searched). Trace reads the newest 200 receipts, newest first, and only outputs that still match their receipt's sha256; others are listed as `OUT changed since delivery; skipped`. It prints at most 20 hits, then `… and N more`. No hit: `VALUE: not found in delivered outputs (newest 200 receipts)`.
+- The source is read again: `NAME@N` through `ais sources` (SHA-256 checked), a path compared with the receipt's source sha256. Its row is shown only when it still matches (`sha256 ok`); otherwise `changed since delivery`. A pipe's input is not kept, so its cells can't be shown.
+- Private columns (found by inspect, or named by the recipe's `private`, kept in the record) show as `(withheld)`. Control characters show as `?`. Outputs, sources and receipts.log are read with the 64 MiB cap; a secret path is never read. Without the vault: `trace needs the vault`. For the Agent, trace is a read, like `ais query`.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
 objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first
