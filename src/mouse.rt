@@ -1,10 +1,12 @@
-//! Linux evdev events to console pointer, select and paste actions. Pure: the caller reads
+//! Console mouse: evdev events to pointer, selection and paste. Pure: the caller reads
 //! `input_event`s and acts on what `feed` returns (TIOCLINUX in the C side). Cells are 1-based.
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
@@ -50,6 +52,8 @@ pub struct Mouse {
     click_new: bool,
     swallow: bool,
     touching: bool,
+    // After SYN_DROPPED the kernel lost events: skip the rest up to the next SYN_REPORT.
+    dropped: bool,
     prev_x: Option<i32>,
     prev_y: Option<i32>,
     rem_x: i64,
@@ -79,7 +83,7 @@ impl Mouse {
             cols: c, rows: r, px, py,
             last_x: cell(px), last_y: cell(py),
             left: false, start_x: 1, start_y: 1,
-            paste: false, left_changed: false, tool2: false, tool3: false, tool4: false, click_new: false, swallow: false, touching: false,
+            paste: false, left_changed: false, tool2: false, tool3: false, tool4: false, click_new: false, swallow: false, touching: false, dropped: false,
             prev_x: None, prev_y: None, rem_x: 0, rem_y: 0, pend_x: None, pend_y: None,
             x_min: 0, x_max: 1, y_min: 0, y_max: 1,
         }
@@ -95,6 +99,26 @@ impl Mouse {
             self.y_min = min;
             self.y_max = max;
         }
+    }
+
+    /// Forgets buttons, drag, finger count and unapplied motion, as after lost events. The pointer
+    /// stays where it is.
+    #[never_panics]
+    pub fn reset(&mut self) {
+        self.left = false;
+        self.left_changed = false;
+        self.paste = false;
+        self.click_new = false;
+        self.swallow = false;
+        self.tool2 = false;
+        self.tool3 = false;
+        self.tool4 = false;
+        self.prev_x = None;
+        self.prev_y = None;
+        self.rem_x = 0;
+        self.rem_y = 0;
+        self.pend_x = None;
+        self.pend_y = None;
     }
 
     #[never_panics]
@@ -124,6 +148,15 @@ impl Mouse {
     #[never_panics]
     pub fn feed(&mut self, e: Event) -> Action {
         let v = e.value;
+        if e.kind == EV_SYN && e.code == SYN_DROPPED {
+            self.reset();
+            self.dropped = true;
+            return Action::None;
+        }
+        if self.dropped {
+            if e.kind == EV_SYN && e.code == SYN_REPORT { self.dropped = false; }
+            return Action::None;
+        }
         if e.kind == EV_REL {
             // 8 counts per cell = 2 sixteenths per count.
             let d = (v as i64) * 2;
@@ -162,7 +195,7 @@ impl Mouse {
             } else if (e.code == BTN_RIGHT || e.code == BTN_MIDDLE) && v == 1 {
                 self.paste = true;
             }
-        } else if e.kind == EV_SYN && e.code == 0 {
+        } else if e.kind == EV_SYN && e.code == SYN_REPORT {
             return self.frame();
         }
         Action::None

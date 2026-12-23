@@ -1390,7 +1390,9 @@ fn main() {
     let stdin = io::stdin();
     let mut history: Vec<String> = if pid1 { load_history() } else { Vec::new() };
     let mut status = 0;
-    let _ = sys::console_keys(); // Ctrl+Shift+C/V; on failure (not a VT) the keys stay as they were
+    if pid1 {
+        let _ = sys::console_keys(); // Ctrl+Shift+C/V; on failure (not a VT) the keys stay as they were
+    }
     let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false,
         pointer: mouse::Mouse::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16) };
     loop {
@@ -1411,6 +1413,7 @@ fn main() {
         // Line editor (arrows, history) when stdin is a terminal; plain lines otherwise.
         if sys::raw(true) {
             let read = {
+                mice.drain();
                 mice.rescan();
                 let mut next = || key_or_mouse(&mut mice);
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
@@ -1465,6 +1468,19 @@ impl Mice {
             self.fds.push(fd);
             self.ns.push(n);
         }
+    }
+
+    /// Throws away what the mice sent while a command ran, so no stale click or paste reaches the prompt.
+    fn drain(&mut self) {
+        let mut i = 0;
+        while i < self.fds.len() {
+            match sys::read_fd(self.fds[i], 384) {
+                Ok(b) if !b.is_empty() => {}
+                Ok(_) | Err(-11) => i += 1,
+                Err(_) => self.close(i), // unplugged
+            }
+        }
+        self.pointer.reset();
     }
 
     fn close(&mut self, i: usize) {

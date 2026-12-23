@@ -231,3 +231,36 @@ fn second_finger_lifted_then_click_is_a_drag() {
     m.feed(ev(1, 0x110, 1));
     assert!(matches!(syn(&mut m), Action::Select { .. }));
 }
+
+#[test]
+fn reset_drops_pending_paste_and_drag() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x111, 1)); // right click from while a command ran, frame not yet ended
+    m.reset();
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { .. }));
+    m.reset();
+    assert!(matches!(rel(&mut m, 8, 0), Action::Pointer { x: 42, y: 13 }));
+}
+
+#[test]
+fn syn_dropped_resets_buttons_drag_and_pending_abs() {
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 0, 1000);
+    m.set_abs_range(1, 0, 1000);
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { .. }));
+    // touch, then a pending ABS jump and a two-finger flag lost to SYN_DROPPED
+    m.feed(ev(1, 0x14a, 1));
+    m.feed(ev(3, 0, 100));
+    syn(&mut m);
+    m.feed(ev(1, 0x14d, 1));
+    m.feed(ev(3, 0, 900));
+    assert!(matches!(m.feed(ev(0, 3, 0)), Action::None));
+    // the drag ended and the pending x was dropped: a quiet frame is not a Select or a move
+    assert!(matches!(syn(&mut m), Action::None));
+    // the stale two-finger flag no longer turns a click into a paste
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { xs: 41, ys: 13, xe: 41, ye: 13 }));
+}

@@ -92,7 +92,7 @@ rsh:/# exit
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -289,15 +289,17 @@ Access codes are read by their own prompts and never enter the history.
 
 ## Mouse
 
-A touchpad, USB mouse or wireless dongle works at the prompt: the kernel draws the pointer, left-drag selects text
+A touchpad, USB mouse or wireless dongle works at the prompt (the touchpad is tested on the Surface; USB mouse
+and dongle support is there but not yet tested on the device): the kernel draws the pointer, left-drag selects text
 on the screen, and a right or middle click (or a two-finger click on a touchpad) pastes it into the line. A pasted text with several lines runs each line,
 as on any Linux console. rsh reads the pointer devices (evdev) and tells the console where (`TIOCLINUX`, as gpm
-does). The mouse works only while rsh waits at the prompt, not while a program runs. A mouse plugged in later is
-found within about 2 seconds at the prompt. No wheel scrollback (Linux has none on the console).
+does). The mouse works only while rsh waits at the prompt, not while a program runs; what it sends meanwhile is thrown
+away. A mouse plugged in later is found after about 2 s idle at the prompt. No wheel scrollback (Linux has none on the console).
 
 Ctrl+Shift+V pastes; selecting copies (Ctrl+Shift+C also works). Plain Ctrl+C is unchanged: it drops the line at
 the prompt and interrupts a running command. rsh binds the two keys in the console keymap at start; while a program
-runs, they send it `ESC[27;6;99~` and `ESC[27;6;118~` (not ^C).
+runs, they send it `ESC[27;6;99~` and `ESC[27;6;118~` (not ^C). The binding applies to all consoles until reboot, and
+Ctrl+Shift+V at an `ais` or wizard line prompt types that escape text, so use it at the shell prompt.
 
 ## AIS (Agent in Shell)
 
