@@ -1616,6 +1616,8 @@ fn main() {
                 mice.rescan();
                 let mut next = || key_or_mouse(&mut mice);
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
+                // Keep 3 blank lines under the prompt: at the bottom row this scrolls up, elsewhere it is a no-op.
+                out("\r\n\r\n\r\n\x1b[3A");
                 lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out, &mut || { let _ = sys::console_paste(); })
             };
             sys::raw(false);
