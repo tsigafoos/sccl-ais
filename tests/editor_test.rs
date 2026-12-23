@@ -138,6 +138,16 @@ fn tabs_expand_in_view_only() {
 }
 
 #[test]
+fn click_on_status_row_stays_in_view() {
+    let t: String = (0..30).map(|i| format!("l{i}\n")).collect();
+    let mut e = ed(&t); // 10 text rows; row 11 is the status line
+    e.click(1, 11);
+    assert!(e.status("f").contains("Ln 10,"), "{}", e.status("f"));
+    e.click(1, u16::MAX);
+    assert!(e.status("f").contains("Ln 10,"));
+}
+
+#[test]
 fn click_clamps() {
     let mut e = ed("abc\nde\n");
     e.click(30, 2);

@@ -381,7 +381,9 @@ impl Editor {
     /// The buffer position (char column, line) under 1-based screen cell (x, y), clamped to the text.
     #[never_panics]
     fn pos_at(&self, x: u16, y: u16) -> (usize, usize) {
-        let row = self.top.saturating_add((y as usize).saturating_sub(1)).min(self.last());
+        // y past the text rows (the status line) stays on the last view row.
+        let vy = (y as usize).saturating_sub(1).min(self.rows.saturating_sub(1));
+        let row = self.top.saturating_add(vy).min(self.last());
         let d = self.left().saturating_add((x as usize).saturating_sub(1));
         let line = self.lines.get(row).map(|s| s.as_str()).unwrap_or("");
         (col_at(line, d), row)

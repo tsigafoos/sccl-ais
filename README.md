@@ -318,7 +318,10 @@ Ctrl+Shift+V at an `ais` or wizard line prompt types that escape text, so use it
 Limits: regular text files up to 1 MiB, UTF-8 without NUL bytes; anything else (devices, FIFOs) is refused.
 A save keeps the file's mode, and through a symlink it changes the target and leaves the link. No syntax colours, no undo
 inside the editor (each save is one `undo` step at the prompt), and typing over a selection does not replace it.
-Line endings stay `\n`, and a file without a final newline is saved without one. The vault's secrets are refused,
+Line endings stay as they were: CRLF files keep their `\r`; new lines get `\n`. A file without a final newline
+is saved without one, and a new file is saved without a final newline unless you end it with Enter.
+A save is atomic: the text goes to FILE.rsh-tmp beside FILE, is synced to disk and renamed over FILE, so a crash or a
+full disk leaves the old file whole. The vault's secrets are refused,
 as by `cat`. The Agent cannot use it (`ais act edit` is refused: it cannot type); it uses `write`. Raw mode turns
 off ^S/^Q flow control, at the prompt too, so the keys reach the editor.
 

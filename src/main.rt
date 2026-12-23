@@ -770,6 +770,45 @@ fn cat(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes `text` to `path` atomically and durably, and gives the change for the journal. The text goes
+/// to PATH.rsh-tmp in the same directory, with PATH's mode (0644 if new), is synced and renamed over
+/// PATH, then the directory is synced. An existing PATH is first copied into the undo folder; it stays
+/// in place until the rename. On any failure PATH is untouched and neither copy is left behind.
+fn save_file(sh: &mut Shell, path: &str, text: &str) -> Result<Change, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let old = match fs::metadata(path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    let mode = old.as_ref().map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
+    let backup = if old.is_some() {
+        let _ = fs::create_dir(UNDO_DIR);
+        sh.backups += 1;
+        let b = format!("{UNDO_DIR}/{}", sh.backups);
+        fs::copy(path, b.as_str()).map_err(|e| format!("can't keep {path} for undo: {e}"))?;
+        Some(b)
+    } else {
+        None
+    };
+    let tmp = format!("{path}.rsh-tmp");
+    let _ = fs::remove_file(tmp.as_str()); // a leftover from a crash; create_new never follows a planted link
+    let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp.as_str())
+        .and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() })
+        .and_then(|_| fs::rename(tmp.as_str(), path));
+    if let Err(e) = wrote {
+        let _ = fs::remove_file(tmp.as_str());
+        if let Some(b) = &backup { let _ = fs::remove_file(b.as_str()); }
+        return Err(format!("{path}: {e}"));
+    }
+    let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if let Ok(d) = fs::File::open(dir) { let _ = d.sync_all(); }
+    Ok(match backup {
+        Some(backup) => Change::Replaced { path: path.to_string(), backup },
+        None => Change::MadeFile(path.to_string()),
+    })
+}
+
 /// `write PATH TEXT..`: puts TEXT (the words joined by spaces) in PATH, journaled like cp:
 /// a new file is removed by `undo`, a replaced one comes back.
 fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
@@ -782,12 +821,7 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     }
     let mut text = words[2..].join(" ");
     if !text.ends_with('\n') { text.push('\n'); }
-    let change = if fs::metadata(path).is_ok() {
-        Change::Replaced { path: path.to_string(), backup: back_up(sh, path)? }
-    } else {
-        Change::MadeFile(path.to_string())
-    };
-    fs::write(path, &text).map_err(|e| format!("{path}: {e}"))?;
+    let change = save_file(sh, path, &text)?;
     let command = format!("write {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
@@ -805,7 +839,8 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     }
     // Edit and save the real file, so a symlink stays a link; a missing path is a new file as typed.
     let real = match fs::symlink_metadata(path) {
-        Err(_) => path.to_string(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_string(),
+        Err(e) => return Err(format!("{path}: {e}")),
         Ok(_) => match fs::canonicalize(path) {
             Ok(r) => r.to_string_lossy().to_string(),
             Err(_) => return Err(format!("{path} is a symlink to nothing")),
@@ -828,7 +863,8 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
                 _ => return Err(format!("{path} is not a text file")),
             }
         }
-        Err(_) => String::new(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{path}: {e}")),
     };
     if !sys::raw(true) {
         return Err("edit needs the console".to_string());
@@ -955,32 +991,14 @@ fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m:
     }
 }
 
-/// Saves the buffer like `write`: an existing PATH is kept for `undo`, a new one is removed by it.
-/// Gives the line for the status bar; on failure the buffer stays dirty.
+/// Saves the buffer like `write` (`save_file`): an existing PATH is kept for `undo`, a new one is
+/// removed by it. Gives the line for the status bar; on failure the file and buffer are as they were.
 fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
     let text = ed.text();
-    // The new file replaces the inode: keep the old mode (+x, 0600).
-    let mode = fs::metadata(path).map(|m| m.permissions()).ok();
-    let change = if fs::metadata(path).is_ok() {
-        match back_up(sh, path) {
-            Ok(backup) => Change::Replaced { path: path.to_string(), backup },
-            Err(e) => return format!("not saved: {e}"),
-        }
-    } else {
-        Change::MadeFile(path.to_string())
+    let change = match save_file(sh, path, &text) {
+        Ok(c) => c,
+        Err(e) => return format!("not saved: {e}"),
     };
-    if let Err(e) = fs::write(path, &text) {
-        // Put the old file back, so a failed save loses nothing.
-        if let Change::Replaced { backup, .. } = &change {
-            if fs::rename(backup.as_str(), path).is_err() && fs::copy(backup.as_str(), path).is_err() {
-                return format!("not saved: {path}: {e}; original kept at {backup}");
-            }
-        }
-        return format!("not saved: {path}: {e}");
-    }
-    if let Some(m) = mode {
-        let _ = fs::set_permissions(path, m);
-    }
     let command = format!("edit {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
