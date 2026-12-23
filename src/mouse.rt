@@ -1,0 +1,238 @@
+//! Console mouse: evdev events to pointer, selection and paste. Pure: the caller reads
+//! `input_event`s and acts on what `feed` returns (TIOCLINUX in the C side). Cells are 1-based.
+
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const BTN_LEFT: u16 = 0x110;
+const BTN_RIGHT: u16 = 0x111;
+const BTN_MIDDLE: u16 = 0x112;
+const BTN_TOUCH: u16 = 0x14a;
+const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
+const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
+const BTN_TOOL_QUADTAP: u16 = 0x14f;
+
+/// One evdev input_event: type, code, value.
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub kind: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+/// What to do after a frame. Cells are 1-based.
+pub enum Action {
+    None,
+    Pointer { x: u16, y: u16 },
+    Select { xs: u16, ys: u16, xe: u16, ye: u16 },
+    Paste,
+}
+
+/// Pointer state. Positions are in sixteenths of a cell, 0-based.
+pub struct Mouse {
+    cols: u16,
+    rows: u16,
+    px: i64,
+    py: i64,
+    last_x: u16,
+    last_y: u16,
+    left: bool,
+    start_x: u16,
+    start_y: u16,
+    paste: bool,
+    left_changed: bool,
+    // Clickpads have one button: a click with two or more fingers down pastes. Decided at SYN, as
+    // the order of the finger count and the click within a frame varies.
+    tool2: bool,
+    tool3: bool,
+    tool4: bool,
+    click_new: bool,
+    swallow: bool,
+    touching: bool,
+    // After SYN_DROPPED the kernel lost events: skip the rest up to the next SYN_REPORT.
+    dropped: bool,
+    prev_x: Option<i32>,
+    prev_y: Option<i32>,
+    rem_x: i64,
+    rem_y: i64,
+    pend_x: Option<i32>,
+    pend_y: Option<i32>,
+    x_min: i32,
+    x_max: i32,
+    y_min: i32,
+    y_max: i32,
+}
+
+#[never_panics]
+fn cell(p: i64) -> u16 {
+    (((p >> 4).max(0) + 1) & 0xffff) as u16
+}
+
+impl Mouse {
+    /// A pointer in the middle of a `cols` x `rows` screen (each at least 1).
+    #[never_panics]
+    pub fn new(cols: u16, rows: u16) -> Mouse {
+        let c = cols.max(1);
+        let r = rows.max(1);
+        let px = (c as i64) * 8;
+        let py = (r as i64) * 8;
+        Mouse {
+            cols: c, rows: r, px, py,
+            last_x: cell(px), last_y: cell(py),
+            left: false, start_x: 1, start_y: 1,
+            paste: false, left_changed: false, tool2: false, tool3: false, tool4: false, click_new: false, swallow: false, touching: false, dropped: false,
+            prev_x: None, prev_y: None, rem_x: 0, rem_y: 0, pend_x: None, pend_y: None,
+            x_min: 0, x_max: 1, y_min: 0, y_max: 1,
+        }
+    }
+
+    /// The touchpad's absolute range for ABS_X (0) or ABS_Y (1). Other axes are ignored.
+    #[never_panics]
+    pub fn set_abs_range(&mut self, axis: u16, min: i32, max: i32) {
+        if axis == 0 {
+            self.x_min = min;
+            self.x_max = max;
+        } else if axis == 1 {
+            self.y_min = min;
+            self.y_max = max;
+        }
+    }
+
+    /// Forgets buttons, drag, finger count and unapplied motion, as after lost events. The pointer
+    /// stays where it is.
+    #[never_panics]
+    pub fn reset(&mut self) {
+        self.left = false;
+        self.left_changed = false;
+        self.paste = false;
+        self.click_new = false;
+        self.swallow = false;
+        self.tool2 = false;
+        self.tool3 = false;
+        self.tool4 = false;
+        self.prev_x = None;
+        self.prev_y = None;
+        self.rem_x = 0;
+        self.rem_y = 0;
+        self.pend_x = None;
+        self.pend_y = None;
+    }
+
+    #[never_panics]
+    fn shift(&mut self, dx: i64, dy: i64) {
+        self.px = self.px.saturating_add(dx).max(0).min((self.cols as i64) * 16 - 1);
+        self.py = self.py.saturating_add(dy).max(0).min((self.rows as i64) * 16 - 1);
+    }
+
+    /// A touchpad moves the pointer by the change in finger position; the full pad is half the screen.
+    #[never_panics]
+    fn touch_move(&mut self, axis: u16, v: i32) {
+        let (min, max, size) = if axis == 0 { (self.x_min, self.x_max, self.cols as i64) } else { (self.y_min, self.y_max, self.rows as i64) };
+        let range = (max as i64 - min as i64).max(1);
+        let prev = if axis == 0 { self.prev_x } else { self.prev_y };
+        if axis == 0 { self.prev_x = Some(v); } else { self.prev_y = Some(v); }
+        if let Some(p) = prev {
+            // Keep the division remainder (in 1/range sixteenths) so slow strokes still add up.
+            let rem = if axis == 0 { self.rem_x } else { self.rem_y };
+            let acc = (v as i64 - p as i64).saturating_mul(size * 8).saturating_add(rem);
+            let d = acc / range;
+            if axis == 0 { self.rem_x = acc % range; self.shift(d, 0); } else { self.rem_y = acc % range; self.shift(0, d); }
+        }
+    }
+
+    /// Takes one event. Only SYN_REPORT returns an action: at most one per frame, in the order
+    /// Paste, Select, Pointer (when the cell changed), None.
+    #[never_panics]
+    pub fn feed(&mut self, e: Event) -> Action {
+        let v = e.value;
+        if e.kind == EV_SYN && e.code == SYN_DROPPED {
+            self.reset();
+            self.dropped = true;
+            return Action::None;
+        }
+        if self.dropped {
+            if e.kind == EV_SYN && e.code == SYN_REPORT { self.dropped = false; }
+            return Action::None;
+        }
+        if e.kind == EV_REL {
+            // 8 counts per cell = 2 sixteenths per count.
+            let d = (v as i64) * 2;
+            if e.code == 0 { self.shift(d, 0); } else if e.code == 1 { self.shift(0, d); }
+        } else if e.kind == EV_ABS {
+            // Applied at SYN, so the order of ABS and BTN_TOUCH within a frame does not matter.
+            if e.code == 0 { self.pend_x = Some(v); } else if e.code == 1 { self.pend_y = Some(v); }
+        } else if e.kind == EV_KEY {
+            let down = v != 0;
+            if e.code == BTN_TOUCH {
+                self.touching = down;
+                self.prev_x = None;
+                self.prev_y = None;
+                self.rem_x = 0;
+                self.rem_y = 0;
+            } else if e.code == BTN_LEFT {
+                if !down && self.swallow {
+                    // Release of a click already turned into a paste.
+                    self.swallow = false;
+                    self.left = false;
+                } else if down != self.left {
+                    self.left = down;
+                    self.click_new = down;
+                    self.left_changed = true;
+                    if down {
+                        self.start_x = cell(self.px);
+                        self.start_y = cell(self.py);
+                    }
+                }
+            } else if e.code == BTN_TOOL_DOUBLETAP {
+                self.tool2 = down;
+            } else if e.code == BTN_TOOL_TRIPLETAP {
+                self.tool3 = down;
+            } else if e.code == BTN_TOOL_QUADTAP {
+                self.tool4 = down;
+            } else if (e.code == BTN_RIGHT || e.code == BTN_MIDDLE) && v == 1 {
+                self.paste = true;
+            }
+        } else if e.kind == EV_SYN && e.code == SYN_REPORT {
+            return self.frame();
+        }
+        Action::None
+    }
+
+    #[never_panics]
+    fn frame(&mut self) -> Action {
+        let (ax, ay) = (self.pend_x.take(), self.pend_y.take());
+        if self.touching {
+            if let Some(v) = ax { self.touch_move(0, v); }
+            if let Some(v) = ay { self.touch_move(1, v); }
+        }
+        if self.click_new && (self.tool2 || self.tool3 || self.tool4) {
+            self.paste = true;
+            self.left_changed = false;
+            // Only swallow a release that is still to come.
+            self.swallow = self.left;
+            self.left = false;
+        }
+        self.click_new = false;
+        let (x, y) = (cell(self.px), cell(self.py));
+        let moved = x != self.last_x || y != self.last_y;
+        let changed = self.left_changed;
+        let paste = self.paste;
+        self.last_x = x;
+        self.last_y = y;
+        self.left_changed = false;
+        self.paste = false;
+        if paste {
+            // Paste wins over a left release in the same frame; the final Select is dropped on purpose.
+            Action::Paste
+        } else if changed || (self.left && moved) {
+            Action::Select { xs: self.start_x, ys: self.start_y, xe: x, ye: y }
+        } else if moved {
+            Action::Pointer { x, y }
+        } else {
+            Action::None
+        }
+    }
+}

@@ -22,14 +22,14 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 18 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 19 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter) are proven never to panic, and 2 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse) are proven never to panic, and 2 more
 partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 30 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 38 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 18 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 19 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -92,6 +92,7 @@ rsh:/# exit
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -107,9 +108,9 @@ rsh:/# exit
 | `src/tls12.rt`: TLS 1.2 client (RFC 5246, ECDHE with AES-GCM or ChaCha20-Poly1305, extended master secret required) | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against PRF vectors, a synthetic server (every refusal with its alert), live OpenSSL (all six suites) and a recorded trace. |
 | `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks. |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
-| Other `src/*.rt` (25 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 30 C imports | **Axioms.** The verdict prints them as assumptions. |
-| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| Other `src/*.rt` (24 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| `src/sys.rt`: 38 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
@@ -126,7 +127,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 30 C imports, as axioms
+src/sys.rt              the 38 C imports, as axioms
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
@@ -285,6 +286,20 @@ On the target PC, turn off Secure Boot (the image isn't signed) and pick the USB
 Up/Down walk the command history (kept in `/vault/history`, 500 lines, across boots). Left/Right, Home/End,
 Backspace/Delete, Ctrl-A/E (line start/end), Ctrl-U (clear to start), Ctrl-C (drop the line), Ctrl-D (end).
 Access codes are read by their own prompts and never enter the history.
+
+## Mouse
+
+A touchpad, USB mouse or wireless dongle works at the prompt (the touchpad is tested on the Surface; USB mouse
+and dongle support is there but not yet tested on the device): the kernel draws the pointer, left-drag selects text
+on the screen, and a right or middle click (or a two-finger click on a touchpad) pastes it into the line. A pasted text with several lines runs each line,
+as on any Linux console. rsh reads the pointer devices (evdev) and tells the console where (`TIOCLINUX`, as gpm
+does). The mouse works only while rsh waits at the prompt, not while a program runs; what it sends meanwhile is thrown
+away. A mouse plugged in later is found after about 2 s idle at the prompt. No wheel scrollback (Linux has none on the console).
+
+Ctrl+Shift+V pastes; selecting copies (Ctrl+Shift+C also works). Plain Ctrl+C is unchanged: it drops the line at
+the prompt and interrupts a running command. rsh binds the two keys in the console keymap at start; while a program
+runs, they send it `ESC[27;6;99~` and `ESC[27;6;118~` (not ^C). The binding applies to all consoles until reboot, and
+Ctrl+Shift+V at an `ais` or wizard line prompt types that escape text, so use it at the shell prompt.
 
 ## AIS (Agent in Shell)
 

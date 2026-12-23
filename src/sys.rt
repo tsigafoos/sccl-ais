@@ -69,6 +69,22 @@ unsafe extern "C" {
     safe fn rsh_tcp_connect(ip: &[u8], port: u32, ms: u32) -> i32;
     #[unconfined]
     safe fn rsh_getrandom(buf: &mut [u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_rows() -> i32;
+    #[unconfined]
+    safe fn rsh_mouse_open(skip: u32, out: &mut [i32]) -> i32;
+    #[unconfined]
+    safe fn rsh_mouse_absrange(fd: i32, axis: u32, out: &mut [i32]) -> i32;
+    #[unconfined]
+    safe fn rsh_wait2(fd_a: i32, fds: &[i32], ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_mouse_read(fd: i32, buf: &mut [u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_console_sel(xs: u32, ys: u32, xe: u32, ye: u32, mode: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_console_paste() -> i32;
+    #[unconfined]
+    safe fn rsh_console_keys() -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -97,6 +113,12 @@ pub fn init() -> bool {
 pub fn columns() -> usize {
     let n = rsh_columns();
     if n > 0 { n as usize } else { 80 }
+}
+
+/// The terminal's height, or 25 if unknown.
+pub fn rows() -> usize {
+    let n = rsh_rows();
+    if n > 0 { n as usize } else { 25 }
 }
 
 /// Total and free bytes of the file system that holds `path`, if Linux answers.
@@ -277,4 +299,62 @@ pub fn tcp_recv(fd: i32, ms: u32) -> Result<Vec<u8>, i32> {
     }
     buf.truncate(n as usize);
     Ok(buf)
+}
+
+// ---- mouse (console pointer, selection and paste)
+
+/// TIOCL_SETSEL modes (linux/tiocl.h): TIOCL_SELCHAR selects characters, TIOCL_SELPOINTER shows the pointer.
+pub const SEL_CHAR: u32 = 0;
+pub const SEL_POINTER: u32 = 3;
+
+/// Up to `room` pointer devices (touchpad, mouse) not yet open, as (fd, N of /dev/input/eventN).
+/// Skips each N whose bit is set in `skip`. Empty if none.
+pub fn mouse_open(skip: u32, room: usize) -> Vec<(i32, u32)> {
+    let mut out = vec![0i32; 2 * room.min(8)];
+    let n = rsh_mouse_open(skip, &mut out);
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < (if n > 0 { n as usize } else { 0 }) && 2 * i + 1 < out.len() {
+        v.push((out[2 * i], out[2 * i + 1] as u32));
+        i += 1;
+    }
+    v
+}
+
+/// The (min, max) of absolute axis `axis` (ABS_X 0, ABS_Y 1), if the device has it.
+pub fn mouse_absrange(fd: i32, axis: u16) -> Option<(i32, i32)> {
+    let mut out = [0i32; 2];
+    if rsh_mouse_absrange(fd, axis as u32, &mut out) == 0 { Some((out[0], out[1])) } else { None }
+}
+
+/// Waits up to `ms` for `fd` or a mouse. 1: `fd` readable (or closed), 2: only a mouse, 0: timeout, -1: error.
+pub fn wait2(fd: i32, mice: &[i32], ms: u32) -> i32 {
+    rsh_wait2(fd, mice, ms)
+}
+
+/// One read of up to `max` bytes of `fd`: Ok(empty) at end of file, Err(-11) if nothing waits (non-blocking fd), Err(-errno).
+pub fn read_fd(fd: i32, max: usize) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; max];
+    let n = rsh_mouse_read(fd, &mut buf);
+    if n < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// Draws the console pointer (SEL_POINTER) or selects characters (SEL_CHAR); cells are 1-based. Gives 0, or -errno.
+pub fn console_sel(xs: u16, ys: u16, xe: u16, ye: u16, mode: u32) -> i32 {
+    rsh_console_sel(xs as u32, ys as u32, xe as u32, ye as u32, mode)
+}
+
+/// Pastes the console selection into the console's input, from a child so a big paste can't block rsh. Gives 0, or -errno.
+pub fn console_paste() -> i32 {
+    rsh_console_paste()
+}
+
+/// Binds Ctrl+Shift+C and Ctrl+Shift+V on the console to ESC[27;6;99~ and ESC[27;6;118~
+/// (plain Ctrl+C stays ^C). False if not a VT or not allowed.
+pub fn console_keys() -> bool {
+    rsh_console_keys() == 0
 }

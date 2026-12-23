@@ -5,8 +5,17 @@ use lineedit::*;
 fn feed(keys: &[u8], hist: &mut Vec<String>) -> Read {
     let mut it = keys.iter().copied();
     let mut screen = String::new();
-    read_line("> ", 80, hist, &mut || it.next(), &mut |s: &str| screen.push_str(s))
+    read_line("> ", 80, hist, &mut || it.next(), &mut |s: &str| screen.push_str(s), &mut || {})
 }
+/// Like feed, and counts the paste hook's calls.
+fn feed_paste(keys: &[u8]) -> (Read, usize) {
+    let mut it = keys.iter().copied();
+    let mut pastes = 0;
+    let r = read_line("> ", 80, &mut Vec::new(), &mut || it.next(), &mut |_: &str| {}, &mut || pastes += 1);
+    (r, pastes)
+}
+const CTRL_SHIFT_C: &[u8] = b"\x1b[27;6;99~";
+const CTRL_SHIFT_V: &[u8] = b"\x1b[27;6;118~";
 fn line(s: &str) -> Read { Read::Line(s.to_string()) }
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
@@ -98,7 +107,7 @@ fn run_screen(keys: &[u8], w: usize) -> (Read, Vec<String>) {
     let mut it = keys.iter().copied();
     let mut out = String::new();
     let mut h = Vec::new();
-    let r = read_line("$ ", w, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s));
+    let r = read_line("$ ", w, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
     (r, screen(&out, w, 20))
 }
 
@@ -119,6 +128,33 @@ fn exact_width_and_history_on_wrapped_lines() {
     let mut out = String::new();
     let mut h = vec!["a long command that wraps".to_string(), "ls".to_string()];
     let mut it = [UP, UP, DOWN].concat().into_iter();
-    let _ = read_line("$ ", 10, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s));
+    let _ = read_line("$ ", 10, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
     assert_eq!(screen(&out, 10, 20), ["$ ls"]);
+}
+
+#[test]
+fn ctrl_shift_v_pastes_once_and_is_consumed_whole() {
+    assert_eq!(feed_paste(&[b"ab".as_slice(), CTRL_SHIFT_V, b"c\r"].concat()), (line("abc"), 1));
+}
+
+#[test]
+fn ctrl_shift_c_changes_nothing() {
+    assert_eq!(feed_paste(&[b"ab".as_slice(), CTRL_SHIFT_C, b"c\r"].concat()), (line("abc"), 0));
+}
+
+#[test]
+fn plain_ctrl_c_still_drops_the_line() {
+    assert_eq!(feed_paste(b"oops\x03"), (line(""), 0));
+}
+
+#[test]
+fn unknown_csi_tilde_is_ignored_as_before() {
+    assert_eq!(feed_paste(b"ab\x1b[5~c\r"), (line("abc"), 0));
+    assert_eq!(feed_paste(b"ab\x1b[27;6;100~c\r"), (line("abc"), 0));
+}
+
+#[test]
+fn ctrl_z_and_ctrl_backslash_are_ignored() {
+    // With ISIG off at the prompt these arrive as bytes; they must not enter the line.
+    assert_eq!(feed_paste(b"a\x1ab\x1cc\r"), (line("abc"), 0));
 }

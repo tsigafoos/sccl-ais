@@ -356,6 +356,7 @@ __attribute__((noreturn)) void rsh_poweroff(uint32_t reboot) {
 #define TCSETS 0x5402
 #define ECHO_FLAG 0000010
 #define ICANON_FLAG 0000002
+#define ISIG_FLAG 0000001
 
 // Mounts `source` at `target` as `fstype`, noatime. Gives 0, or -errno.
 int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *target, size_t target_len,
@@ -399,19 +400,21 @@ int32_t rsh_echo(uint32_t on) {
     return (int32_t)sc3(SYS_ioctl, 0, TCSETS, t);
 }
 
-// Raw (on=1) or line (on=0) input on stdin, for rsh's line editor: ICANON and ECHO off, one byte
-// per read. Gives 0, or -errno (e.g. -25 ENOTTY when stdin is not a terminal).
+// Raw (on=1) or line (on=0) input on stdin, for rsh's line editor: ICANON, ECHO and ISIG off, one
+// byte per read. ISIG off makes Ctrl-C/Z/\ arrive as bytes: as PID 1 rsh never gets an unhandled
+// SIGINT, so with ISIG on the tty ate ^C. on=0 turns ISIG back on, so Ctrl-C interrupts commands.
+// Gives 0, or -errno (e.g. -25 ENOTTY when stdin is not a terminal).
 int32_t rsh_raw(uint32_t on) {
     uint32_t t[15] = {0};
     long r = sc3(SYS_ioctl, 0, TCGETS, t);
     if (r < 0) return (int32_t)r;
     uint8_t *cc = (uint8_t *)t + 17; // c_cc follows the four flags and c_line
     if (on) {
-        t[3] &= ~(uint32_t)(ECHO_FLAG | ICANON_FLAG);
+        t[3] &= ~(uint32_t)(ECHO_FLAG | ICANON_FLAG | ISIG_FLAG);
         cc[6] = 1; // VMIN
         cc[5] = 0; // VTIME
     } else {
-        t[3] |= ECHO_FLAG | ICANON_FLAG;
+        t[3] |= ECHO_FLAG | ICANON_FLAG | ISIG_FLAG;
     }
     return (int32_t)sc3(SYS_ioctl, 0, TCSETS, t);
 }
@@ -810,4 +813,141 @@ int32_t rsh_tcp_connect(const uint8_t *ip, size_t ip_len, uint32_t port, uint32_
     sc5(SYS_setsockopt, s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     sc3(SYS_fcntl, s, 4 /* F_SETFL */, fl);
     return (int32_t)s;
+}
+
+// ---- mouse (evdev in, console selection out) --------------------------------
+// The kernel draws the pointer and the selection and pastes it (TIOCLINUX),
+// as gpm does; rsh only reads the pointer devices and says where.
+
+#define O_NONBLOCK 04000
+#define O_NOCTTY 0400
+#define EAGAIN 11
+#define EVIOC(nr, len) ((2UL << 30) | ((unsigned long)(len) << 16) | ('E' << 8) | (nr))
+#define EVIOCGBIT(ev, len) EVIOC(0x20 + (ev), len)
+#define EVIOCGABS(abs) EVIOC(0x40 + (abs), 24)
+#define TIOCLINUX 0x541C
+
+static int has_bit(const uint8_t *bits, int n) { return (bits[n / 8] >> (n % 8)) & 1; }
+
+// Opens each /dev/input/eventN (N 0..31, bit N of `skip` clear) that is a pointer:
+// EV_REL with REL_X, or EV_ABS with ABS_X plus BTN_TOUCH or BTN_LEFT. Each goes into
+// out as the pair (fd, N). Gives how many pairs. Other devices are closed at once.
+int32_t rsh_mouse_open(uint32_t skip, int32_t *out, size_t out_len) {
+    int32_t n = 0;
+    for (int i = 0; i < 32 && (size_t)(2 * n + 2) <= out_len; i++) {
+        if ((skip >> i) & 1) continue;
+        char path[] = "/dev/input/event\0\0";
+        if (i < 10) path[16] = (char)('0' + i);
+        else { path[16] = (char)('0' + i / 10); path[17] = (char)('0' + i % 10); }
+        long fd = sc4(SYS_openat, AT_FDCWD, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+        if (fd < 0) continue;
+        uint8_t ev[4], rel[4], abs[8], key[96];
+        zero(ev, sizeof ev); zero(rel, sizeof rel); zero(abs, sizeof abs); zero(key, sizeof key);
+        sc3(SYS_ioctl, fd, EVIOCGBIT(0, sizeof ev), ev);
+        sc3(SYS_ioctl, fd, EVIOCGBIT(2, sizeof rel), rel);
+        sc3(SYS_ioctl, fd, EVIOCGBIT(3, sizeof abs), abs);
+        sc3(SYS_ioctl, fd, EVIOCGBIT(1, sizeof key), key);
+        int relx = has_bit(ev, 2) && has_bit(rel, 0);
+        int absx = has_bit(ev, 3) && has_bit(abs, 0) && (has_bit(key, 0x14a) || has_bit(key, 0x110));
+        if (relx || absx) { out[2 * n] = (int32_t)fd; out[2 * n + 1] = i; n++; }
+        else sc1(SYS_close, fd);
+    }
+    return n;
+}
+
+// The range of absolute axis `axis` into out[0] (min) and out[1] (max). Gives 0, or -errno.
+int32_t rsh_mouse_absrange(int32_t fd, uint32_t axis, int32_t *out, size_t out_len) {
+    int32_t info[6]; // value, minimum, maximum, fuzz, flat, resolution
+    if (out_len < 2) return -22;
+    long r = sc3(SYS_ioctl, fd, EVIOCGABS(axis), info);
+    if (r < 0) return (int32_t)r;
+    out[0] = info[1];
+    out[1] = info[2];
+    return 0;
+}
+
+// Waits up to `ms` for fd_a or any of fds. Gives -1 on error, 0 on timeout,
+// 1 if fd_a is readable (or closed), 2 if only a mouse is.
+int32_t rsh_wait2(int32_t fd_a, const int32_t *fds, size_t n, uint32_t ms) {
+    struct { int32_t fd; int16_t events, revents; } p[9];
+    if (n > 8) n = 8;
+    p[0].fd = fd_a; p[0].events = 1; p[0].revents = 0;
+    for (size_t i = 0; i < n; i++) { p[i + 1].fd = fds[i]; p[i + 1].events = 1; p[i + 1].revents = 0; }
+    long r;
+    do r = sc3(SYS_poll, p, n + 1, (long)ms); while (r == -EINTR);
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    return p[0].revents ? 1 : 2;
+}
+
+// One read of fd (raw input_events from a mouse, or key bytes from stdin). Gives bytes, or -errno.
+int32_t rsh_mouse_read(int32_t fd, uint8_t *buf, size_t len) {
+    long r;
+    do r = sc3(SYS_read, fd, buf, len); while (r == -EINTR);
+    return (int32_t)r;
+}
+
+static long tty0 = -1;
+
+static long open_tty0(void) {
+    if (tty0 < 0) tty0 = sc4(SYS_openat, AT_FDCWD, "/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC, 0);
+    return tty0;
+}
+
+// TIOCL_SETSEL on the console: mode 3 (TIOCL_SELPOINTER) draws the pointer, 0 (TIOCL_SELCHAR)
+// selects characters (linux/tiocl.h). Cells are 1-based.
+int32_t rsh_console_sel(uint32_t xs, uint32_t ys, uint32_t xe, uint32_t ye, uint32_t mode) {
+    struct __attribute__((packed)) { char sub; short xs, ys, xe, ye, mode; } s = {
+        2, (short)xs, (short)ys, (short)xe, (short)ye, (short)mode};
+    if (open_tty0() < 0) return (int32_t)tty0;
+    return (int32_t)sc3(SYS_ioctl, tty0, TIOCLINUX, &s);
+}
+
+// TIOCL_PASTESEL: the kernel types the selection into the console's input. That ioctl
+// sleeps while the tty input is full (about 4 KiB) and rsh is its only reader, so a child
+// does it and the caller returns at once; PID 1's reap collects the child. The child runs
+// only this C (default signals, one ioctl, exit), never Rattle code. If fork fails the paste
+// is dropped. Gives 0, or -errno if tty0 won't open.
+int32_t rsh_console_paste(void) {
+    if (open_tty0() < 0) return (int32_t)tty0;
+    long pid = sc0(SYS_fork);
+    if (pid == 0) {
+        char sub = 3;
+        reset_signals();
+        sc3(SYS_ioctl, tty0, TIOCLINUX, &sub);
+        die(0);
+    }
+    return 0;
+}
+
+// Ctrl+Shift+C and Ctrl+Shift+V on the console. Linux sends ^C for both Ctrl+C and
+// Ctrl+Shift+C, so the shift+ctrl keymap (table KG_SHIFT|KG_CTRL = 1|4) gets KEY_C (46)
+// and KEY_V (47) bound to function strings 250 and 251, which the default keymap leaves
+// empty (defkeymap.c sets 0..29 only). linux/kd.h: KDSKBSENT 0x4B49, KDSKBENT 0x4B47;
+// linux/keyboard.h: K(KT_FN 1, n). Keymaps are global to all VTs. Gives 0, or -errno.
+#define KDSKBENT 0x4B47
+#define KDSKBSENT 0x4B49
+
+static int32_t bind_key(uint8_t keycode, uint8_t func, const char *seq) {
+    struct { uint8_t func; char s[512]; } ks;
+    zero(&ks, sizeof ks);
+    ks.func = func;
+    for (size_t i = 0; seq[i] && i < 511; i++) ks.s[i] = seq[i];
+    long r = sc3(SYS_ioctl, tty0, KDSKBSENT, &ks);
+    if (r < 0) return (int32_t)r; // string not set: leave the key as ^C
+    struct { uint8_t table, index; uint16_t value; } ke = {1 | 4, keycode, (1 << 8) | func};
+    return (int32_t)sc3(SYS_ioctl, tty0, KDSKBENT, &ke);
+}
+
+int32_t rsh_console_keys(void) {
+    if (open_tty0() < 0) return (int32_t)tty0;
+    int32_t r = bind_key(46, 250, "\x1b[27;6;99~");
+    return r < 0 ? r : bind_key(47, 251, "\x1b[27;6;118~");
+}
+
+// The terminal's height in rows, or <= 0 if unknown.
+int32_t rsh_rows(void) {
+    struct { unsigned short rows, cols, xpixel, ypixel; } size = {0, 0, 0, 0};
+    if (sc3(SYS_ioctl, 1, 0x5413 /* TIOCGWINSZ */, &size) < 0) return -1;
+    return size.rows;
 }

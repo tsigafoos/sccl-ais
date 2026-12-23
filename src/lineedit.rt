@@ -1,5 +1,5 @@
 //! A small line editor for the rsh prompt: history on up/down, cursor on left/right/Home/End,
-//! Backspace/Delete, Ctrl-A/E/U/C/D. Pure: bytes come from `next`, screen output goes to `out`,
+//! Backspace/Delete, Ctrl-A/E/U/C/D, Ctrl+Shift+V (paste). Pure: bytes come from `next`, screen output goes to `out`,
 //! so it is tested without a terminal. The caller puts the terminal in raw mode around it.
 
 pub const MAX_HISTORY: usize = 500;
@@ -42,7 +42,8 @@ fn redraw(out: &mut dyn FnMut(&str), sc: &mut Screen, prompt: &str, buf: &[char]
 }
 
 /// Reads one line. `history` is oldest first; the line is added to it (not blanks, not repeats).
-pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &mut dyn FnMut() -> Option<u8>, out: &mut dyn FnMut(&str)) -> Read {
+/// `paste` is called on Ctrl+Shift+V; the pasted bytes then arrive through `next`.
+pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &mut dyn FnMut() -> Option<u8>, out: &mut dyn FnMut(&str), paste: &mut dyn FnMut()) -> Read {
     let mut buf: Vec<char> = Vec::new();
     let mut cur = 0usize;
     // Position in history while browsing; history.len() means "the line being typed".
@@ -65,16 +66,24 @@ pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &m
             0x15 => { buf.drain(..cur); cur = 0; }                        // Ctrl-U
             0x7f | 0x08 => { if cur > 0 { cur -= 1; buf.remove(cur); } }  // Backspace
             0x1b => {
-                // ESC [ X  or  ESC O X  or  ESC [ n ~
+                // ESC [ X  or  ESC O X  or  ESC [ n ~  or  ESC [ n;m;k ~
                 let Some(k) = next() else { continue };
                 if k != b'[' && k != b'O' { continue; }
                 let Some(mut c) = next() else { continue };
-                let mut num = 0u32;
-                while c.is_ascii_digit() {
-                    num = num * 10 + (c - b'0') as u32;
+                let mut ps: Vec<u32> = vec![0];
+                while c.is_ascii_digit() || c == b';' {
+                    if c == b';' {
+                        ps.push(0);
+                    } else if let Some(p) = ps.last_mut() {
+                        *p = p.saturating_mul(10).saturating_add((c - b'0') as u32);
+                    }
                     match next() { Some(x) => c = x, None => break }
                 }
+                let num = ps[0];
                 match (c, num) {
+                    // Ctrl+Shift+C and Ctrl+Shift+V, as rsh's console keymap sends them (xterm modifyOtherKeys form).
+                    (b'~', 27) if ps == [27, 6, 99] => {} // copy: selecting has already copied
+                    (b'~', 27) if ps == [27, 6, 118] => paste(),
                     (b'A', _) => if pos > 0 {
                         if pos == history.len() { draft = buf.clone(); }
                         pos -= 1;
