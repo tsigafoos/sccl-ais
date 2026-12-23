@@ -697,6 +697,7 @@ fn query_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, St
     let a = query::run(&o.header, &o.types, &rows, &o.restricted, &q)?;
     drop(rows);
     let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
+    format::fits(&a.header, &a.rows, &fmt)?;
     match fmt.as_str() {
         "" | "table" => print!("{}", query::render(&a)),
         "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&query_out::answer_outcome(&a), format::by_name(&fmt).unwrap_or("csv"))),
@@ -769,6 +770,7 @@ fn join_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
     drop(br);
     let (matched, left_only, right_only) = (j.matched, j.left_only, j.right_only);
     let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
+    format::fits(&j.header, &j.rows, &fmt)?;
     match fmt.as_str() {
         "" | "table" => {
             let types = vec!["string"; j.header.len()];
@@ -777,10 +779,12 @@ fn join_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
         "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&join_outcome(j.header, j.rows), format::by_name(&fmt).unwrap_or("csv"))),
         "json" => {
             let cols: Vec<String> = j.header.iter().map(|h| inspect::js(h)).collect();
-            let results = format::json(&join_outcome(j.header, j.rows));
-            let body = format!("{{\"join\":{},\"rows\":{{\"a\":{na},\"b\":{nb},\"matched\":{matched},\"left_only\":{left_only},\"right_only\":{right_only},\"held_a\":{a_held},\"held_b\":{b_held}}},\"columns\":[{}],\"results\":{}}}\n",
-                inspect::js(&args.join(" ")), cols.join(","), results.trim_end());
-            print!("{}", with_input(body, &member));
+            let outcome = join_outcome(j.header, j.rows);
+            // Written out a row at a time: the whole JSON text is never held.
+            print!("{{\"join\":{},\"rows\":{{\"a\":{na},\"b\":{nb},\"matched\":{matched},\"left_only\":{left_only},\"right_only\":{right_only},\"held_a\":{a_held},\"held_b\":{b_held}}},\"columns\":[{}],\"results\":",
+                inspect::js(&args.join(" ")), cols.join(","));
+            format::json_each(&outcome, |p| print!("{p}"));
+            println!("{}}}", if member.is_empty() { String::new() } else { format!(",{member}") });
         }
         f => return Err(format!("--format {f}: say table, csv, json, jsonl or md")),
     }
@@ -822,8 +826,10 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
         }
     }
     let budget = |e: String| e.replace("join inputs", "diff inputs");
+    // In a pipe, NEW's bytes are already held while OLD is read: OLD's size is checked against them first.
+    let piped_bytes = input.as_ref().map_or(0, |i| i.1.len() as u64);
     let JoinSide { header: oh, types: ot, rows: mut or, held: o_held, restricted: o_priv, mut notes, member, bytes: o_bytes, cells: o_cells } =
-        join_side(o_file, None, args, 0, 0).map_err(budget)?;
+        join_side(o_file, None, args, piped_bytes, 0).map_err(budget)?;
     join::held_check("OLD", o_held)?;
     // NEW may be the pipe: as_csv and transform read position 1 for that.
     let mut nargs: Vec<&str> = args.to_vec();
@@ -878,7 +884,7 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
     let header: Vec<String> = ["change", "key", "column", "old", "new", "diff", "pct", "review"].iter().map(|h| h.to_string()).collect();
     let same = d.same;
     let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
-    diff_fits(&rows, table)?;
+    format::fits(&header, &rows, &fmt)?;
     match fmt.as_str() {
         "" | "table" => {
             let types = vec!["string", "string", "string", "string", "string", "decimal", "decimal", "string"];
@@ -887,37 +893,18 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
         "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&join_outcome(header, rows), format::by_name(&fmt).unwrap_or("csv"))),
         "json" => {
             let cols: Vec<String> = header.iter().map(|h| inspect::js(h)).collect();
-            let results = format::json(&join_outcome(header, rows));
-            let body = format!("{{\"diff\":{},\"rows\":{{\"old\":{no},\"new\":{nn},\"added\":{added},\"removed\":{removed},\"changed\":{changed},\"review\":{review},\"same\":{same},\"blank_changes\":{}}},\"pct\":\"exact, 2 places, rounded half-even\",\"notes\":{},\"columns\":[{}],\"results\":{}}}\n",
-                inspect::js(&args.join(" ")), d.blank, inspect::jarr(&d.notes), cols.join(","), results.trim_end());
-            print!("{}", with_input(body, &member));
+            let outcome = join_outcome(header, rows);
+            // Written out a row at a time: the whole JSON text is never held.
+            print!("{{\"diff\":{},\"rows\":{{\"old\":{no},\"new\":{nn},\"added\":{added},\"removed\":{removed},\"changed\":{changed},\"review\":{review},\"same\":{same},\"blank_changes\":{}}},\"pct\":\"exact, 2 places, rounded half-even\",\"notes\":{},\"columns\":[{}],\"results\":",
+                inspect::js(&args.join(" ")), d.blank, inspect::jarr(&d.notes), cols.join(","));
+            format::json_each(&outcome, |p| print!("{p}"));
+            println!("{}}}", if member.is_empty() { String::new() } else { format!(",{member}") });
         }
         f => return Err(format!("--format {f}: say table, csv, json, jsonl or md")),
     }
     for n in &d.notes { notes.push_str(&format!("note: {n}\n")); }
     notes.push_str(&format!("{no} rows in OLD, {nn} in NEW: {added} added, {removed} removed, {changed} changed ({review} for review), {same} same; {} field change(s) to or from empty, without arithmetic; percentages exact, 2 places, rounded half-even\n", d.blank));
     Ok(notes)
-}
-
-/// Refuses a diff whose rendered text would pass 64 MiB, before it is built: a table pads every line to
-/// the widest cell of each column, and JSON may escape a byte as six.
-fn diff_fits(rows: &[Vec<String>], table: bool) -> Result<(), String> {
-    const MAX: usize = 64 * 1024 * 1024;
-    let mut total = 0usize;
-    if table {
-        let mut w = [0usize; 8];
-        for r in rows { for (i, v) in r.iter().enumerate() { if let Some(x) = w.get_mut(i) { *x = (*x).max(v.chars().count()); } } }
-        let line = w.iter().sum::<usize>().saturating_add(20);
-        total = line.saturating_mul(rows.len().saturating_add(1));
-    } else {
-        // A control byte may become \u00XX, a quote or backslash two bytes; 16 covers a cell's name and punctuation.
-        for r in rows { for v in r {
-            let esc: usize = v.bytes().map(|c| if c < 0x20 { 6 } else if c == b'"' || c == b'\\' { 2 } else { 1 }).sum();
-            total = total.saturating_add(esc).saturating_add(16);
-        } }
-    }
-    if total > MAX { return Err("diff result would be more than 64 MiB; at most 64 MiB".to_string()); }
-    Ok(())
 }
 
 /// One pipe stage, `inspect`, `transform`, `query`, `join` or `diff`, with the previous stage's output (and its source name) as `--stdin`.

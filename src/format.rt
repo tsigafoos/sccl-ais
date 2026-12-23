@@ -29,22 +29,102 @@ pub fn csv(o: &Outcome) -> String {
 /// An array of objects. Integers and decimals are JSON numbers written digit for digit; booleans are
 /// true/false; empty cells are null; everything else (identifiers, dates, text) is a string.
 pub fn json(o: &Outcome) -> String {
+    let mut s = String::new();
+    json_each(o, |p| s.push_str(p));
+    s.push('\n');
+    s
+}
+
+/// `json` without its last newline, given to `emit` a row at a time, so a caller can write it out
+/// without ever holding the whole text.
+pub fn json_each(o: &Outcome, mut emit: impl FnMut(&str)) {
     use crate::inspect::js;
-    let mut rows = Vec::new();
-    for (_, r) in &o.rows {
-        let fields: Vec<String> = r.iter().enumerate().map(|(i, v)| {
-            let val = if v.is_empty() { "null".to_string() } else {
-                match o.types[i] {
-                    "integer" | "decimal" if json_number(v) => v.clone(),
-                    "boolean" if v == "true" || v == "false" => v.clone(),
-                    _ => js(v),
+    emit("[\n");
+    let mut s = String::new();
+    for (n, (_, r)) in o.rows.iter().enumerate() {
+        s.clear();
+        if n > 0 { s.push_str(",\n"); }
+        s.push_str("  {");
+        for (i, v) in r.iter().enumerate() {
+            if i > 0 { s.push(','); }
+            s.push_str(&js(o.header.get(i).map_or("", |h| h.as_str())));
+            s.push(':');
+            if v.is_empty() {
+                s.push_str("null");
+            } else {
+                match o.types.get(i).copied().unwrap_or("string") {
+                    "integer" | "decimal" if json_number(v) => s.push_str(v),
+                    "boolean" if v == "true" || v == "false" => s.push_str(v),
+                    _ => s.push_str(&js(v)),
                 }
-            };
-            format!("{}:{}", js(&o.header[i]), val)
-        }).collect();
-        rows.push(format!("  {{{}}}", fields.join(",")));
+            }
+        }
+        s.push('}');
+        emit(&s);
     }
-    format!("[\n{}\n]\n", rows.join(",\n"))
+    emit("\n]");
+}
+
+/// The most text a rendered result may be.
+pub const MAX_RENDER: usize = 64 * 1024 * 1024;
+
+/// A JSON string's length with its quotes and escapes, as `inspect::js` writes it.
+fn js_len(v: &str) -> usize {
+    v.chars().map(|c| match c { '"' | '\\' | '\n' => 2, c if (c as u32) < 0x20 => 6, c => c.len_utf8() }).sum::<usize>().saturating_add(2)
+}
+
+/// Refuses a result whose rendered text (`fmt`: table, csv, json, jsonl or md) would pass 64 MiB, before it
+/// is built. Counts what each format adds: a table's padding to each column's widest cell, CSV quoting,
+/// JSON's header name on every cell and its escapes, Markdown's `\|`.
+pub fn fits(header: &[String], rows: &[Vec<String>], fmt: &str) -> Result<(), String> {
+    let mut total = 0usize;
+    let add = |t: &mut usize, n: usize| *t = t.saturating_add(n);
+    match fmt {
+        "" | "table" => {
+            let mut w: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+            for r in rows {
+                for (i, v) in r.iter().enumerate() {
+                    if let Some(x) = w.get_mut(i) { *x = (*x).max(v.chars().count()); }
+                }
+            }
+            for r in std::iter::once(header).chain(rows.iter().map(|r| r.as_slice())) {
+                for (i, v) in r.iter().enumerate() {
+                    let pad = w.get(i).copied().unwrap_or(0).saturating_sub(v.chars().count());
+                    add(&mut total, v.len().saturating_add(pad).saturating_add(2));
+                }
+                add(&mut total, 1);
+            }
+        }
+        "json" | "jsonl" | "ndjson" => {
+            let names: Vec<usize> = header.iter().map(|h| js_len(h)).collect();
+            for r in rows {
+                for (i, v) in r.iter().enumerate() {
+                    add(&mut total, names.get(i).copied().unwrap_or(2).saturating_add(js_len(v)).saturating_add(2));
+                }
+                add(&mut total, 6);
+            }
+        }
+        "md" | "markdown" => {
+            for r in std::iter::once(header).chain(rows.iter().map(|r| r.as_slice())) {
+                for v in r {
+                    add(&mut total, v.len().saturating_add(v.matches('|').count()).saturating_add(3));
+                }
+                add(&mut total, 3);
+            }
+        }
+        _ => {
+            for r in std::iter::once(header).chain(rows.iter().map(|r| r.as_slice())) {
+                for v in r {
+                    add(&mut total, v.len().saturating_add(v.matches('"').count()).saturating_add(3));
+                }
+                add(&mut total, 1);
+            }
+        }
+    }
+    if total > MAX_RENDER {
+        return Err("result would be more than 64 MiB; at most 64 MiB".to_string());
+    }
+    Ok(())
 }
 
 /// JSONL (NDJSON): one object per line, every value a JSON string, exactly as the cell reads.

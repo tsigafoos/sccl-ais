@@ -388,15 +388,17 @@ Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, 
 (data rows × columns, a short row counted at the header's width), refused while reading: `more than 1000000 cells
 (rows × columns); at most 1000000`. Measured on a host build (`rustc -O`), the peak at the cap is about 290 MB
 (64 MiB of text in 100,000 rows × 10 columns, through query); a refused 64 MiB file peaks at about 150 MB. rsh is
-PID 1 on 457 MiB, and running out of memory there is a kernel panic.
+PID 1 on 457 MiB, and running out of memory there is a kernel panic. The rendered result of query, join and diff is
+checked before it is built (a table's padding, JSON's column name on every cell and its escapes, Markdown's `\|`):
+over 64 MiB gives `result would be more than 64 MiB; at most 64 MiB`.
 `ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only. `--format table|csv|json|jsonl|md`.
 
 ### ais join
 
 `ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`
 matches the rows of two tables on one key column. Read-only: the table goes to stdout, the counts to stderr. Both
-inputs are read the way `ais query` reads them (CSV, JSON or JSONL, typed by `transform`, at most 64 MiB and
-1,000,000 cells each).
+inputs are read the way `ais query` reads them (CSV, JSON or JSONL, typed by `transform`), and share one budget:
+64 MiB and 1,000,000 cells for both together.
 
 - Keys match exactly, as text: `000731` never matches `731`. An empty key never matches; such rows count as unmatched.
 - A key that appears twice on either side gives `DUPLICATE_KEY in A` (or `B`) with the key (control characters shown as `?`) and its data row numbers (20 in all, then `… and N more`), and nothing is written.
@@ -406,14 +408,14 @@ inputs are read the way `ais query` reads them (CSV, JSON or JSONL, typed by `tr
 - It may be the last stage of a pipe, where the previous query is A: `ais query a.csv --where 'on_hand > 10' | ais join --stdin b.csv --on sku`. It cannot feed a pipe.
 - Held rows block a join: an input with any gives `A has N held row(s); settle them with ais transform first` (or `B`), and nothing is written, so the row numbers in `DUPLICATE_KEY` are always the file's data rows. A column name that is still taken after the prefix gives `column a.n already exists`.
 - The result is capped at 1,000,000 cells (rows x columns), counted before any row is built: a bigger one gives `join result would be more than 1000000 cells; at most 1000000`.
-- A and B share one input budget: at most 64 MiB of raw bytes and 1,000,000 cells in all. B's size is checked against what A left, before B is read, and A's raw bytes are freed before B is read. Over it: `join inputs total more than 64 MiB; at most 64 MiB` (or `... cells; at most 1000000`). Measured through the real read path (read, transform, join, CSV out) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 950,000-cell result peaked at 284 MB; one 53 MB input of 900,000 cells at 261 MB. rsh has 457 MiB. The logic is `src/join.rt`, proven never to panic.
+- A and B share one input budget: at most 64 MiB of raw bytes and 1,000,000 cells in all. B's size is checked against what A left, before B is read, and A's raw bytes are freed before B is read. Over it: `join inputs total more than 64 MiB; at most 64 MiB` (or `... cells; at most 1000000`). Measured through the real read path (read, transform, join, CSV out) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 950,000-cell result peaked at 284 MB (229 MB with `--json`, written out a row at a time); one 53 MB input of 900,000 cells at 261 MB. rsh has 457 MiB. The logic is `src/join.rt`, proven never to panic.
 - Bare `join` is still the coreutils program; only `ais join` is this command.
 
 ### ais diff
 
 `ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`
 compares two versions of a table row by row on one key column. Read-only: the changes go to stdout, the counts to
-stderr. Both inputs are read the way `ais join` reads them, and share its budget.
+stderr. Both inputs are read the way `ais join` reads them, and share its one budget. In a pipe, OLD's size is checked against the piped NEW before OLD is read.
 
 - The output has one line per added or removed row, carrying the key only, and one per changed field: `change, key, column, old, new, diff, pct, review`. A changed row's key is on its first line only. Removed and changed rows come in OLD's order, then the added rows in NEW's order.
 - For a column that is integer or decimal in both files, `diff` is the exact difference NEW - OLD and `pct` is that as a percentage of |OLD|, to 2 places, rounded half-even (`decimal.rt`, no floating point): `10.10` to `10.15` gives `0.05` and `0.50%`. Equal numbers are no change (`10.1` and `10.10`). An OLD of 0 gives no percentage. A money amount whose `_currency` changed, or a `_qty` whose `_unit` changed, gets no arithmetic. Text columns get neither. A number cell wider than 1000 characters is compared as text, with a note.
@@ -423,7 +425,7 @@ stderr. Both inputs are read the way `ais join` reads them, and share its budget
 - A column found on one side only is named once in a note and not compared. A column private on either side is withheld on both.
 - The counts are added, removed, changed (and how many for review), same, and field changes to or from empty. stderr says the percentages are exact, 2 places, rounded half-even; `--json` has the counts, the notes and a `pct` member saying the same; its `input` member (for JSON input) describes OLD.
 - It may be the last stage of a pipe, where the previous query is NEW, in the slot after OLD: `ais query new.csv --where 'qty > 10' | ais diff old.csv --key sku` (`--stdin` is put in after OLD). It cannot feed a pipe.
-- The result is capped at 1,000,000 cells (output lines x 8) and 64 MiB of text, counted as it is built, and the rendered form (a padded table, escaped JSON) is checked against 64 MiB before it is built: over either gives `diff result would be more than 1000000 cells; at most 1000000` or `diff result would be more than 64 MiB; at most 64 MiB`. The input budget is join's 64 MiB and 1,000,000 cells in all (`diff inputs total more than ...`). Measured through the real read path (read, transform, diff, output) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 992,000-cell result peaked at 193 MB with CSV out, 190 MB as a table and 231 MB with `--json`. 120 rows with 250 KB keys and 1,024 changed fields each: 179 MB CSV, 245 MB `--json`, and the table (every line padded to the key) refused at 147 MB. Two 31 MB inputs of 30 KB cells, all changed (63 MB out): 187 MB CSV, 282 MB `--json`. rsh has 457 MiB. The logic is `src/diff.rt`, proven never to panic.
+- The result is capped at 1,000,000 cells (output lines x 8) and 64 MiB of text, counted as it is built, and the rendered form (a padded table, escaped JSON) is checked against 64 MiB before it is built: over either gives `diff result would be more than 1000000 cells; at most 1000000` or `diff result would be more than 64 MiB; at most 64 MiB`. The input budget is join's 64 MiB and 1,000,000 cells in all (`diff inputs total more than ...`). Measured through the real read path (read, transform, diff, output) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 992,000-cell result peaked at 193 MB with CSV out, 190 MB as a table and 174 MB with `--json` (written out a row at a time). 120 rows with 250 KB keys and 1,024 changed fields each: 179 MB CSV, and the table (every line padded to the key) refused at 147 MB. Two 31 MB inputs of 30 KB cells, all changed (63 MB out): 187 MB CSV, 126 MB `--json`. rsh has 457 MiB. The logic is `src/diff.rt`, proven never to panic.
 - Bare `diff` is still the coreutils program; only `ais diff` is this command.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
