@@ -310,6 +310,47 @@ pub fn read_table(bytes: &[u8], given: Option<char>) -> Result<Table, String> {
     Ok(Table { delimiter, header, rows })
 }
 
+/// A whole CSV as cells for the table editor (`edit FILE.csv`): unlike read_table, a quoted cell may
+/// hold line breaks, header cells are not trimmed and blank lines stay rows (one empty cell), so
+/// writing the cells back with `format::csv_line` gives the file again. A BOM is dropped and CRLF
+/// line ends become LF. Refuses more than MAX_CELLS cells, counting every row at the widest row's width.
+pub fn read_cells(text: &str) -> Result<(char, Vec<Vec<String>>), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    // Records: lines joined while a quote is open (an odd count of `"` so far; `""` counts two).
+    let mut recs: Vec<String> = Vec::new();
+    if !text.is_empty() {
+        let mut cur = String::new();
+        let mut open = false;
+        for l in text.split('\n') {
+            if open {
+                cur.push('\n');
+            }
+            cur.push_str(l);
+            open ^= l.matches('"').count() % 2 == 1;
+            if !open {
+                let r = std::mem::take(&mut cur);
+                recs.push(r.strip_suffix('\r').map(str::to_string).unwrap_or(r));
+            }
+        }
+        if open {
+            recs.push(cur); // an unclosed quote runs to the end
+        }
+    }
+    let delimiter = detect_delimiter(&recs.iter().take(50).map(|r| r.as_str()).collect::<Vec<&str>>());
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut widest = 0usize;
+    for r in &recs {
+        let cells = split(r, delimiter);
+        widest = widest.max(cells.len());
+        if widest.saturating_mul(rows.len().saturating_add(1)) > MAX_CELLS {
+            return Err(format!("more than {MAX_CELLS} cells (rows × widest row)"));
+        }
+        rows.push(cells);
+    }
+    Ok((delimiter, rows))
+}
+
 /// Reads `bytes` (a whole file) and reports what it means.
 pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
     let Table { delimiter: delim, header, rows } = read_table(bytes, opts.delimiter)?;

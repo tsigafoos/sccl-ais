@@ -1,3 +1,11 @@
+#[path = "../src/conf.rt"]
+mod conf;
+#[path = "../src/inspect.rt"]
+mod inspect;
+#[path = "../src/transform.rt"]
+mod transform;
+#[path = "../src/format.rt"]
+mod format;
 #[path = "../src/editor.rt"]
 mod editor;
 #[path = "../src/grid.rt"]
@@ -229,4 +237,51 @@ fn tiny_screen_does_not_panic() {
     let _ = x.render();
     x.resize(1, 1);
     let _ = x.render();
+}
+
+/// `edit FILE.csv`'s path: read the cells, edit nothing, write them back.
+fn round_trip(src: &str) -> (char, String) {
+    let (d, rows) = inspect::read_cells(src).unwrap();
+    let x = Grid::new(rows, 80, 10);
+    (d, x.rows().iter().map(|r| format::csv_line(r, d)).collect())
+}
+
+#[test]
+fn csv_round_trips_through_the_grid() {
+    let src = "name,note,qty\n\"Smith, J\",\"said \"\"hi\"\"\nthen left\",3\nplain,,4\n";
+    let (d, rows) = inspect::read_cells(src).unwrap();
+    assert_eq!(d, ',');
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1], vec!["Smith, J", "said \"hi\"\nthen left", "3"]);
+    assert_eq!(round_trip(src), (',', src.to_string()));
+    // the delimiter is kept, and a comma needs no quotes under it
+    let semi = "a;b;c\n\"x;y\";1,5;\n;;\n";
+    assert_eq!(round_trip(semi), (';', semi.to_string()));
+    // one column: an empty cell is a blank line, and stays a row
+    let one = "h\n1\n\n3\n";
+    assert_eq!(round_trip(one), (',', one.to_string()));
+    // an edit writes the new cell quoted only as needed
+    let (d, rows) = inspect::read_cells("a,b\n1,2\n").unwrap();
+    let mut x = Grid::new(rows, 80, 10);
+    x.key(Key::Enter);
+    x.key(Key::Backspace);
+    typ(&mut x, "x,y");
+    x.key(Key::Enter);
+    let out: String = x.rows().iter().map(|r| format::csv_line(r, d)).collect();
+    assert_eq!(out, "a,b\n\"x,y\",2\n");
+}
+
+#[test]
+fn read_cells_limits() {
+    assert_eq!(inspect::read_cells("").unwrap().1.len(), 0);
+    assert_eq!(inspect::read_cells("\u{feff}a,b\r\n1,2\r\n").unwrap().1, t(&[&["a", "b"], &["1", "2"]]));
+    // 1,000 rows of 1,000 cells, plus the header row: one row too many
+    let line = vec!["x"; 1000].join(",") + "\n";
+    assert!(inspect::read_cells(&line.repeat(1000)).is_ok());
+    let e = inspect::read_cells(&line.repeat(1001)).err().unwrap();
+    assert!(e.contains("1000000 cells"), "{e}");
+    // ragged rows count at the widest row
+    let mut ragged = vec!["x"; 2000].join(",") + "\n";
+    ragged.push_str(&"y\n".repeat(500));
+    assert!(inspect::read_cells(&ragged).is_err());
 }

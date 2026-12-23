@@ -90,7 +90,10 @@ impl Grid {
     /// row gets one empty row, so the cursor always has a cell.
     #[never_panics]
     pub fn new(mut rows: Vec<Vec<String>>, width: usize, height: usize) -> Grid {
-        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+        let mut cols = 1usize;
+        for r in rows.iter() {
+            cols = cols.max(r.len());
+        }
         for r in rows.iter_mut() {
             while r.len() < cols {
                 r.push(String::new());

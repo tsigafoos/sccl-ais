@@ -461,7 +461,7 @@ const SCHEMA: [(&str, &str, &str, &str); 30] = [
     ("cp", "cp FROM TO", "none", "writes TO, keeping its old content for undo"),
     ("mv", "mv FROM TO", "none", "renames FROM to TO, keeping a replaced TO for undo"),
     ("write", "write PATH TEXT..", "none", "replaces PATH with TEXT; undoable"),
-    ("edit", "edit FILE", "text", "full-screen editor; ^S save (undo reverts), ^Q quit"),
+    ("edit", "edit [--text] FILE", "text", "full-screen editor (a .csv opens as a table unless --text); ^S save (undo reverts), ^Q quit"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
     ("undo", "undo [--list]", "text", "reverts the last journaled change (the last 50 survive a reboot with the vault)"),
@@ -734,8 +734,15 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
 
 /// `edit FILE`: the full-screen editor (`editor.rt`) on the console. Text files up to 1 MiB; a missing
 /// FILE starts empty. ^S saves like `write` (journaled, so `undo` reverts it), ^Q quits.
+/// A FILE ending `.csv` opens in the table editor (`grid.rt`) instead, unless `--text` is given.
 fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
-    let &[path] = args else { return Err("usage: edit FILE".to_string()) };
+    let (as_text, path) = match *args {
+        ["--text", p] => (true, p),
+        [p] => (false, p),
+        _ => return Err("usage: edit [--text] FILE".to_string()),
+    };
+    let table = !as_text && path.to_lowercase().ends_with(".csv");
+    let bigger = if table { "; `ais query` reads bigger tables" } else { "" };
     if secret_path(path) {
         return Err(format!("{path}: secrets are not shown"));
     }
@@ -758,7 +765,7 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
             let f = fs::File::open(&real).map_err(|e| format!("{path}: {e}"))?;
             io::Read::read_to_end(&mut io::Read::take(f, 1_048_577), &mut bytes).map_err(|e| format!("{path}: {e}"))?;
             if bytes.len() > 1_048_576 {
-                return Err(format!("{path} is larger than 1 MiB; edit opens text files up to 1 MiB"));
+                return Err(format!("{path} is larger than 1 MiB; edit opens text files up to 1 MiB{bigger}"));
             }
             match String::from_utf8(bytes) {
                 Ok(t) if !t.contains('\0') => t,
@@ -768,15 +775,24 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{path}: {e}")),
     };
+    let cells = if table { Some(inspect::read_cells(&text).map_err(|e| format!("{path}: {e}{bigger}"))?) } else { None };
     if !sys::raw(true) {
         return Err("edit needs the console".to_string());
     }
     let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(2, 0xffff) as u16);
-    let mut ed = editor::Editor::new(&text, rows - 1, cols);
     let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, pointer: mouse::Mouse::new(cols, rows) };
     mice.rescan();
     out("\x1b[?1049h");
-    edit_loop(sh, path, &real, &mut ed, &mut mice, rows, cols);
+    match cells {
+        Some((delim, cells)) => {
+            let mut g = grid::Grid::new(cells, cols as usize - 1, rows as usize);
+            grid_loop(sh, &real, delim, &mut g, &mut mice);
+        }
+        None => {
+            let mut ed = editor::Editor::new(&text, rows - 1, cols);
+            edit_loop(sh, path, &real, &mut ed, &mut mice, rows, cols);
+        }
+    }
     // The one way out: clear, show the cursor, leave the alternate screen, cooked mode, close our mice.
     out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l");
     sys::raw(false);
@@ -896,17 +912,88 @@ fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m:
 /// Saves the buffer like `write` (`save_file`): an existing PATH is kept for `undo`, a new one is
 /// removed by it. Gives the line for the status bar; on failure the file and buffer are as they were.
 fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
-    let text = ed.text();
-    let change = match sh.journal.save_file(path, &text) {
-        Ok(c) => c,
-        Err(e) => return format!("not saved: {e}"),
-    };
+    match journal_save(sh, path, &ed.text()) {
+        Ok(said) => {
+            ed.mark_saved();
+            said
+        }
+        Err(e) => e,
+    }
+}
+
+/// `save_file` plus the journal entry and the log line; Ok or Err is the status bar's line.
+fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String> {
+    let change = sh.journal.save_file(path, text).map_err(|e| format!("not saved: {e}"))?;
     let command = format!("edit {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
     sh.journal.push(command, vec![change]);
-    ed.mark_saved();
-    format!("saved {} bytes to {path} (undo reverts)", text.len())
+    Ok(format!("saved {} bytes to {path} (undo reverts)", text.len()))
+}
+
+/// The table editor's loop: keys as in `edit_loop`; the console's size is checked before each frame.
+/// Saves write RFC 4180 CSV with the file's own delimiter. `real` is the file saved.
+fn grid_loop(sh: &mut Shell, real: &str, delim: char, g: &mut grid::Grid, m: &mut Mice) {
+    let mut pend: Vec<u8> = Vec::new();
+    let mut msg: Option<String> = None;
+    let mut size = (0usize, 0usize);
+    loop {
+        let now = (sys::columns().clamp(2, 0xffff), sys::rows().clamp(4, 0xffff));
+        if now != size {
+            size = now;
+            // One cell short of the edge, so the last cell never wraps or scrolls.
+            g.resize(now.0 - 1, now.1);
+            out("\x1b[2J");
+        }
+        grid_draw(g, msg.take().as_deref(), size);
+        let k = match next_ev(m, &mut pend) {
+            Ev::Key(k) => k,
+            // shortcut: the mouse does nothing in the table; add click-to-cell if asked.
+            Ev::Select(..) => continue,
+            Ev::End => return,
+        };
+        if matches!(k, editor::Key::Paste) {
+            let _ = sys::console_paste();
+        }
+        match g.key(k) {
+            editor::Effect::Quit => return,
+            editor::Effect::Save => msg = Some(grid_save(sh, real, delim, g)),
+            editor::Effect::AskSave => {
+                grid_draw(g, Some("Save changes? (y/n/Esc)"), size);
+                match next_ev(m, &mut pend) {
+                    Ev::Key(editor::Key::Char('y' | 'Y')) => {
+                        let said = grid_save(sh, real, delim, g);
+                        if !g.modified() { return; }
+                        msg = Some(said); // the save failed: stay, with the error shown
+                    }
+                    Ev::Key(editor::Key::Char('n' | 'N')) => return,
+                    _ => {}
+                }
+            }
+            editor::Effect::None | editor::Effect::FindPrompt => {}
+        }
+    }
+}
+
+/// The table's frame, with `msg` (control chars as `?`) over its status line.
+fn grid_draw(g: &grid::Grid, msg: Option<&str>, (cols, rows): (usize, usize)) {
+    let mut s = g.render();
+    if let Some(m) = msg {
+        let st: String = m.chars().map(|c| if c.is_control() { '?' } else { c }).chain(std::iter::repeat(' ')).take(cols - 1).collect();
+        s.push_str(&format!("\x1b[{};1H\x1b[2K\x1b[7m{st}\x1b[0m", rows - 1));
+    }
+    out(&s);
+}
+
+fn grid_save(sh: &mut Shell, path: &str, delim: char, g: &mut grid::Grid) -> String {
+    let text: String = g.rows().iter().map(|r| format::csv_line(r, delim)).collect();
+    match journal_save(sh, path, &text) {
+        Ok(said) => {
+            g.mark_saved();
+            said
+        }
+        Err(e) => e,
+    }
 }
 
 /// `undo`: reverts the last journaled command. `undo --list` shows the journal.
