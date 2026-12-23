@@ -38,6 +38,7 @@ mod policy;
 mod provider;
 mod qr;
 mod join;
+mod sources;
 mod diff;
 mod query;
 mod query_out;
