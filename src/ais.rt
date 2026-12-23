@@ -807,36 +807,41 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
     let key = opt(args, "--key");
     if key.is_empty() { return Err(usage.to_string()); }
     let mut thresholds: Vec<(String, String)> = Vec::new();
-    let mut in_threshold = false;
     for (i, a) in args.iter().enumerate().skip(3) {
-        if a.starts_with("--") {
-            if !["--key", "--threshold", "--dates", "--locale", "--input", "--format", "--json"].contains(a) {
-                return Err(format!("{a}: not a diff option (arg {i})"));
+        if a.starts_with("--") && !["--key", "--threshold", "--dates", "--locale", "--input", "--format", "--json"].contains(a) {
+            return Err(format!("{a}: not a diff option (arg {i})"));
+        }
+        if *a == "--threshold" {
+            // Exactly one COL:N% follows each --threshold.
+            let v = args.get(i + 1).filter(|v| !v.starts_with("--")).ok_or("--threshold needs COL:N%, like price:5%")?;
+            let Some((col, pct)) = v.rsplit_once(':') else { return Err(format!("--threshold {v}: say COL:N%, like price:5%")) };
+            if args.get(i + 2).is_some_and(|w| !w.starts_with("--")) {
+                return Err("--threshold takes one COL:N%; give --threshold again for another".to_string());
             }
-            in_threshold = *a == "--threshold";
-        } else if in_threshold {
-            let Some((col, pct)) = a.rsplit_once(':') else { return Err(format!("--threshold {a}: say COL:N%, like price:5%")) };
             thresholds.push((col.to_string(), pct.strip_suffix('%').unwrap_or(pct).to_string()));
         }
     }
     let budget = |e: String| e.replace("join inputs", "diff inputs");
-    let JoinSide { header: oh, types, rows: mut or, held: o_held, restricted: o_priv, mut notes, member, bytes: o_bytes, cells: o_cells } =
+    let JoinSide { header: oh, types: ot, rows: mut or, held: o_held, restricted: o_priv, mut notes, member, bytes: o_bytes, cells: o_cells } =
         join_side(o_file, None, args, 0, 0).map_err(budget)?;
     join::held_check("OLD", o_held)?;
     // NEW may be the pipe: as_csv and transform read position 1 for that.
     let mut nargs: Vec<&str> = args.to_vec();
     if let Some(s) = nargs.get_mut(1) { *s = n_file; }
-    let JoinSide { header: nh, rows: mut nr, held: n_held, restricted: n_priv, notes: n_notes, .. } =
+    let JoinSide { header: nh, types: nt, rows: mut nr, held: n_held, restricted: n_priv, notes: n_notes, .. } =
         join_side(n_file, input, &nargs, o_bytes, o_cells).map_err(budget)?;
     notes.push_str(&n_notes);
     join::held_check("NEW", n_held)?;
     // A column private on either side is withheld on both, so withholding alone never shows as a change.
     let mut private = o_priv;
     for p in n_priv { if !private.contains(&p) { private.push(p); } }
+    if let Some((c, _)) = thresholds.iter().find(|(c, _)| private.contains(c)) {
+        return Err(format!("RESTRICTED: {c} is private; it cannot take a --threshold"));
+    }
     let unkey = |e: String| e.replace("joined on", "compared on");
     join::withhold(&oh, &mut or, &private, &key).map_err(unkey)?;
     join::withhold(&nh, &mut nr, &private, &key).map_err(unkey)?;
-    let d = diff::diff(&oh, &or, &nh, &nr, &types, &key, &thresholds)?;
+    let d = diff::diff(&oh, &or, &nh, &nr, &ot, &nt, &key, &thresholds)?;
     let ko = oh.iter().position(|h| *h == key).unwrap_or(0);
     let kn = nh.iter().position(|h| *h == key).unwrap_or(0);
     let (no, nn) = (or.len(), nr.len());
@@ -858,10 +863,11 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
             diff::Change::Changed { row, fields, review: r } => {
                 changed += 1;
                 if r { review += 1; }
-                let k = nr.get(row).and_then(|x| x.get(kn)).cloned().unwrap_or_default();
+                // The key goes on the row's first line only: a huge key times many fields must not multiply.
+                let mut k = nr.get(row).and_then(|x| x.get(kn)).cloned().unwrap_or_default();
                 for (col, old, new, dv, pct) in fields {
                     let pct = if table && !pct.is_empty() { format!("{pct}%") } else { pct };
-                    rows.push(vec!["changed".into(), k.clone(), col, old, new, dv, pct, if r { "review".into() } else { String::new() }]);
+                    rows.push(vec!["changed".into(), std::mem::take(&mut k), col, old, new, dv, pct, if r { "review".into() } else { String::new() }]);
                 }
             }
         }
@@ -872,6 +878,7 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
     let header: Vec<String> = ["change", "key", "column", "old", "new", "diff", "pct", "review"].iter().map(|h| h.to_string()).collect();
     let same = d.same;
     let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
+    diff_fits(&rows, table)?;
     match fmt.as_str() {
         "" | "table" => {
             let types = vec!["string", "string", "string", "string", "string", "decimal", "decimal", "string"];
@@ -890,6 +897,27 @@ fn diff_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
     for n in &d.notes { notes.push_str(&format!("note: {n}\n")); }
     notes.push_str(&format!("{no} rows in OLD, {nn} in NEW: {added} added, {removed} removed, {changed} changed ({review} for review), {same} same; {} field change(s) to or from empty, without arithmetic; percentages exact, 2 places, rounded half-even\n", d.blank));
     Ok(notes)
+}
+
+/// Refuses a diff whose rendered text would pass 64 MiB, before it is built: a table pads every line to
+/// the widest cell of each column, and JSON may escape a byte as six.
+fn diff_fits(rows: &[Vec<String>], table: bool) -> Result<(), String> {
+    const MAX: usize = 64 * 1024 * 1024;
+    let mut total = 0usize;
+    if table {
+        let mut w = [0usize; 8];
+        for r in rows { for (i, v) in r.iter().enumerate() { if let Some(x) = w.get_mut(i) { *x = (*x).max(v.chars().count()); } } }
+        let line = w.iter().sum::<usize>().saturating_add(20);
+        total = line.saturating_mul(rows.len().saturating_add(1));
+    } else {
+        // A control byte may become \u00XX, a quote or backslash two bytes; 16 covers a cell's name and punctuation.
+        for r in rows { for v in r {
+            let esc: usize = v.bytes().map(|c| if c < 0x20 { 6 } else if c == b'"' || c == b'\\' { 2 } else { 1 }).sum();
+            total = total.saturating_add(esc).saturating_add(16);
+        } }
+    }
+    if total > MAX { return Err("diff result would be more than 64 MiB; at most 64 MiB".to_string()); }
+    Ok(())
 }
 
 /// One pipe stage, `inspect`, `transform`, `query`, `join` or `diff`, with the previous stage's output (and its source name) as `--stdin`.

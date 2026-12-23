@@ -1,4 +1,4 @@
-//! Exact decimal numbers: compare, add, subtract, and divide (by a count or a decimal) with half-even rounding.
+//! Exact decimal numbers: compare, add, subtract, multiply, and divide (by a count or a decimal) with half-even rounding.
 //! Pure, no floating point. A value is its digits (most significant first) and how many of them
 //! are after the point, so "12.50" keeps its two places.
 
@@ -100,6 +100,27 @@ pub fn div_count(a: &Dec, n: usize, scale: usize) -> Option<Dec> {
         q = add_mag(&q, &[1]);
     }
     Some(make(a.neg, q, scale))
+}
+
+/// `a * b`, exactly (schoolbook).
+#[never_panics]
+pub fn mul(a: &Dec, b: &Dec) -> Dec {
+    let mut acc: Vec<u64> = vec![0; a.digits.len().saturating_add(b.digits.len())];
+    for (i, &x) in a.digits.iter().enumerate() {
+        for (j, &y) in b.digits.iter().enumerate() {
+            if let Some(c) = acc.get_mut(i.saturating_add(j).saturating_add(1)) {
+                *c = c.saturating_add(u64::from(x).saturating_mul(u64::from(y)));
+            }
+        }
+    }
+    let mut carry = 0u64;
+    for c in acc.iter_mut().rev() {
+        let t = c.saturating_add(carry);
+        *c = t % 10;
+        carry = t / 10;
+    }
+    let digits: Vec<u8> = acc.iter().map(|&c| u8::try_from(c).unwrap_or(0)).collect();
+    make(a.neg != b.neg, digits, a.scale.saturating_add(b.scale))
 }
 
 /// `a / b` to `scale` places, rounded half-even, by long division. None if b is 0.

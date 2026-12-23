@@ -73,3 +73,12 @@ fn divides_by_a_decimal_rounding_half_even() {
     assert_eq!(p("-5", "200").as_deref(), Some("-2.50"));
     assert_eq!(p("1", "0"), None);
 }
+
+#[test]
+fn multiplies_exactly() {
+    let m = |a: &str, b: &str| s(&mul(&d(a), &d(b)));
+    assert_eq!(m("0.05", "100"), "5.00");
+    assert_eq!(m("-1.5", "2.25"), "-3.375");
+    assert_eq!(m("0", "-3.1"), "0.0");
+    assert_eq!(m("99999999999999999999", "99999999999999999999"), "9999999999999999999800000000000000000001");
+}
