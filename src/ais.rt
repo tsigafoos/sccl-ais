@@ -407,10 +407,20 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             for (n, s) in seen.iter().enumerate() {
                 println!("{:>3}) {} {} {}", n + 1, wifi::bars(s.signal), if s.secured { "secured" } else { "open   " }, s.ssid);
             }
-            print!("Network (number): ");
-            let _ = io::stdout().flush();
-            let pick: usize = read_line().trim().parse().map_err(|_| "no such number".to_string())?;
-            let net = seen.get(pick.wrapping_sub(1)).ok_or("no such number")?;
+            // Read with echo off: a password typed here by mistake must not show; echo the number back only.
+            let mut net = None;
+            for _ in 0..3 {
+                print!("Network (number): ");
+                let _ = io::stdout().flush();
+                echo(false);
+                let line = read_line();
+                echo(true);
+                match line.trim().parse::<usize>().ok().and_then(|n| seen.get(n.wrapping_sub(1)).map(|s| (n, s))) {
+                    Some((n, s)) => { println!("{n}"); net = Some(s); break; }
+                    None => println!("\nno such number: type 1 to {}", seen.len()),
+                }
+            }
+            let net = net.ok_or("no such number")?;
             let pass = if net.secured {
                 print!("Password for {} (Enter = type it on your phone instead): ", net.ssid);
                 let _ = io::stdout().flush();

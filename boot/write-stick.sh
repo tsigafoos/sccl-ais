@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Writes an AIS image to a USB stick, safely.
 #
-#   boot/write-stick.sh [--fresh] [IMAGE]      default IMAGE: out/ais.img
+#   boot/write-stick.sh [--fresh|--keep-vault] [IMAGE]      default IMAGE: out/ais.img
 #
 # Lists only USB disks (never NVMe/SATA/internal), asks you to pick one and type its name back,
 # unmounts it, writes, flushes, and checks the stick's partitions (RSH + AIS-VAULT) afterwards.
 # --fresh writes the image with an empty vault, so the first-boot wizard runs on the stick;
 # without it, the image's vault (your settings and access code) goes onto the stick.
+# --keep-vault rewrites only the RSH (boot) partition and keeps the stick's own vault: no wizard.
+#   The stick must already hold an AIS stick with the same RSH partition size.
 # The image file itself is never changed. Needs: lsblk, sudo, dd, sgdisk; --fresh also mkfs.ext4.
 set -euo pipefail
-fresh=0
+fresh=0 keep=0
 if [[ ${1:-} == --fresh ]]; then fresh=1; shift; fi
+if [[ ${1:-} == --keep-vault ]]; then keep=1; shift; fi
 img=${1:-out/ais.img}
 [[ -f $img ]] || { echo "no image at $img; build one first (README: Bootable USB)" >&2; exit 1; }
 
@@ -33,6 +36,24 @@ dev=${disks[$((n - 1))]}
 [[ $(lsblk -dno TRAN "$dev") == usb ]] || { echo "$dev is not a USB disk" >&2; exit 1; }
 if lsblk -nlo MOUNTPOINTS "$dev" | grep -qxE '/|/boot|/boot/efi|/home|/usr|/var|\[SWAP\]'; then
   echo "$dev holds a system mount; refusing" >&2; exit 1
+fi
+if (( keep )); then
+  part=$(lsblk -nlpo NAME,PARTLABEL "$dev" | awk '$2=="RSH" {print $1}')
+  [[ -n $part ]] && lsblk -nlo PARTLABEL "$dev" | grep -qx AIS-VAULT || { echo "$dev has no RSH + AIS-VAULT; write it once without --keep-vault" >&2; exit 1; }
+  start=$(sgdisk -i 1 "$img" | awk '/^First sector/ {print $3}')
+  sectors=$(( $(sgdisk -i 1 "$img" | awk '/^Last sector/ {print $3}') - start + 1 ))
+  (( $(lsblk -bdno SIZE "$part") == sectors * 512 )) || { echo "RSH partition size differs from $img; write it once without --keep-vault" >&2; exit 1; }
+  echo
+  echo "This rewrites only $part (RSH) on $dev. The stick's vault is kept."
+  read -rp "Type the device name to confirm ($dev): " typed
+  [[ $typed == "$dev" ]] || { echo "did not match; nothing written" >&2; exit 1; }
+  if [[ -n $(lsblk -dno MOUNTPOINTS "$part" | tr -d '[:space:]') ]]; then
+    udisksctl unmount -b "$part" >/dev/null 2>&1 || sudo umount "$part"
+  fi
+  sudo dd if="$img" of="$part" bs=4M skip=$(( start * 512 )) count=$(( sectors * 512 )) iflag=skip_bytes,count_bytes conv=fsync status=progress
+  sync
+  echo "OK: RSH rewritten, vault kept. Remove it with: udisksctl power-off -b $dev"
+  exit 0
 fi
 echo
 echo "This ERASES everything on $dev ($(lsblk -dno SIZE "$dev") $(lsblk -dno MODEL "$dev" | xargs))."
