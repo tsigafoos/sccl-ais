@@ -41,6 +41,7 @@ mod qr;
 mod join;
 mod sources;
 mod sources_io;
+mod lineage;
 mod diff;
 mod query;
 mod query_out;
