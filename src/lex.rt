@@ -64,3 +64,62 @@ pub fn raw_prompt(line: &str) -> bool {
     }
     false
 }
+
+/// Splits a lexed line into pipe stages. Every stage must be `ais inspect|transform|query`.
+/// A later stage reads the previous one's output: its FILE is `--stdin`, put in when absent.
+#[never_panics]
+pub fn stages(toks: &[Tok]) -> Result<Vec<Vec<String>>, String> {
+    let mut split: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    for t in toks {
+        match t {
+            Tok::Word(w) => cur.push(w.clone()),
+            Tok::Pipe => {
+                split.push(cur);
+                cur = Vec::new();
+            }
+        }
+    }
+    split.push(cur);
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut piped = false;
+    for s in split {
+        out.push(stage(s, piped)?);
+        piped = true;
+    }
+    Ok(out)
+}
+
+/// One stage's words, checked; `piped` puts `--stdin` in the FILE slot when it is empty.
+#[never_panics]
+fn stage(words: Vec<String>, piped: bool) -> Result<Vec<String>, String> {
+    let mut it = words.into_iter();
+    let Some(a) = it.next() else { return Err("a pipe needs a command on each side".to_string()) };
+    let Some(b) = it.next() else { return Err("pipes join ais data commands only".to_string()) };
+    if a != "ais" || !(b == "inspect" || b == "transform" || b == "query") {
+        return Err("pipes join ais data commands only".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    out.push(a);
+    out.push(b);
+    match it.next() {
+        Some(f) if piped && f != "--stdin" && !f.starts_with("--") => {
+            return Err("a later stage reads --stdin, not a FILE".to_string());
+        }
+        Some(f) => {
+            if piped && f != "--stdin" {
+                out.push("--stdin".to_string());
+            }
+            out.push(f);
+        }
+        None => {
+            if piped {
+                out.push("--stdin".to_string());
+            }
+        }
+    }
+    for w in it {
+        out.push(w);
+    }
+    Ok(out)
+}

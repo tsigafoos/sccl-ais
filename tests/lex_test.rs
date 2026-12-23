@@ -77,3 +77,39 @@ fn raw_prompt_detects_ais_ask_act() {
     assert!(!raw_prompt("echo ais ask"));
     assert!(!raw_prompt(""));
 }
+
+fn st(s: &str) -> Result<Vec<Vec<String>>, String> { stages(&lex(s).unwrap()) }
+const ONLY: &str = "pipes join ais data commands only";
+
+#[test]
+fn stages_three_with_stdin_put_in() {
+    let s = st("ais query a.csv --format csv | ais query --where 'x > 1' --format csv | ais inspect --stdin --json").unwrap();
+    assert_eq!(s, vec![
+        v(&["ais", "query", "a.csv", "--format", "csv"]),
+        v(&["ais", "query", "--stdin", "--where", "x > 1", "--format", "csv"]),
+        v(&["ais", "inspect", "--stdin", "--json"]),
+    ]);
+    assert_eq!(st("ais query a.csv | ais transform").unwrap()[1], v(&["ais", "transform", "--stdin"]));
+    assert_eq!(st("ais inspect a.csv").unwrap(), vec![v(&["ais", "inspect", "a.csv"])]);
+}
+
+#[test]
+fn stages_refuse_empty_and_trailing() {
+    assert_eq!(st("ais query a | | ais query").unwrap_err(), "a pipe needs a command on each side");
+    assert_eq!(st("ais query a |").unwrap_err(), "a pipe needs a command on each side");
+    assert_eq!(st("| ais query").unwrap_err(), "a pipe needs a command on each side");
+}
+
+#[test]
+fn stages_refuse_other_commands() {
+    assert_eq!(st("ais query a | grep x").unwrap_err(), ONLY);
+    assert_eq!(st("cat a | ais query").unwrap_err(), ONLY);
+    assert_eq!(st("ais query a | ais").unwrap_err(), ONLY);
+    assert_eq!(st("ais query a | ais net get x").unwrap_err(), ONLY);
+    assert_eq!(st("ais query a | ais 'query x'").unwrap_err(), ONLY);
+}
+
+#[test]
+fn later_stage_reads_stdin_not_a_file() {
+    assert_eq!(st("ais query a | ais query b").unwrap_err(), "a later stage reads --stdin, not a FILE");
+}

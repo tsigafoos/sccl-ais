@@ -105,3 +105,22 @@ fn report_matches_example_shape() {
     assert!(text.contains("Disposition           : REQUISITION\n"));
     assert!(text.contains("Objective alignment   : NO ACTIVE MISSION\n"));
 }
+
+#[test]
+fn pipe_stages_are_classed_alone_and_the_strictest_wins() {
+    use Autonomy::*; use Escalation::*;
+    let x = ctx(Ask, Destructive);
+    // Both stages read: PROCEED.
+    assert_eq!(decide_pipe(&["ais", "query", "a.csv", "|", "ais", "inspect", "--stdin"], x, no, no), (Class::Observe, Disposition::Proceed));
+    // A stage that writes a new file escalates the whole pipe, wherever it sits.
+    let w = ["ais", "query", "a.csv", "|", "ais", "transform", "--stdin", "--out", "b.csv", "|", "ais", "inspect", "--stdin"];
+    assert_eq!(decide_pipe(&w, x, no, no), (Class::Reversible, Disposition::Escalate));
+    // A refusal beats an escalation, in either order.
+    assert_eq!(decide_pipe(&["curl", "x", "|", "ais", "transform", "--stdin", "--out", "b"], x, no, no).1, Disposition::Requisition);
+    assert_eq!(decide_pipe(&["ais", "transform", "a", "--out", "b", "|", "curl", "x"], x, no, no).1, Disposition::Requisition);
+    // No pipe: the same as classify + decide.
+    for w in [&["ls"][..], &["mkdir", "x"], &["curl", "x"], &["frob"]] {
+        let c = classify(w, no, no);
+        assert_eq!(decide_pipe(w, x, no, no), (c, decide(c, x)));
+    }
+}

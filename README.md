@@ -93,7 +93,7 @@ rsh:/# exit
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
-| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments | **Proven never to panic**: both functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
+| `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all its functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -293,8 +293,21 @@ Access codes are read by their own prompts and never enter the history.
 
 Words at the prompt can be quoted: `'a b'` and `"a b"` each make one word, with no escapes and no expansion, and
 quoting can start mid-word (`a"b c"d` is `ab cd`). `''` is an empty word, `#` at the start of a word begins a
-comment, and `|` outside quotes is a pipe (for now only `ais` data commands will join pipes). `<` and `>` are
+comment, and `|` outside quotes is a pipe (see Pipes). `<` and `>` are
 ordinary characters. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` prompts. This is `src/lex.rt`, proven never to panic.
+
+## Pipes
+
+`|` joins `ais inspect`, `ais transform` and `ais query`, and nothing else, in-process (no fork):
+
+    ais query suppliers.csv --format csv | ais query --where 'on_hand > 10' --format csv | ais inspect
+
+Each stage's output is captured (at most 64 MiB) and becomes the next stage's `--stdin`; a later stage with no
+FILE gets `--stdin` put in, and one naming a FILE is refused. Any other command in a pipe, a program included,
+gives `pipes join ais data commands only`. The first stage that fails stops the chain: `stage 2 (ais query): ...`.
+`--stdin` outside a pipe gives `--stdin needs a pipe`. Query counts and notes go to stderr after the output, never
+into the next stage. The Agent pipes the same way, with `|` as its own word (`ais act A | B`): each stage is classed
+on its own and the strictest disposition wins. The split and checks are `stages` in `src/lex.rt`, proven never to panic.
 
 ## Mouse
 

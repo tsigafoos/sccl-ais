@@ -1197,10 +1197,14 @@ fn act(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
         ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
         return Err(NO_EDIT.to_string());
     }
+    let staged = match agent_stages(words) {
+        Ok(s) => s,
+        Err(e) => { ais::log("agent", words, "REFUSED-PIPE", "-"); return Err(e); }
+    };
     let (d, report) = ais::discretion(words);
     print!("{report}");
     let tag = gate(d, words)?;
-    let status = run(sh, words);
+    let status = match &staged { Some(st) => run_pipe(sh, st), None => run(sh, words) };
     ais::log("agent", words, tag, &status.to_string());
     if status == 0 {
         println!("{}; carried out.", if d == policy::Disposition::Escalate { "Approved" } else { "Proceeding" });
@@ -1243,6 +1247,48 @@ fn interactive(words: &[&str]) -> bool {
 const NO_EDIT: &str = "edit is the Controller's interactive editor; the Agent cannot type into it";
 
 const ACT_OUT: &str = "/tmp/.ais-act.out";
+const PIPE_OUT: &str = "/tmp/.ais-pipe.out";
+
+/// Agent words with `|` words in them: the pipe stages (Agent words are not lexed, so a bare `|` is a pipe).
+fn agent_stages(words: &[&str]) -> Result<Option<Vec<Vec<String>>>, String> {
+    if !words.contains(&"|") { return Ok(None); }
+    let toks: Vec<lex::Tok> = words.iter().map(|w| if *w == "|" { lex::Tok::Pipe } else { lex::Tok::Word(w.to_string()) }).collect();
+    lex::stages(&toks).map(Some)
+}
+
+/// Runs `ais` data stages in-process, with no fork: each stage's output is captured and becomes the
+/// next one's `--stdin`. The first failing stage stops the chain. Gives the last output and the notes.
+fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), String> {
+    const MAX: u64 = 64 * 1024 * 1024;
+    let mut input = String::new();
+    let mut notes = String::new();
+    for (i, s) in stages.iter().enumerate() {
+        let args: Vec<&str> = s.iter().skip(1).map(|w| w.as_str()).collect();
+        let what = format!("stage {} (ais {})", i + 1, args.first().copied().unwrap_or(""));
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        if sys::capture(PIPE_OUT) != 0 { return Err(format!("{what}: cannot capture its output")); }
+        let r = ais::data(&args, if i == 0 { None } else { Some(input.as_bytes()) }, &mut sh.journal);
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        sys::uncapture();
+        let len = fs::metadata(PIPE_OUT).map(|m| m.len()).unwrap_or(0);
+        let out = if len > MAX { Err(format!("output is {len} bytes; at most 64 MiB")) }
+            else { fs::read_to_string(PIPE_OUT).map_err(|e| format!("output: {e}")) };
+        let _ = fs::remove_file(PIPE_OUT);
+        notes.push_str(&r.map_err(|e| format!("{what}: {e}"))?);
+        input = out.map_err(|e| format!("{what}: {e}"))?;
+    }
+    Ok((input, notes))
+}
+
+/// `pipeline` at the prompt: shows the output, then the notes. Gives the status.
+fn run_pipe(sh: &mut Shell, stages: &[Vec<String>]) -> i32 {
+    match pipeline(sh, stages) {
+        Ok((out, notes)) => { print!("{out}"); eprint!("{notes}"); 0 }
+        Err(e) => { eprintln!("rsh: {e}"); 1 }
+    }
+}
 
 /// One action the model asked for: through the gate, then run with its output captured
 /// (and shown). Gives what the model is told, and whether it failed.
@@ -1268,6 +1314,14 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
         ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
         return (format!("{NO_EDIT}. Use write PATH TEXT instead."), true);
     }
+    let staged = match agent_stages(words) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("Not carried out: {e}.");
+            ais::log("agent", words, "REFUSED-PIPE", "-");
+            return (format!("{e}. A pipe joins ais inspect, transform and query only."), true);
+        }
+    };
     let (d, report) = ais::discretion(words);
     print!("{report}");
     let tag = match gate(d, words) {
@@ -1282,6 +1336,17 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
             return (why, true);
         }
     };
+    // A pipe captures each stage itself (captures do not nest).
+    if let Some(st) = staged {
+        let (out, status) = match pipeline(sh, &st) {
+            Ok((o, n)) => (format!("{o}{n}"), 0),
+            Err(e) => (format!("rsh: {e}\n"), 1),
+        };
+        print!("{out}");
+        if !out.is_empty() && !out.ends_with('\n') { println!(); }
+        ais::log("agent", words, tag, &status.to_string());
+        return (format!("{out}[status {status}]"), status != 0);
+    }
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     let captured = sys::capture(ACT_OUT) == 0;
@@ -1313,6 +1378,7 @@ agent:    ais orient | whoami | controller | sphere | standing-orders | clearanc
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
           ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]
+          pipes, between these three only, \"|\" as its own word: ais query FILE --format csv | ais query --where EXPR (later stages read --stdin)
 network:  ais net (status) | ais net time (set the clock from the internet) | ais net get URL (fetch a page; Control approves)
           curl, wget and other network programs are not issued: use ais net get
 ";
@@ -1411,6 +1477,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]");
+            println!("          pipes join these three: ais query FILE --format csv | ais query --where EXPR | ais inspect  (later stages read --stdin)");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("network:  ais net [status] | up [IF] | time | resolve HOST | get URL | scan | join | forget NAME | tailscale [status|up|..]");
@@ -1573,8 +1640,11 @@ fn main() {
                 }
             };
             if toks.iter().any(|t| matches!(t, lex::Tok::Pipe)) {
-                eprintln!("rsh: pipes join ais data commands only");
-                status = 1;
+                status = match lex::stages(&toks) {
+                    Ok(st) => run_pipe(&mut sh, &st),
+                    Err(e) => { eprintln!("rsh: {e}"); 1 }
+                };
+                if sh.ais.agent.is_some() { ais::log("controller", &raw, "", &status.to_string()); }
                 continue;
             }
             lexed = toks.into_iter().filter_map(|t| match t { lex::Tok::Word(w) => Some(w), lex::Tok::Pipe => None }).collect();

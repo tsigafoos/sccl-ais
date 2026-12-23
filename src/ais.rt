@@ -518,9 +518,8 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     let conf = vault::read_conf().unwrap_or_default();
     let get = |k: &str| conf.get(k).map(|s| s.as_str()).unwrap_or("");
     let ctx = policy::Context::from_conf(get("autonomy"), get("escalation"), get("standdown"));
-    let class = policy::classify(words, exists, installed);
+    let (class, d) = policy::decide_pipe(words, ctx, exists, installed);
     let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
-    let d = policy::decide(class, ctx);
     // The full command (URL included) heads the report Control approves; control bytes shown as '.'.
     let shown: String = words.join(" ").chars().map(|c| if c.is_control() { '.' } else { c }).collect();
     let mut lines = vec![("Command", shown)];
@@ -564,9 +563,9 @@ fn flag<'a>(args: &[&'a str]) -> &'a str {
 
 /// Value after `--name` in args, joined to the next `--` flag.
 /// `ais inspect FILE [--json] [--locale L] [--dates D] [--private A,B] [--rows N]`. Reads only.
-fn inspect_cmd(args: &[&str]) -> Result<(), String> {
-    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais inspect FILE [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
-    let mut bytes = read_data(file)?;
+fn inspect_cmd(args: &[&str], input: Option<&[u8]>) -> Result<(), String> {
+    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais inspect FILE|--stdin [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
+    let mut bytes = read_data(file, input)?;
     let mut o = inspect::Options::default();
     for (key, slot) in [("--locale", &mut o.locale), ("--dates", &mut o.dates)] {
         let v = opt(args, key);
@@ -586,9 +585,10 @@ fn inspect_cmd(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// A data file's bytes, at most 64 MiB.
-fn read_data(file: &str) -> Result<Vec<u8>, String> {
+/// A data file's bytes, at most 64 MiB; `--stdin` is the previous pipe stage's output, `input`.
+fn read_data(file: &str, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     const MAX: u64 = 64 * 1024 * 1024;
+    if file == "--stdin" { return input.map(|b| b.to_vec()).ok_or_else(|| "--stdin needs a pipe".to_string()); }
     let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
     if len > MAX { return Err(format!("{file}: {len} bytes; at most 64 MiB")); }
     fs::read(file).map_err(|e| format!("{file}: {e}"))
@@ -596,9 +596,9 @@ fn read_data(file: &str) -> Result<Vec<u8>, String> {
 
 /// `ais transform FILE [--recipe PATH] [--dates D] [--locale L] [--drop A,B] [--rename old:new,..] [--na blank|keep]
 /// [--private A,B] [--rows N] [--json]`. A preview unless --out names a file (written by `deliver`).
-fn transform_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
-    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: ais transform FILE [--out PATH [--format csv|json|md] [--replace] [--skip-held]] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
-    let bytes = read_data(file)?;
+fn transform_cmd(args: &[&str], input: Option<&[u8]>, journal: &mut undo::Journal) -> Result<(), String> {
+    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais transform FILE|--stdin [--out PATH [--format csv|json|md] [--replace] [--skip-held]] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
+    let bytes = read_data(file, input)?;
     let mut r = match opt(args, "--recipe") {
         p if p.is_empty() => transform::Recipe::default(),
         p => transform::Recipe::parse(&fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?,
@@ -619,12 +619,12 @@ fn transform_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), Strin
 
 /// `ais query FILE [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,..] [--sort COL[:desc]]
 /// [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]`. Read-only:
-/// the result goes to stdout, the counts and notes to stderr.
-fn query_cmd(args: &[&str]) -> Result<(), String> {
-    let usage = "usage: ais query FILE [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]";
-    let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or(usage)?;
+/// the result goes to stdout; the counts and notes are given back for stderr.
+fn query_cmd(args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    let usage = "usage: ais query FILE|--stdin [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--format table|csv|json|md] [--json]";
+    let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or(usage)?;
     let q = query::Query::from_args(args.get(2..).unwrap_or(&[]))?;
-    let bytes = read_data(file)?;
+    let bytes = read_data(file, input)?;
     let mut r = transform::Recipe::default();
     for key in ["dates", "locale"] {
         let v = opt(args, &format!("--{key}"));
@@ -644,9 +644,20 @@ fn query_cmd(args: &[&str]) -> Result<(), String> {
         "json" => print!("{}", query_out::query_json(&a, args, held)),
         f => return Err(format!("--format {f}: say table, csv, json or md")),
     }
-    eprintln!("{} rows read, {} matched, {} held", a.read, a.matched, held);
-    for n in &a.notes { eprintln!("note: {n}"); }
-    Ok(())
+    let mut notes = format!("{} rows read, {} matched, {} held\n", a.read, a.matched, held);
+    for n in &a.notes { notes.push_str(&format!("note: {n}\n")); }
+    Ok(notes)
+}
+
+/// One pipe stage, `inspect`, `transform` or `query`, with the previous stage's output as `--stdin`.
+/// Gives the notes meant for stderr, kept apart so a captured stage's output stays data.
+pub fn data(args: &[&str], input: Option<&[u8]>, journal: &mut undo::Journal) -> Result<String, String> {
+    match args.first().copied() {
+        Some("inspect") => inspect_cmd(args, input).map(|_| String::new()),
+        Some("transform") => transform_cmd(args, input, journal).map(|_| String::new()),
+        Some("query") => query_cmd(args, input),
+        _ => Err("pipes join ais data commands only".to_string()),
+    }
 }
 
 /// Output: writes the ready rows to `out`, only when nothing blocks the plan, then files a receipt.
@@ -1251,9 +1262,9 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
             let id = missions::debrief(vault::ROOT, &opt(args, "--outcome"), &opt(args, "--lessons"), now())?;
             println!("Mission {id} debriefed and closed.");
         }
-        "inspect" => inspect_cmd(args)?,
-        "transform" => transform_cmd(args, journal)?,
-        "query" => query_cmd(args)?,
+        "inspect" => inspect_cmd(args, None)?,
+        "transform" => transform_cmd(args, None, journal)?,
+        "query" => eprint!("{}", query_cmd(args, None)?),
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let text = fs::read_to_string(format!("{}/receipts.log", vault::ROOT)).unwrap_or_default();
