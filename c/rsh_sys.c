@@ -69,6 +69,7 @@ static long sc6(long n, long a, long b, long c, long d, long e, long f) {
 #define O_TRUNC 01000
 #define O_APPEND 02000
 #define O_CLOEXEC 02000000
+#define O_NOFOLLOW 0400000 // x86-64
 #define ENOENT 2
 #define EINTR 4
 #define EACCES 13
@@ -680,11 +681,11 @@ int32_t rsh_spawn(const uint8_t *words, size_t words_len, const uint8_t *log, si
 static long saved_out = -1, saved_err = -1;
 
 // Sends this process's stdout and stderr (and so any program it starts) to `path`
-// (created 0600, truncated) until rsh_uncapture. Returns 0, or -errno.
+// (created 0600, truncated; a symlink there is refused) until rsh_uncapture. Returns 0, or -errno.
 int32_t rsh_capture(const uint8_t *path, size_t path_len) {
     char p[PATH_MAX_LEN];
     if (!to_path(p, path, path_len) || saved_out >= 0) return -22;
-    long fd = sc4(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    long fd = sc4(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return (int32_t)fd;
     saved_out = sc1(SYS_dup, 1);
     saved_err = sc1(SYS_dup, 2);

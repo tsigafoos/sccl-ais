@@ -113,3 +113,25 @@ fn stages_refuse_other_commands() {
 fn later_stage_reads_stdin_not_a_file() {
     assert_eq!(st("ais query a | ais query b").unwrap_err(), "a later stage reads --stdin, not a FILE");
 }
+
+#[test]
+fn only_query_feeds_and_it_sends_csv() {
+    const FEEDS: &str = "only ais query feeds a pipe";
+    const CSV: &str = "a query that feeds a pipe sends CSV; drop --format";
+    assert_eq!(st("ais inspect a | ais query").unwrap_err(), FEEDS);
+    assert_eq!(st("ais transform a | ais query").unwrap_err(), FEEDS);
+    assert_eq!(st("ais query a | ais inspect | ais query").unwrap_err(), FEEDS);
+    // --format csv is put in; csv may be said; any other format is refused.
+    assert_eq!(st("ais query a --limit 2 | ais inspect").unwrap()[0], v(&["ais", "query", "a", "--limit", "2", "--format", "csv"]));
+    assert_eq!(st("ais query a | ais query --where 'x > 1' | ais query").unwrap()[1],
+        v(&["ais", "query", "--stdin", "--where", "x > 1", "--format", "csv"]));
+    assert_eq!(st("ais query a --format csv | ais inspect").unwrap()[0], v(&["ais", "query", "a", "--format", "csv"]));
+    assert_eq!(st("ais query a --format json | ais inspect").unwrap_err(), CSV);
+    assert_eq!(st("ais query a --json | ais inspect").unwrap_err(), CSV);
+    assert_eq!(st("ais query a --format | ais inspect").unwrap_err(), CSV);
+    assert_eq!(st("ais query --json | ais inspect").unwrap_err(), CSV);
+    // The last stage keeps its own format and may write.
+    assert_eq!(st("ais query a | ais query --format json").unwrap()[1], v(&["ais", "query", "--stdin", "--format", "json"]));
+    assert_eq!(st("ais query a | ais transform --out b.csv").unwrap()[1], v(&["ais", "transform", "--stdin", "--out", "b.csv"]));
+    assert_eq!(st("ais query a --out b.csv | ais inspect").unwrap_err(), "--out goes on the last stage only");
+}

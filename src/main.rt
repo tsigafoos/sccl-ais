@@ -2,7 +2,7 @@
 //
 // Builtins: hello, echo, ls, find, cd, pwd, mkdir, touch, cp, mv, plan, undo, why,
 //           edit, remember, recall, forget, watch, uptime, mem, ps, health, schema, ais, help, exit. Any other word runs a program from
-// /bin, /sbin, /usr/bin or /usr/sbin. Words split on spaces; no quotes or pipes yet
+// /bin, /sbin, /usr/bin or /usr/sbin. Words: quotes and # per lex.rt; pipes join ais data commands only
 // (the fuller version with pipes, redirects and more builtins is ../next/main.rt).
 //
 // Rust dialect: Rattle proves this file memory safe with no contracts. Starting
@@ -1262,13 +1262,15 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
     const MAX: u64 = 64 * 1024 * 1024;
     let mut input = String::new();
     let mut notes = String::new();
+    // Later stages name their source after the pipe's first FILE (`ais query FILE ..`).
+    let src = stages.first().and_then(|s| s.get(2)).map(|f| f.as_str()).unwrap_or("--stdin");
     for (i, s) in stages.iter().enumerate() {
         let args: Vec<&str> = s.iter().skip(1).map(|w| w.as_str()).collect();
         let what = format!("stage {} (ais {})", i + 1, args.first().copied().unwrap_or(""));
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         if sys::capture(PIPE_OUT) != 0 { return Err(format!("{what}: cannot capture its output")); }
-        let r = ais::data(&args, if i == 0 { None } else { Some(input.as_bytes()) }, &mut sh.journal);
+        let r = ais::data(&args, if i == 0 { None } else { Some((src, input.as_bytes())) }, &mut sh.journal);
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         sys::uncapture();
@@ -1378,7 +1380,7 @@ agent:    ais orient | whoami | controller | sphere | standing-orders | clearanc
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
           ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]
-          pipes, between these three only, \"|\" as its own word: ais query FILE --format csv | ais query --where EXPR (later stages read --stdin)
+          pipes, \"|\" as its own word: ais query FILE --where EXPR | ais query --select A,B | ais inspect (only query feeds a pipe, as CSV; --out on the last stage only)
 network:  ais net (status) | ais net time (set the clock from the internet) | ais net get URL (fetch a page; Control approves)
           curl, wget and other network programs are not issued: use ais net get
 ";
@@ -1477,7 +1479,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
             println!("          ais transform FILE .. --out PATH [--format csv|json|md] [--replace] [--skip-held]   ais receipts [--last N]");
             println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--format table|csv|json|md]");
-            println!("          pipes join these three: ais query FILE --format csv | ais query --where EXPR | ais inspect  (later stages read --stdin)");
+            println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("network:  ais net [status] | up [IF] | time | resolve HOST | get URL | scan | join | forget NAME | tailscale [status|up|..]");

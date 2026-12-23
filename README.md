@@ -300,14 +300,19 @@ ordinary characters. Quotes, `#` and `|` are taken literally in `ais ask` / `ais
 
 `|` joins `ais inspect`, `ais transform` and `ais query`, and nothing else, in-process (no fork):
 
-    ais query suppliers.csv --format csv | ais query --where 'on_hand > 10' --format csv | ais inspect
+    ais query suppliers.csv --where 'on_hand > 10' | ais query --select sku,on_hand | ais inspect
 
-Each stage's output is captured (at most 64 MiB) and becomes the next stage's `--stdin`; a later stage with no
-FILE gets `--stdin` put in, and one naming a FILE is refused. Any other command in a pipe, a program included,
-gives `pipes join ais data commands only`. The first stage that fails stops the chain: `stage 2 (ais query): ...`.
-`--stdin` outside a pipe gives `--stdin needs a pipe`. Query counts and notes go to stderr after the output, never
-into the next stage. The Agent pipes the same way, with `|` as its own word (`ais act A | B`): each stage is classed
-on its own and the strictest disposition wins. The split and checks are `stages` in `src/lex.rt`, proven never to panic.
+Only `ais query` feeds a pipe (inspect and transform print reports, not data): every stage but the last is a
+query, and it always sends CSV. `--format csv` is put in, and any other `--format`, or `--json`, on a feeding
+query is refused. The last stage keeps its own format, and only it may take `--out`. Each stage's output is
+captured (at most 64 MiB) and becomes the next stage's `--stdin`. A later stage with no FILE gets `--stdin` put
+in, and a later stage that names a FILE is refused. Later stages name their source after the pipe's first FILE,
+so a `transform --out` receipt says `from=suppliers.csv`. Any other command in a pipe, a program included, gives
+`pipes join ais data commands only`. The first stage that fails stops the chain: `stage 2 (ais query): ...`.
+`--stdin` outside a pipe gives `--stdin needs a pipe`. Query counts and notes go to stderr after the output,
+never into the next stage. Private columns stay withheld: the first query sends `(withheld)`, so the real values
+never enter the pipe. The Agent pipes the same way, with `|` as its own word (`ais act A | B`): each stage is
+classed on its own, and the strictest disposition wins. The split and checks are `stages` in `src/lex.rt`, proven never to panic.
 
 ## Mouse
 
