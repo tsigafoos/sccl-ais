@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 19 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 20 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse) are proven never to panic, and 2 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer) are proven never to panic, and 2 more
 partly (JSON: 13 of 17 functions; query: 27 of 32); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 19 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 20 modules fully proven never to panic, 2 more partly (JSON: 13 of 17 functions; query: 27 of 32) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -71,7 +71,7 @@ rsh:/# exit
 | Group | Commands |
 |---|---|
 | Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
-| Changes | `mkdir` `touch` `cp` `mv` are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal (backups in /tmp/.rsh-undo) |
+| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal (backups in /tmp/.rsh-undo) |
 | System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) |
 | For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
 | Memory | `remember KEY VALUE..`, `recall [KEY] [--json]`, `forget KEY` (until power off) |
@@ -92,6 +92,7 @@ rsh:/# exit
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
+| `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -300,6 +301,25 @@ Ctrl+Shift+V pastes; selecting copies (Ctrl+Shift+C also works). Plain Ctrl+C is
 the prompt and interrupts a running command. rsh binds the two keys in the console keymap at start; while a program
 runs, they send it `ESC[27;6;99~` and `ESC[27;6;118~` (not ^C). The binding applies to all consoles until reboot, and
 Ctrl+Shift+V at an `ais` or wizard line prompt types that escape text, so use it at the shell prompt.
+
+## Editor
+
+`edit FILE` opens a full-screen, nano-style editor on the console; a missing FILE starts empty and is created on save.
+
+| Key | Does |
+|---|---|
+| Arrows, Home/End, PgUp/PgDn | move (Up/Down keep the column) |
+| Enter, Backspace, Delete, Tab | edit (Tab stores `\t`, shown to the next multiple of 4) |
+| Ctrl+S | save: like `write`, journaled, so `undo` at the prompt brings the old file back (or removes a new one) |
+| Ctrl+Q | quit; with unsaved changes it asks "Save changes? (y/n/Esc)" |
+| Ctrl+F | find: type the text and Enter; the search wraps once |
+| Mouse | click moves the cursor, drag selects (the console's highlight), right or middle click or Ctrl+Shift+V pastes |
+
+Limits: text files up to 1 MiB, UTF-8 without NUL bytes; anything else is refused. No syntax colours, no undo
+inside the editor (each save is one `undo` step at the prompt), and typing over a selection does not replace it.
+Line endings stay `\n`, and a file without a final newline is saved without one. The vault's secrets are refused,
+as by `cat`. The Agent cannot use it (`ais act edit` is refused: it cannot type); it uses `write`. Raw mode turns
+off ^S/^Q flow control, at the prompt too, so the keys reach the editor.
 
 ## AIS (Agent in Shell)
 

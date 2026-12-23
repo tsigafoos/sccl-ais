@@ -1,4 +1,4 @@
-//! What: the full-screen editor's text buffer, cursor, scroll, selection, find and keys, pure.
+//! Full-screen editor: the text buffer, cursor, scroll, selection, find and keys, pure.
 //! The caller (`edit FILE` in main.rt) does all I/O: it decodes bytes with `decode`, feeds `key`,
 //! and draws `view`, `status` and `cursor`. Columns count chars, so UTF-8 never splits. Cells are 1-based.
 

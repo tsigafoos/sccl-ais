@@ -357,6 +357,7 @@ __attribute__((noreturn)) void rsh_poweroff(uint32_t reboot) {
 #define ECHO_FLAG 0000010
 #define ICANON_FLAG 0000002
 #define ISIG_FLAG 0000001
+#define IXON_FLAG 0002000 // in c_iflag
 
 // Mounts `source` at `target` as `fstype`, noatime. Gives 0, or -errno.
 int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *target, size_t target_len,
@@ -400,9 +401,10 @@ int32_t rsh_echo(uint32_t on) {
     return (int32_t)sc3(SYS_ioctl, 0, TCSETS, t);
 }
 
-// Raw (on=1) or line (on=0) input on stdin, for rsh's line editor: ICANON, ECHO and ISIG off, one
+// Raw (on=1) or line (on=0) input on stdin, for rsh's line editor: ICANON, ECHO, ISIG and IXON off, one
 // byte per read. ISIG off makes Ctrl-C/Z/\ arrive as bytes: as PID 1 rsh never gets an unhandled
 // SIGINT, so with ISIG on the tty ate ^C. on=0 turns ISIG back on, so Ctrl-C interrupts commands.
+// IXON off too, so ^S and ^Q reach the editor; on=0 turns it back on.
 // Gives 0, or -errno (e.g. -25 ENOTTY when stdin is not a terminal).
 int32_t rsh_raw(uint32_t on) {
     uint32_t t[15] = {0};
@@ -411,10 +413,12 @@ int32_t rsh_raw(uint32_t on) {
     uint8_t *cc = (uint8_t *)t + 17; // c_cc follows the four flags and c_line
     if (on) {
         t[3] &= ~(uint32_t)(ECHO_FLAG | ICANON_FLAG | ISIG_FLAG);
+        t[0] &= ~(uint32_t)IXON_FLAG;
         cc[6] = 1; // VMIN
         cc[5] = 0; // VTIME
     } else {
         t[3] |= ECHO_FLAG | ICANON_FLAG | ISIG_FLAG;
+        t[0] |= IXON_FLAG;
     }
     return (int32_t)sc3(SYS_ioctl, 0, TCSETS, t);
 }

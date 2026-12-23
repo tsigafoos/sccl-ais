@@ -1,7 +1,7 @@
 // rsh: a minimal shell in Rattle that runs as PID 1 on a bare Linux kernel.
 //
 // Builtins: hello, echo, ls, find, cd, pwd, mkdir, touch, cp, mv, plan, undo, why,
-//           remember, recall, forget, watch, uptime, mem, ps, health, schema, ais, help, exit. Any other word runs a program from
+//           edit, remember, recall, forget, watch, uptime, mem, ps, health, schema, ais, help, exit. Any other word runs a program from
 // /bin, /sbin, /usr/bin or /usr/sbin. Words split on spaces; no quotes or pipes yet
 // (the fuller version with pipes, redirects and more builtins is ../next/main.rt).
 //
@@ -437,7 +437,7 @@ fn health(args: &[&str]) -> Result<(), String> {
 // ---- schema ------------------------------------------------------------------
 
 /// Each builtin: name, usage, what it prints, and what it changes.
-const SCHEMA: [(&str, &str, &str, &str); 29] = [
+const SCHEMA: [(&str, &str, &str, &str); 30] = [
     ("hello", "hello", "text", "none"),
     ("echo", "echo WORD..", "text", "none"),
     ("ls", "ls [-1] [-c N] [--json] [DIR]", "text, or json [{name,path,type,size}]", "none"),
@@ -451,6 +451,7 @@ const SCHEMA: [(&str, &str, &str, &str); 29] = [
     ("cp", "cp FROM TO", "none", "writes TO, keeping its old content for undo"),
     ("mv", "mv FROM TO", "none", "renames FROM to TO, keeping a replaced TO for undo"),
     ("write", "write PATH TEXT..", "none", "replaces PATH with TEXT; undoable"),
+    ("edit", "edit FILE", "text", "full-screen editor; ^S save (undo reverts), ^Q quit"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
     ("undo", "undo [--list]", "text", "reverts the last mkdir, touch, cp or mv"),
@@ -795,6 +796,175 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `edit FILE`: the full-screen editor (`editor.rt`) on the console. Text files up to 1 MiB; a missing
+/// FILE starts empty. ^S saves like `write` (journaled, so `undo` reverts it), ^Q quits.
+fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+    let Some(&path) = args.first() else { return Err("usage: edit FILE".to_string()) };
+    if secret_path(path) {
+        return Err(format!("{path}: secrets are not shown"));
+    }
+    let text = match fs::metadata(path) {
+        Ok(m) if m.is_dir() => return Err(format!("{path} is a directory")),
+        Ok(m) if m.len() > 1_048_576 => return Err(format!("{path} is larger than 1 MiB; edit opens text files up to 1 MiB")),
+        Ok(_) => {
+            let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            match String::from_utf8(bytes) {
+                Ok(t) if !t.contains('\0') => t,
+                _ => return Err(format!("{path} is not a text file")),
+            }
+        }
+        Err(_) => String::new(),
+    };
+    if !sys::raw(true) {
+        return Err("edit needs the console".to_string());
+    }
+    let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(2, 0xffff) as u16);
+    let mut ed = editor::Editor::new(&text, rows - 1, cols);
+    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, pointer: mouse::Mouse::new(cols, rows) };
+    mice.rescan();
+    out("\x1b[?1049h");
+    edit_loop(sh, path, &mut ed, &mut mice, rows, cols);
+    // The one way out: clear, show the cursor, leave the alternate screen, cooked mode, close our mice.
+    out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l");
+    sys::raw(false);
+    while !mice.fds.is_empty() { mice.close(0); }
+    Ok(())
+}
+
+fn out(s: &str) {
+    let mut o = io::stdout();
+    let _ = o.write_all(s.as_bytes());
+    let _ = o.flush();
+}
+
+/// A decoded key, a mouse selection (single cell: a click), or the end of input.
+enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End }
+
+/// The next editor event. A lone ESC waits 50 ms for the rest of a sequence, then is Esc.
+fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
+    loop {
+        if let Some((k, n)) = editor::decode(pend) {
+            pend.drain(..n.min(pend.len()));
+            return Ev::Key(k);
+        }
+        match input(m, if pend.is_empty() { 2000 } else { 50 }) {
+            Input::Byte(b) => pend.push(b),
+            Input::Select(xs, ys, xe, ye) => return Ev::Select(xs, ys, xe, ye),
+            Input::Mouse => {}
+            Input::Timeout if pend.is_empty() => m.rescan(),
+            Input::Timeout => {
+                // A lone ESC is the Esc key; a sequence cut short is dropped.
+                let esc = pend.as_slice() == [0x1b];
+                pend.clear();
+                if esc { return Ev::Key(editor::Key::Esc); }
+            }
+            Input::End => return Ev::End,
+        }
+    }
+}
+
+/// Draws the text rows and the reverse-video status line, then puts the cursor at (x, y).
+fn draw(ed: &editor::Editor, status: &str, rows: u16, cols: u16, x: u16, y: u16) {
+    let mut s = String::from("\x1b[?25l");
+    for (i, l) in ed.view().iter().enumerate() {
+        s.push_str(&format!("\x1b[{};1H\x1b[2K{l}", i + 1));
+    }
+    // One cell short of the edge, so the last cell never wraps or scrolls.
+    let st: String = status.chars().chain(std::iter::repeat(' ')).take(cols as usize - 1).collect();
+    s.push_str(&format!("\x1b[{rows};1H\x1b[2K\x1b[7m{st}\x1b[0m\x1b[{y};{x}H\x1b[?25h"));
+    out(&s);
+}
+
+/// A one-line answer typed on the status line after `ask`: Some on Enter, None on Esc or ^Q.
+fn ask_line(m: &mut Mice, pend: &mut Vec<u8>, ed: &editor::Editor, ask: &str, rows: u16, cols: u16, one: bool) -> Option<String> {
+    let mut a = String::new();
+    loop {
+        let shown = format!("{ask}{a}");
+        draw(ed, &shown, rows, cols, (shown.chars().count() + 1).min(cols as usize) as u16, rows);
+        match next_ev(m, pend) {
+            Ev::Key(editor::Key::Char(c)) if one => return Some(c.to_string()),
+            Ev::Key(editor::Key::Char(c)) => a.push(c),
+            Ev::Key(editor::Key::Backspace) => { a.pop(); }
+            Ev::Key(editor::Key::Enter) if !one => return Some(a),
+            Ev::Key(editor::Key::Esc) | Ev::Key(editor::Key::Quit) | Ev::End => return None,
+            _ => {}
+        }
+    }
+}
+
+fn edit_loop(sh: &mut Shell, path: &str, ed: &mut editor::Editor, m: &mut Mice, rows: u16, cols: u16) {
+    let mut pend: Vec<u8> = Vec::new();
+    let mut msg: Option<String> = None;
+    let mut hold = false;
+    loop {
+        if !hold {
+            let (x, y) = ed.cursor();
+            draw(ed, msg.as_deref().unwrap_or(&ed.status(path)), rows, cols, x, y);
+            msg = None;
+        }
+        hold = false;
+        let k = match next_ev(m, &mut pend) {
+            Ev::Key(k) => k,
+            Ev::Select(xs, ys, xe, ye) if xs == xe && ys == ye => { ed.click(xs, ys); continue; }
+            Ev::Select(xs, ys, xe, ye) => {
+                ed.select(xs, ys, xe, ye);
+                hold = true; // redrawing would clear the kernel's highlight
+                continue;
+            }
+            Ev::End => return,
+        };
+        if matches!(k, editor::Key::Paste) {
+            let _ = sys::console_paste();
+        }
+        match ed.key(k) {
+            editor::Effect::None => {}
+            editor::Effect::Quit => return,
+            editor::Effect::Save => msg = Some(edit_save(sh, path, ed)),
+            editor::Effect::AskSave => match ask_line(m, &mut pend, ed, "Save changes? (y/n/Esc) ", rows, cols, true).as_deref() {
+                Some("y") | Some("Y") => {
+                    let said = edit_save(sh, path, ed);
+                    if !ed.dirty() { return; }
+                    msg = Some(said); // the save failed: stay, with the error shown
+                }
+                Some("n") | Some("N") => return,
+                _ => {}
+            },
+            editor::Effect::FindPrompt => {
+                if let Some(n) = ask_line(m, &mut pend, ed, "Find: ", rows, cols, false) {
+                    if !n.is_empty() && !ed.find_next(&n) { msg = Some(format!("not found: {n}")); }
+                }
+            }
+        }
+    }
+}
+
+/// Saves the buffer like `write`: an existing PATH is kept for `undo`, a new one is removed by it.
+/// Gives the line for the status bar; on failure the buffer stays dirty.
+fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
+    let text = ed.text();
+    let change = if fs::metadata(path).is_ok() {
+        match back_up(sh, path) {
+            Ok(backup) => Change::Replaced { path: path.to_string(), backup },
+            Err(e) => return format!("not saved: {e}"),
+        }
+    } else {
+        Change::MadeFile(path.to_string())
+    };
+    if let Err(e) = fs::write(path, &text) {
+        // Put the old file back, so a failed save loses nothing.
+        if let Change::Replaced { backup, .. } = &change {
+            if fs::rename(backup.as_str(), path).is_err() { let _ = fs::copy(backup.as_str(), path); }
+        }
+        return format!("not saved: {path}: {e}");
+    }
+    let command = format!("edit {path} ({} bytes)", text.len());
+    let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
+    log_event(sh, path, what, &command);
+    sh.journal.push((command, vec![change]));
+    ed.mark_saved();
+    format!("saved {} bytes to {path} (undo reverts)", text.len())
+}
+
 /// `undo`: reverts the last journaled command. `undo --list` shows the journal.
 fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     if args.first() == Some(&"--list") {
@@ -1103,6 +1273,10 @@ fn act(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     if words.is_empty() {
         return Err("usage: ais act CMD ARGS..".to_string());
     }
+    if interactive(words) {
+        ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
+        return Err(NO_EDIT.to_string());
+    }
     let (d, report) = ais::discretion(words);
     print!("{report}");
     let tag = gate(d, words)?;
@@ -1141,6 +1315,13 @@ fn gate(d: policy::Disposition, words: &[&str]) -> Result<&'static str, String> 
     }
 }
 
+/// `edit` takes the console's keys, and the Agent cannot type: it is the Controller's alone.
+fn interactive(words: &[&str]) -> bool {
+    words.first() == Some(&"edit")
+}
+
+const NO_EDIT: &str = "edit is the Controller's interactive editor; the Agent cannot type into it";
+
 const ACT_OUT: &str = "/tmp/.ais-act.out";
 
 /// One action the model asked for: through the gate, then run with its output captured
@@ -1151,6 +1332,11 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
         println!("Not carried out: {w} is a secret.");
         ais::log("agent", words, "REFUSED-SECRET", "-");
         return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
+    }
+    if interactive(words) {
+        println!("Not carried out: {NO_EDIT}.");
+        ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
+        return (format!("{NO_EDIT}. Use write PATH TEXT instead."), true);
     }
     let (d, report) = ais::discretion(words);
     print!("{report}");
@@ -1187,6 +1373,7 @@ files:    echo TEXT | ls [-1] [--json] PATH | find [DIR] [-name PATTERN] [-type 
           cat FILE  (text, first 64 KB; secrets in the vault are never shown)
 changes:  mkdir PATH | touch PATH | cp FROM TO | mv FROM TO   (journaled: undo reverts the last one)
           write PATH TEXT  (TEXT may be one item holding newlines; replaces the file, journaled)
+          edit FILE is the Controller's full-screen editor: refused to you, as you cannot type; use write
           plan CMD.. (dry run of a change)
 system:   uptime | mem | ps [-a] [--json] | health [--json]
 memory:   remember KEY VALUE | recall [KEY] | forget KEY   (kept in the vault)
@@ -1282,7 +1469,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "help" => {
             println!("rsh, a shell written in Rattle");
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
-            println!("changes:  mkdir touch cp mv   write PATH TEXT   plan CMD (dry run)   undo [--list]");
+            println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
             println!("system:   uptime mem ps [-a] [--json] health [--json]");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
@@ -1322,6 +1509,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         },
         "mkdir" | "touch" | "cp" | "mv" => write_cmd(sh, words),
         "write" => write_text(sh, words),
+        "edit" => edit(sh, args),
         "cat" => cat(args),
         "plan" => plan(args),
         "undo" => undo(sh, args),
@@ -1495,43 +1683,61 @@ impl Mice {
 /// Keys are read one byte per read, so bytes the line editor doesn't take stay in the kernel, in order.
 fn key_or_mouse(m: &mut Mice) -> Option<u8> {
     loop {
-        let r = sys::wait2(0, &m.fds, 2000);
-        if r == 0 {
-            m.rescan();
-        } else if r != 2 {
-            // 1, or -1 (poll failed): a plain blocking read.
-            return match sys::read_fd(0, 1) { Ok(b) if b.len() == 1 => Some(b[0]), _ => None };
-        } else {
-            let mut i = 0;
-            while i < m.fds.len() {
-                match sys::read_fd(m.fds[i], 384) {
-                    Ok(b) => {
-                        // evdev gives whole 24-byte events; a short tail is dropped.
-                        let mut at = 0;
-                        while at + 24 <= b.len() {
-                            let e = mouse::Event { kind: le(&b, at + 16, 2) as u16, code: le(&b, at + 18, 2) as u16, value: le(&b, at + 20, 4) as i32 };
-                            let ok = match m.pointer.feed(e) {
-                                mouse::Action::None => true,
-                                mouse::Action::Pointer { x, y } => sys::console_sel(x, y, x, y, sys::SEL_POINTER) >= 0,
-                                mouse::Action::Select { xs, ys, xe, ye } => sys::console_sel(xs, ys, xe, ye, sys::SEL_CHAR) >= 0,
-                                mouse::Action::Paste => sys::console_paste() >= 0,
-                            };
-                            if !ok {
-                                // The console refused: the mouse is off for the session.
-                                while !m.fds.is_empty() { m.close(0); }
-                                m.off = true;
-                                break;
-                            }
-                            at += 24;
-                        }
-                        i += 1;
-                    }
-                    Err(-11) => i += 1,
-                    Err(_) => m.close(i), // unplugged
-                }
-            }
+        match input(m, 2000) {
+            Input::Byte(b) => return Some(b),
+            Input::End => return None,
+            Input::Timeout => m.rescan(),
+            Input::Mouse | Input::Select(..) => {}
         }
     }
+}
+
+/// What one wait gave: a key byte, mouse frames already served (with the last Select, if any), nothing in `ms`, or the end of input.
+enum Input { Byte(u8), Mouse, Select(u16, u16, u16, u16), Timeout, End }
+
+/// Waits up to `ms` for a key byte or the mouse; draws the pointer, selects and pastes as the mouse asks.
+fn input(m: &mut Mice, ms: u32) -> Input {
+    let r = sys::wait2(0, &m.fds, ms);
+    if r == 0 {
+        return Input::Timeout;
+    }
+    if r != 2 {
+        // 1, or -1 (poll failed): a plain blocking read.
+        return match sys::read_fd(0, 1) { Ok(b) if b.len() == 1 => Input::Byte(b[0]), _ => Input::End };
+    }
+    let mut sel = None;
+    let mut i = 0;
+    while i < m.fds.len() {
+        match sys::read_fd(m.fds[i], 384) {
+            Ok(b) => {
+                // evdev gives whole 24-byte events; a short tail is dropped.
+                let mut at = 0;
+                while at + 24 <= b.len() {
+                    let e = mouse::Event { kind: le(&b, at + 16, 2) as u16, code: le(&b, at + 18, 2) as u16, value: le(&b, at + 20, 4) as i32 };
+                    let ok = match m.pointer.feed(e) {
+                        mouse::Action::None => true,
+                        mouse::Action::Pointer { x, y } => sys::console_sel(x, y, x, y, sys::SEL_POINTER) >= 0,
+                        mouse::Action::Select { xs, ys, xe, ye } => {
+                            sel = Some((xs, ys, xe, ye));
+                            sys::console_sel(xs, ys, xe, ye, sys::SEL_CHAR) >= 0
+                        }
+                        mouse::Action::Paste => sys::console_paste() >= 0,
+                    };
+                    if !ok {
+                        // The console refused: the mouse is off for the session.
+                        while !m.fds.is_empty() { m.close(0); }
+                        m.off = true;
+                        break;
+                    }
+                    at += 24;
+                }
+                i += 1;
+            }
+            Err(-11) => i += 1,
+            Err(_) => m.close(i), // unplugged
+        }
+    }
+    match sel { Some((xs, ys, xe, ye)) => Input::Select(xs, ys, xe, ye), None => Input::Mouse }
 }
 
 /// The little-endian number in `n` bytes of `b` at `at` (missing bytes count as 0).
