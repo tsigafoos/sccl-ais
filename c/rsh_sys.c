@@ -369,6 +369,7 @@ __attribute__((noreturn)) void rsh_poweroff(uint32_t reboot) {
 #define MS_NOATIME 1024
 #define TCGETS 0x5401
 #define TCSETS 0x5402
+#define TCSETSF 0x5404
 #define ECHO_FLAG 0000010
 #define ICANON_FLAG 0000002
 #define ISIG_FLAG 0000001
@@ -426,6 +427,8 @@ int32_t rsh_echo(uint32_t on) {
 // byte per read. ISIG off makes Ctrl-C/Z/\ arrive as bytes: as PID 1 rsh never gets an unhandled
 // SIGINT, so with ISIG on the tty ate ^C. on=0 turns ISIG back on, so Ctrl-C interrupts commands.
 // IXON off too, so ^S and ^Q reach the editor; on=0 turns it back on.
+// on=2 is raw too, after dropping unread input (TCSETSF): keys typed while the station's Terminal
+// ran a program must not reach the station as commands.
 // Gives 0, or -errno (e.g. -25 ENOTTY when stdin is not a terminal).
 int32_t rsh_raw(uint32_t on) {
     uint32_t t[15] = {0};
@@ -441,7 +444,7 @@ int32_t rsh_raw(uint32_t on) {
         t[3] |= ECHO_FLAG | ICANON_FLAG | ISIG_FLAG;
         t[0] |= IXON_FLAG;
     }
-    return (int32_t)sc3(SYS_ioctl, tty_in(), TCSETS, t);
+    return (int32_t)sc3(SYS_ioctl, tty_in(), on == 2 ? TCSETSF : TCSETS, t);
 }
 
 // Sets the machine's hostname. Gives 0, or -errno.

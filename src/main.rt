@@ -1344,7 +1344,8 @@ fn terminal_capture(sh: &mut Shell, words: &[&str]) -> (String, i32) {
     let _ = io::stderr().flush();
     sys::uncapture();
     sys::stdin_null(false);
-    sys::raw(true);
+    // Keys typed while it ran are dropped, so none runs as a station command.
+    sys::raw_flushed();
     let total = fs::metadata(TERM_OUT).map(|m| m.len()).unwrap_or(0);
     let mut bytes = Vec::new();
     if let Ok(f) = fs::File::open(TERM_OUT) {

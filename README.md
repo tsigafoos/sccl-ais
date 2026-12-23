@@ -409,7 +409,7 @@ run can read the console's keys), at most 1 MiB of output is shown (the rest is 
 may write at most 2 MiB to a file (past that it is stopped, so the capture in /tmp stays small), and Ctrl+C
 stops a program. It refuses `edit`, `station`, `ais ask` (use the Agent panel), `ais act` (it needs Control at
 the console), `exit`, and the commands that ask questions at the console or show a pairing page: `ais link
-setup|pair|model`, `ais net join`, `ais secret add`, `ais reset` and `ais resume-ops`. Nano's file is made
+setup|pair|model`, `ais net join`, `ais net tailscale up`, `ais secret add`, `ais reset` and `ais resume-ops`. Nano's file is made
 absolute when it is opened or saved as, so a `cd` in the Terminal does not move it. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`.
 
 The Agent panel is `ais ask` in a panel: Enter sends the line (the first starts a conversation, later ones

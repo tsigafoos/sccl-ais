@@ -50,6 +50,7 @@ pub fn disk(path: &str) -> Option<(u64, u64)> { let mut o = [0u64; 2]; if unsafe
 pub fn mount(s: &str, t: &str, f: &str) -> i32 { unsafe { rsh_mount(s.as_ptr(), s.len(), t.as_ptr(), t.len(), f.as_ptr(), f.len()) } }
 pub fn echo(on: bool) { let _ = unsafe { rsh_echo(on as u32) }; }
 pub fn raw(on: bool) -> bool { unsafe { rsh_raw(on as u32) == 0 } }
+pub fn raw_flushed() -> bool { unsafe { rsh_raw(2) == 0 } }
 pub fn umount(t: &str) -> i32 { unsafe { rsh_umount(t.as_ptr(), t.len()) } }
 pub fn reread_partitions(d: &str) -> i32 { unsafe { rsh_rereadpt(d.as_ptr(), d.len()) } }
 pub fn set_hostname(n: &str) -> i32 { unsafe { rsh_sethostname(n.as_ptr(), n.len()) } }

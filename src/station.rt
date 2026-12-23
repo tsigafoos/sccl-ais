@@ -457,7 +457,8 @@ const ASKS: &str = "it asks questions at the console (or shows a pairing page): 
 /// Why the Terminal panel won't run `words`, if it won't: commands that take the screen, and the
 /// builtins that read the console (their stdin would be /dev/null): the access code (`ais reset`,
 /// which also runs the setup wizard, and `ais resume-ops`), `ais link setup|pair|model`,
-/// `ais net join` and `ais secret add`.
+/// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting) and
+/// `ais secret add`.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
     let first = words.first().copied().unwrap_or("");
@@ -467,6 +468,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("ais", "link", "setup") | ("ais", "link", "pair") | ("ais", "link", "model") => return Some(ASKS),
         ("ais", "net", "join") | ("ais", "secret", "add") => return Some(ASKS),
         ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
+        ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
         _ => {}
     }
     match (first, second) {
