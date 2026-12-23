@@ -707,11 +707,17 @@ fn query_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, St
     Ok(notes)
 }
 
-/// One input of `join`: typed rows, the held count, the private column names, notes and the `"input"` member.
-type Side = (Vec<String>, Vec<Vec<String>>, usize, Vec<String>, String, String);
+/// One input of `join`: typed rows, the held count, the private column names, notes, the `"input"` member,
+/// and what it took from the shared budget (raw bytes, cells).
+struct JoinSide { header: Vec<String>, rows: Vec<Vec<String>>, held: usize, restricted: Vec<String>, notes: String, member: String, bytes: u64, cells: usize }
 
-fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str]) -> Result<Side, String> {
+/// Reads one input of a join. `used_bytes` and `used_cells` are what the other input already took: the two
+/// share 64 MiB and 1,000,000 cells. The raw bytes and the CSV copy are freed before this returns.
+fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str], used_bytes: u64, used_cells: usize) -> Result<JoinSide, String> {
+    let size = if file == "--stdin" { input.as_ref().map_or(0, |i| i.1.len() as u64) } else { fs::metadata(file).map_or(0, |m| m.len()) };
+    join::bytes_ok(used_bytes, size)?;
     let (file, raw) = read_data(file, input)?;
+    let bytes = raw.len() as u64;
     let (csv, notes, member) = as_csv(&raw, file, args)?;
     let mut r = transform::Recipe::default();
     if piped(args) { r.delimiter = Some(','); }
@@ -725,9 +731,11 @@ fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str]) -> Resul
     if !o.blockers.is_empty() {
         return Err(format!("{file}: {}; settle it with --dates or --locale", o.blockers.join("; ")));
     }
+    let cells = o.input.saturating_mul(o.header.len());
+    join::cells_ok(used_cells, cells)?;
     let held = o.input.saturating_sub(o.rows.len());
     let rows: Vec<Vec<String>> = std::mem::take(&mut o.rows).into_iter().map(|(_, c)| c).collect();
-    Ok((o.header, rows, held, o.restricted, notes, member))
+    Ok(JoinSide { header: o.header, rows, held, restricted: o.restricted, notes, member, bytes, cells })
 }
 
 /// `ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`.
@@ -743,34 +751,49 @@ fn join_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, Str
             return Err(format!("{a}: not a join option (arg {i})"));
         }
     }
-    let (ah, mut ar, a_held, a_priv, mut notes, member) = join_side(a_file, input, args)?;
+    let JoinSide { header: ah, rows: mut ar, held: a_held, restricted: a_priv, notes: mut notes, member, bytes: a_bytes, cells: a_cells } = join_side(a_file, input, args, 0, 0)?;
     join::held_check("A", a_held)?;
     // B is always a file; as_csv must not treat it as the pipe.
     let mut bargs: Vec<&str> = args.to_vec();
     if let Some(s) = bargs.get_mut(1) { *s = b_file; }
-    let (bh, mut br, b_held, b_priv, b_notes, _) = join_side(b_file, None, &bargs)?;
+    let JoinSide { header: bh, rows: mut br, held: b_held, restricted: b_priv, notes: b_notes, .. } = join_side(b_file, None, &bargs, a_bytes, a_cells)?;
     notes.push_str(&b_notes);
     join::held_check("B", b_held)?;
     join::withhold(&ah, &mut ar, &a_priv, &key)?;
     join::withhold(&bh, &mut br, &b_priv, &key)?;
     let j = join::join(&ah, &ar, &bh, &br, &key, args.contains(&"--left"))?;
-    let types = vec!["string"; j.header.len()];
-    let a = query::Answer { header: j.header, types, rows: j.rows, read: ar.len(), matched: j.matched, notes: Vec::new() };
+    // The inputs are not needed again: free them before the result is rendered.
+    let (na, nb) = (ar.len(), br.len());
+    drop(ar);
+    drop(br);
+    let (matched, left_only, right_only) = (j.matched, j.left_only, j.right_only);
     let fmt = if args.contains(&"--json") { "json".to_string() } else { opt(args, "--format") };
     match fmt.as_str() {
-        "" | "table" => print!("{}", query::render(&a)),
-        "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&query_out::answer_outcome(&a), format::by_name(&fmt).unwrap_or("csv"))),
+        "" | "table" => {
+            let types = vec!["string"; j.header.len()];
+            print!("{}", query::render(&query::Answer { header: j.header, types, rows: j.rows, read: na, matched, notes: Vec::new() }));
+        }
+        "csv" | "md" | "jsonl" | "ndjson" => print!("{}", format::render(&join_outcome(j.header, j.rows), format::by_name(&fmt).unwrap_or("csv"))),
         "json" => {
-            let cols: Vec<String> = a.header.iter().map(|h| inspect::js(h)).collect();
-            let body = format!("{{\"join\":{},\"rows\":{{\"a\":{},\"b\":{},\"matched\":{},\"left_only\":{},\"right_only\":{},\"held_a\":{a_held},\"held_b\":{b_held}}},\"columns\":[{}],\"results\":{}}}\n",
-                inspect::js(&args.join(" ")), ar.len(), br.len(), j.matched, j.left_only, j.right_only, cols.join(","), format::json(&query_out::answer_outcome(&a)).trim_end());
+            let cols: Vec<String> = j.header.iter().map(|h| inspect::js(h)).collect();
+            let results = format::json(&join_outcome(j.header, j.rows));
+            let body = format!("{{\"join\":{},\"rows\":{{\"a\":{na},\"b\":{nb},\"matched\":{matched},\"left_only\":{left_only},\"right_only\":{right_only},\"held_a\":{a_held},\"held_b\":{b_held}}},\"columns\":[{}],\"results\":{}}}\n",
+                inspect::js(&args.join(" ")), cols.join(","), results.trim_end());
             print!("{}", with_input(body, &member));
         }
         f => return Err(format!("--format {f}: say table, csv, json, jsonl or md")),
     }
-    notes.push_str(&format!("{} rows in A, {} in B: {} matched, {} A only, {} B only, {} held (A), {} held (B)\n",
-        ar.len(), br.len(), j.matched, j.left_only, j.right_only, a_held, b_held));
+    notes.push_str(&format!("{na} rows in A, {nb} in B: {matched} matched, {left_only} A only, {right_only} B only, {a_held} held (A), {b_held} held (B)\n"));
     Ok(notes)
+}
+
+/// The joined table in `format`'s shape; the rows are moved, not copied.
+fn join_outcome(header: Vec<String>, rows: Vec<Vec<String>>) -> transform::Outcome {
+    let n = rows.len();
+    transform::Outcome {
+        types: vec!["string"; header.len()], header, rows: rows.into_iter().map(|r| (0, r)).collect(),
+        changes: Vec::new(), held: Vec::new(), blockers: Vec::new(), restricted: Vec::new(), input: n,
+    }
 }
 
 /// One pipe stage, `inspect`, `transform`, `query` or `join`, with the previous stage's output (and its source name) as `--stdin`.

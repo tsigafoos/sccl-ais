@@ -132,3 +132,15 @@ fn ragged_rows_do_not_panic() {
     let j = join(&s(&["k", "x"]), &t(&[&["1"]]), &s(&["k", "y"]), &t(&[&["1"]]), "k", false).unwrap();
     assert_eq!(j.rows, t(&[&["1", "", ""]]));
 }
+
+#[test]
+fn inputs_share_one_budget() {
+    let mib = 1024 * 1024;
+    assert!(bytes_ok(0, 64 * mib).is_ok());
+    assert!(bytes_ok(40 * mib, 24 * mib).is_ok());
+    assert_eq!(bytes_ok(40 * mib, 24 * mib + 1).unwrap_err(), "join inputs total more than 64 MiB; at most 64 MiB");
+    assert_eq!(bytes_ok(u64::MAX, u64::MAX).unwrap_err(), "join inputs total more than 64 MiB; at most 64 MiB");
+    assert!(cells_ok(600_000, 400_000).is_ok());
+    assert_eq!(cells_ok(600_000, 400_001).unwrap_err(), "join inputs total more than 1000000 cells; at most 1000000");
+    assert!(cells_ok(usize::MAX, usize::MAX).is_err());
+}

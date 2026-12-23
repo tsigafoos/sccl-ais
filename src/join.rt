@@ -125,8 +125,31 @@ pub fn held_check(side: &str, held: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The most cells a join may produce.
+/// The most cells a join may produce, and the most cells its two inputs may hold together.
 pub const MAX_CELLS: usize = 1_000_000;
+
+/// The most raw bytes the two inputs may total. rsh has 457 MiB: one input at this size peaks
+/// near 290 MB through transform, so A and B share the one budget.
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses an input of `add` bytes when `used` bytes are already taken, before it is read.
+/// Shared with `ais diff`.
+#[never_panics]
+pub fn bytes_ok(used: u64, add: u64) -> Result<(), String> {
+    if used.saturating_add(add) > MAX_BYTES {
+        return Err("join inputs total more than 64 MiB; at most 64 MiB".to_string());
+    }
+    Ok(())
+}
+
+/// Refuses an input of `add` cells when `used` cells are already taken. Shared with `ais diff`.
+#[never_panics]
+pub fn cells_ok(used: usize, add: usize) -> Result<(), String> {
+    if used.saturating_add(add) > MAX_CELLS {
+        return Err(format!("join inputs total more than {MAX_CELLS} cells; at most {MAX_CELLS}"));
+    }
+    Ok(())
+}
 
 /// Replaces every non-empty cell of a private column with `(withheld)`. A private key cannot be joined on.
 #[never_panics]
