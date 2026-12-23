@@ -173,3 +173,61 @@ fn zero_screen_and_flat_abs_range() {
     m.feed(ev(3, 1, -1000));
     assert!(matches!(syn(&mut m), Action::Pointer { x: 80, y: 1 }));
 }
+
+#[test]
+fn two_finger_click_pastes() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x14d, 1));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Paste));
+    m.feed(ev(1, 0x110, 0));
+    assert!(matches!(syn(&mut m), Action::None));
+    // the release is swallowed once: the next click is an ordinary one
+    m.feed(ev(1, 0x14d, 0));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { xs: 41, ys: 13, xe: 41, ye: 13 }));
+}
+
+#[test]
+fn click_before_second_finger_in_a_frame_pastes() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x110, 1));
+    m.feed(ev(1, 0x14d, 1));
+    assert!(matches!(syn(&mut m), Action::Paste));
+    m.feed(ev(1, 0x110, 0));
+    assert!(matches!(syn(&mut m), Action::None));
+}
+
+#[test]
+fn three_fingers_paste_and_release_may_lag_fingers() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x14e, 1));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Paste));
+    m.feed(ev(1, 0x14e, 0));
+    syn(&mut m);
+    m.feed(ev(1, 0x110, 0));
+    assert!(matches!(syn(&mut m), Action::None));
+}
+
+#[test]
+fn one_finger_drag_unchanged() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x145, 1));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { xs: 41, ys: 13, xe: 41, ye: 13 }));
+    assert!(matches!(rel(&mut m, 16, 0), Action::Select { xs: 41, ys: 13, xe: 43, ye: 13 }));
+    m.feed(ev(1, 0x110, 0));
+    assert!(matches!(syn(&mut m), Action::Select { xs: 41, ys: 13, xe: 43, ye: 13 }));
+}
+
+#[test]
+fn second_finger_lifted_then_click_is_a_drag() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(1, 0x14d, 1));
+    syn(&mut m);
+    m.feed(ev(1, 0x14d, 0));
+    syn(&mut m);
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { .. }));
+}

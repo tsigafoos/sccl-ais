@@ -290,7 +290,7 @@ Access codes are read by their own prompts and never enter the history.
 ## Mouse
 
 A touchpad, USB mouse or wireless dongle works at the prompt: the kernel draws the pointer, left-drag selects text
-on the screen, and a right or middle click pastes it into the line. A pasted text with several lines runs each line,
+on the screen, and a right or middle click (or a two-finger click on a touchpad) pastes it into the line. A pasted text with several lines runs each line,
 as on any Linux console. rsh reads the pointer devices (evdev) and tells the console where (`TIOCLINUX`, as gpm
 does). The mouse works only while rsh waits at the prompt, not while a program runs. A mouse plugged in later is
 found within about 2 seconds at the prompt. No wheel scrollback (Linux has none on the console).
