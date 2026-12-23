@@ -1,0 +1,440 @@
+//! Table editor: a CSV's cells as a grid, structure only (no types, formulas, sorting or formatting).
+//! Pure: the caller (`edit FILE.csv` in main.rt) reads and parses the file, decodes keys with
+//! `editor::decode`, feeds `key`, draws `render` and saves `rows`. Row 0 is the header.
+
+use crate::editor::{Effect, Key};
+
+/// A column shows at most this many chars; longer text is cut with `…` (the cell keeps it all).
+const CELL: usize = 24;
+
+const HELP: &str = "^S save  ^Q quit  Enter edit  Esc cancel  ^N row+  ^D row-  ^R col+  ^K col-  ^E rename";
+
+/// The cells and the view. `r` is the cursor's row in `rows` (1 or more: never the header), `c` its
+/// column; `top` is the first data row shown and `left` the first column.
+pub struct Grid {
+    rows: Vec<Vec<String>>,
+    cols: usize,
+    r: usize,
+    c: usize,
+    top: usize,
+    left: usize,
+    width: usize,
+    height: usize,
+    modified: bool,
+    /// The text being typed into the cursor cell, until Enter commits it or Esc drops it.
+    edit: Option<String>,
+    /// The edit is on the cursor column's header cell (^E).
+    header: bool,
+}
+
+/// Chars of `s`, counted no further than one past a column, so a 1 MiB cell costs nothing.
+#[never_panics]
+fn len_upto(s: &str) -> usize {
+    let mut n = 0usize;
+    for _ in s.chars() {
+        if n > CELL {
+            break;
+        }
+        n = n.saturating_add(1);
+    }
+    n
+}
+
+#[never_panics]
+fn shown_len(s: &str) -> usize {
+    len_upto(s).min(CELL)
+}
+
+/// `s` with control chars shown as `?`, so nothing in a cell reaches the terminal as a sequence.
+#[never_panics]
+fn mask(s: &str) -> String {
+    s.chars().map(|ch| if ch.is_control() { '?' } else { ch }).collect()
+}
+
+/// What a cell shows: masked, cut to CELL chars with `…`.
+#[never_panics]
+fn shown(s: &str) -> String {
+    let cut = len_upto(s) > CELL;
+    let keep = if cut { CELL.saturating_sub(1) } else { CELL };
+    let mut out: String = s.chars().take(keep).map(|ch| if ch.is_control() { '?' } else { ch }).collect();
+    if cut {
+        out.push('…');
+    }
+    out
+}
+
+/// The first `n` chars of `s`.
+#[never_panics]
+fn fit(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// `s` padded with spaces to `n` chars.
+#[never_panics]
+fn pad(mut s: String, n: usize) -> String {
+    let mut k = s.chars().count();
+    while k < n {
+        s.push(' ');
+        k = k.saturating_add(1);
+    }
+    s
+}
+
+#[never_panics]
+fn blank(n: usize) -> Vec<String> {
+    (0..n).map(|_| String::new()).collect()
+}
+
+impl Grid {
+    /// Ragged rows are padded to the widest; an empty table gets one column, and a table with no data
+    /// row gets one empty row, so the cursor always has a cell.
+    #[never_panics]
+    pub fn new(mut rows: Vec<Vec<String>>, width: usize, height: usize) -> Grid {
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+        for r in rows.iter_mut() {
+            while r.len() < cols {
+                r.push(String::new());
+            }
+        }
+        while rows.len() < 2 {
+            rows.push(blank(cols));
+        }
+        let mut g = Grid {
+            rows,
+            cols,
+            r: 1,
+            c: 0,
+            top: 1,
+            left: 0,
+            width: 1,
+            height: 4,
+            modified: false,
+            edit: None,
+            header: false,
+        };
+        g.resize(width, height);
+        g
+    }
+
+    /// The screen size: a header, at least one data row, the status line and the help bar.
+    #[never_panics]
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width.max(1);
+        self.height = height.max(4);
+        self.scroll();
+    }
+
+    #[never_panics]
+    pub fn rows(&self) -> &Vec<Vec<String>> {
+        &self.rows
+    }
+
+    #[never_panics]
+    pub fn modified(&self) -> bool {
+        self.modified
+    }
+
+    #[never_panics]
+    pub fn mark_saved(&mut self) {
+        self.modified = false;
+    }
+
+    /// The last data row's index in `rows`.
+    #[never_panics]
+    fn last(&self) -> usize {
+        self.rows.len().saturating_sub(1).max(1)
+    }
+
+    #[never_panics]
+    fn visible(&self) -> usize {
+        self.height.saturating_sub(3).max(1)
+    }
+
+    #[never_panics]
+    fn cell(&self, row: usize, col: usize) -> &str {
+        match self.rows.get(row) {
+            Some(r) => match r.get(col) {
+                Some(s) => s.as_str(),
+                None => "",
+            },
+            None => "",
+        }
+    }
+
+    /// Column `j`'s display width: its widest shown cell in the header and the visible rows.
+    #[never_panics]
+    fn col_width(&self, j: usize) -> usize {
+        let mut w = shown_len(self.cell(0, j)).max(1);
+        for i in self.top..self.top.saturating_add(self.visible()) {
+            w = w.max(shown_len(self.cell(i, j)));
+        }
+        w
+    }
+
+    /// Keeps the cursor on a cell and in view, scrolling down/up and left/right as little as needed.
+    #[never_panics]
+    fn scroll(&mut self) {
+        self.r = self.r.max(1).min(self.last());
+        self.c = self.c.min(self.cols.saturating_sub(1));
+        let vis = self.visible();
+        if self.r < self.top {
+            self.top = self.r;
+        }
+        if self.r >= self.top.saturating_add(vis) {
+            self.top = self.r.saturating_sub(vis.saturating_sub(1));
+        }
+        self.top = self.top.max(1);
+        if self.c < self.left {
+            self.left = self.c;
+        }
+        // The leftmost column that still lets the cursor column fit, scanning back from it.
+        let mut lo = self.c;
+        let mut used = self.col_width(self.c);
+        while lo > self.left {
+            let more = used.saturating_add(1).saturating_add(self.col_width(lo.saturating_sub(1)));
+            if more > self.width {
+                break;
+            }
+            used = more;
+            lo = lo.saturating_sub(1);
+        }
+        if lo > self.left {
+            self.left = lo;
+        }
+    }
+
+    /// Ends a cell edit, writing the text if it changed.
+    #[never_panics]
+    fn commit(&mut self) {
+        if let Some(text) = self.edit.take() {
+            let row = if self.header { 0 } else { self.r };
+            if let Some(r) = self.rows.get_mut(row) {
+                if let Some(cell) = r.get_mut(self.c) {
+                    if *cell != text {
+                        *cell = text;
+                        self.modified = true;
+                    }
+                }
+            }
+        }
+        self.header = false;
+    }
+
+    /// Ctrl+D: deletes the cursor row; the only data row is emptied instead, and the header stays.
+    #[never_panics]
+    fn delete_row(&mut self) {
+        if self.rows.len() > 2 && self.r < self.rows.len() {
+            self.rows.remove(self.r);
+            self.modified = true;
+        } else if let Some(row) = self.rows.get_mut(self.r) {
+            if row.iter().any(|s| !s.is_empty()) {
+                *row = blank(self.cols);
+                self.modified = true;
+            }
+        }
+    }
+
+    /// Apply one key; the effect says what the caller must do next.
+    #[never_panics]
+    pub fn key(&mut self, k: Key) -> Effect {
+        if self.edit.is_some() {
+            // Mid-edit only text, Backspace, Enter and Esc count.
+            match k {
+                Key::Char(ch) => {
+                    if let Some(b) = self.edit.as_mut() {
+                        b.push(ch);
+                    }
+                }
+                Key::Backspace => {
+                    if let Some(b) = self.edit.as_mut() {
+                        b.pop();
+                    }
+                }
+                Key::Enter => self.commit(),
+                Key::Esc => {
+                    self.edit = None;
+                    self.header = false;
+                }
+                _ => {}
+            }
+            return Effect::None;
+        }
+        let last = self.last();
+        let lastc = self.cols.saturating_sub(1);
+        let page = self.visible().saturating_sub(1).max(1);
+        let effect = match k {
+            Key::Left => {
+                self.c = self.c.saturating_sub(1);
+                Effect::None
+            }
+            Key::Right => {
+                self.c = self.c.saturating_add(1).min(lastc);
+                Effect::None
+            }
+            Key::Up => {
+                self.r = self.r.saturating_sub(1).max(1);
+                Effect::None
+            }
+            Key::Down => {
+                self.r = self.r.saturating_add(1).min(last);
+                Effect::None
+            }
+            Key::PgUp => {
+                self.r = self.r.saturating_sub(page).max(1);
+                Effect::None
+            }
+            Key::PgDn => {
+                self.r = self.r.saturating_add(page).min(last);
+                Effect::None
+            }
+            Key::Home => {
+                self.c = 0;
+                Effect::None
+            }
+            Key::End => {
+                self.c = lastc;
+                Effect::None
+            }
+            Key::Tab => {
+                if self.c < lastc {
+                    self.c = self.c.saturating_add(1);
+                } else if self.r < last {
+                    self.r = self.r.saturating_add(1);
+                    self.c = 0;
+                }
+                Effect::None
+            }
+            Key::BackTab => {
+                if self.c > 0 {
+                    self.c = self.c.saturating_sub(1);
+                } else if self.r > 1 {
+                    self.r = self.r.saturating_sub(1);
+                    self.c = lastc;
+                }
+                Effect::None
+            }
+            Key::Enter => {
+                self.edit = Some(self.cell(self.r, self.c).to_string());
+                Effect::None
+            }
+            Key::Ctrl('e') => {
+                self.edit = Some(self.cell(0, self.c).to_string());
+                self.header = true;
+                Effect::None
+            }
+            Key::Ctrl('n') => {
+                let at = self.r.saturating_add(1);
+                if at <= self.rows.len() {
+                    self.rows.insert(at, blank(self.cols));
+                    self.r = at;
+                    self.modified = true;
+                }
+                Effect::None
+            }
+            Key::Ctrl('d') => {
+                self.delete_row();
+                Effect::None
+            }
+            Key::Ctrl('r') => {
+                let at = self.c.saturating_add(1);
+                for row in self.rows.iter_mut() {
+                    if at <= row.len() {
+                        row.insert(at, String::new());
+                    }
+                }
+                self.cols = self.cols.saturating_add(1);
+                self.c = at;
+                self.modified = true;
+                Effect::None
+            }
+            Key::Ctrl('k') => {
+                if self.cols > 1 {
+                    for row in self.rows.iter_mut() {
+                        if self.c < row.len() {
+                            row.remove(self.c);
+                        }
+                    }
+                    self.cols = self.cols.saturating_sub(1);
+                    self.modified = true;
+                }
+                Effect::None
+            }
+            Key::Save => Effect::Save,
+            Key::Quit => if self.modified { Effect::AskSave } else { Effect::Quit },
+            _ => Effect::None,
+        };
+        self.scroll();
+        effect
+    }
+
+    /// `ROW r/R  COL c/C  name  [modified]`, or the text being typed; clipped to the width.
+    #[never_panics]
+    pub fn status(&self) -> String {
+        let name = shown(self.cell(0, self.c));
+        if let Some(b) = &self.edit {
+            let head = format!("EDIT {name}: ");
+            // The end of a long text, where the typing is.
+            let room = self.width.saturating_sub(head.chars().count());
+            let text = mask(b);
+            let skip = text.chars().count().saturating_sub(room);
+            let tail: String = text.chars().skip(skip).collect();
+            return fit(&format!("{head}{tail}"), self.width);
+        }
+        let modified = if self.modified { "  [modified]" } else { "" };
+        let s = format!("ROW {}/{}  COL {}/{}  {name}{modified}", self.r, self.last(), self.c.saturating_add(1), self.cols);
+        fit(&s, self.width)
+    }
+
+    /// Screen line `y` (1-based) showing row `row` from column `left`, cells separated by `|`.
+    #[never_panics]
+    fn line(&self, row: usize, y: usize) -> String {
+        let mut s = format!("\x1b[{y};1H\x1b[2K");
+        if row >= self.rows.len() {
+            return s;
+        }
+        let editing = self.edit.is_some();
+        let cursor_row = if self.header { 0 } else { self.r };
+        let mut room = self.width;
+        let mut j = self.left;
+        while j < self.cols && room > 0 {
+            if j > self.left {
+                s.push('|');
+                room = room.saturating_sub(1);
+                if room == 0 {
+                    break;
+                }
+            }
+            let here = row == cursor_row && j == self.c;
+            let text = match (&self.edit, here) {
+                (Some(b), true) => shown(b),
+                _ => shown(self.cell(row, j)),
+            };
+            let text = fit(&pad(text, self.col_width(j)), room);
+            room = room.saturating_sub(text.chars().count());
+            if here && (row != 0 || editing) {
+                s.push_str("\x1b[7m");
+                s.push_str(&text);
+                s.push_str("\x1b[0m");
+            } else {
+                s.push_str(&text);
+            }
+            j = j.saturating_add(1);
+        }
+        s
+    }
+
+    /// The whole screen: header, visible rows, status line (reverse video) and the help bar.
+    #[never_panics]
+    pub fn render(&self) -> String {
+        let mut s = String::from("\x1b[?25l");
+        s.push_str(&self.line(0, 1));
+        let vis = self.visible();
+        for i in 0..vis {
+            s.push_str(&self.line(self.top.saturating_add(i), i.saturating_add(2)));
+        }
+        let st = pad(self.status(), self.width);
+        s.push_str(&format!("\x1b[{};1H\x1b[2K\x1b[7m{st}\x1b[0m", vis.saturating_add(2)));
+        s.push_str(&format!("\x1b[{};1H\x1b[2K{}", vis.saturating_add(3), fit(HELP, self.width)));
+        s
+    }
+}

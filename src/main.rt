@@ -21,6 +21,7 @@ mod decimal;
 mod dhcp;
 mod dns;
 mod editor;
+mod grid;
 mod format;
 mod http;
 mod inspect;
