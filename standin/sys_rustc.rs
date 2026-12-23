@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn rsh_spawn(w: *const u8, wl: usize, l: *const u8, ll: usize) -> i32;
     fn rsh_capture(p: *const u8, pl: usize) -> i32;
     fn rsh_uncapture();
+    fn rsh_stdin_null(on: u32) -> i32;
+    fn rsh_child_fsize(bytes: u64);
     fn rsh_set_clock(t: *const u64, tl: usize) -> i32;
     fn rsh_tcp_listen(port: u32) -> i32;
     fn rsh_tcp_accept(fd: i32, f: *mut u8, fl: usize, ms: u32) -> i32;
@@ -38,6 +40,8 @@ pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_
 pub fn run_to(w: &[u8], o: &str) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
 pub fn capture(p: &str) -> i32 { unsafe { rsh_capture(p.as_ptr(), p.len()) } }
 pub fn uncapture() { unsafe { rsh_uncapture() } }
+pub fn stdin_null(on: bool) -> i32 { unsafe { rsh_stdin_null(on as u32) } }
+pub fn child_fsize(bytes: u64) { unsafe { rsh_child_fsize(bytes) } }
 pub fn init() -> bool { unsafe { rsh_init() == 1 } }
 pub fn reap() { unsafe { rsh_reap() } }
 pub fn power_off(r: bool) -> ! { unsafe { rsh_poweroff(r as u32) } }
@@ -46,6 +50,7 @@ pub fn disk(path: &str) -> Option<(u64, u64)> { let mut o = [0u64; 2]; if unsafe
 pub fn mount(s: &str, t: &str, f: &str) -> i32 { unsafe { rsh_mount(s.as_ptr(), s.len(), t.as_ptr(), t.len(), f.as_ptr(), f.len()) } }
 pub fn echo(on: bool) { let _ = unsafe { rsh_echo(on as u32) }; }
 pub fn raw(on: bool) -> bool { unsafe { rsh_raw(on as u32) == 0 } }
+pub fn raw_flushed() -> bool { unsafe { rsh_raw(2) == 0 } }
 pub fn umount(t: &str) -> i32 { unsafe { rsh_umount(t.as_ptr(), t.len()) } }
 pub fn reread_partitions(d: &str) -> i32 { unsafe { rsh_rereadpt(d.as_ptr(), d.len()) } }
 pub fn set_hostname(n: &str) -> i32 { unsafe { rsh_sethostname(n.as_ptr(), n.len()) } }

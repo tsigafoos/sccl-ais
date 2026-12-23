@@ -248,6 +248,7 @@ impl Grid {
     /// Apply one key; the effect says what the caller must do next.
     #[never_panics]
     pub fn key(&mut self, k: Key) -> Effect {
+        let k = crate::editor::unmod(k);
         self.note = None;
         if self.edit.is_some() {
             // Mid-edit only text, Backspace, Enter, Esc, ^S (commit, then save) and ^Q (commit, then quit or ask).

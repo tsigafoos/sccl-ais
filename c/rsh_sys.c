@@ -164,6 +164,16 @@ static int to_path(char *dst, const uint8_t *src, size_t len) {
 // or empty for the terminal. append: nonzero for `>>`.
 // Returns the last stage's exit status, 128+signal if it was killed,
 // or -1 if the line was malformed or a pipe/fork failed.
+// The most bytes a program rsh_run starts may write to one file (RLIMIT_FSIZE in the child; past it
+// the write fails and SIGXFSZ stops it), or 0 for no limit. Set by rsh_child_fsize.
+static uint64_t child_fsize = 0;
+
+#define SYS_setrlimit 160
+#define RLIMIT_FSIZE 1
+
+// Sets child_fsize: the station's Terminal caps what a program can write into its capture file.
+void rsh_child_fsize(uint64_t bytes) { child_fsize = bytes; }
+
 int32_t rsh_run(const uint8_t *words, size_t words_len, const uint8_t *input, size_t input_len,
                 const uint8_t *output, size_t output_len, uint32_t append) {
     if (words_len == 0 || words[words_len - 1] != 0) return -1;
@@ -203,6 +213,10 @@ int32_t rsh_run(const uint8_t *words, size_t words_len, const uint8_t *input, si
         long pid = sc0(SYS_fork);
         if (pid == 0) {
             reset_signals();
+            if (child_fsize) {
+                uint64_t lim[2] = {child_fsize, child_fsize};
+                sc2(SYS_setrlimit, RLIMIT_FSIZE, lim);
+            }
             if (prev_read >= 0) sc2(SYS_dup2, prev_read, 0);
             else if (has_in) {
                 long fd = sc4(SYS_openat, AT_FDCWD, in_path, O_RDONLY | O_CLOEXEC, 0);
@@ -355,6 +369,7 @@ __attribute__((noreturn)) void rsh_poweroff(uint32_t reboot) {
 #define MS_NOATIME 1024
 #define TCGETS 0x5401
 #define TCSETS 0x5402
+#define TCSETSF 0x5404
 #define ECHO_FLAG 0000010
 #define ICANON_FLAG 0000002
 #define ISIG_FLAG 0000001
@@ -393,23 +408,31 @@ int32_t rsh_rereadpt(const uint8_t *dev, size_t dev_len) {
 }
 
 // Turns terminal echo on stdin on (1) or off (0). Gives 0, or -errno.
+// The console's stdin while rsh_stdin_null has put /dev/null on fd 0 (else -1).
+static long saved_in = -1;
+
+// The fd whose terminal settings rsh_echo and rsh_raw change: the console, even while stdin is /dev/null.
+static long tty_in(void) { return saved_in >= 0 ? saved_in : 0; }
+
 int32_t rsh_echo(uint32_t on) {
     // struct termios (kernel): c_iflag, c_oflag, c_cflag, c_lflag (u32 each), c_line, c_cc[19].
     uint32_t t[15] = {0};
-    long r = sc3(SYS_ioctl, 0, TCGETS, t);
+    long r = sc3(SYS_ioctl, tty_in(), TCGETS, t);
     if (r < 0) return (int32_t)r;
     if (on) t[3] |= ECHO_FLAG; else t[3] &= ~(uint32_t)ECHO_FLAG;
-    return (int32_t)sc3(SYS_ioctl, 0, TCSETS, t);
+    return (int32_t)sc3(SYS_ioctl, tty_in(), TCSETS, t);
 }
 
 // Raw (on=1) or line (on=0) input on stdin, for rsh's line editor: ICANON, ECHO, ISIG and IXON off, one
 // byte per read. ISIG off makes Ctrl-C/Z/\ arrive as bytes: as PID 1 rsh never gets an unhandled
 // SIGINT, so with ISIG on the tty ate ^C. on=0 turns ISIG back on, so Ctrl-C interrupts commands.
 // IXON off too, so ^S and ^Q reach the editor; on=0 turns it back on.
+// on=2 is raw too, after dropping unread input (TCSETSF): keys typed while the station's Terminal
+// ran a program must not reach the station as commands.
 // Gives 0, or -errno (e.g. -25 ENOTTY when stdin is not a terminal).
 int32_t rsh_raw(uint32_t on) {
     uint32_t t[15] = {0};
-    long r = sc3(SYS_ioctl, 0, TCGETS, t);
+    long r = sc3(SYS_ioctl, tty_in(), TCGETS, t);
     if (r < 0) return (int32_t)r;
     uint8_t *cc = (uint8_t *)t + 17; // c_cc follows the four flags and c_line
     if (on) {
@@ -421,7 +444,7 @@ int32_t rsh_raw(uint32_t on) {
         t[3] |= ECHO_FLAG | ICANON_FLAG | ISIG_FLAG;
         t[0] |= IXON_FLAG;
     }
-    return (int32_t)sc3(SYS_ioctl, 0, TCSETS, t);
+    return (int32_t)sc3(SYS_ioctl, tty_in(), on == 2 ? TCSETSF : TCSETS, t);
 }
 
 // Sets the machine's hostname. Gives 0, or -errno.
@@ -445,6 +468,7 @@ int32_t rsh_sethostname(const uint8_t *name, size_t name_len) {
 #define SYS_setsockopt 54
 #define SYS_getsockopt 55
 #define SYS_fcntl 72
+#define F_DUPFD_CLOEXEC 1030
 #define AF_INET 2
 #define SOCK_DGRAM 2
 #define SOCK_CLOEXEC 02000000
@@ -687,8 +711,16 @@ int32_t rsh_capture(const uint8_t *path, size_t path_len) {
     if (!to_path(p, path, path_len) || saved_out >= 0) return -22;
     long fd = sc4(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return (int32_t)fd;
-    saved_out = sc1(SYS_dup, 1);
-    saved_err = sc1(SYS_dup, 2);
+    saved_out = sc3(SYS_fcntl, 1, F_DUPFD_CLOEXEC, 3);
+    saved_err = sc3(SYS_fcntl, 2, F_DUPFD_CLOEXEC, 3);
+    if (saved_out < 0 || saved_err < 0) {
+        long e = saved_out < 0 ? saved_out : saved_err;
+        if (saved_out >= 0) sc1(SYS_close, saved_out);
+        if (saved_err >= 0) sc1(SYS_close, saved_err);
+        saved_out = saved_err = -1;
+        sc1(SYS_close, fd);
+        return (int32_t)e;
+    }
     sc2(SYS_dup2, fd, 1);
     sc2(SYS_dup2, fd, 2);
     sc1(SYS_close, fd);
@@ -703,6 +735,30 @@ void rsh_uncapture(void) {
     sc1(SYS_close, saved_out);
     sc1(SYS_close, saved_err);
     saved_out = saved_err = -1;
+}
+
+// on=1: stdin becomes /dev/null (the station's Terminal: nothing it runs may read the console's
+// keys); on=0 puts the saved stdin back. Returns 0, or -errno (and stdin is as it was).
+int32_t rsh_stdin_null(uint32_t on) {
+    if (!on) {
+        if (saved_in < 0) return 0;
+        sc2(SYS_dup2, saved_in, 0);
+        sc1(SYS_close, saved_in);
+        saved_in = -1;
+        return 0;
+    }
+    if (saved_in >= 0) return -22;
+    long fd = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return (int32_t)fd;
+    long in = sc3(SYS_fcntl, 0, F_DUPFD_CLOEXEC, 3);
+    if (in < 0) {
+        sc1(SYS_close, fd);
+        return (int32_t)in;
+    }
+    saved_in = in;
+    sc2(SYS_dup2, fd, 0);
+    sc1(SYS_close, fd);
+    return 0;
 }
 
 // Sets the system clock (CLOCK_REALTIME) to t[0] seconds + t[1] nanoseconds since 1970.
@@ -933,21 +989,29 @@ int32_t rsh_console_paste(void) {
 #define KDSKBENT 0x4B47
 #define KDSKBSENT 0x4B49
 
-static int32_t bind_key(uint8_t keycode, uint8_t func, const char *seq) {
+static int32_t bind_key(uint8_t table, uint8_t keycode, uint8_t func, const char *seq) {
     struct { uint8_t func; char s[512]; } ks;
     zero(&ks, sizeof ks);
     ks.func = func;
     for (size_t i = 0; seq[i] && i < 511; i++) ks.s[i] = seq[i];
     long r = sc3(SYS_ioctl, tty0, KDSKBSENT, &ks);
     if (r < 0) return (int32_t)r; // string not set: leave the key as ^C
-    struct { uint8_t table, index; uint16_t value; } ke = {1 | 4, keycode, (1 << 8) | func};
+    struct { uint8_t table, index; uint16_t value; } ke = {table, keycode, (1 << 8) | func};
     return (int32_t)sc3(SYS_ioctl, tty0, KDSKBENT, &ke);
 }
 
+// The station resizes with Ctrl+arrows, which the console otherwise sends as plain arrows: the
+// ctrl keymap (table KG_CTRL = 4) gets KEY_UP 103, KEY_DOWN 108, KEY_RIGHT 106 and KEY_LEFT 105
+// bound to function strings 252..255 holding xterm's ESC[1;5A..D (the editors read them as arrows).
 int32_t rsh_console_keys(void) {
     if (open_tty0() < 0) return (int32_t)tty0;
-    int32_t r = bind_key(46, 250, "\x1b[27;6;99~");
-    return r < 0 ? r : bind_key(47, 251, "\x1b[27;6;118~");
+    int32_t r = bind_key(1 | 4, 46, 250, "\x1b[27;6;99~");
+    if (r >= 0) r = bind_key(1 | 4, 47, 251, "\x1b[27;6;118~");
+    if (r >= 0) r = bind_key(4, 103, 252, "\x1b[1;5A");
+    if (r >= 0) r = bind_key(4, 108, 253, "\x1b[1;5B");
+    if (r >= 0) r = bind_key(4, 106, 254, "\x1b[1;5C");
+    if (r >= 0) r = bind_key(4, 105, 255, "\x1b[1;5D");
+    return r;
 }
 
 // The terminal's height in rows, or <= 0 if unknown.
