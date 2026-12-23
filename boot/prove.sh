@@ -2,7 +2,7 @@
 # Proves one pure module of src/ on its own with the real Rattle compiler, the way a
 # reader checks the claim "sntp.rt proves". Run it on the Rattle build box.
 #
-#   boot/prove.sh sntp            proves src/sntp.rt (plus any modules named after it)
+#   boot/prove.sh sntp            proves src/sntp.rt (plus any modules named after it, and those it uses)
 #
 #   RATTLE_TREE, RATTLE_PATH      as in build-rattle.sh
 #
@@ -21,7 +21,10 @@ mkdir -p "$dest/src" "$dest/proofs"
 printf 'load("@rattle//bazel:rules.bzl", "rattle_binary")\n\nrattle_binary(\n    name = "ais_prove",\n    deps = ["@rattle//library/std"],\n)\n' > "$dest/BUILD.bazel"
 echo 'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic' > "$dest/proofs/Lib.antt"
 : > "$dest/src/main.rt"
-for m in "$@"; do
+# Each module brings the modules it names with `use crate::X` (grid needs editor's Key).
+# shortcut: one level only; follow deps of deps when a proven module first needs it.
+mods=$(for m in "$@"; do echo "$m"; sed -n 's/^use crate::\([a-z0-9_]*\).*/\1/p' "$here/src/$m.rt"; done | awk '!seen[$0]++')
+for m in $mods; do
   cp "$here/src/$m.rt" "$dest/src/"
   echo "mod $m;" >> "$dest/src/main.rt"
 done

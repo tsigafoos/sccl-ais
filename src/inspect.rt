@@ -310,6 +310,96 @@ pub fn read_table(bytes: &[u8], given: Option<char>) -> Result<Table, String> {
     Ok(Table { delimiter, header, rows })
 }
 
+/// A CSV as the table editor (`edit FILE.csv`) holds it, with what a save must put back.
+pub struct Cells {
+    pub delimiter: char,
+    pub rows: Vec<Vec<String>>,
+    /// The file began with a UTF-8 BOM.
+    pub bom: bool,
+    /// Every record ended in CRLF.
+    pub crlf: bool,
+}
+
+/// A whole CSV as cells for the table editor, strict RFC 4180, so writing the cells back with
+/// `format::csv_table` gives the file again: a quoted cell may hold line breaks, nothing is trimmed,
+/// blank lines are skipped (as read_table skips them). A `"` that does not open a field, a closing
+/// quote not followed by the delimiter or the record's end, or a quote open at the end is refused:
+/// split would guess, and a save would then rewrite the guess. `file` is named in the messages.
+/// Refuses more than MAX_CELLS cells, counting every row at the widest row's width.
+pub fn read_cells(text: &str, file: &str) -> Result<Cells, String> {
+    let bom = text.starts_with('\u{feff}');
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.lines().take(50).map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let delimiter = detect_delimiter(&lines);
+    let stray = || format!("{file}: quotes the table editor cannot read safely; use edit --text {file}");
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut closed, mut started) = (false, false, false);
+    let (mut lf, mut crlf) = (0usize, 0usize);
+    let mut widest = 0usize;
+    let mut chars = text.chars().peekable();
+    loop {
+        let c = chars.next();
+        if quoted {
+            match c {
+                Some('"') if chars.peek() == Some(&'"') => {
+                    cur.push('"');
+                    chars.next();
+                }
+                Some('"') => {
+                    quoted = false;
+                    closed = true;
+                }
+                Some(ch) => cur.push(ch),
+                None => return Err(stray()),
+            }
+            continue;
+        }
+        let cr_lf = c == Some('\r') && chars.peek() == Some(&'\n');
+        if cr_lf {
+            chars.next();
+        }
+        if cr_lf || c == Some('\n') || c.is_none() {
+            if cr_lf { crlf = crlf.saturating_add(1) } else if c.is_some() { lf = lf.saturating_add(1) }
+            // A blank line (no cell, no quotes) is skipped.
+            if !row.is_empty() || !cur.is_empty() || started {
+                row.push(std::mem::take(&mut cur));
+                widest = widest.max(row.len());
+                if widest.saturating_mul(rows.len().saturating_add(1)) > MAX_CELLS {
+                    return Err(format!("{file}: more than 1,000,000 cells; too big for the table editor"));
+                }
+                rows.push(std::mem::take(&mut row));
+            }
+            (closed, started) = (false, false);
+            if c.is_none() {
+                break;
+            }
+            continue;
+        }
+        let Some(ch) = c else { break };
+        if ch == delimiter {
+            row.push(std::mem::take(&mut cur));
+            (closed, started) = (false, false);
+            if row.len() > MAX_CELLS {
+                return Err(format!("{file}: more than 1,000,000 cells; too big for the table editor"));
+            }
+            continue;
+        }
+        // After a closing quote only the delimiter or the record's end; a quote only opens a field.
+        if closed || (ch == '"' && started) {
+            return Err(stray());
+        }
+        if ch == '"' {
+            quoted = true;
+        } else {
+            cur.push(ch);
+        }
+        started = true;
+    }
+    Ok(Cells { delimiter, rows, bom, crlf: crlf > 0 && lf == 0 })
+}
+
 /// Reads `bytes` (a whole file) and reports what it means.
 pub fn inspect(bytes: &[u8], opts: &Options) -> Result<Report, String> {
     let Table { delimiter: delim, header, rows } = read_table(bytes, opts.delimiter)?;

@@ -6,6 +6,7 @@
 const TAB: usize = 4;
 
 /// One key, decoded from the console's bytes.
+#[derive(Drop)]
 pub enum Key {
     Char(char),
     Enter,
@@ -25,6 +26,10 @@ pub enum Key {
     Find,
     Paste,
     Esc,
+    /// Shift+Tab.
+    BackTab,
+    /// Ctrl plus a letter the table editor uses (n, d, r, k, e); the text editor ignores them.
+    Ctrl(char),
     /// A byte or sequence with no key: changes nothing.
     Ignore,
 }
@@ -288,7 +293,7 @@ impl Editor {
     #[never_panics]
     pub fn key(&mut self, k: Key) -> Effect {
         // Vertical moves (and keys that move nothing) keep the remembered column.
-        let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc | Key::Ignore);
+        let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc | Key::Ignore | Key::BackTab | Key::Ctrl(_));
         if matches!(k, Key::Char(_) | Key::Tab | Key::Enter | Key::Backspace | Key::Delete) {
             self.sel = None; // every edit drops the selection
         }
@@ -369,7 +374,7 @@ impl Editor {
                 self.sel = None;
                 Effect::None
             }
-            Key::Ignore => Effect::None,
+            Key::Ignore | Key::BackTab | Key::Ctrl(_) => Effect::None,
         };
         if !keep_want {
             self.want = self.cx;
@@ -506,6 +511,11 @@ pub fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
         0x0d if matches!(bytes.get(1), Some(&0x0a)) => return Some((Key::Enter, 2)),
         0x0d | 0x0a => Key::Enter,
         0x09 => Key::Tab,
+        0x0e => Key::Ctrl('n'),
+        0x04 => Key::Ctrl('d'),
+        0x12 => Key::Ctrl('r'),
+        0x0b => Key::Ctrl('k'),
+        0x05 => Key::Ctrl('e'),
         0x1b => return escape(bytes),
         b if b < 0x20 => Key::Ignore,
         b if b < 0x80 => Key::Char(b as char),
@@ -554,6 +564,7 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
                 b'D' => Key::Left,
                 b'H' => Key::Home,
                 b'F' => Key::End,
+                b'Z' if matches!(ps.as_slice(), [0]) => Key::BackTab,
                 b'~' => match num {
                     1 | 7 => Key::Home,
                     4 | 8 => Key::End,

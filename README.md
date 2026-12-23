@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 24 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 25 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer, table join, table diff, source refs) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, prompt line lexer, table join, table diff, source refs) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 24 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 25 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -93,6 +93,7 @@ rsh:/# exit
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
+| `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
@@ -338,6 +339,7 @@ Ctrl+Shift+V at an `ais` or wizard line prompt types that escape text, so use it
 ## Editor
 
 `edit FILE` opens a full-screen, nano-style editor on the console; a missing FILE starts empty and is created on save.
+A FILE ending `.csv` (any case) opens in the table editor below; `edit --text FILE.csv` opens it as text.
 
 | Key | Does |
 |---|---|
@@ -357,6 +359,30 @@ A save is atomic: the text goes to FILE.rsh-tmp beside FILE, is synced to disk a
 full disk leaves the old file whole. The vault's secrets are refused,
 as by `cat`. The Agent cannot use it (`ais act edit` is refused: it cannot type); it uses `write`. Raw mode turns
 off ^S/^Q flow control, at the prompt too, so the keys reach the editor.
+
+### Table editor
+
+`edit FILE.csv` shows the cells as a grid with the header row fixed at the top. It edits structure and text
+only: no formulas, types, sorting, find or formatting.
+
+| Key | Does |
+|---|---|
+| Arrows, Home/End, PgUp/PgDn, Tab/Shift+Tab | move (Tab wraps to the next row) |
+| Enter | edit the cell; Enter again commits it, Esc cancels (^S and ^Q keep the typed text) |
+| Ctrl+N / Ctrl+D | insert a row below / delete the row (the only data row is emptied instead) |
+| Ctrl+R / Ctrl+K | insert a column to the right / delete the column (never the last one) |
+| Ctrl+E | rename the column (edits its header cell) |
+| Ctrl+S, Ctrl+Q | save and quit, as in `edit` (quit asks once if unsaved) |
+
+A column shows at most 24 chars, cut with `…`; the cell keeps its full text, and wide tables scroll sideways.
+Control characters show as `?` and are stored unchanged. Limits: 1 MiB (bigger files are refused with a
+pointer to `ais query`) and 1,000,000 cells (rows × widest row); ^N and ^R refuse to grow past that. A save
+writes RFC 4180 CSV with the file's own delimiter (`,` `;` tab or `|`), quoting only cells that need it,
+through the same journaled save as `edit`, so the file mode is kept and `undo` reverts it. A BOM is kept, and
+CRLF line ends are kept when every record had them (else LF). Ragged rows are padded to the widest, a quoted
+cell may hold line breaks, and blank lines and rows of empty cells are not saved (readers skip them). A stray
+quote (a `"` inside a field, text after a closing quote, or a quote never closed) is refused: open such a file
+with `edit --text`. The Agent cannot use it, as with `edit`.
 
 ## AIS (Agent in Shell)
 

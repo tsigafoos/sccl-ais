@@ -18,12 +18,41 @@ pub fn render(o: &Outcome, format: &str) -> String {
 
 /// RFC 4180: comma-delimited, CRLF-free, fields quoted when they hold a comma, quote or line break.
 pub fn csv(o: &Outcome) -> String {
-    let field = |v: &str| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() };
-    let mut s = o.header.iter().map(|h| field(h)).collect::<Vec<_>>().join(",") + "\n";
+    let mut s = csv_line(&o.header, ',');
     for (_, r) in &o.rows {
-        s += &(r.iter().map(|v| field(v)).collect::<Vec<_>>().join(",") + "\n");
+        s += &csv_line(r, ',');
     }
     s
+}
+
+/// The table editor's save: `rows` (row 0 the header) as CSV with `delim`, a BOM and CRLF line ends
+/// if the file had them. Data rows whose cells are all empty are left out, as readers skip blank
+/// lines; a table with nothing in it at all is the empty file.
+pub fn csv_table(rows: &[Vec<String>], delim: char, bom: bool, crlf: bool) -> String {
+    let full = |r: &Vec<String>| r.iter().any(|c| !c.is_empty());
+    if !rows.iter().any(full) {
+        return String::new();
+    }
+    let mut s = String::from(if bom { "\u{feff}" } else { "" });
+    for (i, r) in rows.iter().enumerate() {
+        if i == 0 || full(r) {
+            // A lone empty header cell would be a blank line, which readers skip: quote it.
+            let l = if i == 0 && r.len() == 1 && !full(r) { "\"\"\n".to_string() } else { csv_line(r, delim) };
+            if crlf {
+                s.push_str(l.strip_suffix('\n').unwrap_or(&l));
+                s.push_str("\r\n");
+            } else {
+                s.push_str(&l);
+            }
+        }
+    }
+    s
+}
+
+/// One CSV line ending in `\n`: cells joined by `delim`, quoted only when they hold it, a quote or a line break.
+pub fn csv_line(cells: &[String], delim: char) -> String {
+    let field = |v: &str| if v.contains([delim, '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() };
+    cells.iter().map(|v| field(v)).collect::<Vec<_>>().join(delim.encode_utf8(&mut [0; 4])) + "\n"
 }
 
 /// An array of objects. Integers and decimals are JSON numbers written digit for digit; booleans are

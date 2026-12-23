@@ -249,6 +249,7 @@ fn dec(b: &[u8]) -> Option<(String, usize)> {
             Key::Home => "Home".into(), Key::End => "End".into(), Key::PgUp => "PgUp".into(), Key::PgDn => "PgDn".into(),
             Key::Tab => "Tab".into(), Key::Save => "Save".into(), Key::Quit => "Quit".into(), Key::Find => "Find".into(),
             Key::Paste => "Paste".into(), Key::Esc => "Esc".into(), Key::Ignore => "Ignore".into(),
+            Key::Ctrl(c) => format!("Ctrl({c})"), Key::BackTab => "BackTab".into(),
         };
         (s, n)
     })
@@ -313,6 +314,11 @@ fn decode_keys() {
     assert_eq!(dec(&[0x80]), Some(("Ignore".into(), 1)));
     assert_eq!(dec(&[0xe6, b'a', b'b']), Some(("Ignore".into(), 1)));
     assert_eq!(dec(&[0x01]), Some(("Ignore".into(), 1)));
+    // the table editor's structure keys, and Shift+Tab
+    for (b, c) in [(0x0e, 'n'), (0x04, 'd'), (0x12, 'r'), (0x0b, 'k'), (0x05, 'e')] {
+        assert_eq!(dec(&[b]), Some((format!("Ctrl({c})"), 1)));
+    }
+    assert_eq!(dec(b"\x1b[Z"), Some(("BackTab".into(), 3)));
 }
 
 #[test]
@@ -322,6 +328,8 @@ fn ignore_changes_nothing() {
     e.key(Key::Down);
     e.select(1, 1, 2, 1);
     assert!(matches!(e.key(Key::Ignore), Effect::None));
+    assert!(matches!(e.key(Key::Ctrl('n')), Effect::None));
+    assert!(matches!(e.key(Key::BackTab), Effect::None));
     assert!(e.selection().is_some());
     assert!(!e.dirty());
     e.key(Key::Down); // remembered column survives Ignore
