@@ -30,6 +30,8 @@ unsafe extern "C" {
     fn rsh_tcp_write(fd: i32, d: *const u8, dl: usize) -> i32;
     fn rsh_tcp_connect(ip: *const u8, il: usize, port: u32, ms: u32) -> i32;
     fn rsh_getrandom(b: *mut u8, bl: usize) -> i32;
+    fn rsh_rows() -> i32;
+    fn rsh_mouse_read(fd: i32, b: *mut u8, bl: usize) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -74,3 +76,11 @@ pub fn tcp_write(fd: i32, d: &[u8]) -> i32 { unsafe { rsh_tcp_write(fd, d.as_ptr
 pub fn random(n: usize) -> Option<Vec<u8>> { let mut b = vec![0u8; n]; if unsafe { rsh_getrandom(b.as_mut_ptr(), b.len()) } == 0 { Some(b) } else { None } }
 pub fn tcp_connect(ip: [u8; 4], port: u16, ms: u32) -> i32 { unsafe { rsh_tcp_connect(ip.as_ptr(), 4, port as u32, ms) } }
 pub fn tcp_recv(fd: i32, ms: u32) -> Result<Vec<u8>, i32> { let mut b = vec![0u8; 16384]; let n = unsafe { rsh_tcp_read(fd, b.as_mut_ptr(), b.len(), ms) }; if n < 0 { return Err(n); } b.truncate(n as usize); Ok(b) }
+pub fn rows() -> usize { let n = unsafe { rsh_rows() }; if n > 0 { n as usize } else { 25 } }
+// The stand-in has no mouse (no TIOCLINUX under X): these are no-ops.
+pub fn mouse_open() -> Vec<i32> { Vec::new() }
+pub fn mouse_absrange(_fd: i32, _axis: u16) -> Option<(i32, i32)> { None }
+pub fn wait2(_fd: i32, _mice: &[i32], _ms: u32) -> i32 { 1 }
+pub fn read_fd(fd: i32) -> Result<Vec<u8>, i32> { let mut b = vec![0u8; 384]; let n = unsafe { rsh_mouse_read(fd, b.as_mut_ptr(), b.len()) }; if n < 0 { return Err(n); } b.truncate(n as usize); Ok(b) }
+pub fn console_sel(_xs: u16, _ys: u16, _xe: u16, _ye: u16, _mode: u32) -> i32 { -1 }
+pub fn console_paste() -> i32 { -1 }
