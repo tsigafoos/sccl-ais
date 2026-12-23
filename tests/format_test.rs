@@ -73,3 +73,27 @@ fn jsonl_in_types_like_csv_and_round_trips() {
     assert_eq!(back.header, o.header);
     assert_eq!(back.rows.len(), 2);
 }
+
+#[test]
+fn fits_counts_what_each_format_adds() {
+    let sv = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    let mib = 1024 * 1024;
+    let msg = "result would be more than 64 MiB; at most 64 MiB";
+    // A table pads every line to the widest cell: one 1 MiB middle cell over 70 rows is 70 MiB of padding.
+    let h = sv(&["a", "b", "c"]);
+    let mut rows: Vec<Vec<String>> = (0..70).map(|_| sv(&["x", "", "z"])).collect();
+    rows[35][1] = "w".repeat(mib);
+    assert_eq!(format::fits(&h, &rows, "table").unwrap_err(), msg);
+    assert!(format::fits(&h, &rows, "csv").is_ok());
+    // JSON writes the column name on every cell: long names with short cells.
+    let long = sv(&[&"n".repeat(1000), &"m".repeat(1000)]);
+    let short: Vec<Vec<String>> = (0..40_000).map(|_| sv(&["1", "2"])).collect();
+    assert_eq!(format::fits(&long, &short, "json").unwrap_err(), msg);
+    assert_eq!(format::fits(&long, &short, "jsonl").unwrap_err(), msg);
+    assert!(format::fits(&long, &short, "csv").is_ok());
+    // Markdown escapes every `|` as two bytes.
+    let pipes: Vec<Vec<String>> = (0..40).map(|_| sv(&[&"|".repeat(mib)])).collect();
+    assert_eq!(format::fits(&sv(&["p"]), &pipes, "md").unwrap_err(), msg);
+    assert!(format::fits(&sv(&["p"]), &pipes, "csv").is_ok());
+    assert!(format::fits(&sv(&["p"]), &pipes[..30], "md").is_ok());
+}

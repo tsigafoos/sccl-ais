@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 23 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer, table join, table diff) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 23 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -87,12 +87,14 @@ rsh:/# exit
 <!-- proof-status:start -->
 | Part | Status |
 |---|---|
-| `src/decimal.rt`: Exact decimal numbers | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh decimal`. |
+| `src/decimal.rt`: Exact decimal numbers | **Proven never to panic**: all 16 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh decimal`. |
 | `src/dhcp.rt`: DHCP (RFC 2131), client side | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dhcp`. |
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
+| `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
+| `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
@@ -300,15 +302,15 @@ redirection. Quotes, `#` and `|` are taken literally in `ais ask` / `ais act` pr
 
 ## Pipes
 
-`|` joins `ais inspect`, `ais transform` and `ais query`, and nothing else, in-process (no fork):
+`|` joins `ais inspect`, `ais transform`, `ais query`, `ais join` and `ais diff`, and nothing else, in-process (no fork):
 
     ais query suppliers.csv --where 'on_hand > 10' | ais query --select sku,on_hand | ais inspect
 
-Only `ais query` feeds a pipe (inspect and transform print reports, not data): every stage but the last is a
+Only `ais query` feeds a pipe (inspect, transform, join and diff print their results): every stage but the last is a
 query, and it always sends CSV. `--format csv` is put in, and any other `--format`, or `--json`, on a feeding
 query is refused. The last stage keeps its own format, and only it may take `--out`. Each stage's output is
 captured (at most 64 MiB) and becomes the next stage's `--stdin`. A later stage with no FILE gets `--stdin` put
-in, and a later stage that names a FILE is refused. Later stages name their source after the pipe's first FILE,
+in, and a later stage that names a FILE is refused. `ais diff` is the exception: its pipe slot is NEW, the FILE after OLD, so `ais diff old.csv --key k` gets `--stdin` after `old.csv`. Later stages name their source after the pipe's first FILE,
 so a `transform --out` receipt says `from=pipe:suppliers.csv`; its source sha256 is that of the CSV the
 previous stage sent, not of suppliers.csv. A later stage always reads that CSV as comma-delimited: no format
 detection, no delimiter guessing, and `--input` other than `csv` is refused. Any other command in a pipe, a program included, gives
@@ -386,8 +388,45 @@ Limits for inspect, transform and query, CSV or JSON: a file of at most 64 MiB, 
 (data rows × columns, a short row counted at the header's width), refused while reading: `more than 1000000 cells
 (rows × columns); at most 1000000`. Measured on a host build (`rustc -O`), the peak at the cap is about 290 MB
 (64 MiB of text in 100,000 rows × 10 columns, through query); a refused 64 MiB file peaks at about 150 MB. rsh is
-PID 1 on 457 MiB, and running out of memory there is a kernel panic.
+PID 1 on 457 MiB, and running out of memory there is a kernel panic. The rendered result of query, join and diff is
+checked before it is built (a table's padding, JSON's column name on every cell and its escapes, Markdown's `\|`):
+over 64 MiB gives `result would be more than 64 MiB; at most 64 MiB`.
 `ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only. `--format table|csv|json|jsonl|md`.
+
+### ais join
+
+`ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`
+matches the rows of two tables on one key column. Read-only: the table goes to stdout, the counts to stderr. Both
+inputs are read the way `ais query` reads them (CSV, JSON or JSONL, typed by `transform`), and share one budget:
+64 MiB and 1,000,000 cells for both together.
+
+- Keys match exactly, as text: `000731` never matches `731`. An empty key never matches; such rows count as unmatched.
+- A key that appears twice on either side gives `DUPLICATE_KEY in A` (or `B`) with the key (control characters shown as `?`) and its data row numbers (20 in all, then `… and N more`), and nothing is written.
+- The key column appears once, then A's other columns, then B's. A name found in both gets an `a.` or `b.` prefix.
+- Rows come in A's order. By default only matched rows are kept; `--left` keeps the A rows with no match, with empty B cells.
+- The counts are matched, A only and B only (and held rows per input). Private columns stay withheld (`(withheld)`), and a private column cannot be the key.
+- It may be the last stage of a pipe, where the previous query is A: `ais query a.csv --where 'on_hand > 10' | ais join --stdin b.csv --on sku`. It cannot feed a pipe.
+- Held rows block a join: an input with any gives `A has N held row(s); settle them with ais transform first` (or `B`), and nothing is written, so the row numbers in `DUPLICATE_KEY` are always the file's data rows. A column name that is still taken after the prefix gives `column a.n already exists`.
+- The result is capped at 1,000,000 cells (rows x columns), counted before any row is built: a bigger one gives `join result would be more than 1000000 cells; at most 1000000`.
+- A and B share one input budget: at most 64 MiB of raw bytes and 1,000,000 cells in all. B's size is checked against what A left, before B is read, and A's raw bytes are freed before B is read. Over it: `join inputs total more than 64 MiB; at most 64 MiB` (or `... cells; at most 1000000`). Measured through the real read path (read, transform, join, CSV out) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 950,000-cell result peaked at 284 MB (229 MB with `--json`, written out a row at a time); one 53 MB input of 900,000 cells at 261 MB. rsh has 457 MiB. The logic is `src/join.rt`, proven never to panic.
+- Bare `join` is still the coreutils program; only `ais join` is this command.
+
+### ais diff
+
+`ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]`
+compares two versions of a table row by row on one key column. Read-only: the changes go to stdout, the counts to
+stderr. Both inputs are read the way `ais join` reads them, and share its one budget. In a pipe, OLD's size is checked against the piped NEW before OLD is read.
+
+- The output has one line per added or removed row, carrying the key only, and one per changed field: `change, key, column, old, new, diff, pct, review`. A changed row's key is on its first line only. Removed and changed rows come in OLD's order, then the added rows in NEW's order.
+- For a column that is integer or decimal in both files, `diff` is the exact difference NEW - OLD and `pct` is that as a percentage of |OLD|, to 2 places, rounded half-even (`decimal.rt`, no floating point): `10.10` to `10.15` gives `0.05` and `0.50%`. Equal numbers are no change (`10.1` and `10.10`). An OLD of 0 gives no percentage. A money amount whose `_currency` changed, or a `_qty` whose `_unit` changed, gets no arithmetic. Text columns get neither. A number cell wider than 1000 characters is compared as text, with a note.
+- A field that changes to or from empty is a change with no arithmetic, never a 0, and is counted apart. That count combines empty and NA, since transform turns NA into empty. A money value that becomes NA counts once, not again for its currency.
+- `--threshold price:5%` marks a row `review` when a change in that column is 5% or more, checked exactly (|diff| x 100 >= 5 x |OLD|, not the rounded pct), or cannot be measured (to or from empty, OLD of 0). It never rejects a row. The column must be a number column in both files and not private. Each `--threshold` takes one `COL:N%`; give it again for more columns.
+- Keys match exactly, as text, as in `ais join`. An empty key never matches. A key twice on either side gives `DUPLICATE_KEY in OLD` (or `NEW`), in join's form, and nothing is written. Held rows block a diff: `OLD has N held row(s); settle them with ais transform first`.
+- A column found on one side only is named once in a note and not compared. A column private on either side is withheld on both.
+- The counts are added, removed, changed (and how many for review), same, and field changes to or from empty. stderr says the percentages are exact, 2 places, rounded half-even; `--json` has the counts, the notes and a `pct` member saying the same; its `input` member (for JSON input) describes OLD.
+- It may be the last stage of a pipe, where the previous query is NEW, in the slot after OLD: `ais query new.csv --where 'qty > 10' | ais diff old.csv --key sku` (`--stdin` is put in after OLD). It cannot feed a pipe.
+- The result is capped at 1,000,000 cells (output lines x 8) and 64 MiB of text, counted as it is built, and the rendered form (a padded table, escaped JSON) is checked against 64 MiB before it is built: over either gives `diff result would be more than 1000000 cells; at most 1000000` or `diff result would be more than 64 MiB; at most 64 MiB`. The input budget is join's 64 MiB and 1,000,000 cells in all (`diff inputs total more than ...`). Measured through the real read path (read, transform, diff, output) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 992,000-cell result peaked at 193 MB with CSV out, 190 MB as a table and 174 MB with `--json` (written out a row at a time). 120 rows with 250 KB keys and 1,024 changed fields each: 179 MB CSV, and the table (every line padded to the key) refused at 147 MB. Two 31 MB inputs of 30 KB cells, all changed (63 MB out): 187 MB CSV, 126 MB `--json`. rsh has 457 MiB. The logic is `src/diff.rt`, proven never to panic.
+- Bare `diff` is still the coreutils program; only `ais diff` is this command.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
 objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first

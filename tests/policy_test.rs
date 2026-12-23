@@ -88,6 +88,8 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "transform", "a.csv", "--out", "b.csv"], no, no), Class::Reversible);
     assert_eq!(classify(&["ais", "transform", "a.csv", "--out", "b.csv"], yes, no), Class::Overwrite);
     assert_eq!(classify(&["ais", "query", "f.csv", "--where", "price", ">", "1"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "join", "a.csv", "b.csv", "--on", "k"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "diff", "a.csv", "b.csv", "--key", "k"], no, no), Class::Observe);
 }
 #[test]
 fn context_from_conf_is_strict_by_default() {
@@ -115,6 +117,9 @@ fn pipe_stages_are_classed_alone_and_the_strictest_wins() {
     // A stage that writes a new file escalates the whole pipe, wherever it sits.
     let w = ["ais", "query", "a.csv", "|", "ais", "transform", "--stdin", "--out", "b.csv", "|", "ais", "inspect", "--stdin"];
     assert_eq!(decide_pipe(&w, x, no, no), (Class::Reversible, Disposition::Escalate));
+    // A pipe ending in join reads only.
+    assert_eq!(decide_pipe(&["ais", "query", "a.csv", "|", "ais", "join", "--stdin", "b.csv", "--on", "k"], x, no, no), (Class::Observe, Disposition::Proceed));
+    assert_eq!(decide_pipe(&["ais", "query", "n.csv", "|", "ais", "diff", "o.csv", "--stdin", "--key", "k"], x, no, no), (Class::Observe, Disposition::Proceed));
     // A refusal beats an escalation, in either order.
     assert_eq!(decide_pipe(&["curl", "x", "|", "ais", "transform", "--stdin", "--out", "b"], x, no, no).1, Disposition::Requisition);
     assert_eq!(decide_pipe(&["ais", "transform", "a", "--out", "b", "|", "curl", "x"], x, no, no).1, Disposition::Requisition);

@@ -1,4 +1,4 @@
-//! Exact decimal numbers: compare, add, subtract, and divide by a count with half-even rounding.
+//! Exact decimal numbers: compare, add, subtract, multiply, and divide (by a count or a decimal) with half-even rounding.
 //! Pure, no floating point. A value is its digits (most significant first) and how many of them
 //! are after the point, so "12.50" keeps its two places.
 
@@ -100,6 +100,69 @@ pub fn div_count(a: &Dec, n: usize, scale: usize) -> Option<Dec> {
         q = add_mag(&q, &[1]);
     }
     Some(make(a.neg, q, scale))
+}
+
+/// `a * b`, exactly (schoolbook).
+#[never_panics]
+pub fn mul(a: &Dec, b: &Dec) -> Dec {
+    let mut acc: Vec<u64> = vec![0; a.digits.len().saturating_add(b.digits.len())];
+    for (i, &x) in a.digits.iter().enumerate() {
+        for (j, &y) in b.digits.iter().enumerate() {
+            if let Some(c) = acc.get_mut(i.saturating_add(j).saturating_add(1)) {
+                *c = c.saturating_add(u64::from(x).saturating_mul(u64::from(y)));
+            }
+        }
+    }
+    let mut carry = 0u64;
+    for c in acc.iter_mut().rev() {
+        let t = c.saturating_add(carry);
+        *c = t % 10;
+        carry = t / 10;
+    }
+    let digits: Vec<u8> = acc.iter().map(|&c| u8::try_from(c).unwrap_or(0)).collect();
+    make(a.neg != b.neg, digits, a.scale.saturating_add(b.scale))
+}
+
+/// `a / b` to `scale` places, rounded half-even, by long division. None if b is 0.
+#[never_panics]
+pub fn div(a: &Dec, b: &Dec, scale: usize) -> Option<Dec> {
+    let s = a.scale.max(b.scale);
+    let (mut num, den) = (widen(a, s), widen(b, s));
+    if strip(&den).is_empty() {
+        return None;
+    }
+    for _ in 0..scale {
+        num.push(0);
+    }
+    let mut q: Vec<u8> = Vec::new();
+    let mut rem: Vec<u8> = Vec::new();
+    for &x in &num {
+        rem.push(x);
+        rem = strip(&rem).to_vec();
+        let mut k = 0u8;
+        while k < 9 && cmp_mag(&rem, &den) != Ordering::Less {
+            rem = sub_mag(&rem, &den);
+            k = k.saturating_add(1);
+        }
+        q.push(k);
+    }
+    let twice = add_mag(&rem, &rem);
+    let last_odd = q.last().map_or(false, |&l| l % 2 == 1);
+    match cmp_mag(&twice, &den) {
+        Ordering::Greater => q = add_mag(&q, &[1]),
+        Ordering::Equal if last_odd => q = add_mag(&q, &[1]),
+        _ => {}
+    }
+    Some(make(a.neg != b.neg, q, scale))
+}
+
+/// `part / whole` as a percentage to 2 places, rounded half-even. None if whole is 0.
+#[never_panics]
+pub fn percent(part: &Dec, whole: &Dec) -> Option<Dec> {
+    let mut d = part.digits.clone();
+    d.push(0);
+    d.push(0);
+    div(&make(part.neg, d, part.scale), whole, 2)
 }
 
 /// Pads to `scale + 1` digits, drops extra leading zeros, and makes zero non-negative.
