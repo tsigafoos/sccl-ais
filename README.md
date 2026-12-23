@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 23 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 24 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer, table join, table diff) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer, table join, table diff, source refs) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 23 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 24 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -94,6 +94,7 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 38 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
+| `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
@@ -427,6 +428,16 @@ stderr. Both inputs are read the way `ais join` reads them, and share its one bu
 - It may be the last stage of a pipe, where the previous query is NEW, in the slot after OLD: `ais query new.csv --where 'qty > 10' | ais diff old.csv --key sku` (`--stdin` is put in after OLD). It cannot feed a pipe.
 - The result is capped at 1,000,000 cells (output lines x 8) and 64 MiB of text, counted as it is built, and the rendered form (a padded table, escaped JSON) is checked against 64 MiB before it is built: over either gives `diff result would be more than 1000000 cells; at most 1000000` or `diff result would be more than 64 MiB; at most 64 MiB`. The input budget is join's 64 MiB and 1,000,000 cells in all (`diff inputs total more than ...`). Measured through the real read path (read, transform, diff, output) on a host build with 62-character cells: two 28 MB inputs of 500,000 cells each and a 992,000-cell result peaked at 193 MB with CSV out, 190 MB as a table and 174 MB with `--json` (written out a row at a time). 120 rows with 250 KB keys and 1,024 changed fields each: 179 MB CSV, and the table (every line padded to the key) refused at 147 MB. Two 31 MB inputs of 30 KB cells, all changed (63 MB out): 187 MB CSV, 126 MB `--json`. rsh has 457 MiB. The logic is `src/diff.rt`, proven never to panic.
 - Bare `diff` is still the coreutils program; only `ais diff` is this command.
+
+### ais sources
+
+`ais sources` | `ais sources show NAME` | `ais sources add NAME FILE`
+
+- Versioned source files, kept as plain files in the vault: `/vault/sources/NAME/N.EXT` (EXT is FILE's extension, lowercased, else `dat`) and `/vault/sources/NAME/index.jsonl`, one JSON line per revision with its SHA-256, time (UTC), original path, and the rows and columns `inspect` found (0 and none for a file that is not a table).
+- NAME is 1-64 of `a-z`, `0-9`, `_` and `-`, starting with a letter or digit. `add` takes a regular file of at most 64 MiB and prints `added NAME@N  sha256 HEX  R rows, C columns`. If it matches the newest revision, nothing is written: `unchanged: NAME@N`. Both files go through the undo journal, so `undo` reverts an `add`.
+- `ais sources` lists one line per NAME: `NAME  @N  TIME  SHA256[..12]`. `show NAME` lists every revision, newest first, then the newest one's columns.
+- `NAME@N` or `NAME@latest` works as FILE in `ais inspect`, `transform`, `query`, `join` and `diff`. The file is checked against its recorded SHA-256 (`NAME@N: file does not match its recorded sha256`), and receipts say `from=NAME@N`, with `@latest` resolved to its number. A bare word is always a plain path.
+- Without the vault: `sources need the vault`. For the Agent, `add` is a journaled write (like `transform --out` to a new file); listing and reading are reads.
 
 JSON and JSONL in: inspect, transform and query also read JSONL (NDJSON: one object per line), a JSON array of
 objects, or one JSON object. The first non-space character decides: `[` is an array, `{` is JSONL when the first

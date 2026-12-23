@@ -1,0 +1,172 @@
+//! `ais sources` on disk: revisions as plain files under VAULT/sources/NAME/ (N.EXT plus
+//! index.jsonl). The formats and numbering are in sources.rt; this is the I/O around them.
+//! Writes go through the undo journal, so `undo` reverts an `add`.
+
+use std::fs;
+use std::io;
+
+use crate::inspect;
+use crate::records;
+use crate::seal;
+use crate::sources::{self, Entry, Rev};
+use crate::undo::{self, Change};
+
+/// The most a source file may hold (as `read_data`).
+const MAX: u64 = 64 * 1024 * 1024;
+
+/// VAULT/sources, or the error when there is no vault.
+fn root(vault: &str) -> Result<String, String> {
+    if !fs::metadata(vault).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err("sources need the vault".to_string());
+    }
+    Ok(format!("{vault}/sources"))
+}
+
+/// The text of NAME's index.jsonl, empty if there is none yet.
+fn index_text(root: &str, name: &str) -> Result<String, String> {
+    let path = format!("{root}/{name}/index.jsonl");
+    match fs::read_to_string(&path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// Row count and column names as `inspect` sees them (JSON and JSONL through `records` first);
+/// (0, none) when the file is not a table.
+fn summary(bytes: &[u8]) -> (usize, Vec<String>) {
+    let csv = match records::detect(bytes) {
+        records::Kind::Csv => None,
+        k => match records::read(bytes, k) {
+            Ok(t) => Some(records::to_csv(&t).into_bytes()),
+            Err(_) => return (0, Vec::new()),
+        },
+    };
+    match inspect::inspect(csv.as_deref().unwrap_or(bytes), &inspect::Options::default()) {
+        Ok(r) => (r.rows, r.columns.into_iter().map(|c| c.name).collect()),
+        Err(_) => (0, Vec::new()),
+    }
+}
+
+/// `ais sources add NAME FILE`: keeps FILE as NAME's next revision, stamped `time`, unless it
+/// matches the newest one. Gives the line to print.
+pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::Journal) -> Result<String, String> {
+    if !sources::valid_name(name) {
+        return Err(format!("{name}: a source name is 1-64 of a-z, 0-9, _ and -, starting with a letter or digit"));
+    }
+    let root = root(vault)?;
+    let md = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?;
+    if !md.is_file() {
+        return Err(format!("{file}: not a regular file"));
+    }
+    if md.len() > MAX {
+        return Err(format!("{file}: {} bytes; at most 64 MiB", md.len()));
+    }
+    let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let sha = seal::hex(&seal::sha256(&bytes));
+    let mut text = index_text(&root, name)?;
+    let entries = sources::parse_index(&text);
+    if let Some(e) = sources::pick(&entries, &Rev::Latest) {
+        if e.sha256 == sha {
+            return Ok(format!("unchanged: {name}@{}\n", e.rev));
+        }
+    }
+    let (rows, columns) = summary(&bytes);
+    let e = Entry { rev: sources::next_rev(&entries), sha256: sha, time: time.to_string(), file: file.to_string(), ext: sources::ext_of(file), rows, columns };
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&sources::entry_line(&e));
+    text.push('\n');
+    let mut changes: Vec<Change> = Vec::new();
+    let r = write(&root, name, &e, &bytes, &text, journal, &mut changes);
+    // Journal whatever was made, even on failure, so `undo` can clear a half-done add.
+    if !changes.is_empty() {
+        journal.push(format!("ais sources add {name} {file}"), changes);
+    }
+    r?;
+    Ok(format!("added {name}@{}  sha256 {}  {} rows, {} columns\n", e.rev, e.sha256, e.rows, e.columns.len()))
+}
+
+fn write(root: &str, name: &str, e: &Entry, bytes: &[u8], index: &str, journal: &mut undo::Journal, changes: &mut Vec<Change>) -> Result<(), String> {
+    for d in [root.to_string(), format!("{root}/{name}")] {
+        if fs::metadata(&d).is_err() {
+            fs::create_dir(&d).map_err(|err| format!("{d}: {err}"))?;
+            changes.push(Change::MadeDir(d));
+        }
+    }
+    changes.push(journal.save_bytes(&format!("{root}/{name}/{}.{}", e.rev, e.ext), bytes)?);
+    changes.push(journal.save_file(&format!("{root}/{name}/index.jsonl"), index)?);
+    Ok(())
+}
+
+/// `ais sources`: one line per source, sorted by name.
+pub fn list(vault: &str) -> Result<String, String> {
+    let root = root(vault)?;
+    let mut names: Vec<String> = match fs::read_dir(&root) {
+        Ok(rd) => rd.filter_map(|d| d.ok()).map(|d| d.file_name().to_string_lossy().into_owned()).filter(|n| sources::valid_name(n)).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{root}: {e}")),
+    };
+    names.sort();
+    let mut out = String::new();
+    for n in &names {
+        let entries = sources::parse_index(&index_text(&root, n)?);
+        if let Some(e) = sources::pick(&entries, &Rev::Latest) {
+            out.push_str(&format!("{n}  @{}  {}  {}\n", e.rev, e.time, short(&e.sha256)));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("no sources yet; add one with: ais sources add NAME FILE\n");
+    }
+    Ok(out)
+}
+
+/// `ais sources show NAME`: its revisions, newest first, then the newest one's columns.
+pub fn show(vault: &str, name: &str) -> Result<String, String> {
+    let root = root(vault)?;
+    let mut entries = if sources::valid_name(name) { sources::parse_index(&index_text(&root, name)?) } else { Vec::new() };
+    if entries.is_empty() {
+        return Err(format!("{name}: no such source"));
+    }
+    entries.sort_by(|a, b| b.rev.cmp(&a.rev));
+    let mut out = String::new();
+    for e in &entries {
+        out.push_str(&format!("@{}  {}  {}  {} rows  {}\n", e.rev, e.time, short(&e.sha256), e.rows, e.file));
+    }
+    let cols = entries.first().map(|e| e.columns.join(", ")).unwrap_or_default();
+    out.push_str(&format!("columns: {}\n", if cols.is_empty() { "none" } else { &cols }));
+    Ok(out)
+}
+
+/// `NAME@rev` as a data source: the label `NAME@N` and the revision's bytes, checked against
+/// the SHA-256 the index recorded.
+pub fn resolve(vault: &str, name: &str, rev: &Rev) -> Result<(String, Vec<u8>), String> {
+    let root = root(vault)?;
+    let entries = sources::parse_index(&index_text(&root, name)?);
+    let Some(e) = sources::pick(&entries, rev) else {
+        return Err(match rev {
+            Rev::Num(n) => format!("{name}@{n}: no such revision"),
+            Rev::Latest => format!("{name}: no such source"),
+        });
+    };
+    let label = format!("{name}@{}", e.rev);
+    // The index is data: an ext that `ext_of` would not make could point outside the folder.
+    if sources::ext_of(&format!("x.{}", e.ext)) != e.ext {
+        return Err(format!("{label}: bad ext in the index"));
+    }
+    let path = format!("{root}/{name}/{}.{}", e.rev, e.ext);
+    let len = fs::metadata(&path).map_err(|err| format!("{label}: {err}"))?.len();
+    if len > MAX {
+        return Err(format!("{label}: {len} bytes; at most 64 MiB"));
+    }
+    let bytes = fs::read(&path).map_err(|err| format!("{label}: {err}"))?;
+    if seal::hex(&seal::sha256(&bytes)) != e.sha256 {
+        return Err(format!("{label}: file does not match its recorded sha256"));
+    }
+    Ok((label, bytes))
+}

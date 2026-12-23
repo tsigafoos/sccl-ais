@@ -1,0 +1,103 @@
+// `ais sources` against a scratch vault: add, unchanged, list, show, NAME@rev and undo.
+#[path = "../src/json.rt"] mod json;
+#[path = "../src/undo.rt"] mod undo;
+#[path = "../src/sha2.rt"] mod sha2;
+#[path = "../src/seal.rt"] mod seal;
+#[path = "../src/inspect.rt"] mod inspect;
+#[path = "../src/records.rt"] mod records;
+#[path = "../src/sources.rt"] mod sources;
+#[path = "../src/sources_io.rt"] mod sources_io;
+
+use sources::Rev;
+use sources_io::*;
+use std::fs;
+use undo::Journal;
+
+const T: &str = "2026-12-23T10:05Z";
+const A: &str = "sku,qty\n1,5\n2,6\n";
+const B: &str = "sku,qty,price\n1,5,2.00\n2,6,3.00\n3,7,4.00\n";
+
+/// A scratch dir holding `vault/` and the undo store.
+fn scratch(name: &str) -> (String, Journal) {
+    let dir = std::env::temp_dir().join(format!("sources_io_test_{}_{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("vault")).unwrap();
+    let d = dir.display().to_string();
+    let j = Journal::open(&format!("{d}/undo"));
+    (d, j)
+}
+
+fn sha(s: &str) -> String { seal::hex(&seal::sha256(s.as_bytes())) }
+
+#[test]
+fn no_vault() {
+    let (d, mut j) = scratch("novault");
+    let v = format!("{d}/missing");
+    fs::write(format!("{d}/a.csv"), A).unwrap();
+    let need = Err("sources need the vault".to_string());
+    assert_eq!(list(&v), need);
+    assert_eq!(show(&v, "x"), need);
+    assert_eq!(add(&v, "x", &format!("{d}/a.csv"), T, &mut j), need);
+    assert_eq!(resolve(&v, "x", &Rev::Latest).map(|_| ()), Err("sources need the vault".to_string()));
+}
+
+#[test]
+fn add_list_show_resolve_undo() {
+    let (d, mut j) = scratch("flow");
+    let v = format!("{d}/vault");
+    let (a, b) = (format!("{d}/a.CSV"), format!("{d}/b.csv"));
+    fs::write(&a, A).unwrap();
+    fs::write(&b, B).unwrap();
+    assert_eq!(list(&v).unwrap(), "no sources yet; add one with: ais sources add NAME FILE\n");
+
+    assert_eq!(add(&v, "prices", &a, T, &mut j).unwrap(), format!("added prices@1  sha256 {}  2 rows, 2 columns\n", sha(A)));
+    assert_eq!(fs::read_to_string(format!("{v}/sources/prices/1.csv")).unwrap(), A);
+    assert_eq!(add(&v, "prices", &a, T, &mut j).unwrap(), "unchanged: prices@1\n");
+    assert_eq!(add(&v, "prices", &b, "2026-12-24T09:00Z", &mut j).unwrap(), format!("added prices@2  sha256 {}  3 rows, 3 columns\n", sha(B)));
+    assert_eq!(add(&v, "other", &b, T, &mut j).unwrap().lines().next().unwrap().split("  ").next().unwrap(), "added other@1");
+
+    assert_eq!(list(&v).unwrap(), format!("other  @1  {T}  {}\nprices  @2  2026-12-24T09:00Z  {}\n", &sha(B)[..12], &sha(B)[..12]));
+    assert_eq!(
+        show(&v, "prices").unwrap(),
+        format!("@2  2026-12-24T09:00Z  {}  3 rows  {b}\n@1  {T}  {}  2 rows  {a}\ncolumns: sku, qty, price\n", &sha(B)[..12], &sha(A)[..12])
+    );
+    assert_eq!(show(&v, "nope"), Err("nope: no such source".to_string()));
+    assert_eq!(show(&v, "../x"), Err("../x: no such source".to_string()));
+
+    assert_eq!(resolve(&v, "prices", &Rev::Latest).unwrap(), ("prices@2".to_string(), B.as_bytes().to_vec()));
+    assert_eq!(resolve(&v, "prices", &Rev::Num(1)).unwrap(), ("prices@1".to_string(), A.as_bytes().to_vec()));
+    assert_eq!(resolve(&v, "prices", &Rev::Num(3)), Err("prices@3: no such revision".to_string()));
+    assert_eq!(resolve(&v, "nope", &Rev::Latest), Err("nope: no such source".to_string()));
+
+    // A changed revision file is refused.
+    fs::write(format!("{v}/sources/prices/1.csv"), "sku,qty\n1,500\n").unwrap();
+    assert_eq!(resolve(&v, "prices", &Rev::Num(1)), Err("prices@1: file does not match its recorded sha256".to_string()));
+
+    // undo reverts the last add (other), then prices@2.
+    j.undo().unwrap();
+    assert!(!std::path::Path::new(&format!("{v}/sources/other")).exists());
+    j.undo().unwrap();
+    assert!(!std::path::Path::new(&format!("{v}/sources/prices/2.csv")).exists());
+    assert_eq!(list(&v).unwrap(), format!("prices  @1  {T}  {}\n", &sha(A)[..12]));
+}
+
+#[test]
+fn add_refusals_and_non_tables() {
+    let (d, mut j) = scratch("refuse");
+    let v = format!("{d}/vault");
+    assert_eq!(add(&v, "x", &d, T, &mut j), Err(format!("{d}: not a regular file")));
+    assert!(add(&v, "x", &format!("{d}/none"), T, &mut j).unwrap_err().starts_with(&format!("{d}/none: ")));
+    assert!(add(&v, "Bad", &d, T, &mut j).unwrap_err().starts_with("Bad: a source name is"));
+    assert!(!std::path::Path::new(&format!("{v}/sources")).exists(), "a refused add writes nothing");
+
+    let bin = format!("{d}/blob");
+    fs::write(&bin, [0u8, 159, 146, 150, 255]).unwrap();
+    assert!(add(&v, "blob", &bin, T, &mut j).unwrap().ends_with("  0 rows, 0 columns\n"));
+    assert_eq!(resolve(&v, "blob", &Rev::Latest).unwrap().1, vec![0u8, 159, 146, 150, 255]);
+    assert!(fs::metadata(format!("{v}/sources/blob/1.dat")).is_ok());
+
+    let js = format!("{d}/r.jsonl");
+    fs::write(&js, "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n").unwrap();
+    assert!(add(&v, "recs", &js, T, &mut j).unwrap().ends_with("  2 rows, 2 columns\n"));
+    assert!(show(&v, "recs").unwrap().ends_with("columns: a, b\n"));
+}

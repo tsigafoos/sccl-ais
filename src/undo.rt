@@ -314,6 +314,11 @@ impl Journal {
     /// PATH, then the directory is synced. An existing PATH is first copied into the undo folder; it stays
     /// in place until the rename. On any failure PATH is untouched and neither copy is left behind.
     pub fn save_file(&mut self, path: &str, text: &str) -> Result<Change, String> {
+        self.save_bytes(path, text.as_bytes())
+    }
+
+    /// `save_file` for bytes that need not be text (a source file kept by `ais sources add`).
+    pub fn save_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<Change, String> {
         let old = match fs::metadata(path) {
             Ok(m) => Some(m),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -328,7 +333,8 @@ impl Journal {
         } else {
             None
         };
-        if let Err(e) = write_synced(path, &mut text.as_bytes(), mode) {
+        let mut src = bytes;
+        if let Err(e) = write_synced(path, &mut src, mode) {
             if let Some(b) = &backup { let _ = fs::remove_file(b.as_str()); }
             return Err(format!("{path}: {e}"));
         }
