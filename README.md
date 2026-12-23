@@ -71,7 +71,7 @@ rsh:/# exit
 | Group | Commands |
 |---|---|
 | Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
-| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal (backups in /tmp/.rsh-undo) |
+| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
 | System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) |
 | For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
 | Memory | `remember KEY VALUE..`, `recall [KEY] [--json]`, `forget KEY` (until power off) |
@@ -349,7 +349,8 @@ unit, date, boolean, text), missing values, restricted columns and rows it would
 previews the clean, typed result (ISO dates, dot decimals, money and quantities split into value + unit) without
 writing anything; ambiguous rows stay held until the recipe decides.
 `--out PATH [--format csv|json|md]` writes the ready rows, but only when nothing is blocked or held
-(`--skip-held` writes the ready rows anyway, `--replace` overwrites). Each write files a receipt (rows, sha256 of
+(`--skip-held` writes the ready rows anyway, `--replace` overwrites). The write is atomic and journaled like
+`write`, so `undo` brings back a replaced file or removes a new one. Each write files a receipt (rows, sha256 of
 output and source) in `/vault/receipts.log`; `ais receipts` lists them.
 `ais query FILE --where price > 10 --group-by price_currency --agg count,sum:price`: filter, sort, group and total the typed rows, exactly (no floating point; money in two currencies never mixes). Read-only.
 Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
