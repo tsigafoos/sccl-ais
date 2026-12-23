@@ -152,3 +152,9 @@ fn unknown_csi_tilde_is_ignored_as_before() {
     assert_eq!(feed_paste(b"ab\x1b[5~c\r"), (line("abc"), 0));
     assert_eq!(feed_paste(b"ab\x1b[27;6;100~c\r"), (line("abc"), 0));
 }
+
+#[test]
+fn ctrl_z_and_ctrl_backslash_are_ignored() {
+    // With ISIG off at the prompt these arrive as bytes; they must not enter the line.
+    assert_eq!(feed_paste(b"a\x1ab\x1cc\r"), (line("abc"), 0));
+}
