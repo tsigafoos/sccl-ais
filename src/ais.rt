@@ -602,7 +602,8 @@ fn read_data<'a>(file: &'a str, input: Option<(&'a str, &[u8])>) -> Result<(&'a 
 /// JSON and JSONL (`--input`, else detected by `records::detect`) as CSV bytes, `None` for CSV.
 /// Also gives the stderr notes (records, missing keys, nulls) and the `"input"` member for `--json`.
 fn as_csv(raw: &[u8], file: &str, args: &[&str]) -> Result<(Option<Vec<u8>>, String, String), String> {
-    let kind = match opt(args, "--input").as_str() {
+    let given = opt(args, "--input");
+    let kind = match given.as_str() {
         "" => records::detect(raw),
         "csv" => records::Kind::Csv,
         "json" => records::Kind::Json,
@@ -614,7 +615,8 @@ fn as_csv(raw: &[u8], file: &str, args: &[&str]) -> Result<(Option<Vec<u8>>, Str
         records::Kind::Json => "json",
         records::Kind::Jsonl => "jsonl",
     };
-    let t = records::read(raw, kind).map_err(|e| format!("{file}: {e}"))?;
+    let hint = if given.is_empty() { " (use --input csv if this is CSV)" } else { "" };
+    let t = records::read(raw, kind).map_err(|e| format!("{file}: {e}{hint}"))?;
     let mut notes = format!("{file}: {name}, {} records, {} missing key(s) left empty, {} null(s) as NA\n", t.rows.len(), t.missing, t.nulls);
     for n in &t.notes { notes.push_str(&format!("note: {n}\n")); }
     let member = format!("\"input\":{{\"format\":\"{name}\",\"records\":{},\"missing\":{},\"nulls\":{},\"notes\":{}}}",

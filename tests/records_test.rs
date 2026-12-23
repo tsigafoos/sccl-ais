@@ -94,3 +94,61 @@ fn csv_quotes_delimiters_and_line_breaks() {
     assert_eq!(to_csv(&t), "a,b,c,d\n\"x,y\",\"say \"\"hi\"\"\",\"p;q|r\ts\",two lines\n");
     assert_eq!(t.notes, v(&["d: line breaks in values became spaces"]));
 }
+
+fn wide(n: usize) -> String {
+    let keys: Vec<String> = (0..n).map(|i| format!("\"k{i}\":{i}")).collect();
+    format!("{{{}}}\n", keys.join(","))
+}
+
+#[test]
+fn column_cap() {
+    assert_eq!(jsonl(&wide(MAX_COLUMNS)).header.len(), 1024);
+    assert_eq!(read(wide(1025).as_bytes(), Kind::Jsonl).err().unwrap(), "line 1: more than 1024 columns; at most 1024");
+    // Every record with its own key: refused at the cap, not grown.
+    let own: String = (0..2000).map(|i| format!("{{\"k{i}\":1}}\n")).collect();
+    assert_eq!(read(own.as_bytes(), Kind::Jsonl).err().unwrap(), "line 1025: more than 1024 columns; at most 1024");
+}
+
+#[test]
+fn cell_cap() {
+    let mut s = wide(1024);
+    for _ in 0..(MAX_CELLS / 1024) { s.push_str("{}\n"); }
+    assert_eq!(read(s.as_bytes(), Kind::Jsonl).err().unwrap(), "more than 16777216 cells (rows × columns); at most 16777216");
+    let mut ok = wide(1024);
+    for _ in 0..(MAX_CELLS / 1024 - 1) { ok.push_str("{}\n"); }
+    assert_eq!(read(ok.as_bytes(), Kind::Jsonl).unwrap().rows.len(), 16384);
+}
+
+#[test]
+fn json_document_cap() {
+    let mut big = String::from("[{\"a\":\"");
+    big.push_str(&"x".repeat(MAX_JSON));
+    big.push_str("\"}]");
+    assert_eq!(read(big.as_bytes(), Kind::Json).err().unwrap(), "JSON over 16 MiB; at most 16 MiB (JSONL has no such cap)");
+}
+
+#[test]
+fn line_breaks_in_keys_become_spaces() {
+    let t = jsonl("{\"a\\nb\":1,\"c\\r\\nd\":2}\n");
+    assert_eq!(t.header, v(&["a b", "c d"]));
+    assert_eq!(to_csv(&t), "a b,c d\n1,2\n");
+    assert_eq!(t.notes, v(&["key a b: line breaks in names became spaces", "key c d: line breaks in names became spaces"]));
+}
+
+#[test]
+fn flatten_collisions_refused() {
+    assert_eq!(read(b"{\"a.b\":1,\"a\":{\"b\":2}}\n", Kind::Jsonl).err().unwrap(), "line 1: key a.b appears twice after flattening");
+    assert_eq!(read(b"[{\"a\":{\"b\":2},\"a.b\":1}]", Kind::Json).err().unwrap(), "item 1: key a.b appears twice after flattening");
+}
+
+#[test]
+fn control_characters_escaped_in_notes() {
+    let t = jsonl("{\"x\\u001b[2J\":[1]}\n");
+    assert_eq!(t.notes, v(&["x\\u{1b}[2J: arrays kept as JSON text"]));
+}
+
+#[test]
+fn huge_exponent_and_negative_decimal_stay_text() {
+    let t = jsonl("{\"a\":1e400,\"b\":-0.10}\n");
+    assert_eq!(t.rows, vec![v(&["1e400", "-0.10"])]);
+}

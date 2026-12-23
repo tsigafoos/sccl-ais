@@ -22,10 +22,10 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 7 of 8).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
 Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, prompt line lexer) are proven never to panic, and 3 more
-partly (JSON: 13 of 17 functions; query: 27 of 32; records: 7 of 8); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
+partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 7 of 8) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 21 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -98,7 +98,7 @@ rsh:/# exit
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
-| `src/records.rt`: JSON and JSONL records to a table (dotted names, missing vs `null`) | **Proven memory safe; 7 of 8 functions proven never to panic.** Every index is in bounds and nothing overflows; `read` has no no-panic contract yet, since it calls json.rt's `parse`. Check it: `boot/prove.sh json records`. |
+| `src/records.rt`: Records | **Proven memory safe; 12 of 13 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 1 have no no-panic contract yet. Check it: `boot/prove.sh records json`. |
 | `src/query.rt`: `ais query` | **Proven memory safe; 27 of 32 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 5 have no no-panic contract yet. Check it: `boot/prove.sh query decimal`. |
 | `src/rsa.rt`: RSA signature verification | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh rsa bignum sha2`. Tested against Wycheproof (1434 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/sha2.rt`: SHA-256, SHA-384 and SHA-512 (FIPS 180-4), plus HMAC (RFC 2104) and HKDF (RFC 5869) over SHA-256 and SHA-384 | **Proven never to panic**: all 21 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Tested against the RFC 4231 and RFC 5869 vectors. Check it: `boot/prove.sh sha2`. |
@@ -389,7 +389,11 @@ Nested objects flatten to dotted names (`price.amount`); arrays stay as JSON tex
 digits (`000731`, 30-digit integers, no floating point). Names are the union of every record's keys, in first-seen
 order. A missing key is an empty cell, `null` is `NA`, and both are counted: `s.jsonl: jsonl, 4 records, 6 missing
 key(s) left empty, 1 null(s) as NA` on stderr, and an `"input"` member in `--json`. Bad JSON names its line
-(`line 3: unexpected ...`). Line breaks inside values become spaces. The records become CSV text before the usual
+(`line 3: unexpected ...`); when the format was detected, not given, the error adds `(use --input csv if this is
+CSV)`. Line breaks inside values and names become spaces, with a note. A name that appears twice after flattening
+(`{"a.b":1,"a":{"b":2}}`) is refused: `key a.b appears twice after flattening`. Limits, so a hostile file cannot
+exhaust memory: at most 1024 columns (`more than 1024 columns; at most 1024`), at most 16M cells (rows × columns),
+and a JSON document (not JSONL) at most 16 MiB. The records become CSV text before the usual
 typing, so a JSONL column types exactly like the same CSV column. This is `src/records.rt`, partly proven.
 
 `--format jsonl` (or `ndjson`) writes one object per line, every value a JSON string exactly as the cell reads
