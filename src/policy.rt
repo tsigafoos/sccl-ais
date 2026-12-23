@@ -113,6 +113,14 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
                 match args.get(i + 1) { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown }
             }
             Some("receipts") => Class::Observe,
+            // `ais sources add` writes vault files, journaled: like `transform --out`, a new source is reversible,
+            // adding to one that exists (revision or index there already) is an overwrite.
+            Some("sources") if args.get(1) == Some(&"add") => match args.get(2) {
+                Some(n) if exists(&format!("/vault/sources/{n}")) => Class::Overwrite,
+                Some(_) => Class::Reversible,
+                None => Class::Unknown,
+            },
+            Some("sources") => Class::Observe,
             // Network: looking is fine; reaching out stays NOT YET ISSUED to the Agent, and joining or
             // changing a network needs the Controller.
             Some("net") => match args.get(1).copied() {

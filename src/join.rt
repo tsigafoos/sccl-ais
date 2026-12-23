@@ -55,7 +55,7 @@ pub fn find(rows: &[Vec<String>], idx: &[usize], k: usize, key: &str) -> Option<
 
 /// A key for an error message: control characters shown as `?`.
 #[never_panics]
-fn shown_key(key: &str) -> String {
+pub fn shown_key(key: &str) -> String {
     let mut o = String::new();
     for c in key.chars() {
         o.push(if c.is_control() { '?' } else { c });

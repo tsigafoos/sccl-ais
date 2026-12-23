@@ -31,6 +31,8 @@ use crate::report::{self, VaultFacts};
 use crate::trail::{self, Entry};
 use crate::zones;
 use crate::seal;
+use crate::sources;
+use crate::sources_io;
 use crate::undo;
 use crate::sys;
 use crate::vault;
@@ -579,7 +581,8 @@ fn flag<'a>(args: &[&'a str]) -> &'a str {
 /// Gives the notes meant for stderr.
 fn inspect_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, String> {
     let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais inspect FILE|--stdin [--input csv|json|jsonl] [--json] [--locale auto|dot|comma] [--dates auto|dmy|mdy] [--private COL,..] [--rows N]")?;
-    let (file, raw) = read_data(file, input)?;
+    let (label, raw) = read_data(file, input)?;
+    let file = label.as_str();
     let (csv, notes, member) = as_csv(&raw, file, args)?;
     let mut bytes = csv.unwrap_or(raw);
     let mut o = inspect::Options::default();
@@ -604,12 +607,14 @@ fn inspect_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, 
 
 /// The source name and a data file's bytes, at most 64 MiB. `--stdin` is `input`: the previous pipe
 /// stage's output, named after the pipe's first FILE (so a receipt says where the rows came from).
-fn read_data<'a>(file: &'a str, input: Option<(&'a str, Vec<u8>)>) -> Result<(&'a str, Vec<u8>), String> {
+/// `NAME@N` or `NAME@latest` is a revision kept by `ais sources`, checked against its SHA-256 and named `NAME@N`.
+fn read_data(file: &str, input: Option<(&str, Vec<u8>)>) -> Result<(String, Vec<u8>), String> {
     const MAX: u64 = 64 * 1024 * 1024;
-    if file == "--stdin" { return input.ok_or_else(|| "--stdin needs a pipe".to_string()); }
+    if file == "--stdin" { return input.map(|(n, b)| (n.to_string(), b)).ok_or_else(|| "--stdin needs a pipe".to_string()); }
+    if let Some(r) = sources_io::read_ref(vault::ROOT, file) { return r; }
     let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
     if len > MAX { return Err(format!("{file}: {len} bytes; at most 64 MiB")); }
-    fs::read(file).map(|b| (file, b)).map_err(|e| format!("{file}: {e}"))
+    fs::read(file).map(|b| (file.to_string(), b)).map_err(|e| format!("{file}: {e}"))
 }
 
 /// A pipe stage's `--stdin`: always the previous query's comma CSV, so nothing is detected.
@@ -655,7 +660,8 @@ fn with_input(json: String, member: &str) -> String {
 /// Gives the notes meant for stderr.
 fn transform_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>, journal: &mut undo::Journal) -> Result<String, String> {
     let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or("usage: ais transform FILE|--stdin [--out PATH [--format csv|json|jsonl|md] [--replace] [--skip-held]] [--input csv|json|jsonl] [--recipe PATH] [--dates dmy|mdy] [--locale dot|comma] [--drop COLS] [--rename old:new,..] [--na blank|keep] [--private COLS] [--rows N] [--json]")?;
-    let (file, raw) = read_data(file, input)?;
+    let (label, raw) = read_data(file, input)?;
+    let file = label.as_str();
     let (csv, notes, member) = as_csv(&raw, file, args)?;
     let mut r = match opt(args, "--recipe") {
         p if p.is_empty() => transform::Recipe::default(),
@@ -687,7 +693,8 @@ fn query_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>) -> Result<String, St
     let usage = "usage: ais query FILE|--stdin [--where EXPR].. [--select A,B] [--group-by A,B] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]";
     let file = args.get(1).filter(|a| !a.starts_with("--") || **a == "--stdin").ok_or(usage)?;
     let q = query::Query::from_args(args.get(2..).unwrap_or(&[]))?;
-    let (file, raw) = read_data(file, input)?;
+    let (label, raw) = read_data(file, input)?;
+    let file = label.as_str();
     let (csv, mut notes, member) = as_csv(&raw, file, args)?;
     let mut r = transform::Recipe::default();
     if piped(args) { r.delimiter = Some(','); }
@@ -726,10 +733,13 @@ struct JoinSide { header: Vec<String>, types: Vec<&'static str>, rows: Vec<Vec<S
 /// Reads one input of a join or diff. `used_bytes` and `used_cells` are what the other input already took: the two
 /// share 64 MiB and 1,000,000 cells. The raw bytes and the CSV copy are freed before this returns.
 fn join_side(file: &str, input: Option<(&str, Vec<u8>)>, args: &[&str], used_bytes: u64, used_cells: usize) -> Result<JoinSide, String> {
-    let size = if file == "--stdin" { input.as_ref().map_or(0, |i| i.1.len() as u64) } else { fs::metadata(file).map_or(0, |m| m.len()) };
+    let size = if file == "--stdin" { input.as_ref().map_or(0, |i| i.1.len() as u64) } else { sources_io::ref_size(vault::ROOT, file).unwrap_or_else(|| fs::metadata(file).map_or(0, |m| m.len())) };
     join::bytes_ok(used_bytes, size)?;
-    let (file, raw) = read_data(file, input)?;
+    let (label, raw) = read_data(file, input)?;
+    let file = label.as_str();
     let bytes = raw.len() as u64;
+    // Again on what was read: a file that grew, or a source ref, cannot pass the shared budget.
+    join::bytes_ok(used_bytes, bytes)?;
     let (csv, notes, member) = as_csv(&raw, file, args)?;
     let mut r = transform::Recipe::default();
     if piped(args) { r.delimiter = Some(','); }
@@ -968,6 +978,22 @@ fn deliver(o: &transform::Outcome, file: &str, src: &str, out: &str, args: &[&st
         vault::write_atomic(&path, &all)?;
         println!("Receipt filed in {path}.");
     }
+    Ok(())
+}
+
+/// `ais sources [add NAME FILE | show NAME]`: versioned source files in the vault (sources_io.rt).
+fn sources_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
+    let out = match (args.len(), args.get(1).copied()) {
+        (1, _) => sources_io::list(vault::ROOT)?,
+        (3, Some("show")) => sources_io::show(vault::ROOT, args.get(2).copied().unwrap_or(""))?,
+        (4, Some("add")) => {
+            let t = now();
+            let time = format!("{}T{}Z", zones::ymd(t as i64), trail::hhmm(t));
+            sources_io::add(vault::ROOT, args.get(2).copied().unwrap_or(""), args.get(3).copied().unwrap_or(""), &time, journal)?
+        }
+        _ => return Err("usage: ais sources [add NAME FILE | show NAME]".to_string()),
+    };
+    print!("{out}");
     Ok(())
 }
 
@@ -1502,7 +1528,7 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
 /// Every `ais` subcommand: the arms of `command` below, plus `act` and `ask`, which main.rt
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
-    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "receipts", "papertrail",
+    "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "papertrail",
     "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "reset"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
@@ -1538,6 +1564,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "query" => eprint!("{}", query_cmd(args, None)?),
         "join" => eprint!("{}", join_cmd(args, None)?),
         "diff" => eprint!("{}", diff_cmd(args, None)?),
+        "sources" => sources_cmd(args, journal)?,
         "receipts" => {
             let n: usize = opt(args, "--last").parse().unwrap_or(20);
             let text = fs::read_to_string(format!("{}/receipts.log", vault::ROOT)).unwrap_or_default();

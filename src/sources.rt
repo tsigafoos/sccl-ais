@@ -1,0 +1,356 @@
+//! `ais sources`: versioned source files in the vault. Pure: names, `NAME@rev` refs, the
+//! `index.jsonl` line format, and revision numbering. The I/O lives in ais.rt.
+//! Index lines are read by a small parser for exactly the flat object `entry_line` writes,
+//! not by json::parse, so that every function here is proven never to panic.
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rev {
+    Num(u32),
+    Latest,
+}
+
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Entry {
+    pub rev: u32,
+    pub sha256: String,
+    pub time: String,
+    pub file: String,
+    pub ext: String,
+    pub rows: usize,
+    pub columns: Vec<String>,
+}
+
+/// 1-64 chars of `[a-z0-9_-]`, starting with a letter or digit.
+#[never_panics]
+pub fn valid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 64 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || (i > 0 && (c == b'_' || c == b'-'));
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// `N` (1.., decimal, no leading zero, fits u32) or `latest`.
+#[never_panics]
+fn parse_rev(s: &str) -> Option<Rev> {
+    if s == "latest" {
+        return Some(Rev::Latest);
+    }
+    let b = s.as_bytes();
+    if b.first().copied() == Some(b'0') {
+        return None;
+    }
+    let n = digits(b)?;
+    if n == 0 {
+        return None;
+    }
+    Some(Rev::Num(n))
+}
+
+/// A non-empty all-digit byte string as a u32, or None (also on overflow).
+#[never_panics]
+fn digits(b: &[u8]) -> Option<u32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for &c in b.iter() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u32::from(c.wrapping_sub(b'0')))?;
+    }
+    Some(n)
+}
+
+/// `NAME@N` or `NAME@latest`; None when there is no `@`, the name is bad, or the rev is bad.
+#[never_panics]
+pub fn parse_ref(s: &str) -> Option<(String, Rev)> {
+    let at = s.find('@')?;
+    let name = s.get(..at)?;
+    let rest = s.get(at.checked_add(1)?..)?;
+    if !valid_name(name) {
+        return None;
+    }
+    let rev = parse_rev(rest)?;
+    Some((name.to_string(), rev))
+}
+
+#[never_panics]
+fn write_str(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// One `index.jsonl` line (no newline).
+#[never_panics]
+pub fn entry_line(e: &Entry) -> String {
+    let mut o = String::new();
+    o.push_str("{\"rev\":");
+    o.push_str(&e.rev.to_string());
+    o.push_str(",\"sha256\":");
+    write_str(&e.sha256, &mut o);
+    o.push_str(",\"time\":");
+    write_str(&e.time, &mut o);
+    o.push_str(",\"file\":");
+    write_str(&e.file, &mut o);
+    o.push_str(",\"ext\":");
+    write_str(&e.ext, &mut o);
+    o.push_str(",\"rows\":");
+    o.push_str(&e.rows.to_string());
+    o.push_str(",\"columns\":[");
+    for (i, c) in e.columns.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        write_str(c, &mut o);
+    }
+    o.push_str("]}");
+    o
+}
+
+#[never_panics]
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while let Some(&c) = b.get(*i) {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            *i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+}
+
+/// After white space, consumes `c` if it is next.
+#[never_panics]
+fn eat(b: &[u8], i: &mut usize, c: u8) -> bool {
+    skip_ws(b, i);
+    if b.get(*i).copied() == Some(c) {
+        *i = i.saturating_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+#[never_panics]
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(c.wrapping_sub(b'A').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+/// A JSON string starting at `*i` (after white space).
+/// shortcut: `\u` escapes only below 0x80 (all `write_str` emits); widen if other writers appear.
+#[never_panics]
+fn string(b: &[u8], i: &mut usize) -> Option<String> {
+    if !eat(b, i, b'"') {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let c = b.get(*i).copied()?;
+        *i = i.saturating_add(1);
+        match c {
+            b'"' => break,
+            b'\\' => {
+                let e = b.get(*i).copied()?;
+                *i = i.saturating_add(1);
+                match e {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'u' => {
+                        let mut v: u32 = 0;
+                        for _ in 0..4 {
+                            let h = hex_val(b.get(*i).copied()?)?;
+                            *i = i.saturating_add(1);
+                            v = v.checked_mul(16)?.checked_add(u32::from(h))?;
+                        }
+                        if v >= 0x80 {
+                            return None;
+                        }
+                        out.push(u8::try_from(v).ok()?);
+                    }
+                    _ => return None,
+                }
+            }
+            c if c < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A JSON whole number (digits only) as u32.
+#[never_panics]
+fn number(b: &[u8], i: &mut usize) -> Option<u32> {
+    skip_ws(b, i);
+    let start = *i;
+    while b.get(*i).is_some_and(|c| c.is_ascii_digit()) {
+        *i = i.saturating_add(1);
+    }
+    let d = b.get(start..*i)?;
+    if d.len() > 1 && d.first().copied() == Some(b'0') {
+        return None;
+    }
+    digits(d)
+}
+
+/// A JSON array of strings.
+#[never_panics]
+fn strings(b: &[u8], i: &mut usize) -> Option<Vec<String>> {
+    if !eat(b, i, b'[') {
+        return None;
+    }
+    let mut v: Vec<String> = Vec::new();
+    if eat(b, i, b']') {
+        return Some(v);
+    }
+    loop {
+        v.push(string(b, i)?);
+        if eat(b, i, b']') {
+            return Some(v);
+        }
+        if !eat(b, i, b',') {
+            return None;
+        }
+    }
+}
+
+/// One index line, or None if it is not a well-formed entry with a rev of 1 or more.
+#[never_panics]
+fn parse_line(line: &str) -> Option<Entry> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    if !eat(b, &mut i, b'{') {
+        return None;
+    }
+    let mut e = Entry {
+        rev: 0,
+        sha256: String::new(),
+        time: String::new(),
+        file: String::new(),
+        ext: String::new(),
+        rows: 0,
+        columns: Vec::new(),
+    };
+    if !eat(b, &mut i, b'}') {
+        loop {
+            let key = string(b, &mut i)?;
+            if !eat(b, &mut i, b':') {
+                return None;
+            }
+            match key.as_str() {
+                "rev" => e.rev = number(b, &mut i)?,
+                "rows" => e.rows = usize::try_from(number(b, &mut i)?).ok()?,
+                "sha256" => e.sha256 = string(b, &mut i)?,
+                "time" => e.time = string(b, &mut i)?,
+                "file" => e.file = string(b, &mut i)?,
+                "ext" => e.ext = string(b, &mut i)?,
+                "columns" => e.columns = strings(b, &mut i)?,
+                _ => return None,
+            }
+            if eat(b, &mut i, b'}') {
+                break;
+            }
+            if !eat(b, &mut i, b',') {
+                return None;
+            }
+        }
+    }
+    skip_ws(b, &mut i);
+    if i != b.len() || e.rev == 0 {
+        return None;
+    }
+    Some(e)
+}
+
+/// Every well-formed line of `index.jsonl`, in file order; malformed lines are skipped.
+#[never_panics]
+pub fn parse_index(text: &str) -> Vec<Entry> {
+    let mut v: Vec<Entry> = Vec::new();
+    for line in text.lines() {
+        if let Some(e) = parse_line(line) {
+            v.push(e);
+        }
+    }
+    v
+}
+
+/// The highest rev plus one (saturating), or 1 when there is none.
+#[never_panics]
+pub fn next_rev(entries: &[Entry]) -> u32 {
+    let mut m: u32 = 0;
+    for e in entries.iter() {
+        if e.rev > m {
+            m = e.rev;
+        }
+    }
+    m.saturating_add(1)
+}
+
+/// The entry with that rev, or for `Latest` the one with the highest rev.
+#[never_panics]
+pub fn pick<'a>(entries: &'a [Entry], rev: &Rev) -> Option<&'a Entry> {
+    let mut best: Option<&'a Entry> = None;
+    for e in entries.iter() {
+        match rev {
+            Rev::Num(n) => {
+                if e.rev == *n {
+                    return Some(e);
+                }
+            }
+            Rev::Latest => {
+                if best.map_or(true, |b| e.rev > b.rev) {
+                    best = Some(e);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The extension of the last path component, lowercased; `dat` if it has none, starts the name
+/// (`.hidden`), is longer than 16, or is not ASCII letters and digits.
+#[never_panics]
+pub fn ext_of(path: &str) -> String {
+    let base = match path.rfind('/') {
+        Some(p) => path.get(p.saturating_add(1)..).unwrap_or(""),
+        None => path,
+    };
+    if let Some(d) = base.rfind('.') {
+        if d > 0 {
+            if let Some(x) = base.get(d.saturating_add(1)..) {
+                if !x.is_empty() && x.len() <= 16 && x.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                    return x.to_ascii_lowercase();
+                }
+            }
+        }
+    }
+    "dat".to_string()
+}

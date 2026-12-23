@@ -38,6 +38,8 @@ mod policy;
 mod provider;
 mod qr;
 mod join;
+mod sources;
+mod sources_io;
 mod diff;
 mod query;
 mod query_out;
@@ -476,7 +478,7 @@ const SCHEMA: [(&str, &str, &str, &str); 30] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|receipts|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("help", "help", "text", "none"),
@@ -1267,7 +1269,9 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
     let mut input = String::new();
     let mut notes = String::new();
     // Later stages name their source after the pipe's first FILE (`ais query FILE ..`).
-    let src = stages.first().and_then(|s| s.get(2)).map(|f| f.as_str()).unwrap_or("--stdin");
+    // A source ref is named by its number (`p@latest` -> `p@3`), as `read_data` names it.
+    let src_label = sources_io::label(vault::ROOT, stages.first().and_then(|s| s.get(2)).map(|f| f.as_str()).unwrap_or("--stdin"));
+    let src = src_label.as_str();
     for (i, s) in stages.iter().enumerate() {
         let args: Vec<&str> = s.iter().skip(1).map(|w| w.as_str()).collect();
         let what = format!("stage {} (ais {})", i + 1, args.first().copied().unwrap_or(""));
@@ -1390,6 +1394,7 @@ data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | a
           ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md]
           ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key, exactly; read-only)
           ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates ..] [--locale ..] [--input ..] [--format table|csv|json|jsonl|md] [--json]  (rows added, removed, changed per field; exact difference and %; a threshold marks for review; read-only)
+          ais sources | ais sources show NAME | ais sources add NAME FILE  (versioned files in the vault, journaled; NAME@N or NAME@latest works as FILE in any ais data command)
           pipes, \"|\" as its own word: ais query FILE --where EXPR | ais query --select A,B | ais inspect (only query feeds a pipe, as CSV; --out on the last stage only); ais query A --where EXPR | ais join --stdin B --on KEY; ais query NEW --where EXPR | ais diff OLD --stdin --key KEY
 network:  ais net (status) | ais net time (set the clock from the internet) | ais net get URL (fetch a page; Control approves)
           curl, wget and other network programs are not issued: use ais net get
@@ -1491,6 +1496,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg f:COL,..] [--sort COL[:desc]] [--limit N] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md]");
             println!("          ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key; --left keeps unmatched A rows; read-only)");
             println!("          ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates ..] [--locale ..] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (added, removed, changed per field; exact difference and %, 2 places half-even; read-only)");
+            println!("          ais sources | show NAME | add NAME FILE  (versioned source files in /vault/sources; NAME@N or NAME@latest is a FILE for inspect, transform, query, join, diff)");
             println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
