@@ -133,6 +133,14 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("link") if matches!(args.get(1).copied(), None | Some("status")) => Class::Observe,
             // Listing secret names is fine; adding or forgetting one is Control's.
             Some("secret") if matches!(args.get(1).copied(), None | Some("list")) => Class::Observe,
+            // Mail: listing and reading only read (INBOX is opened read-only); saving an attachment is
+            // journaled like `write`; sending cannot be called back; setup is the Controller's.
+            Some("mail") => match args.get(1).copied() {
+                None | Some("read") => Class::Observe,
+                Some("save") => match args.get(4) { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown },
+                Some("send") => Class::Irreversible,
+                Some(_) => Class::Unknown,
+            },
             Some("ask") => Class::Unknown, // the Agent does not ask itself
             // Looking at skills is fine; installing, removing or restocking them is Control's.
             Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
@@ -221,4 +229,27 @@ pub fn render(lines: &[(&'static str, String)]) -> String {
         out.push_str(&format!("{k:<22}: {v}\n"));
     }
     out
+}
+
+const MAIL_START: &str = "[untrusted email follows]";
+const MAIL_END: &str = "[end of untrusted email]";
+
+/// What the Agent is told a command printed: `ais mail` and `ais mail read N` output is from
+/// strangers, so it goes between markers (a marker inside it is defused); anything else as is.
+pub fn untrusted(words: &[&str], out: &str) -> String {
+    let mail_read = words.get(..2) == Some(&["ais", "mail"][..]) && matches!(words.get(2).copied(), None | Some("read"));
+    if !mail_read {
+        return out.to_string();
+    }
+    let inner = out.replace(MAIL_START, "[untrusted email follows (quoted)]").replace(MAIL_END, "[end of untrusted email (quoted)]");
+    let nl = if inner.is_empty() || inner.ends_with('\n') { "" } else { "\n" };
+    format!("{MAIL_START}\n{inner}{nl}{MAIL_END}\n")
+}
+
+/// A command as the papertrail keeps it: `ais mail send TO` without its subject or body.
+pub fn logged(words: &[&str]) -> String {
+    if words.get(..3) == Some(&["ais", "mail", "send"][..]) {
+        return words.iter().take(4).filter(|w| !w.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
+    }
+    words.join(" ")
 }

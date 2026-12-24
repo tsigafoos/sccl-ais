@@ -1,5 +1,7 @@
 #[path = "../src/mime.rt"]
 mod mime;
+#[path = "../src/join.rt"]
+mod join;
 use mime::*;
 
 fn crlf(s: &str) -> Vec<u8> {
@@ -219,4 +221,40 @@ fn rfc2231_and_encoded_file_names() {
     assert_eq!(a[0].name, "résumé.txt");
     assert_eq!(a[1].name, "é.jpg");
     assert_eq!(text(raw), "body");
+}
+
+#[test]
+fn list_rows() {
+    let head = b"Date: Tue, 22 Dec 2026 10:00:00 +0000\r\nFrom: =?UTF-8?B?SsO8cmdlbg==?= <j@example.de>\r\nSubject: Hi \x1b[31mthere\r\n\r\n";
+    assert_eq!(row(12, head, 80), "  12  22 Dec 2026 10:00  Jürgen                    Hi ?[31mthere");
+    assert_eq!(row(3, b"From: \"Bob B\" <b@x.y>\r\nDate: 1 Jan 2027 08:05:09 -0500\r\n\r\n", 80), "   3  1 Jan 2027 08:05   Bob B");
+    assert_eq!(row(4, b"From: <only@x.y>\r\n\r\n", 80), "   4                     only@x.y");
+    assert_eq!(row(5, b"From: bare@x.y\r\nSubject: long subject here\r\n\r\n", 54).chars().count(), 54);
+    assert_eq!(row(1, b"", 80), "   1");
+}
+
+#[test]
+fn wrapping_masks_and_breaks() {
+    assert_eq!(wrap("one two three four", 9), "one two\nthree\nfour");
+    assert_eq!(wrap("abcdefghijkl", 5), "abcde\nfghij\nkl");
+    assert_eq!(wrap("a\r\n\x1b[2Jb\tc\n\nd", 20), "a\n?[2Jb c\n\nd");
+    assert_eq!(wrap("", 20), "");
+}
+
+#[test]
+fn sizes() {
+    assert_eq!(size_text(9), "9 B");
+    assert_eq!(size_text(2048), "2 KB");
+    assert_eq!(size_text(2049), "3 KB");
+    assert_eq!(size_text(17_301_504), "16.5 MB");
+}
+
+#[test]
+fn rendered_message() {
+    let raw = crlf(MIXED);
+    let r = render(&raw, 40);
+    assert!(r.starts_with("From: Jürgen <j@example.de>\nTo: tim@2gooddogs.com\nDate: Tue, 22 Dec 2026 10:00:00 +0000\nSubject: Café menu for décembre\n\nHello café, this line is long and so it\nis wrapped.\nBye.\n"), "{r}");
+    assert!(r.ends_with("\nattachments:\n  1  menu.pdf  9 B  application/pdf\n"), "{r}");
+    let plain = render(b"Subject: x\n\nhi\n", 80);
+    assert_eq!(plain, "From: \nTo: \nDate: \nSubject: x\n\nhi\n");
 }

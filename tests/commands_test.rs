@@ -105,7 +105,8 @@ fn station_terminal_refuses_every_prompting_builtin() {
     // commands with stdin from /dev/null, so station::refused must cover every command reaching one:
     // first_boot (ais reset), ask_code (login: ais reset, ais resume-ops), net_cmd (ais net join),
     // approve (only through the Agent's gate: ais act), read_secret and link_setup (ais link setup),
-    // choose_model (ais link setup|pair|model), ask_phone (ais net join, ais secret add, link_pair).
+    // choose_model (ais link setup|pair|model), ask_phone (ais net join, ais secret add, link_pair),
+    // mail_setup and mail_send (ais mail setup|send).
     // A new one fails here until it is added to station::refused and this list.
     let mut found = BTreeSet::new();
     for part in AIS.split("\nfn ").chain(AIS.split("\npub fn ")).skip(1) {
@@ -115,13 +116,37 @@ fn station_terminal_refuses_every_prompting_builtin() {
         if reads.iter().any(|r| body.contains(r) && !body.starts_with(&r[..r.len() - 1])) { found.insert(name); }
     }
     let known: BTreeSet<&str> = ["first_boot", "ask_code", "login", "unseal_login", "net_cmd", "approve", "read_line",
-        "read_secret", "choose_model", "link_setup", "link_pair", "secret_cmd", "link_cmd", "command", "boot"].into_iter().collect();
+        "read_secret", "choose_model", "link_setup", "link_pair", "secret_cmd", "link_cmd", "command", "boot",
+        "mail_setup", "mail_send"].into_iter().collect();
     assert!(["first_boot", "net_cmd", "link_setup", "choose_model", "secret_cmd", "approve"].iter().all(|f| found.contains(f)), "{found:?}");
     let extra: Vec<&&str> = found.difference(&known).collect();
     assert!(extra.is_empty(), "new prompting functions in ais.rt: {extra:?}; refuse their commands in station::refused");
     let station = include_str!("../src/station.rt");
     for c in ["(\"ais\", \"link\", \"setup\")", "(\"ais\", \"link\", \"pair\")", "(\"ais\", \"link\", \"model\")",
-              "(\"ais\", \"net\", \"join\")", "(\"ais\", \"secret\", \"add\")", "(\"ais\", \"reset\", _)", "(\"ais\", \"resume-ops\", _)"] {
+              "(\"ais\", \"net\", \"join\")", "(\"ais\", \"secret\", \"add\")", "(\"ais\", \"reset\", _)", "(\"ais\", \"resume-ops\", _)",
+              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\")"] {
         assert!(station.contains(c), "station::refused is missing {c}");
+    }
+}
+
+#[test]
+fn agent_mail_rules() {
+    // setup and a send without --body ask at the console: refused to the Agent before the gate.
+    let asks = between(MAIN, "fn mail_asks(", "\n}\n");
+    assert!(asks.contains("\"setup\"") && asks.contains("\"send\"") && asks.contains("--body"));
+    assert!(between(MAIN, "fn interactive(", "\n}\n").contains("mail_asks(words)"));
+    // What the model is told from `ais mail` / `ais mail read` is wrapped as untrusted.
+    assert!(between(MAIN, "fn agent_act(", "\n}\n").contains("policy::untrusted(words, &out)"));
+    assert!(between(MAIN, "const AGENT_COMMANDS", "\";").contains("ais mail send TO --subject TEXT --body TEXT"));
+    // The papertrail never keeps a mail's subject or body.
+    assert!(between(AIS, "pub fn log(", "\n}\n").contains("policy::logged(words)"));
+    // The password: from the phone into the vault, never printed.
+    let setup = between(AIS, "fn mail_setup(", "\n}\n");
+    assert!(setup.contains("ask_phone(\"mail\"") && setup.contains("save_secret(\"mail\", &pass)"));
+    for f in ["fn mail_setup(", "fn mail_send(", "pub fn mail_cmd(", "fn mail_fetch(", "fn mail_save("] {
+        let body = between(AIS, f, "\n}\n");
+        for l in body.lines().filter(|l| l.contains("println!") || l.contains("print!") || l.contains("format!")) {
+            assert!(!l.contains("pass}") && !l.contains("&pass)") && !l.contains("{pass"), "{f}: {l}");
+        }
     }
 }

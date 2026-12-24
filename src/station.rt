@@ -467,6 +467,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
     match (first, second, third) {
         ("ais", "link", "setup") | ("ais", "link", "pair") | ("ais", "link", "model") => return Some(ASKS),
         ("ais", "net", "join") | ("ais", "secret", "add") => return Some(ASKS),
+        ("ais", "mail", "setup") | ("ais", "mail", "send") => return Some(ASKS),
         ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
         ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
         _ => {}

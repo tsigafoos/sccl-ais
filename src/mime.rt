@@ -1,6 +1,9 @@
 //! Mail messages (RFC 5322 + MIME): headers, RFC 2047 encoded words, quoted-printable,
 //! base64, multipart parts, the readable text and the attachments. Pure: no I/O.
 //! Every byte comes from a mail server and is untrusted; nothing here may panic.
+//! Also what `ais mail` shows: list rows and a message, control characters masked.
+
+use crate::join;
 
 #[derive(Debug, Clone, PartialEq, Drop)]
 pub struct Header {
@@ -493,4 +496,131 @@ fn entity(s: &str) -> Option<(char, usize)> {
         }
     };
     Some((c, semi.checked_add(1)?))
+}
+
+/// At most `n` characters of `s`.
+#[never_panics]
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// `Tue, 22 Dec 2026 10:00:00 +0000` as `22 Dec 2026 10:00`.
+#[never_panics]
+fn short_date(d: &str) -> String {
+    let rest = match d.find(',') {
+        Some(i) => d.get(i.saturating_add(1)..).unwrap_or(""),
+        None => d,
+    };
+    let mut out = String::new();
+    for (i, w) in rest.split_whitespace().take(4).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&if i == 3 { cut(w, 5) } else { w.to_string() });
+    }
+    cut(&out, 17)
+}
+
+/// The sender's name, else the address alone.
+#[never_panics]
+fn short_from(f: &str) -> String {
+    let f = f.trim();
+    match f.find('<') {
+        Some(i) => {
+            let name = f.get(..i).unwrap_or("").trim().trim_matches('"').trim();
+            if name.is_empty() {
+                let addr = f.get(i.saturating_add(1)..).unwrap_or("");
+                addr.split('>').next().unwrap_or("").to_string()
+            } else {
+                name.to_string()
+            }
+        }
+        None => f.to_string(),
+    }
+}
+
+/// One `ais mail` line: `N  DATE  FROM  SUBJECT` from a message's header bytes, masked,
+/// at most `width` characters.
+#[never_panics]
+pub fn row(seq: u32, head: &[u8], width: usize) -> String {
+    let (hs, _) = headers(head);
+    let get = |k: &str| join::shown_key(&decode_words(header(&hs, k).unwrap_or("")));
+    let date = short_date(&get("date"));
+    let from = cut(&short_from(&get("from")), 24);
+    let line = format!("{seq:>4}  {date:<17}  {from:<24}  {}", get("subject"));
+    cut(line.trim_end(), width)
+}
+
+/// `text` for the screen: CR dropped, tabs as spaces, other control characters as `?`,
+/// lines broken at spaces (or anywhere in a longer word) to at most `width` characters.
+#[never_panics]
+pub fn wrap(text: &str, width: usize) -> String {
+    let w = width.max(1);
+    let mut out = String::new();
+    for (n, raw) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let line: Vec<char> = join::shown_key(&raw.replace('\r', "").replace('\t', " ")).chars().collect();
+        let mut start: usize = 0;
+        while line.len().saturating_sub(start) > w {
+            let end = start.saturating_add(w);
+            let mut brk = end;
+            let mut i = end;
+            while i > start {
+                if line.get(i) == Some(&' ') {
+                    brk = i;
+                    break;
+                }
+                i = i.saturating_sub(1);
+            }
+            out.extend(line.get(start..brk).unwrap_or(&[]).iter());
+            out.push('\n');
+            start = if line.get(brk) == Some(&' ') { brk.saturating_add(1) } else { brk };
+        }
+        out.extend(line.get(start..).unwrap_or(&[]).iter());
+    }
+    out
+}
+
+/// `9 B`, `3 KB` (rounded up), `16.5 MB`.
+#[never_panics]
+pub fn size_text(n: usize) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    if n < 1_048_576 {
+        return format!("{} KB", n.div_ceil(1024));
+    }
+    let tenths = n.saturating_mul(10) / 1_048_576;
+    format!("{}.{} MB", tenths / 10, tenths % 10)
+}
+
+/// `ais mail read`: From, To, Date, Subject, the text, then `attachments:` lines
+/// `K  NAME  SIZE  TYPE`; all masked and wrapped to `width`.
+#[never_panics]
+pub fn render(raw: &[u8], width: usize) -> String {
+    let (hs, _) = headers(raw);
+    let mut head = String::new();
+    for k in ["From", "To", "Date", "Subject"] {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(&decode_words(header(&hs, k).unwrap_or("")));
+        head.push('\n');
+    }
+    let mut out = wrap(&head, width);
+    out.push('\n');
+    out.push_str(&wrap(text(raw).trim_end(), width));
+    out.push('\n');
+    let atts = attachments(raw);
+    if !atts.is_empty() {
+        out.push_str("\nattachments:\n");
+        for (i, p) in atts.iter().enumerate() {
+            let name = if p.name.is_empty() { "(no name)".to_string() } else { p.name.clone() };
+            let line = format!("{:>3}  {}  {}  {}", i.saturating_add(1), name, size_text(decoded(raw, p).len()), p.ctype);
+            out.push_str(&wrap(&line, width));
+            out.push('\n');
+        }
+    }
+    out
 }
