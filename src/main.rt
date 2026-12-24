@@ -983,8 +983,8 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     // The saved layout, else the minimal first run.
     let mut layout = station_io::load(vault::ROOT);
     let mut msg = None;
-    // `station FILE` opens FILE in Nano; plain `station` reopens the saved layout's file.
-    let wanted = match args.first() { Some(p) => p.to_string(), None => layout.file.clone() };
+    // Plain `station` opens an empty scratch buffer (Tim, 2026-12-23); only `station FILE` opens a file.
+    let wanted = args.first().map(|p| p.to_string()).unwrap_or_default();
     let (path, real, text) = if wanted.is_empty() {
         (String::new(), String::new(), String::new())
     } else {
