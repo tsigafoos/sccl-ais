@@ -1,0 +1,102 @@
+#[path = "../src/imap.rt"]
+mod imap;
+use imap::*;
+
+#[test]
+fn commands_quote_and_refuse() {
+    assert_eq!(cmd("a1", "LOGIN", &["tim@x.com", "p\"a\\ss"]).unwrap(), b"a1 LOGIN \"tim@x.com\" \"p\\\"a\\\\ss\"\r\n");
+    assert_eq!(cmd("a2", "EXAMINE", &["INBOX"]).unwrap(), b"a2 EXAMINE \"INBOX\"\r\n");
+    assert_eq!(cmd("a3", "FETCH 1:20 (RFC822.SIZE)", &[]).unwrap(), b"a3 FETCH 1:20 (RFC822.SIZE)\r\n");
+    assert_eq!(cmd("a4", "LOGIN", &["u", "pa\rss"]), None);
+    assert_eq!(cmd("a4", "LOGIN", &["u\n", "x"]), None);
+    assert_eq!(cmd("a4", "LOGIN", &["u", "x\0"]), None);
+    assert_eq!(cmd("a4", "LOGIN", &["u", "pässword"]), None);
+    assert_eq!(cmd("a4", "NOOP\r\nX", &[]), None);
+    assert_eq!(cmd("a 4", "NOOP", &[]), None);
+    assert_eq!(cmd("", "NOOP", &[]), None);
+}
+
+fn done(b: &[u8]) -> (Response, usize) {
+    match parse(b) {
+        Parse::Done(r, n) => (r, n),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn tagged_and_untagged_lines() {
+    let b = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\na1 NO [AUTHENTICATIONFAILED] Authentication failed.\r\n";
+    let (r, n) = done(b);
+    assert_eq!(r.tag, "*");
+    assert_eq!(r.status(), "OK");
+    assert!(r.literals.is_empty());
+    let (r2, m) = done(&b[n..]);
+    assert_eq!(r2.tag, "a1");
+    assert_eq!(r2.status(), "NO");
+    assert_eq!(r2.text, "NO [AUTHENTICATIONFAILED] Authentication failed.");
+    assert_eq!(n + m, b.len());
+    assert_eq!(done(b"* BYE shutting down\r\n").0.status(), "BYE");
+    assert_eq!(done(b"a9 BAD Error in IMAP command\n").0.status(), "BAD");
+    assert_eq!(done(b"* 17 EXISTS\r\n").0.exists(), Some(17));
+    assert_eq!(done(b"* 3 RECENT\r\n").0.exists(), None);
+    assert_eq!(done(b"+ go ahead\r\n").0.tag, "+");
+}
+
+#[test]
+fn incomplete_and_oversized() {
+    assert_eq!(parse(b""), Parse::More);
+    assert_eq!(parse(b"* OK partial"), Parse::More);
+    assert_eq!(parse(b"* 1 FETCH (BODY[] {10}\r\n12345"), Parse::More);
+    let long = vec![b'x'; MAX_LINE + 1];
+    assert!(matches!(parse(&long), Parse::Bad(_)));
+    let huge = format!("* 1 FETCH (BODY[] {{{}}}\r\n", MAX_LITERAL + 1);
+    assert!(matches!(parse(huge.as_bytes()), Parse::Bad(_)));
+}
+
+const FETCH: &[u8] = b"* 12 FETCH (UID 345 RFC822.SIZE 2048 BODY[HEADER.FIELDS (DATE FROM SUBJECT)] {37}\r\nFrom: a@b.c\r\nSubject: Hi\r\nDate: x\r\n\r\n FLAGS (\\Seen))\r\na3 OK Fetch completed.\r\n";
+
+#[test]
+fn literals_split_across_feeds() {
+    for cut in 0..FETCH.len() {
+        let mut buf = FETCH[..cut].to_vec();
+        if let Parse::Done(_, n) = parse(&buf) {
+            assert!(n <= cut);
+            continue;
+        }
+        buf.extend_from_slice(&FETCH[cut..]);
+        let (r, _) = done(&buf);
+        assert_eq!(r.literals.len(), 1);
+    }
+    let (r, n) = done(FETCH);
+    assert_eq!(r.tag, "*");
+    assert_eq!(r.literals[0], b"From: a@b.c\r\nSubject: Hi\r\nDate: x\r\n\r\n");
+    let f = fetch_item(&r).unwrap();
+    assert_eq!(f.seq, 12);
+    assert_eq!(f.uid, Some(345));
+    assert_eq!(f.size, Some(2048));
+    assert_eq!(f.data, r.literals[0]);
+    let (t, _) = done(&FETCH[n..]);
+    assert_eq!(t.tag, "a3");
+    assert_eq!(fetch_item(&t), None);
+}
+
+#[test]
+fn fetch_items_without_literal_or_with_nil() {
+    let (r, _) = done(b"* 5 FETCH (RFC822.SIZE 99 UID 7)\r\n");
+    let f = fetch_item(&r).unwrap();
+    assert_eq!((f.seq, f.uid, f.size), (5, Some(7), Some(99)));
+    assert!(f.data.is_empty());
+    let (r, _) = done(b"* 5 FETCH (BODY[] NIL)\r\n");
+    assert_eq!(fetch_item(&r).unwrap().size, None);
+    let (r, _) = done(b"* 5 EXPUNGE\r\n");
+    assert_eq!(fetch_item(&r), None);
+    let (r, _) = done(b"* x FETCH (UID 1)\r\n");
+    assert_eq!(fetch_item(&r), None);
+}
+
+#[test]
+fn ranges() {
+    assert_eq!(newest(0, 20), None);
+    assert_eq!(newest(5, 20), Some((1, 5)));
+    assert_eq!(newest(100, 20), Some((81, 100)));
+}

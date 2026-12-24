@@ -1,0 +1,210 @@
+//! IMAP4rev1 client bytes (RFC 3501): commands and responses. Pure: no I/O.
+//! Server bytes are untrusted: lines are capped, literals are capped, nothing may panic.
+
+/// One response line, without its literals, at most this long (64 KiB).
+pub const MAX_LINE: usize = 65536;
+/// The largest literal accepted: a 16 MiB message plus room for its headers.
+pub const MAX_LITERAL: usize = 16 * 1024 * 1024 + 65536;
+
+/// A command line: `tag verb "arg" "arg"\r\n`. `verb` is ours (it may hold atoms like
+/// `FETCH 1:20 (UID)`); each arg is sent as a quoted string. None when the tag is not
+/// 1-16 letters or digits, or any byte is CR, LF, NUL or not ASCII (no literal needed then).
+#[never_panics]
+pub fn cmd(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
+    if tag.is_empty() || tag.len() > 16 || !tag.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if verb.is_empty() || !verb.bytes().all(|c| c >= b' ' && c < 0x7f) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(tag.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(verb.as_bytes());
+    for a in args.iter() {
+        out.extend_from_slice(b" \"");
+        for c in a.bytes() {
+            if c == b'\r' || c == b'\n' || c == 0 || c >= 0x80 {
+                return None;
+            }
+            if c == b'"' || c == b'\\' {
+                out.push(b'\\');
+            }
+            out.push(c);
+        }
+        out.push(b'"');
+    }
+    out.extend_from_slice(b"\r\n");
+    Some(out)
+}
+
+/// One whole response. `tag` is `*`, `+` or the command's tag; `text` is the rest of the
+/// line (lossy utf-8) with each literal left out, its `{n}` marker kept.
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Response {
+    pub tag: String,
+    pub text: String,
+    pub literals: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum Parse {
+    /// Incomplete: read more, then call again with the same buffer start.
+    More,
+    /// A response and how many bytes of the buffer it took.
+    Done(Response, usize),
+    /// Malformed or over a limit; one line.
+    Bad(String),
+}
+
+/// The `n` of a line ending in `{n}`.
+#[never_panics]
+fn literal_len(line: &[u8]) -> Option<usize> {
+    let body = line.strip_suffix(b"}")?;
+    let open = body.iter().rposition(|&c| c == b'{')?;
+    let digits = body.get(open.checked_add(1)?..)?;
+    if digits.is_empty() || digits.len() > 9 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for &c in digits.iter() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(usize::from(c.wrapping_sub(b'0')))?;
+    }
+    Some(n)
+}
+
+/// Reads one response from the start of `buf`.
+#[never_panics]
+pub fn parse(buf: &[u8]) -> Parse {
+    let mut text: Vec<u8> = Vec::new();
+    let mut literals: Vec<Vec<u8>> = Vec::new();
+    let mut p: usize = 0;
+    loop {
+        let rest = buf.get(p..).unwrap_or(&[]);
+        let nl = match rest.iter().position(|&c| c == b'\n') {
+            Some(i) => i,
+            None => {
+                if rest.len().saturating_add(text.len()) > MAX_LINE {
+                    return Parse::Bad("a response line over 64 KiB".to_string());
+                }
+                return Parse::More;
+            }
+        };
+        let raw = rest.get(..nl).unwrap_or(&[]);
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.len().saturating_add(text.len()) > MAX_LINE {
+            return Parse::Bad("a response line over 64 KiB".to_string());
+        }
+        text.extend_from_slice(line);
+        p = p.saturating_add(nl).saturating_add(1);
+        match literal_len(line) {
+            Some(n) => {
+                if n > MAX_LITERAL {
+                    return Parse::Bad("a literal over 16 MiB".to_string());
+                }
+                let end = match p.checked_add(n) {
+                    Some(e) => e,
+                    None => return Parse::Bad("a literal over 16 MiB".to_string()),
+                };
+                match buf.get(p..end) {
+                    Some(l) => literals.push(l.to_vec()),
+                    None => return Parse::More,
+                }
+                p = end;
+            }
+            None => break,
+        }
+    }
+    let all = String::from_utf8_lossy(&text).into_owned();
+    let (tag, rest) = match all.find(' ') {
+        Some(i) => (all.get(..i).unwrap_or(""), all.get(i.saturating_add(1)..).unwrap_or("")),
+        None => (all.as_str(), ""),
+    };
+    Parse::Done(Response { tag: tag.to_string(), text: rest.to_string(), literals }, p)
+}
+
+impl Response {
+    /// The first word after the tag: OK, NO, BAD, BYE, PREAUTH, or a number.
+    #[never_panics]
+    pub fn status(&self) -> &str {
+        self.text.split(' ').next().unwrap_or("")
+    }
+
+    /// `* N EXISTS`: N.
+    #[never_panics]
+    pub fn exists(&self) -> Option<u32> {
+        if self.tag != "*" {
+            return None;
+        }
+        let mut w = self.text.split(' ');
+        let n = w.next()?;
+        if w.next()? != "EXISTS" {
+            return None;
+        }
+        number(n)
+    }
+}
+
+#[never_panics]
+fn number(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for c in s.bytes() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u32::from(c.wrapping_sub(b'0')))?;
+    }
+    Some(n)
+}
+
+/// What one `* N FETCH (...)` response gave: its sequence number, UID and RFC822.SIZE when
+/// present, and its first literal (the header or body bytes; empty when there is none).
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Fetch {
+    pub seq: u32,
+    pub uid: Option<u32>,
+    pub size: Option<u32>,
+    pub data: Vec<u8>,
+}
+
+/// The FETCH data of an untagged FETCH response; None for anything else.
+#[never_panics]
+pub fn fetch_item(r: &Response) -> Option<Fetch> {
+    if r.tag != "*" {
+        return None;
+    }
+    let mut words = r.text.split(' ');
+    let seq = number(words.next()?)?;
+    if words.next()? != "FETCH" {
+        return None;
+    }
+    let mut uid: Option<u32> = None;
+    let mut size: Option<u32> = None;
+    let mut last = "";
+    for w in words {
+        let w = w.trim_start_matches('(').trim_end_matches(')');
+        if last == "UID" {
+            uid = number(w);
+        } else if last == "RFC822.SIZE" {
+            size = number(w);
+        }
+        last = w;
+    }
+    let data = r.literals.first().cloned().unwrap_or_default();
+    Some(Fetch { seq, uid, size, data })
+}
+
+/// The sequence range of the newest `n` of `exists` messages; None for an empty mailbox.
+#[never_panics]
+pub fn newest(exists: u32, n: u32) -> Option<(u32, u32)> {
+    if exists == 0 || n == 0 {
+        return None;
+    }
+    Some((exists.saturating_sub(n).saturating_add(1), exists))
+}

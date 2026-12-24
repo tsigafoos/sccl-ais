@@ -1,0 +1,391 @@
+//! Mail over the network: IMAP on implicit TLS (993) and SMTP with STARTTLS (587).
+//! net::fetch_with's socket loop, kept open for a conversation. Certificates are checked
+//! as fetch checks them (roots.der, host name, TIME_FLOOR). Errors never hold a command
+//! line (LOGIN and AUTH carry the password); server text in them is masked.
+
+use crate::imap::{self, Fetch, Parse, Response};
+use crate::join;
+use crate::net;
+use crate::smtp;
+use crate::sys;
+use crate::tls;
+use crate::x509::{self, Cert};
+use std::fs;
+use std::time::SystemTime;
+
+/// Longest wait for one read, and for one whole command's answer.
+const READ_MS: u32 = 60_000;
+const TOTAL_MS: u128 = 600_000;
+/// The largest SMTP reply kept while waiting for its end.
+const MAX_REPLY: usize = 65536;
+/// The largest message read or sent.
+pub const MAX_MESSAGE: u32 = 16 * 1024 * 1024;
+
+/// One TCP connection, plain until `start_tls`.
+pub struct Link {
+    fd: i32,
+    host: String,
+    port: u16,
+    tls: Option<tls::Session>,
+    roots: Vec<Cert>,
+    buf: Vec<u8>,
+    started: SystemTime,
+}
+
+/// Server text for an error message: control characters masked, at most 200 characters.
+fn shown(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b);
+    join::shown_key(&s.trim_end().chars().take(200).collect::<String>())
+}
+
+impl Link {
+    pub fn connect(host: &str, port: u16) -> Result<Link, String> {
+        let ips = net::resolve(host)?;
+        let ip = *ips.first().ok_or(format!("{host} has no IPv4 address"))?;
+        let fd = sys::tcp_connect(ip, port, 20_000);
+        if fd < 0 {
+            return Err(format!("could not connect to {host}:{port}: {}", net::errno_text(fd)));
+        }
+        Ok(Link { fd, host: host.to_string(), port, tls: None, roots: Vec::new(), buf: Vec::new(), started: SystemTime::now() })
+    }
+
+    /// Starts TLS on this socket (at once for IMAP, after STARTTLS for SMTP). The handshake
+    /// finishes during the next reads; writes before then wait inside the session.
+    fn start_tls(&mut self, roots_path: &str) -> Result<(), String> {
+        if !self.buf.is_empty() {
+            // Bytes the server sent before TLS could be read as if they came inside it.
+            return Err(format!("{} sent data before TLS started; not going on", self.host));
+        }
+        if net::now_secs() < tls::TIME_FLOOR as u64 {
+            let _ = net::sync_clock();
+        }
+        // shortcut: roots parsed per connection (ms), as in net::fetch_with.
+        self.roots = x509::parse_roots(&fs::read(roots_path).unwrap_or_default());
+        if self.roots.is_empty() {
+            return Err(format!("no root certificates in {roots_path}"));
+        }
+        let random = sys::random(96).ok_or("no randomness from the kernel (getrandom failed)".to_string())?;
+        let mut s = tls::stream(&self.host, &random, net::now_secs() as i64).map_err(|e| format!("TLS with {}: {e}", self.host))?;
+        let hello = s.output();
+        self.tls = Some(s);
+        self.raw_write(&hello)
+    }
+
+    fn raw_write(&mut self, b: &[u8]) -> Result<(), String> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        let w = sys::tcp_write(self.fd, b);
+        if w < 0 {
+            return Err(format!("could not send to {}:{}: {}", self.host, self.port, net::errno_text(w)));
+        }
+        Ok(())
+    }
+
+    /// Sends `b` (sealed when TLS is on) and starts the answer's deadline.
+    fn send(&mut self, b: &[u8]) -> Result<(), String> {
+        self.started = SystemTime::now();
+        let out = match self.tls.as_mut() {
+            Some(s) => {
+                s.write(b).map_err(|e| format!("TLS with {}: {e}", self.host))?;
+                s.output()
+            }
+            None => b.to_vec(),
+        };
+        self.raw_write(&out)
+    }
+
+    /// Reads once more into `buf`. Err on the deadline, EOF, or a TLS failure.
+    fn fill(&mut self) -> Result<(), String> {
+        loop {
+            let spent = self.started.elapsed().map(|d| d.as_millis()).unwrap_or(TOTAL_MS);
+            if spent >= TOTAL_MS {
+                return Err(format!("{}:{} sent no complete answer within {} s", self.host, self.port, TOTAL_MS / 1000));
+            }
+            let wait = (TOTAL_MS - spent).min(READ_MS as u128) as u32;
+            let got = match sys::tcp_recv(self.fd, wait) {
+                Ok(b) => b,
+                Err(-110) => continue,
+                Err(e) => return Err(format!("{}:{} broke off: {}", self.host, self.port, net::errno_text(e))),
+            };
+            if got.is_empty() {
+                return Err(format!("{}:{} closed the connection", self.host, self.port));
+            }
+            let s = match self.tls.as_mut() {
+                None => {
+                    self.buf.extend_from_slice(&got);
+                    return Ok(());
+                }
+                Some(s) => s,
+            };
+            let fed = s.feed(&got, &self.roots);
+            let out = s.output();
+            let closed = s.closed();
+            let _ = sys::tcp_write(self.fd, &out); // the handshake, queued writes, or the alert
+            match fed {
+                Err(e) => return Err(format!("TLS with {}: {e}", self.host)),
+                Ok(data) if data.is_empty() && closed => return Err(format!("{}:{} closed the connection", self.host, self.port)),
+                Ok(data) if data.is_empty() => {}
+                Ok(data) => {
+                    self.buf.extend_from_slice(&data);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn close(mut self) {
+        if let Some(s) = self.tls.as_mut() {
+            s.close();
+            let _ = sys::tcp_write(self.fd, &s.output());
+        }
+        sys::close(self.fd);
+    }
+
+    /// One IMAP response.
+    fn imap_response(&mut self) -> Result<Response, String> {
+        loop {
+            match imap::parse(&self.buf) {
+                Parse::Done(r, n) => {
+                    self.buf.drain(..n.min(self.buf.len()));
+                    return Ok(r);
+                }
+                Parse::Bad(why) => return Err(format!("bad answer from {}: {why}", self.host)),
+                Parse::More => self.fill()?,
+            }
+        }
+    }
+
+    /// One whole SMTP reply: its code and the text of each line (masked).
+    fn smtp_reply(&mut self) -> Result<(u16, Vec<String>), String> {
+        let mut lines: Vec<String> = Vec::new();
+        loop {
+            match smtp::reply(&self.buf) {
+                Some((code, last, n)) => {
+                    let line: Vec<u8> = self.buf.drain(..n.min(self.buf.len())).collect();
+                    if code == 0 {
+                        return Err(format!("bad answer from {}: {}", self.host, shown(&line)));
+                    }
+                    lines.push(shown(line.get(4..).unwrap_or(&[])));
+                    if last {
+                        return Ok((code, lines));
+                    }
+                }
+                None if self.buf.len() > MAX_REPLY => return Err(format!("bad answer from {}: a reply line over 64 KiB", self.host)),
+                None => self.fill()?,
+            }
+        }
+    }
+}
+
+/// An IMAP session with INBOX open read-only (EXAMINE: nothing is marked \Seen).
+pub struct Imap {
+    link: Link,
+    tag: u32,
+    pub exists: u32,
+}
+
+/// Logs in over TLS on `port` and opens INBOX read-only.
+pub fn imap_session(host: &str, port: u16, user: &str, pass: &str) -> Result<Imap, String> {
+    let mut link = Link::connect(host, port)?;
+    if let Err(e) = link.start_tls(net::ROOTS) {
+        link.close();
+        return Err(e);
+    }
+    let mut im = Imap::greet(link)?;
+    if let Err(e) = im.login(user, pass).and_then(|_| im.examine()) {
+        im.logout();
+        return Err(e);
+    }
+    Ok(im)
+}
+
+impl Imap {
+    /// Reads the server's greeting (`* OK`). Closes the link on failure.
+    pub fn greet(mut link: Link) -> Result<Imap, String> {
+        match link.imap_response() {
+            Ok(r) if r.tag == "*" && r.status() == "OK" => Ok(Imap { link, tag: 0, exists: 0 }),
+            Ok(r) => {
+                let host = link.host.clone();
+                link.close();
+                Err(format!("{host} did not greet: {}", shown(r.text.as_bytes())))
+            }
+            Err(e) => {
+                link.close();
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends one command; gives its untagged responses once it ends in OK.
+    /// Err with the server's text (masked) on NO, BAD or BYE; never the command itself.
+    fn run(&mut self, verb: &str, args: &[&str]) -> Result<Vec<Response>, String> {
+        self.tag = self.tag.saturating_add(1);
+        let tag = format!("a{}", self.tag);
+        let line = imap::cmd(&tag, verb, args).ok_or("a line break, NUL or non-ASCII character in the input".to_string())?;
+        self.link.send(&line)?;
+        let mut got: Vec<Response> = Vec::new();
+        loop {
+            let r = self.link.imap_response()?;
+            if r.tag == tag {
+                return if r.status() == "OK" { Ok(got) } else { Err(format!("{}: {}", self.link.host, shown(r.text.as_bytes()))) };
+            }
+            if r.tag == "*" && r.status() == "BYE" {
+                return Err(format!("{} closed the session: {}", self.link.host, shown(r.text.as_bytes())));
+            }
+            if r.tag == "+" {
+                return Err(format!("{} asked for more input", self.link.host));
+            }
+            got.push(r);
+        }
+    }
+
+    /// LOGIN; refused unless TLS is on (no password in the clear).
+    pub fn login(&mut self, user: &str, pass: &str) -> Result<(), String> {
+        if self.link.tls.is_none() {
+            return Err("refusing to log in without TLS".to_string());
+        }
+        self.run("LOGIN", &[user, pass]).map(|_| ())
+    }
+
+    /// EXAMINE INBOX; sets and gives `exists`.
+    pub fn examine(&mut self) -> Result<u32, String> {
+        let rs = self.run("EXAMINE", &["INBOX"])?;
+        for r in rs.iter() {
+            if let Some(n) = r.exists() {
+                self.exists = n;
+            }
+        }
+        Ok(self.exists)
+    }
+
+    /// The newest `n` messages' size and DATE/FROM/SUBJECT headers, newest first.
+    pub fn list(&mut self, n: u32) -> Result<Vec<Fetch>, String> {
+        let (lo, hi) = match imap::newest(self.exists, n) {
+            Some(r) => r,
+            None => return Ok(Vec::new()),
+        };
+        let rs = self.run(&format!("FETCH {lo}:{hi} (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT)])"), &[])?;
+        let mut out: Vec<Fetch> = rs.iter().filter_map(imap::fetch_item).filter(|f| f.seq >= lo && f.seq <= hi).collect();
+        out.sort_by(|a, b| b.seq.cmp(&a.seq));
+        out.dedup_by(|a, b| a.seq == b.seq);
+        Ok(out)
+    }
+
+    /// Message `seq`'s UID and size.
+    pub fn size(&mut self, seq: u32) -> Result<(u32, u32), String> {
+        if seq == 0 || seq > self.exists {
+            return Err(format!("no message {seq} (INBOX has {})", self.exists));
+        }
+        let rs = self.run(&format!("FETCH {seq} (UID RFC822.SIZE)"), &[])?;
+        for f in rs.iter().filter_map(imap::fetch_item) {
+            if f.seq == seq {
+                if let (Some(u), Some(s)) = (f.uid, f.size) {
+                    return Ok((u, s));
+                }
+            }
+        }
+        Err(format!("{} did not give message {seq}'s size", self.link.host))
+    }
+
+    /// The whole message with this UID (BODY.PEEK: it stays unread).
+    pub fn fetch(&mut self, uid: u32) -> Result<Vec<u8>, String> {
+        let rs = self.run(&format!("UID FETCH {uid} BODY.PEEK[]"), &[])?;
+        for f in rs.iter().filter_map(imap::fetch_item) {
+            if f.uid == Some(uid) && !f.data.is_empty() {
+                return Ok(f.data);
+            }
+        }
+        Err(format!("{} did not send the message", self.link.host))
+    }
+
+    /// LOGOUT (best effort), then TLS close and the socket.
+    pub fn logout(mut self) {
+        let _ = self.run("LOGOUT", &[]);
+        self.link.close();
+    }
+}
+
+/// True when an EHLO reply line offers `what` (e.g. "STARTTLS", or "AUTH" with "PLAIN").
+fn offers(lines: &[String], what: &str, arg: Option<&str>) -> bool {
+    lines.iter().any(|l| {
+        let mut w = l.split_whitespace();
+        w.next().map(|k| k.eq_ignore_ascii_case(what)).unwrap_or(false) && arg.map(|a| w.any(|x| x.eq_ignore_ascii_case(a))).unwrap_or(true)
+    })
+}
+
+/// One SMTP command; Err unless the reply's code is one of `ok`. `shown_cmd` names it in errors.
+fn smtp_step(link: &mut Link, line: &[u8], shown_cmd: &str, ok: &[u16]) -> Result<Vec<String>, String> {
+    link.send(line)?;
+    let (code, lines) = link.smtp_reply()?;
+    if !ok.contains(&code) {
+        return Err(format!("{} refused {shown_cmd}: {code} {}", link.host, lines.last().cloned().unwrap_or_default()));
+    }
+    Ok(lines)
+}
+
+/// Sends `message` (smtp::message's bytes) from `from` to `to`: EHLO, STARTTLS (refused
+/// when not offered), EHLO, AUTH PLAIN, MAIL, RCPT, DATA. Nothing secret leaves before TLS.
+pub fn smtp_send(host: &str, port: u16, user: &str, pass: &str, from: &str, to: &str, message: &[u8]) -> Result<(), String> {
+    if !smtp::address_ok(from) || !smtp::address_ok(to) {
+        return Err("not a plain mail address".to_string());
+    }
+    if message.len() > MAX_MESSAGE as usize {
+        return Err("the message is over 16 MiB".to_string());
+    }
+    let mut link = Link::connect(host, port)?;
+    let r = smtp_dialog(&mut link, user, pass, from, to, message);
+    if r.is_ok() {
+        let _ = smtp_step(&mut link, b"QUIT\r\n", "QUIT", &[221]);
+    }
+    link.close();
+    r
+}
+
+fn smtp_dialog(link: &mut Link, user: &str, pass: &str, from: &str, to: &str, message: &[u8]) -> Result<(), String> {
+    let (code, lines) = link.smtp_reply()?;
+    if code != 220 {
+        return Err(format!("{} did not greet: {code} {}", link.host, lines.last().cloned().unwrap_or_default()));
+    }
+    let caps = smtp_step(link, b"EHLO ais\r\n", "EHLO", &[250])?;
+    if !offers(&caps, "STARTTLS", None) {
+        return Err(format!("{} does not offer STARTTLS; not sending a password in the clear", link.host));
+    }
+    smtp_step(link, b"STARTTLS\r\n", "STARTTLS", &[220])?;
+    link.start_tls(net::ROOTS)?;
+    let caps = smtp_step(link, b"EHLO ais\r\n", "EHLO", &[250])?;
+    if !offers(&caps, "AUTH", Some("PLAIN")) {
+        return Err(format!("{} does not offer AUTH PLAIN", link.host));
+    }
+    smtp_step(link, format!("AUTH PLAIN {}\r\n", smtp::auth_plain(user, pass)).as_bytes(), "the login", &[235])?;
+    smtp_step(link, format!("MAIL FROM:<{from}>\r\n").as_bytes(), "the sender", &[250])?;
+    smtp_step(link, format!("RCPT TO:<{to}>\r\n").as_bytes(), "the recipient", &[250, 251])?;
+    smtp_step(link, b"DATA\r\n", "DATA", &[354])?;
+    let mut data = smtp::stuff(message);
+    data.extend_from_slice(b".\r\n");
+    smtp_step(link, &data, "the message", &[250])?;
+    Ok(())
+}
+
+/// `AIS_MAIL_PROBE`'s check, no login: the IMAP greeting and CAPABILITY over TLS, and SMTP
+/// EHLO, STARTTLS and EHLO again inside TLS; nothing else (no LOGOUT or QUIT). One line per step.
+pub fn probe(host: &str, imap_port: u16, smtp_port: u16, roots_path: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut link = Link::connect(host, imap_port)?;
+    link.start_tls(roots_path)?;
+    let mut im = Imap::greet(link)?;
+    let caps = im.run("CAPABILITY", &[])?;
+    out.push(format!("imap {imap_port}: {}", caps.first().map(|r| r.text.clone()).unwrap_or_default()));
+    im.link.close(); // no LOGOUT: the probe sends only CAPABILITY
+    let mut link = Link::connect(host, smtp_port)?;
+    let (code, _) = link.smtp_reply()?;
+    out.push(format!("smtp {smtp_port}: greeting {code}"));
+    let caps = smtp_step(&mut link, b"EHLO ais\r\n", "EHLO", &[250])?;
+    out.push(format!("smtp: STARTTLS offered: {}", offers(&caps, "STARTTLS", None)));
+    smtp_step(&mut link, b"STARTTLS\r\n", "STARTTLS", &[220])?;
+    link.start_tls(roots_path)?;
+    let caps = smtp_step(&mut link, b"EHLO ais\r\n", "EHLO", &[250])?;
+    out.push(format!("smtp: inside TLS, AUTH PLAIN offered: {}", offers(&caps, "AUTH", Some("PLAIN"))));
+    link.close();
+    Ok(out)
+}
