@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 27 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 30 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -115,9 +115,12 @@ rsh:/# exit
 | `src/sntp.rt`: SNTP (RFC 4330) | **Proven never to panic**: all 3 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sntp`. |
 | `src/tls13.rt`: TLS 1.3 client (RFC 8446) | **Proven never to panic**: all 67 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against the RFC 8448 trace, a synthetic server, live OpenSSL (all three suites, EC and RSA certificates) and a recorded trace. |
 | `src/tls12.rt`: TLS 1.2 client (RFC 5246, ECDHE with AES-GCM or ChaCha20-Poly1305, extended master secret required) | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against PRF vectors, a synthetic server (every refusal with its alert), live OpenSSL (all six suites) and a recorded trace. |
-| `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks. |
+| `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks; a streaming mode for mail (several writes on one session). |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
-| Other `src/*.rt` (27 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
+| `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
+| `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
+| Other `src/*.rt` (29 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 40 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
@@ -221,6 +224,52 @@ prints a login link and QR code; approve it from a signed-in device. The machine
 `ping HOST`, `down`, `logout`. AIS keeps its own DNS (`--accept-dns=false`) and has no firewall (`--netfilter-mode=off`).
 
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
+
+## Mail
+
+Email over AIS's own TLS client (`src/mailnet.rt`): IMAP on port 993 (implicit TLS) to read, SMTP on port 587
+with STARTTLS to send. There is no plaintext login: a server that does not offer STARTTLS is refused, and so is
+one that sends anything between its STARTTLS answer and the TLS handshake. Certificates are checked as for
+`ais net get` (`/etc/ais/roots.der`, host name, clock floor).
+
+- `ais mail setup` asks for the server and your address at the console, then the password on the phone page
+  (QR code, like `ais secret add`; `--tailscale` serves it on the tailnet). The password is sealed in the vault
+  as secret `mail` and never shown; then a test login says `mail: logged in to HOST as USER; INBOX has N messages`.
+  The settings are `mail_host`, `mail_user`, `mail_imap_port` (993) and `mail_smtp_port` (587) in ais.conf.
+- `ais mail` lists the newest 20 messages in INBOX, newest first: `N  DATE  FROM  SUBJECT`. N is the message's
+  sequence number; it changes when the mailbox does. INBOX is opened read-only (EXAMINE, BODY.PEEK), so reading
+  never marks a message seen.
+- `ais mail read N` shows From, To, Date and Subject, the text (the text/plain part, else the HTML with its tags
+  removed), wrapped to the screen, then `attachments:` lines `K  NAME  SIZE  TYPE`. A message over 16 MiB is refused.
+  Only the first 256 KiB of the text is shown, with a line saying how much more there is.
+- `ais mail save N K PATH [--replace]` writes attachment K like `write` (journaled: `undo` reverts it), never onto
+  a secret path.
+- `ais mail send TO` asks `Subject:`, opens the editor for the body (^S done, ^Q cancels, asking first once something is typed; an empty body is not
+  sent), shows the message and asks `Send? (yes/no)`. It goes out as plain UTF-8 text (quoted-printable), and a
+  line goes to receipts.log (recipient, Message-ID, size, sha256; never the body). `--subject TEXT --body TEXT`
+  gives both without asking (everything after `--body` is the body; `--subject` or `--body` twice is an error);
+  that is how the Agent sends, after Control approves the command, which shows To, Subject and Body on lines of
+  their own. Such a line is not kept in `/vault/history`.
+
+For the Agent: `ais mail` and `ais mail read N` are reads, and what they print reaches the model between
+`[untrusted email follows NONCE]` and `[end of untrusted email NONCE]` (a fresh random NONCE each time; the output
+is clipped inside them, and in a mail that looks like a marker every bracket becomes a parenthesis);
+`ais mail save` is classed like `write`;
+`ais mail send` is irreversible (Control approves); `ais mail setup` is refused. The station's Terminal refuses
+`ais mail setup` and `ais mail send`. The papertrail keeps `ais mail send TO` without the subject or body, also
+inside another command (`ais discretion ais mail send ..`).
+Message text from the server is untrusted: control characters, and zero-width and bidi format characters, show as
+`?`. A server's answer is held to limits (64 KiB lines, 17 MiB a response, 1,000 untagged responses a command,
+100 lines and 64 KiB an SMTP reply); past one the command fails with `server sent too much`. The list fetches at
+most 8 KiB of each message's headers, and a message the server gives nothing for shows as `(unreadable)`.
+A password with 8-bit or control characters is sent as an IMAP literal: `{n+}` when the server lists LITERAL+,
+else `{n}`, waiting for the server's `+` before the rest.
+
+The parsers are proven never to panic (`mime.rt`, `imap.rt`, `smtp.rt`, table above) and tested on the host,
+the protocol steps against scripted servers (`tests/mailnet_test.rs`). `AIS_MAIL_PROBE=1 bash tests/run.sh mailnet`
+checks a real server from the build host without logging in: TLS handshake and CAPABILITY on 993, EHLO and
+STARTTLS on 587 (mail.2gooddogs.com). **Not yet run on hardware:** no login, read or send has been tried from
+the booted image.
 
 ## Intelligence Link (Claude, OpenAI, Grok, Ollama, custom)
 

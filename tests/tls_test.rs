@@ -228,3 +228,58 @@ fn tls12_server_hello_without_ems_fails_at_once() {
     assert_eq!(s.output(), vec![21, 3, 3, 0, 2, 2, 40]);
     assert_eq!(s.feed(&[], &[]).err().unwrap(), e);
 }
+
+/// Streaming mode: writes before the handshake wait for Connected and go out exactly as
+/// start()'s request does (the recorded trace replays byte for byte); later writes go at once.
+#[test]
+fn stream_queues_writes_until_connected() {
+    let (_, lines, r) = load();
+    let t = include_str!("data/tls/trace_ec_aes128.txt");
+    let field = |k: &str| -> &str { t.lines().find_map(|l| l.strip_prefix(&format!("{k} "))).unwrap() };
+    let mut rnd = unhex(field("random"));
+    rnd.extend(unhex(field("session_id")));
+    rnd.extend(unhex(field("private")));
+    let mut s = tls::stream(field("host"), &rnd, field("now").parse().unwrap()).unwrap();
+    assert!(!s.connected());
+    s.write(&REQUEST[..4]).unwrap();
+    s.write(&REQUEST[4..]).unwrap();
+    let roots = roots();
+    let mut app = Vec::new();
+    let mut i = 0;
+    let mut after = 0;
+    while i < lines.len() {
+        let (d, b) = &lines[i];
+        if *d == 's' {
+            app.extend(s.feed(b, &roots).unwrap());
+            i += 1;
+            let out = s.output();
+            if !out.is_empty() {
+                assert_eq!(lines[i], ('c', out), "line {i}");
+                i += 1;
+            }
+            if s.connected() && after == 0 && !s.closed() {
+                // Connected: a write now is sealed at once (one application_data record).
+                s.write(b"more").unwrap();
+                let rec = s.output();
+                assert_eq!(rec.first(), Some(&23u8));
+                after = rec.len();
+            }
+        } else if i == 0 {
+            assert_eq!(*b, s.output(), "line {i}");
+            i += 1;
+        } else {
+            break; // the client's close in the trace: not part of this test
+        }
+    }
+    assert_eq!(after, 5 + 4 + 1 + 16);
+    assert_eq!(app, r);
+    assert!(s.write(b"x").is_err() || !s.closed());
+}
+
+#[test]
+fn stream_refuses_what_start_refuses() {
+    assert!(tls::stream("example.com", &[7u8; 96], tls::TIME_FLOOR - 1).err().unwrap().contains("clock"));
+    assert!(tls::stream("1.2.3.4", &[7u8; 96], tls::TIME_FLOOR).is_err());
+    let mut s = tls::stream("example.com", &[7u8; 96], tls::TIME_FLOOR).unwrap();
+    assert_eq!(s.output().first(), Some(&22u8));
+}

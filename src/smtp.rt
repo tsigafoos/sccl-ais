@@ -1,0 +1,285 @@
+//! SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME).
+//! Pure: no I/O.
+
+/// One reply line at the start of `buf`: its code, whether it is the reply's last line
+/// (`250 x`, not `250-x`), and its length with the line end. None until a whole line is
+/// there. A line that is not `NNN`, `NNN text` or `NNN-text` gives code 0.
+#[never_panics]
+pub fn reply(buf: &[u8]) -> Option<(u16, bool, usize)> {
+    let nl = buf.iter().position(|&c| c == b'\n')?;
+    let len = nl.checked_add(1)?;
+    let raw = buf.get(..nl)?;
+    let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let mut code: u16 = 0;
+    for i in 0..3 {
+        match line.get(i) {
+            Some(&c) if c.is_ascii_digit() => code = code.saturating_mul(10).saturating_add(u16::from(c.wrapping_sub(b'0'))),
+            _ => return Some((0, true, len)),
+        }
+    }
+    match line.get(3) {
+        None | Some(&b' ') => Some((code, true, len)),
+        Some(&b'-') => Some((code, false, len)),
+        _ => Some((0, true, len)),
+    }
+}
+
+/// The lines of `body` (split at LF, one CR before it dropped); no last empty line.
+#[never_panics]
+fn lines(body: &[u8]) -> Vec<&[u8]> {
+    let mut out: Vec<&[u8]> = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (line, next) = match rest.iter().position(|&c| c == b'\n') {
+            Some(i) => (rest.get(..i).unwrap_or(&[]), rest.get(i.saturating_add(1)..).unwrap_or(&[])),
+            None => (rest, &[][..]),
+        };
+        out.push(line.strip_suffix(b"\r").unwrap_or(line));
+        rest = next;
+    }
+    out
+}
+
+/// DATA bytes: every line ends in CRLF and a line starting with `.` gets one more `.`.
+/// The caller sends `.\r\n` after it.
+#[never_panics]
+pub fn stuff(body: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for l in lines(body) {
+        if l.first() == Some(&b'.') {
+            out.push(b'.');
+        }
+        out.extend_from_slice(l);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[never_panics]
+fn b64_char(v: u32) -> char {
+    char::from(B64.get((v & 63) as usize).copied().unwrap_or(b'A'))
+}
+
+#[never_panics]
+pub fn b64_encode(b: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let x = chunk.first().copied().map(u32::from).unwrap_or(0);
+        let y = chunk.get(1).copied().map(u32::from);
+        let z = chunk.get(2).copied().map(u32::from);
+        let n = x << 16 | y.unwrap_or(0) << 8 | z.unwrap_or(0);
+        out.push(b64_char(n >> 18));
+        out.push(b64_char(n >> 12));
+        out.push(if y.is_some() { b64_char(n >> 6) } else { '=' });
+        out.push(if z.is_some() { b64_char(n) } else { '=' });
+    }
+    out
+}
+
+/// The AUTH PLAIN argument: base64 of NUL user NUL password.
+#[never_panics]
+pub fn auth_plain(user: &str, pass: &str) -> String {
+    let mut b: Vec<u8> = vec![0];
+    b.extend_from_slice(user.as_bytes());
+    b.push(0);
+    b.extend_from_slice(pass.as_bytes());
+    b64_encode(&b)
+}
+
+/// `local@domain`: printable ASCII without spaces or `<>()[],;:"\`, one `@`, both sides
+/// non-empty, at most 254 bytes. Safe inside `MAIL FROM:<...>` and a header.
+#[never_panics]
+pub fn address_ok(a: &str) -> bool {
+    if a.is_empty() || a.len() > 254 {
+        return false;
+    }
+    let mut at: usize = 0;
+    for c in a.bytes() {
+        if c <= b' ' || c >= 0x7f || b"<>()[],;:\"\\".contains(&c) {
+            return false;
+        }
+        if c == b'@' {
+            at = at.saturating_add(1);
+        }
+    }
+    at == 1 && !a.starts_with('@') && !a.ends_with('@')
+}
+
+/// A header value after `Name: ` (`name_len` bytes). Printable ASCII is folded at spaces so
+/// lines keep to 78 characters where they can (RFC 5322); a word that would make a line over
+/// 998, or any other byte, gives RFC 2047 base64 words of at most 30 bytes, one per line.
+#[never_panics]
+fn header_value(name_len: usize, s: &str) -> String {
+    if s.bytes().all(|c| c >= b' ' && c < 0x7f) {
+        let mut out = String::new();
+        let mut col = name_len.saturating_add(2);
+        let mut fits = true;
+        for (i, w) in s.split(' ').enumerate() {
+            if i > 0 {
+                // Fold only before a word: a continuation line is never only whitespace.
+                if !w.is_empty() && col.saturating_add(1).saturating_add(w.len()) > 78 {
+                    out.push_str("\r\n ");
+                    col = 1;
+                } else {
+                    out.push(' ');
+                    col = col.saturating_add(1);
+                }
+            }
+            out.push_str(w);
+            col = col.saturating_add(w.len());
+            if col > 998 {
+                fits = false;
+            }
+        }
+        if fits {
+            return out;
+        }
+    }
+    let mut out = String::new();
+    let mut chunk = String::new();
+    for c in s.chars() {
+        if chunk.len().saturating_add(c.len_utf8()) > 30 {
+            word(&mut out, &chunk);
+            chunk.clear();
+        }
+        chunk.push(c);
+    }
+    if !chunk.is_empty() {
+        word(&mut out, &chunk);
+    }
+    out
+}
+
+#[never_panics]
+fn word(out: &mut String, chunk: &str) {
+    if !out.is_empty() {
+        out.push_str("\r\n ");
+    }
+    out.push_str("=?utf-8?B?");
+    out.push_str(&b64_encode(chunk.as_bytes()));
+    out.push_str("?=");
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Quoted-printable body: CRLF lines of at most 76 bytes (soft breaks), `=`, 8-bit and
+/// control bytes and a blank at a line end as `=XX`.
+#[never_panics]
+fn qp_encode(body: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for l in lines(body) {
+        let mut col: usize = 0;
+        let n = l.len();
+        for (i, &c) in l.iter().enumerate() {
+            let last = i.saturating_add(1) == n;
+            let plain = (c > b' ' && c < 0x7f && c != b'=') || ((c == b' ' || c == b'\t') && !last);
+            let width: usize = if plain { 1 } else { 3 };
+            if col.saturating_add(width) > 75 {
+                out.extend_from_slice(b"=\r\n");
+                col = 0;
+            }
+            if plain {
+                out.push(c);
+            } else {
+                out.push(b'=');
+                out.push(HEX.get(usize::from(c >> 4)).copied().unwrap_or(b'0'));
+                out.push(HEX.get(usize::from(c & 15)).copied().unwrap_or(b'0'));
+            }
+            col = col.saturating_add(width);
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// True when `s` holds a CR, LF or other control byte (a header injection).
+#[never_panics]
+fn controls(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+/// The message to send: plain text, utf-8, quoted-printable, not yet dot-stuffed.
+/// Empty when an address is not `address_ok` or any header value holds a control byte.
+#[never_panics]
+pub fn message(from: &str, to: &str, subject: &str, body: &str, date: &str, id: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if !address_ok(from) || !address_ok(to) || controls(subject) || controls(date) || controls(id) {
+        return out;
+    }
+    let head = [("From", from), ("To", to), ("Subject", subject), ("Date", date), ("Message-ID", id)];
+    for (k, v) in head.iter() {
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(header_value(k.len(), v).as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
+    out.extend_from_slice(&qp_encode(body.as_bytes()));
+    out
+}
+
+const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// A Date header value for Unix seconds, in UTC: `Tue, 22 Dec 2026 10:00:00 +0000`.
+#[never_panics]
+pub fn date(secs: u64) -> String {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    // Civil date from days since 1970-01-01 (H. Hinnant's algorithm, eras of 400 years).
+    let z = days.saturating_add(719_468);
+    let era = z / 146_097;
+    let doe = z.saturating_sub(era.saturating_mul(146_097));
+    let yoe = doe.saturating_sub(doe / 1460).saturating_add(doe / 36_524).saturating_sub(doe / 146_096) / 365;
+    let doy = doe.saturating_sub(yoe.saturating_mul(365).saturating_add(yoe / 4).saturating_sub(yoe / 100));
+    let mp = doy.saturating_mul(5).saturating_add(2) / 153;
+    let d = doy.saturating_sub(mp.saturating_mul(153).saturating_add(2) / 5).saturating_add(1);
+    let m = if mp < 10 { mp.saturating_add(3) } else { mp.saturating_sub(9) };
+    let y = yoe.saturating_add(era.saturating_mul(400)).saturating_add(if m <= 2 { 1 } else { 0 });
+    let wd = DAYS.get((days % 7) as usize).copied().unwrap_or("Thu");
+    let mon = MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+    format!("{wd}, {d} {mon} {y} {:02}:{:02}:{:02} +0000", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// `ais mail send TO [--subject WORDS..] --body WORDS..`: everything after `--body` is the
+/// body, words starting with `--` too. Ok(None) when neither is given (ask at the console).
+/// Err for anything before --body but one --subject, for --subject without --body, and for
+/// --subject or --body given twice.
+#[never_panics]
+pub fn send_args(args: &[&str]) -> Result<Option<(String, String)>, String> {
+    let rest = args.get(3..).unwrap_or(&[]);
+    let at = match rest.iter().position(|w| *w == "--body") {
+        Some(i) => i,
+        None if rest.is_empty() => return Ok(None),
+        None => return Err("give --body TEXT as well (or neither, to be asked at the console)".to_string()),
+    };
+    let head = rest.get(..at).unwrap_or(&[]);
+    let body = rest.get(at.saturating_add(1)..).unwrap_or(&[]);
+    if body.contains(&"--body") {
+        return Err("--body is given twice".to_string());
+    }
+    let subject = match head.split_first() {
+        None => &[][..],
+        Some((first, words)) if *first == "--subject" => words,
+        Some((first, _)) => return Err(format!("{first}: not an option of ais mail send (--subject TEXT --body TEXT)")),
+    };
+    if subject.contains(&"--subject") {
+        return Err("--subject is given twice".to_string());
+    }
+    Ok(Some((spaced(subject), spaced(body))))
+}
+
+/// Words joined by single spaces.
+#[never_panics]
+fn spaced(words: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}

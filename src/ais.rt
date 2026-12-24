@@ -10,6 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::inspect;
 use crate::skills;
 use crate::link;
+use crate::mailnet;
+use crate::mime;
+use crate::smtp;
+use crate::tls;
 use crate::pair;
 use crate::provider;
 use crate::qr;
@@ -538,8 +542,24 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     let (class, d) = policy::decide_pipe(words, ctx, exists, installed);
     let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
     // The full command (URL included) heads the report Control approves; control bytes shown as '.'.
-    let shown: String = words.join(" ").chars().map(|c| if c.is_control() { '.' } else { c }).collect();
-    let mut lines = vec![("Command", shown)];
+    // A mail send shows its recipient, subject and body on lines of their own instead.
+    let shown: String = policy::logged(words).chars().map(|c| if c.is_control() { '.' } else { c }).collect();
+    let mut lines = vec![("Command", mime::shown(&shown))];
+    if let Some(i) = policy::mail_send_at(words) {
+        let rest = words.get(i..).unwrap_or(&[]);
+        lines.push(("To", mime::shown(rest.get(2).copied().unwrap_or(""))));
+        match smtp::send_args(rest) {
+            Ok(Some((subject, body))) => {
+                lines.push(("Subject", mime::shown(&subject)));
+                // Each body line on its own report line, under the first.
+                let indent = format!("\n{:24}", "");
+                let body: Vec<String> = body.lines().map(mime::shown).collect();
+                lines.push(("Body", body.join(&indent)));
+            }
+            Ok(None) => {}
+            Err(e) => lines.push(("Arguments", e)),
+        }
+    }
     lines.extend(policy::report(class, ctx, mission.as_deref()));
     (d, policy::render(&lines))
 }
@@ -559,7 +579,7 @@ pub fn log(actor: &str, words: &[&str], disposition: &str, status: &str) {
     let mission = missions::active(vault::ROOT).map(|m| m.id).unwrap_or_default();
     let _ = trail::append(&trail_path(), &Entry {
         time: now(), actor: actor.to_string(), mission, disposition: disposition.to_string(),
-        status: status.to_string(), command: words.join(" "),
+        status: status.to_string(), command: policy::logged(words),
     });
 }
 
@@ -1542,12 +1562,197 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
     link_verify()
 }
 
+/// The mail settings (ais.conf) and the password (sealed secret `mail`).
+struct MailConf {
+    host: String,
+    user: String,
+    imap: u16,
+    smtp: u16,
+}
+
+fn mail_conf() -> Result<(MailConf, String), String> {
+    let c = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+    let get = |k: &str| c.get(k).cloned().unwrap_or_default();
+    let port = |k: &str, d: u16| get(k).parse().unwrap_or(d);
+    let conf = MailConf { host: get("mail_host"), user: get("mail_user"), imap: port("mail_imap_port", 993), smtp: port("mail_smtp_port", 587) };
+    match secret("mail") {
+        Some(pass) if !conf.host.is_empty() && !conf.user.is_empty() => Ok((conf, pass)),
+        _ => Err("mail is not set up; run: ais mail setup".to_string()),
+    }
+}
+
+const MAIL_USAGE: &str = "usage: ais mail | setup | read N | save N K PATH [--replace] | send TO [--subject TEXT --body TEXT]";
+
+/// `ais mail`: the newest 20 in INBOX; `setup`; `read N`; `save N K PATH [--replace]`; `send TO`.
+/// INBOX is opened read-only (EXAMINE, BODY.PEEK): reading never marks a message seen.
+/// `compose` is main.rt's editor for a body typed at the console (None: cancelled).
+pub fn mail_cmd(args: &[&str], journal: &mut undo::Journal, compose: fn() -> Option<String>) -> Result<(), String> {
+    let width = sys::columns().max(20);
+    match args.get(1).copied() {
+        Some("setup") => mail_setup(args),
+        None => {
+            let (c, pass) = mail_conf()?;
+            let mut im = mailnet::imap_session(&c.host, c.imap, &c.user, &pass)?;
+            let list = im.list(20);
+            let total = im.exists;
+            im.logout();
+            let list = list?;
+            if list.is_empty() {
+                println!("INBOX is empty.");
+            }
+            for f in list.iter() {
+                println!("{}", mime::row(f.seq, &f.data, width));
+            }
+            if total > 20 {
+                println!("(newest 20 of {total}; read one with: ais mail read N)");
+            }
+            Ok(())
+        }
+        Some("read") => {
+            let (_, raw) = mail_fetch(args.get(2).copied())?;
+            print!("{}", mime::render(&raw, width));
+            Ok(())
+        }
+        Some("save") => mail_save(args, journal),
+        Some("send") => mail_send(args, compose),
+        Some(_) => Err(MAIL_USAGE.to_string()),
+    }
+}
+
+/// Message N in full, after its size is checked (at most 16 MiB).
+fn mail_fetch(n: Option<&str>) -> Result<(u32, Vec<u8>), String> {
+    let n: u32 = n.and_then(|s| s.parse().ok()).filter(|n| *n > 0).ok_or("say which message: N from the list (ais mail)")?;
+    let (c, pass) = mail_conf()?;
+    let mut im = mailnet::imap_session(&c.host, c.imap, &c.user, &pass)?;
+    let r = mail_fetch_in(&mut im, n);
+    im.logout();
+    r.map(|raw| (n, raw))
+}
+
+fn mail_fetch_in(im: &mut mailnet::Imap, n: u32) -> Result<Vec<u8>, String> {
+    let (uid, size) = im.size(n)?;
+    if size > mailnet::MAX_MESSAGE {
+        return Err(format!("message {n} is {}; at most 16 MiB", mime::size_text(size as usize)));
+    }
+    im.fetch(uid)
+}
+
+/// `ais mail save N K PATH [--replace]`: attachment K of message N, written like `write`
+/// (journaled: undo reverts it). Never onto a secret path; an existing PATH needs --replace.
+fn mail_save(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
+    let usage = "usage: ais mail save N K PATH [--replace]  (K from the attachments: ais mail read N)";
+    let k: usize = args.get(3).and_then(|s| s.parse().ok()).filter(|k| *k > 0).ok_or(usage)?;
+    let path = args.get(4).copied().filter(|p| !p.starts_with("--")).ok_or(usage)?;
+    if undo::secret_path(path) {
+        return Err(format!("{path} is a secret path; not saved there"));
+    }
+    if fs::symlink_metadata(path).is_ok() && !args.contains(&"--replace") {
+        return Err(format!("{path} exists; add --replace to overwrite it"));
+    }
+    let (n, raw) = mail_fetch(args.get(2).copied())?;
+    let atts = mime::attachments(&raw);
+    let p = atts.get(k - 1).ok_or(format!("message {n} has {} attachment(s)", atts.len()))?;
+    let bytes = mime::decoded(&raw, p);
+    if bytes.len() > mailnet::MAX_MESSAGE as usize {
+        return Err("the attachment is over 16 MiB".to_string());
+    }
+    let change = journal.save_bytes(path, &bytes)?;
+    journal.push(format!("ais mail save {n} {k} {path} ({} bytes)", bytes.len()), vec![change]);
+    println!("saved {} ({}) to {path} (undo reverts)", mime::shown(&p.name), mime::size_text(bytes.len()));
+    Ok(())
+}
+
+/// `ais mail send TO`: asks `Subject:`, opens the editor for the body (empty: not sent), shows
+/// both and asks `Send? (yes/no)`. With `--subject TEXT --body TEXT` (the Agent's way, after
+/// Control approved the command that shows them) it does not ask. Files a receipt, never the body.
+fn mail_send(args: &[&str], compose: fn() -> Option<String>) -> Result<(), String> {
+    let to = args.get(2).copied().filter(|a| !a.starts_with("--")).ok_or(MAIL_USAGE)?;
+    if !smtp::address_ok(to) {
+        return Err(format!("{}: not a plain mail address (name@domain)", mime::shown(to)));
+    }
+    let (c, pass) = mail_conf()?;
+    let parsed = smtp::send_args(args)?;
+    let given = parsed.is_some();
+    let (subject, body) = match parsed {
+        Some(sb) => sb,
+        None => {
+            print!("Subject: ");
+            let _ = io::stdout().flush();
+            let s = read_line();
+            (s, compose().unwrap_or_default())
+        }
+    };
+    if body.trim().is_empty() {
+        println!("Empty body: not sent.");
+        return Ok(());
+    }
+    if subject.chars().any(|ch| ch.is_control()) {
+        return Err("the subject must be one line".to_string());
+    }
+    let width = sys::columns().max(20);
+    print!("{}", mime::wrap(&format!("From:    {}\nTo:      {to}\nSubject: {subject}\n\n{}\n", c.user, body.trim_end()), width));
+    println!();
+    if !given {
+        print!("Send? (yes/no) ");
+        let _ = io::stdout().flush();
+        if read_line().trim() != "yes" {
+            println!("Not sent.");
+            return Ok(());
+        }
+    }
+    let t = now();
+    let domain = c.user.rsplit('@').next().unwrap_or("ais");
+    let id = format!("<{t}.{}@{domain}>", random_token()?);
+    let msg = smtp::message(&c.user, to, &subject, &body, &smtp::date(t), &id);
+    if msg.is_empty() {
+        return Err("not a message that can be sent (check the addresses and subject)".to_string());
+    }
+    mailnet::smtp_send(&c.host, c.smtp, &c.user, &pass, &c.user, to, &msg)?;
+    println!("sent to {to}");
+    if fs::metadata(vault::ROOT).map(|m| m.is_dir()).unwrap_or(false) {
+        let path = format!("{}/receipts.log", vault::ROOT);
+        let mut all = fs::read_to_string(&path).unwrap_or_default();
+        let sum = seal::hex(&seal::sha256(&msg));
+        all.push_str(&format!("{}T{}Z mail to={to} id={id} bytes={} sha256={sum}\n", zones::ymd(t as i64), trail::hhmm(t), msg.len()));
+        vault::write_atomic(&path, &all)?;
+    }
+    Ok(())
+}
+
+/// `ais mail setup`: host and user at the console, the password on the phone page (into the
+/// vault, never shown), then a test login.
+fn mail_setup(args: &[&str]) -> Result<(), String> {
+    vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+    print!("Mail server (IMAP and SMTP host): ");
+    let _ = io::stdout().flush();
+    let typed = read_line();
+    let host = tls::sni_host(typed.trim()).map_err(|_| format!("{}: not a host name", mime::shown(typed.trim())))?;
+    print!("Mail user (your address): ");
+    let _ = io::stdout().flush();
+    let user = read_line().trim().to_string();
+    if !smtp::address_ok(&user) {
+        return Err(format!("{}: not a plain mail address (name@domain)", mime::shown(&user)));
+    }
+    println!("Now the password, on your phone: it goes into the vault and is never shown.");
+    let pass = ask_phone("mail", args.contains(&"--tailscale"))?;
+    save_secret("mail", &pass)?;
+    set_conf("mail_host", &host)?;
+    set_conf("mail_user", &user)?;
+    log("controller", &["ais", "mail", "setup"], "SEALED", "0");
+    let (c, pass) = mail_conf()?;
+    let im = mailnet::imap_session(&c.host, c.imap, &c.user, &pass)
+        .map_err(|e| format!("mail: {e} (settings kept; run ais mail setup again to change them)"))?;
+    println!("mail: logged in to {host} as {user}; INBOX has {} messages", im.exists);
+    im.logout();
+    Ok(())
+}
+
 /// `ais SUBCOMMAND ..` (everything but `act`, which main.rt runs through the gate).
 /// Every `ais` subcommand: the arms of `command` below, plus `act` and `ask`, which main.rt
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "trace", "papertrail",
-    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "reset"];
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");

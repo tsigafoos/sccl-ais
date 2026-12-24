@@ -133,6 +133,14 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("link") if matches!(args.get(1).copied(), None | Some("status")) => Class::Observe,
             // Listing secret names is fine; adding or forgetting one is Control's.
             Some("secret") if matches!(args.get(1).copied(), None | Some("list")) => Class::Observe,
+            // Mail: listing and reading only read (INBOX is opened read-only); saving an attachment is
+            // journaled like `write`; sending cannot be called back; setup is the Controller's.
+            Some("mail") => match args.get(1).copied() {
+                None | Some("read") => Class::Observe,
+                Some("save") => match args.get(4) { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown },
+                Some("send") => Class::Irreversible,
+                Some(_) => Class::Unknown,
+            },
             Some("ask") => Class::Unknown, // the Agent does not ask itself
             // Looking at skills is fine; installing, removing or restocking them is Control's.
             Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
@@ -221,4 +229,68 @@ pub fn render(lines: &[(&'static str, String)]) -> String {
         out.push_str(&format!("{k:<22}: {v}\n"));
     }
     out
+}
+
+/// `ais mail` or `ais mail read N`: output that is a stranger's text.
+pub fn is_mail_read(words: &[&str]) -> bool {
+    words.get(..2) == Some(&["ais", "mail"][..]) && matches!(words.get(2).copied(), None | Some("read"))
+}
+
+/// Invisible format characters (Cf) a marker could be hidden with.
+fn format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// True when `s` holds something like a marker: compared without case, format characters or whitespace.
+fn marker_like(s: &str) -> bool {
+    let mut norm = String::new();
+    for c in s.chars() {
+        if !format_char(c) && !c.is_whitespace() {
+            norm.extend(c.to_lowercase());
+        }
+    }
+    norm.contains("untrustedemail")
+}
+
+/// What the Agent is told a command printed: `ais mail` and `ais mail read N` output is from
+/// strangers, so it goes between markers holding `nonce` (fresh per action, so mail cannot
+/// forge them); in mail that looks like a marker every bracket becomes a parenthesis. The
+/// caller clips `out` first, so the end marker is never cut off. Anything else as it is.
+pub fn untrusted(words: &[&str], out: &str, nonce: &str) -> String {
+    if !is_mail_read(words) {
+        return out.to_string();
+    }
+    let inner = if marker_like(out) { out.replace('[', "(").replace(']', ")") } else { out.to_string() };
+    let nl = if inner.is_empty() || inner.ends_with('\n') { "" } else { "\n" };
+    format!("[untrusted email follows {nonce}]\n{inner}{nl}[end of untrusted email {nonce}]\n")
+}
+
+/// Where `mail` stands when `words` is a mail send: `ais mail send ..` (1), or that command
+/// after `ais discretion` or `ais act` (3). None for any other command, whatever it holds.
+pub fn mail_send_at(words: &[&str]) -> Option<usize> {
+    let send = |at: usize| words.get(at..at + 3) == Some(&["ais", "mail", "send"][..]);
+    if send(0) {
+        return Some(1);
+    }
+    if matches!(words.get(..2), Some(["ais", "discretion"]) | Some(["ais", "act"])) && send(2) {
+        return Some(3);
+    }
+    None
+}
+
+/// A command as the papertrail keeps it: a mail send (`ais mail send ..`, or inside
+/// `ais discretion` / `ais act`) only up to its recipient; anything else in full.
+pub fn logged(words: &[&str]) -> String {
+    if let Some(i) = mail_send_at(words) {
+        let to = words.get(i + 2).filter(|w| !w.starts_with("--")).map_or(0, |_| 1);
+        return words[..i + 2 + to].join(" ");
+    }
+    words.join(" ")
+}
+
+/// Whether a typed line may be kept in /vault/history: not a mail send with its subject or body.
+pub fn history_ok(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    logged(&words) == words.join(" ")
 }
