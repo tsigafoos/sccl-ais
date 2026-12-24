@@ -225,7 +225,7 @@ fn imap_conversation_without_tls() {
     assert_eq!(im.fetch(23).unwrap_err(), "localhost: NO [NONEXISTENT] gone?");
     assert_eq!(im.fetch(24).unwrap_err(), "localhost closed the session: BYE bye");
     assert_eq!(written(), "a1 EXAMINE \"INBOX\"\r\n\
-        a2 FETCH 1:3 (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT)])\r\n\
+        a2 FETCH 1:3 (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT)]<0.8192>)\r\n\
         a3 FETCH 2 (UID RFC822.SIZE)\r\n\
         a4 UID FETCH 22 BODY.PEEK[]\r\n\
         a5 UID FETCH 23 BODY.PEEK[]\r\n\
@@ -267,4 +267,43 @@ fn probe_mail_server() {
         eprintln!("probe: {l}");
     }
     assert!(lines.iter().any(|l| l == "smtp: STARTTLS offered: true"));
+}
+
+#[test]
+fn list_shows_a_missing_message_as_unreadable() {
+    script(&[
+        b"* OK ready\r\n",
+        b"* 3 EXISTS\r\na1 OK done\r\n",
+        b"* 3 FETCH (RFC822.SIZE 70 BODY[HEADER.FIELDS (DATE FROM SUBJECT)]<0> {12}\r\nSubject: c\r\n)\r\n* 1 FETCH (RFC822.SIZE 9)\r\na2 OK done\r\n",
+    ]);
+    let mut im = mailnet::Imap::greet(mailnet::Link::connect("localhost", 143).unwrap()).unwrap();
+    im.examine().unwrap();
+    let l = im.list(20).unwrap();
+    assert_eq!(l.iter().map(|f| f.seq).collect::<Vec<_>>(), vec![3, 2, 1]);
+    assert!(l[1].data.is_empty() && l[2].data.is_empty());
+    assert_eq!(mime::row(l[1].seq, &l[1].data, 80), "   2  (unreadable)");
+}
+
+#[test]
+fn hostile_servers_hit_limits() {
+    // 101 reply lines.
+    let many = "250-x\r\n".repeat(100) + "250 x\r\n";
+    script(&[b"220 hi\r\n", many.as_bytes()]);
+    assert_eq!(mailnet::smtp_send("localhost", 587, "u@x.y", PW, "u@x.y", "d@e.f", b"b").unwrap_err(), "server sent too much");
+    // A reply over 64 KiB in all.
+    let long = "250-".to_string() + &"x".repeat(40_000) + "\r\n250-" + &"y".repeat(40_000) + "\r\n250 z\r\n";
+    script(&[b"220 hi\r\n", long.as_bytes()]);
+    assert_eq!(mailnet::smtp_send("localhost", 587, "u@x.y", PW, "u@x.y", "d@e.f", b"b").unwrap_err(), "server sent too much");
+    // Untagged responses without end.
+    let flood = "* OK x\r\n".repeat(1001);
+    script(&[b"* OK ready\r\n", flood.as_bytes()]);
+    let mut im = mailnet::Imap::greet(mailnet::Link::connect("localhost", 143).unwrap()).unwrap();
+    assert_eq!(im.examine().unwrap_err(), "server sent too much");
+    // A line that never ends, past the buffer.
+    let chunk = vec![b'x'; 1 << 20];
+    let mut chunks: Vec<&[u8]> = vec![b"* OK ready\r\n"];
+    for _ in 0..20 { chunks.push(&chunk); }
+    script(&chunks);
+    let mut im = mailnet::Imap::greet(mailnet::Link::connect("localhost", 143).unwrap()).unwrap();
+    assert_eq!(im.examine().unwrap_err(), "server sent too much");
 }

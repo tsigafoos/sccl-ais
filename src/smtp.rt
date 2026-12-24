@@ -107,12 +107,34 @@ pub fn address_ok(a: &str) -> bool {
     at == 1 && !a.starts_with('@') && !a.ends_with('@')
 }
 
-/// A header value: as it is when printable ASCII, else RFC 2047 base64 words of at most 30
-/// bytes each (whole characters), folded one per line.
+/// A header value after `Name: ` (`name_len` bytes). Printable ASCII is folded at spaces so
+/// lines keep to 78 characters where they can (RFC 5322); a word that would make a line over
+/// 998, or any other byte, gives RFC 2047 base64 words of at most 30 bytes, one per line.
 #[never_panics]
-fn header_value(s: &str) -> String {
+fn header_value(name_len: usize, s: &str) -> String {
     if s.bytes().all(|c| c >= b' ' && c < 0x7f) {
-        return s.to_string();
+        let mut out = String::new();
+        let mut col = name_len.saturating_add(2);
+        let mut fits = true;
+        for (i, w) in s.split(' ').enumerate() {
+            if i > 0 {
+                if col.saturating_add(1).saturating_add(w.len()) > 78 {
+                    out.push_str("\r\n ");
+                    col = 1;
+                } else {
+                    out.push(' ');
+                    col = col.saturating_add(1);
+                }
+            }
+            out.push_str(w);
+            col = col.saturating_add(w.len());
+            if col > 998 {
+                fits = false;
+            }
+        }
+        if fits {
+            return out;
+        }
     }
     let mut out = String::new();
     let mut chunk = String::new();
@@ -189,7 +211,7 @@ pub fn message(from: &str, to: &str, subject: &str, body: &str, date: &str, id: 
     for (k, v) in head.iter() {
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
-        out.extend_from_slice(header_value(v).as_bytes());
+        out.extend_from_slice(header_value(k.len(), v).as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
@@ -218,4 +240,45 @@ pub fn date(secs: u64) -> String {
     let wd = DAYS.get((days % 7) as usize).copied().unwrap_or("Thu");
     let mon = MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("Jan");
     format!("{wd}, {d} {mon} {y} {:02}:{:02}:{:02} +0000", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// `ais mail send TO [--subject WORDS..] --body WORDS..`: everything after `--body` is the
+/// body, words starting with `--` too. Ok(None) when neither is given (ask at the console).
+/// Err for anything before --body but one --subject, for --subject without --body, and for
+/// --subject or --body given twice.
+#[never_panics]
+pub fn send_args(args: &[&str]) -> Result<Option<(String, String)>, String> {
+    let rest = args.get(3..).unwrap_or(&[]);
+    let at = match rest.iter().position(|w| *w == "--body") {
+        Some(i) => i,
+        None if rest.is_empty() => return Ok(None),
+        None => return Err("give --body TEXT as well (or neither, to be asked at the console)".to_string()),
+    };
+    let head = rest.get(..at).unwrap_or(&[]);
+    let body = rest.get(at.saturating_add(1)..).unwrap_or(&[]);
+    if body.contains(&"--body") {
+        return Err("--body is given twice".to_string());
+    }
+    let subject = match head.split_first() {
+        None => &[][..],
+        Some((first, words)) if *first == "--subject" => words,
+        Some((first, _)) => return Err(format!("{first}: not an option of ais mail send (--subject TEXT --body TEXT)")),
+    };
+    if subject.contains(&"--subject") {
+        return Err("--subject is given twice".to_string());
+    }
+    Ok(Some((spaced(subject), spaced(body))))
+}
+
+/// Words joined by single spaces.
+#[never_panics]
+fn spaced(words: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
 }

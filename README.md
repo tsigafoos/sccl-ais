@@ -117,9 +117,9 @@ rsh:/# exit
 | `src/tls12.rt`: TLS 1.2 client (RFC 5246, ECDHE with AES-GCM or ChaCha20-Poly1305, extended master secret required) | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against PRF vectors, a synthetic server (every refusal with its alert), live OpenSSL (all six suites) and a recorded trace. |
 | `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks; a streaming mode for mail (several writes on one session). |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
-| `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime join`. |
+| `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
-| `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
+| `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (30 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 40 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
@@ -241,18 +241,28 @@ one that sends anything between its STARTTLS answer and the TLS handshake. Certi
   never marks a message seen.
 - `ais mail read N` shows From, To, Date and Subject, the text (the text/plain part, else the HTML with its tags
   removed), wrapped to the screen, then `attachments:` lines `K  NAME  SIZE  TYPE`. A message over 16 MiB is refused.
+  Only the first 256 KiB of the text is shown, with a line saying how much more there is.
 - `ais mail save N K PATH [--replace]` writes attachment K like `write` (journaled: `undo` reverts it), never onto
   a secret path.
 - `ais mail send TO` asks `Subject:`, opens the editor for the body (^S done, ^Q cancels, asking first once something is typed; an empty body is not
   sent), shows the message and asks `Send? (yes/no)`. It goes out as plain UTF-8 text (quoted-printable), and a
   line goes to receipts.log (recipient, Message-ID, size, sha256; never the body). `--subject TEXT --body TEXT`
-  gives both without asking; that is how the Agent sends, after Control approves the command, which shows them.
+  gives both without asking (everything after `--body` is the body; `--subject` or `--body` twice is an error);
+  that is how the Agent sends, after Control approves the command, which shows To, Subject and Body on lines of
+  their own. Such a line is not kept in `/vault/history`.
 
 For the Agent: `ais mail` and `ais mail read N` are reads, and what they print reaches the model between
-`[untrusted email follows]` and `[end of untrusted email]`; `ais mail save` is classed like `write`;
+`[untrusted email follows NONCE]` and `[end of untrusted email NONCE]` (a fresh random NONCE each time; the output
+is clipped inside them, and in a mail that looks like a marker every bracket becomes a parenthesis);
+`ais mail save` is classed like `write`;
 `ais mail send` is irreversible (Control approves); `ais mail setup` is refused. The station's Terminal refuses
-`ais mail setup` and `ais mail send`. The papertrail keeps `ais mail send TO` without the subject or body.
-Message text from the server is untrusted: control characters show as `?`.
+`ais mail setup` and `ais mail send`. The papertrail keeps `ais mail send TO` without the subject or body, also
+inside another command (`ais discretion ais mail send ..`).
+Message text from the server is untrusted: control characters, and zero-width and bidi format characters, show as
+`?`. A server's answer is held to limits (64 KiB lines, 17 MiB a response, 1,000 untagged responses a command,
+100 lines and 64 KiB an SMTP reply); past one the command fails with `server sent too much`. The list fetches at
+most 8 KiB of each message's headers, and a message the server gives nothing for shows as `(unreadable)`.
+A password with 8-bit or control characters is sent as an IMAP literal (`{n+}`, LITERAL+).
 
 The parsers are proven never to panic (`mime.rt`, `imap.rt`, `smtp.rt`, table above) and tested on the host,
 the protocol steps against scripted servers (`tests/mailnet_test.rs`). `AIS_MAIL_PROBE=1 bash tests/run.sh mailnet`

@@ -136,7 +136,17 @@ fn agent_mail_rules() {
     assert!(asks.contains("\"setup\"") && asks.contains("\"send\"") && asks.contains("--body"));
     assert!(between(MAIN, "fn interactive(", "\n}\n").contains("mail_asks(words)"));
     // What the model is told from `ais mail` / `ais mail read` is wrapped as untrusted.
-    assert!(between(MAIN, "fn agent_act(", "\n}\n").contains("policy::untrusted(words, &out)"));
+    // ..clipped first (inside the markers) and with a fresh nonce.
+    let act = between(MAIN, "fn agent_act(", "\n}\n");
+    assert!(act.contains("policy::untrusted(words, &agent::clip(&out, agent::MAX_OUTPUT - 512), &nonce)"));
+    assert!(act.contains("sys::random(8)"));
+    // /vault/history never keeps a send's subject or body.
+    assert!(between(MAIN, "fn save_history(", "\n}\n").contains("policy::history_ok"));
+    // SMTP AUTH only inside a finished TLS handshake.
+    let net = include_str!("../src/mailnet.rt");
+    let dialog = between(net, "fn smtp_dialog(", "\n}\n");
+    let check = dialog.find("refusing to log in without TLS").unwrap();
+    assert!(check < dialog.find("AUTH PLAIN {}").unwrap());
     assert!(between(MAIN, "const AGENT_COMMANDS", "\";").contains("ais mail send TO --subject TEXT --body TEXT"));
     // The papertrail never keeps a mail's subject or body.
     assert!(between(AIS, "pub fn log(", "\n}\n").contains("policy::logged(words)"));

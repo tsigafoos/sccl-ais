@@ -231,25 +231,53 @@ pub fn render(lines: &[(&'static str, String)]) -> String {
     out
 }
 
-const MAIL_START: &str = "[untrusted email follows]";
-const MAIL_END: &str = "[end of untrusted email]";
-
-/// What the Agent is told a command printed: `ais mail` and `ais mail read N` output is from
-/// strangers, so it goes between markers (a marker inside it is defused); anything else as is.
-pub fn untrusted(words: &[&str], out: &str) -> String {
-    let mail_read = words.get(..2) == Some(&["ais", "mail"][..]) && matches!(words.get(2).copied(), None | Some("read"));
-    if !mail_read {
-        return out.to_string();
-    }
-    let inner = out.replace(MAIL_START, "[untrusted email follows (quoted)]").replace(MAIL_END, "[end of untrusted email (quoted)]");
-    let nl = if inner.is_empty() || inner.ends_with('\n') { "" } else { "\n" };
-    format!("{MAIL_START}\n{inner}{nl}{MAIL_END}\n")
+/// `ais mail` or `ais mail read N`: output that is a stranger's text.
+pub fn is_mail_read(words: &[&str]) -> bool {
+    words.get(..2) == Some(&["ais", "mail"][..]) && matches!(words.get(2).copied(), None | Some("read"))
 }
 
-/// A command as the papertrail keeps it: `ais mail send TO` without its subject or body.
+/// Invisible format characters (Cf) a marker could be hidden with.
+fn format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// True when `s` holds something like a marker: compared without case, format characters or whitespace.
+fn marker_like(s: &str) -> bool {
+    let mut norm = String::new();
+    for c in s.chars() {
+        if !format_char(c) && !c.is_whitespace() {
+            norm.extend(c.to_lowercase());
+        }
+    }
+    norm.contains("untrustedemail")
+}
+
+/// What the Agent is told a command printed: `ais mail` and `ais mail read N` output is from
+/// strangers, so it goes between markers holding `nonce` (fresh per action, so mail cannot
+/// forge them); in mail that looks like a marker every bracket becomes a parenthesis. The
+/// caller clips `out` first, so the end marker is never cut off. Anything else as it is.
+pub fn untrusted(words: &[&str], out: &str, nonce: &str) -> String {
+    if !is_mail_read(words) {
+        return out.to_string();
+    }
+    let inner = if marker_like(out) { out.replace('[', "(").replace(']', ")") } else { out.to_string() };
+    let nl = if inner.is_empty() || inner.ends_with('\n') { "" } else { "\n" };
+    format!("[untrusted email follows {nonce}]\n{inner}{nl}[end of untrusted email {nonce}]\n")
+}
+
+/// A command as the papertrail keeps it: wherever `mail send` is in it (`ais mail send ..`,
+/// `ais discretion ais mail send ..`), only up to the recipient, never the subject or body.
 pub fn logged(words: &[&str]) -> String {
-    if words.get(..3) == Some(&["ais", "mail", "send"][..]) {
-        return words.iter().take(4).filter(|w| !w.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
+    if let Some(i) = words.windows(2).position(|w| w == ["mail", "send"]) {
+        let to = words.get(i + 2).filter(|w| !w.starts_with("--")).map_or(0, |_| 1);
+        return words[..i + 2 + to].join(" ");
     }
     words.join(" ")
+}
+
+/// Whether a typed line may be kept in /vault/history: not a mail send with its subject or body.
+pub fn history_ok(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    logged(&words) == words.join(" ")
 }

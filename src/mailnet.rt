@@ -3,8 +3,8 @@
 //! as fetch checks them (roots.der, host name, TIME_FLOOR). Errors never hold a command
 //! line (LOGIN and AUTH carry the password); server text in them is masked.
 
-use crate::imap::{self, Fetch, Parse, Response};
-use crate::join;
+use crate::imap::{self, Fetch, Parse, Response, TOO_MUCH};
+use crate::mime;
 use crate::net;
 use crate::smtp;
 use crate::sys;
@@ -16,8 +16,15 @@ use std::time::SystemTime;
 /// Longest wait for one read, and for one whole command's answer.
 const READ_MS: u32 = 60_000;
 const TOTAL_MS: u128 = 600_000;
-/// The largest SMTP reply kept while waiting for its end.
+/// The largest SMTP reply (all its lines), and the most lines in one.
 const MAX_REPLY: usize = 65536;
+const MAX_REPLY_LINES: usize = 100;
+/// The most bytes held from the server: one whole IMAP response and a little of the next.
+const MAX_BUF: usize = imap::MAX_RESPONSE + 65536;
+/// The most untagged responses kept for one command.
+const MAX_UNTAGGED: usize = 1000;
+/// The header bytes fetched per message for the list.
+const LIST_HEAD: usize = 8192;
 /// The largest message read or sent.
 pub const MAX_MESSAGE: u32 = 16 * 1024 * 1024;
 
@@ -32,10 +39,10 @@ pub struct Link {
     started: SystemTime,
 }
 
-/// Server text for an error message: control characters masked, at most 200 characters.
+/// Server text for an error message: control and bidi characters masked, at most 200 characters.
 fn shown(b: &[u8]) -> String {
     let s = String::from_utf8_lossy(b);
-    join::shown_key(&s.trim_end().chars().take(200).collect::<String>())
+    mime::shown(&s.trim_end().chars().take(200).collect::<String>())
 }
 
 impl Link {
@@ -111,6 +118,9 @@ impl Link {
             if got.is_empty() {
                 return Err(format!("{}:{} closed the connection", self.host, self.port));
             }
+            if self.buf.len().saturating_add(got.len()) > MAX_BUF {
+                return Err(TOO_MUCH.to_string());
+            }
             let s = match self.tls.as_mut() {
                 None => {
                     self.buf.extend_from_slice(&got);
@@ -127,6 +137,9 @@ impl Link {
                 Ok(data) if data.is_empty() && closed => return Err(format!("{}:{} closed the connection", self.host, self.port)),
                 Ok(data) if data.is_empty() => {}
                 Ok(data) => {
+                    if self.buf.len().saturating_add(data.len()) > MAX_BUF {
+                        return Err(TOO_MUCH.to_string());
+                    }
                     self.buf.extend_from_slice(&data);
                     return Ok(());
                 }
@@ -150,6 +163,7 @@ impl Link {
                     self.buf.drain(..n.min(self.buf.len()));
                     return Ok(r);
                 }
+                Parse::Bad(why) if why == TOO_MUCH => return Err(why),
                 Parse::Bad(why) => return Err(format!("bad answer from {}: {why}", self.host)),
                 Parse::More => self.fill()?,
             }
@@ -159,9 +173,14 @@ impl Link {
     /// One whole SMTP reply: its code and the text of each line (masked).
     fn smtp_reply(&mut self) -> Result<(u16, Vec<String>), String> {
         let mut lines: Vec<String> = Vec::new();
+        let mut total: usize = 0;
         loop {
             match smtp::reply(&self.buf) {
                 Some((code, last, n)) => {
+                    total = total.saturating_add(n);
+                    if total > MAX_REPLY || lines.len() >= MAX_REPLY_LINES {
+                        return Err(TOO_MUCH.to_string());
+                    }
                     let line: Vec<u8> = self.buf.drain(..n.min(self.buf.len())).collect();
                     if code == 0 {
                         return Err(format!("bad answer from {}: {}", self.host, shown(&line)));
@@ -171,7 +190,7 @@ impl Link {
                         return Ok((code, lines));
                     }
                 }
-                None if self.buf.len() > MAX_REPLY => return Err(format!("bad answer from {}: a reply line over 64 KiB", self.host)),
+                None if self.buf.len().saturating_add(total) > MAX_REPLY => return Err(TOO_MUCH.to_string()),
                 None => self.fill()?,
             }
         }
@@ -225,6 +244,7 @@ impl Imap {
         let line = imap::cmd(&tag, verb, args).ok_or("a line break, NUL or non-ASCII character in the input".to_string())?;
         self.link.send(&line)?;
         let mut got: Vec<Response> = Vec::new();
+        let mut bytes: usize = 0;
         loop {
             let r = self.link.imap_response()?;
             if r.tag == tag {
@@ -235,6 +255,10 @@ impl Imap {
             }
             if r.tag == "+" {
                 return Err(format!("{} asked for more input", self.link.host));
+            }
+            bytes = r.literals.iter().fold(bytes.saturating_add(r.text.len()), |b, l| b.saturating_add(l.len()));
+            if got.len() >= MAX_UNTAGGED || bytes > imap::MAX_RESPONSE {
+                return Err(TOO_MUCH.to_string());
             }
             got.push(r);
         }
@@ -259,16 +283,26 @@ impl Imap {
         Ok(self.exists)
     }
 
-    /// The newest `n` messages' size and DATE/FROM/SUBJECT headers, newest first.
+    /// The newest `n` messages' size and DATE/FROM/SUBJECT headers (their first 8 KiB),
+    /// newest first. A message the server gave nothing for is listed with no header bytes.
     pub fn list(&mut self, n: u32) -> Result<Vec<Fetch>, String> {
         let (lo, hi) = match imap::newest(self.exists, n) {
             Some(r) => r,
             None => return Ok(Vec::new()),
         };
-        let rs = self.run(&format!("FETCH {lo}:{hi} (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT)])"), &[])?;
-        let mut out: Vec<Fetch> = rs.iter().filter_map(imap::fetch_item).filter(|f| f.seq >= lo && f.seq <= hi).collect();
-        out.sort_by(|a, b| b.seq.cmp(&a.seq));
-        out.dedup_by(|a, b| a.seq == b.seq);
+        let rs = self.run(&format!("FETCH {lo}:{hi} (RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT)]<0.{LIST_HEAD}>)"), &[])?;
+        let mut got: Vec<Fetch> = rs.into_iter().filter_map(imap::fetch_item).filter(|f| f.seq >= lo && f.seq <= hi).collect();
+        let mut out: Vec<Fetch> = Vec::new();
+        for seq in (lo..=hi).rev() {
+            match got.iter().position(|f| f.seq == seq) {
+                Some(i) => {
+                    let mut f = got.swap_remove(i);
+                    f.data.truncate(LIST_HEAD);
+                    out.push(f);
+                }
+                None => out.push(Fetch { seq, uid: None, size: None, data: Vec::new() }),
+            }
+        }
         Ok(out)
     }
 
@@ -278,7 +312,7 @@ impl Imap {
             return Err(format!("no message {seq} (INBOX has {})", self.exists));
         }
         let rs = self.run(&format!("FETCH {seq} (UID RFC822.SIZE)"), &[])?;
-        for f in rs.iter().filter_map(imap::fetch_item) {
+        for f in rs.into_iter().filter_map(imap::fetch_item) {
             if f.seq == seq {
                 if let (Some(u), Some(s)) = (f.uid, f.size) {
                     return Ok((u, s));
@@ -291,7 +325,7 @@ impl Imap {
     /// The whole message with this UID (BODY.PEEK: it stays unread).
     pub fn fetch(&mut self, uid: u32) -> Result<Vec<u8>, String> {
         let rs = self.run(&format!("UID FETCH {uid} BODY.PEEK[]"), &[])?;
-        for f in rs.iter().filter_map(imap::fetch_item) {
+        for f in rs.into_iter().filter_map(imap::fetch_item) {
             if f.uid == Some(uid) && !f.data.is_empty() {
                 return Ok(f.data);
             }
@@ -356,6 +390,10 @@ fn smtp_dialog(link: &mut Link, user: &str, pass: &str, from: &str, to: &str, me
     let caps = smtp_step(link, b"EHLO ais\r\n", "EHLO", &[250])?;
     if !offers(&caps, "AUTH", Some("PLAIN")) {
         return Err(format!("{} does not offer AUTH PLAIN", link.host));
+    }
+    // The password goes only inside a finished TLS handshake.
+    if !link.tls.as_ref().map(|t| t.connected()).unwrap_or(false) {
+        return Err("refusing to log in without TLS".to_string());
     }
     smtp_step(link, format!("AUTH PLAIN {}\r\n", smtp::auth_plain(user, pass)).as_bytes(), "the login", &[235])?;
     smtp_step(link, format!("MAIL FROM:<{from}>\r\n").as_bytes(), "the sender", &[250])?;

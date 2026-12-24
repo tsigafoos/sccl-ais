@@ -1946,8 +1946,16 @@ fn agent_act(sh: &mut Shell, words: &[&str]) -> (String, bool) {
     print!("{out}");
     if !out.is_empty() && !out.ends_with('\n') { println!(); }
     ais::log("agent", words, tag, &status.to_string());
-    // Mail text is from strangers: the model is told so around it.
-    (format!("{}[status {status}]", policy::untrusted(words, &out)), status != 0)
+    // Mail text is from strangers: the model is told so around it, between markers with a fresh
+    // nonce. Clipped first, below agent.rt's own clip, so the end marker always reaches the model.
+    let told = if policy::is_mail_read(words) {
+        let nonce = sys::random(8).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+            .unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        policy::untrusted(words, &agent::clip(&out, agent::MAX_OUTPUT - 512), &nonce)
+    } else {
+        out
+    };
+    (format!("{told}[status {status}]"), status != 0)
 }
 
 /// The shell's commands, for the Agent's briefing.
@@ -2444,7 +2452,9 @@ fn load_history() -> Vec<String> {
 
 fn save_history(history: &[String]) {
     if fs::metadata("/vault").map(|m| m.is_dir()).unwrap_or(false) {
-        let mut text = history.join("\n");
+        // A mail send with its subject and body is not kept.
+        let kept: Vec<&str> = history.iter().map(|l| l.as_str()).filter(|l| policy::history_ok(l)).collect();
+        let mut text = kept.join("\n");
         text.push('\n');
         let _ = vault::write_atomic(HISTORY, &text);
     }

@@ -542,8 +542,24 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     let (class, d) = policy::decide_pipe(words, ctx, exists, installed);
     let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
     // The full command (URL included) heads the report Control approves; control bytes shown as '.'.
-    let shown: String = words.join(" ").chars().map(|c| if c.is_control() { '.' } else { c }).collect();
-    let mut lines = vec![("Command", shown)];
+    // A mail send shows its recipient, subject and body on lines of their own instead.
+    let shown: String = policy::logged(words).chars().map(|c| if c.is_control() { '.' } else { c }).collect();
+    let mut lines = vec![("Command", mime::shown(&shown))];
+    if let Some(i) = words.windows(2).position(|w| w == ["mail", "send"]) {
+        let rest = words.get(i..).unwrap_or(&[]);
+        lines.push(("To", mime::shown(rest.get(2).copied().unwrap_or(""))));
+        match smtp::send_args(rest) {
+            Ok(Some((subject, body))) => {
+                lines.push(("Subject", mime::shown(&subject)));
+                // Each body line on its own report line, under the first.
+                let indent = format!("\n{:24}", "");
+                let body: Vec<String> = body.lines().map(mime::shown).collect();
+                lines.push(("Body", body.join(&indent)));
+            }
+            Ok(None) => {}
+            Err(e) => lines.push(("Arguments", e)),
+        }
+    }
     lines.extend(policy::report(class, ctx, mission.as_deref()));
     (d, policy::render(&lines))
 }
@@ -1642,7 +1658,7 @@ fn mail_save(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     }
     let change = journal.save_bytes(path, &bytes)?;
     journal.push(format!("ais mail save {n} {k} {path} ({} bytes)", bytes.len()), vec![change]);
-    println!("saved {} ({}) to {path} (undo reverts)", join::shown_key(&p.name), mime::size_text(bytes.len()));
+    println!("saved {} ({}) to {path} (undo reverts)", mime::shown(&p.name), mime::size_text(bytes.len()));
     Ok(())
 }
 
@@ -1652,17 +1668,19 @@ fn mail_save(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
 fn mail_send(args: &[&str], compose: fn() -> Option<String>) -> Result<(), String> {
     let to = args.get(2).copied().filter(|a| !a.starts_with("--")).ok_or(MAIL_USAGE)?;
     if !smtp::address_ok(to) {
-        return Err(format!("{}: not a plain mail address (name@domain)", join::shown_key(to)));
+        return Err(format!("{}: not a plain mail address (name@domain)", mime::shown(to)));
     }
     let (c, pass) = mail_conf()?;
-    let given = args.contains(&"--body");
-    let (subject, body) = if given {
-        (opt(args, "--subject"), opt(args, "--body"))
-    } else {
-        print!("Subject: ");
-        let _ = io::stdout().flush();
-        let s = read_line();
-        (s, compose().unwrap_or_default())
+    let parsed = smtp::send_args(args)?;
+    let given = parsed.is_some();
+    let (subject, body) = match parsed {
+        Some(sb) => sb,
+        None => {
+            print!("Subject: ");
+            let _ = io::stdout().flush();
+            let s = read_line();
+            (s, compose().unwrap_or_default())
+        }
     };
     if body.trim().is_empty() {
         println!("Empty body: not sent.");
@@ -1708,12 +1726,12 @@ fn mail_setup(args: &[&str]) -> Result<(), String> {
     print!("Mail server (IMAP and SMTP host): ");
     let _ = io::stdout().flush();
     let typed = read_line();
-    let host = tls::sni_host(typed.trim()).map_err(|_| format!("{}: not a host name", join::shown_key(typed.trim())))?;
+    let host = tls::sni_host(typed.trim()).map_err(|_| format!("{}: not a host name", mime::shown(typed.trim())))?;
     print!("Mail user (your address): ");
     let _ = io::stdout().flush();
     let user = read_line().trim().to_string();
     if !smtp::address_ok(&user) {
-        return Err(format!("{}: not a plain mail address (name@domain)", join::shown_key(&user)));
+        return Err(format!("{}: not a plain mail address (name@domain)", mime::shown(&user)));
     }
     println!("Now the password, on your phone: it goes into the vault and is never shown.");
     let pass = ask_phone("mail", args.contains(&"--tailscale"))?;

@@ -5,10 +5,16 @@
 pub const MAX_LINE: usize = 65536;
 /// The largest literal accepted: a 16 MiB message plus room for its headers.
 pub const MAX_LITERAL: usize = 16 * 1024 * 1024 + 65536;
+/// The most literals in one response, and the most bytes in one (lines and literals).
+pub const MAX_LITERALS: usize = 64;
+pub const MAX_RESPONSE: usize = 17 * 1024 * 1024;
+/// The error for every limit a server's answer runs into.
+pub const TOO_MUCH: &str = "server sent too much";
 
-/// A command line: `tag verb "arg" "arg"\r\n`. `verb` is ours (it may hold atoms like
-/// `FETCH 1:20 (UID)`); each arg is sent as a quoted string. None when the tag is not
-/// 1-16 letters or digits, or any byte is CR, LF, NUL or not ASCII (no literal needed then).
+/// A command line: `tag verb arg arg\r\n`. `verb` is ours (it may hold atoms like
+/// `FETCH 1:20 (UID)`). Each arg is a quoted string, or a non-synchronizing literal
+/// (`{n+}`, LITERAL+) when it holds 8-bit or control bytes. None when the tag is not 1-16
+/// letters or digits, the verb is not printable ASCII, or an arg holds CR, LF or NUL.
 #[never_panics]
 pub fn cmd(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
     if tag.is_empty() || tag.len() > 16 || !tag.bytes().all(|c| c.is_ascii_alphanumeric()) {
@@ -22,11 +28,16 @@ pub fn cmd(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
     out.push(b' ');
     out.extend_from_slice(verb.as_bytes());
     for a in args.iter() {
+        if a.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0) {
+            return None;
+        }
+        if a.bytes().any(|c| c < b' ' || c >= 0x7f) {
+            out.extend_from_slice(format!(" {{{}+}}\r\n", a.len()).as_bytes());
+            out.extend_from_slice(a.as_bytes());
+            continue;
+        }
         out.extend_from_slice(b" \"");
         for c in a.bytes() {
-            if c == b'\r' || c == b'\n' || c == 0 || c >= 0x80 {
-                return None;
-            }
             if c == b'"' || c == b'\\' {
                 out.push(b'\\');
             }
@@ -88,7 +99,7 @@ pub fn parse(buf: &[u8]) -> Parse {
             Some(i) => i,
             None => {
                 if rest.len().saturating_add(text.len()) > MAX_LINE {
-                    return Parse::Bad("a response line over 64 KiB".to_string());
+                    return Parse::Bad(TOO_MUCH.to_string());
                 }
                 return Parse::More;
             }
@@ -96,18 +107,18 @@ pub fn parse(buf: &[u8]) -> Parse {
         let raw = rest.get(..nl).unwrap_or(&[]);
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         if line.len().saturating_add(text.len()) > MAX_LINE {
-            return Parse::Bad("a response line over 64 KiB".to_string());
+            return Parse::Bad(TOO_MUCH.to_string());
         }
         text.extend_from_slice(line);
         p = p.saturating_add(nl).saturating_add(1);
         match literal_len(line) {
             Some(n) => {
-                if n > MAX_LITERAL {
-                    return Parse::Bad("a literal over 16 MiB".to_string());
+                if n > MAX_LITERAL || literals.len() >= MAX_LITERALS {
+                    return Parse::Bad(TOO_MUCH.to_string());
                 }
                 let end = match p.checked_add(n) {
-                    Some(e) => e,
-                    None => return Parse::Bad("a literal over 16 MiB".to_string()),
+                    Some(e) if e <= MAX_RESPONSE => e,
+                    _ => return Parse::Bad(TOO_MUCH.to_string()),
                 };
                 match buf.get(p..end) {
                     Some(l) => literals.push(l.to_vec()),
@@ -173,9 +184,10 @@ pub struct Fetch {
     pub data: Vec<u8>,
 }
 
-/// The FETCH data of an untagged FETCH response; None for anything else.
+/// The FETCH data of an untagged FETCH response (its first literal moved, not copied);
+/// None for anything else.
 #[never_panics]
-pub fn fetch_item(r: &Response) -> Option<Fetch> {
+pub fn fetch_item(r: Response) -> Option<Fetch> {
     if r.tag != "*" {
         return None;
     }
@@ -196,7 +208,7 @@ pub fn fetch_item(r: &Response) -> Option<Fetch> {
         }
         last = w;
     }
-    let data = r.literals.first().cloned().unwrap_or_default();
+    let data = r.literals.into_iter().next().unwrap_or_default();
     Some(Fetch { seq, uid, size, data })
 }
 

@@ -90,3 +90,36 @@ fn dates_are_rfc5322_utc() {
     assert_eq!(date(951_782_400), "Tue, 29 Feb 2000 00:00:00 +0000");
     assert_eq!(date(4_102_444_799), "Thu, 31 Dec 2099 23:59:59 +0000");
 }
+
+#[test]
+fn long_ascii_subjects_are_folded() {
+    let subject = "word ".repeat(60).trim_end().to_string();
+    let m = message("a@b.c", "d@e.f", &subject, "x", "D", "<i@b.c>");
+    let s = String::from_utf8(m.clone()).unwrap();
+    let lines: Vec<&str> = s.lines().skip_while(|l| !l.starts_with("Subject:")).take_while(|l| !l.starts_with("Date:")).collect();
+    assert!(lines.len() >= 4, "{lines:?}");
+    assert!(lines.iter().all(|l| l.len() <= 78), "{lines:?}");
+    let (hs, _) = mime::headers(&m);
+    assert_eq!(mime::header(&hs, "subject").unwrap(), subject);
+    // One word too long for a line of 998: sent as encoded words, still decodes to the same.
+    let word = "x".repeat(1200);
+    let m = message("a@b.c", "d@e.f", &word, "x", "D", "<i@b.c>");
+    let s = String::from_utf8(m.clone()).unwrap();
+    assert!(s.lines().all(|l| l.len() <= 78));
+    let (hs, _) = mime::headers(&m);
+    assert_eq!(mime::decode_words(mime::header(&hs, "subject").unwrap()), word);
+}
+
+#[test]
+fn send_arguments() {
+    let a = |s: &str| -> Vec<String> { s.split(' ').map(|w| w.to_string()).collect() };
+    let run = |s: &str| { let w = a(s); let r: Vec<&str> = w.iter().map(|x| x.as_str()).collect(); send_args(&r) };
+    assert_eq!(run("mail send x@y.z"), Ok(None));
+    assert_eq!(run("mail send x@y.z --subject Hi there --body line one -- --not-a-flag --subject x"),
+        Ok(Some(("Hi there".to_string(), "line one -- --not-a-flag --subject x".to_string()))));
+    assert_eq!(run("mail send x@y.z --body only"), Ok(Some((String::new(), "only".to_string()))));
+    assert!(run("mail send x@y.z --subject a --subject b --body c").is_err());
+    assert!(run("mail send x@y.z --subject a --body c --body d").is_err());
+    assert!(run("mail send x@y.z --subject a").is_err());
+    assert!(run("mail send x@y.z --cc q --body c").is_err());
+}

@@ -1,9 +1,7 @@
 //! Mail messages (RFC 5322 + MIME): headers, RFC 2047 encoded words, quoted-printable,
 //! base64, multipart parts, the readable text and the attachments. Pure: no I/O.
 //! Every byte comes from a mail server and is untrusted; nothing here may panic.
-//! Also what `ais mail` shows: list rows and a message, control characters masked.
-
-use crate::join;
+//! Also what `ais mail` shows: list rows and a message, control and bidi characters masked.
 
 #[derive(Debug, Clone, PartialEq, Drop)]
 pub struct Header {
@@ -26,6 +24,10 @@ pub const MAX_HEADERS: usize = 1000;
 /// A multipart nested deeper than this is skipped (its parts are not listed).
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_PARTS: usize = 200;
+/// The most text `ais mail read` shows (decoded bytes).
+pub const MAX_TEXT: usize = 256 * 1024;
+/// An encoded word is at most 75 bytes (RFC 2047): searches stop there.
+const MAX_WORD: usize = 75;
 
 /// The header block of `raw`, unfolded, and where the body starts (after the blank line;
 /// `raw.len()` when there is none). Lines without a colon are skipped. At most 1,000 headers.
@@ -115,12 +117,15 @@ pub fn decode_words(s: &str) -> String {
 #[never_panics]
 fn word(s: &str) -> Option<(String, usize)> {
     let r = s.strip_prefix("=?")?;
-    let q = r.find('?')?;
+    // Bounded searches: a long header full of `=?` stays linear.
+    let rb = r.as_bytes();
+    let q = rb.get(..rb.len().min(MAX_WORD))?.iter().position(|&c| c == b'?')?;
     let charset = r.get(..q)?;
     let r2 = r.get(q.checked_add(1)?..)?;
     let enc = r2.get(..1)?;
     let r3 = r2.get(1..)?.strip_prefix('?')?;
-    let e = r3.find("?=")?;
+    let r3b = r3.as_bytes();
+    let e = r3b.get(..r3b.len().min(MAX_WORD))?.windows(2).position(|w| w == b"?=")?;
     let body = r3.get(..e)?;
     if body.contains(' ') || body.contains('\t') || charset.is_empty() {
         return None;
@@ -392,16 +397,25 @@ pub fn decoded(raw: &[u8], p: &Part) -> Vec<u8> {
 /// part with tags removed; decoded as lossy utf-8. "" when there is neither.
 #[never_panics]
 pub fn text(raw: &[u8]) -> String {
+    text_cut(raw, usize::MAX).0
+}
+
+/// `text`, from at most the first `max` decoded bytes, and how many decoded bytes were left out.
+#[never_panics]
+pub fn text_cut(raw: &[u8], max: usize) -> (String, usize) {
     let ps = parts(raw);
     for want in ["text/plain", "text/html"] {
         for p in ps.iter() {
             if p.ctype == want && p.name.is_empty() {
-                let t = String::from_utf8_lossy(&decoded(raw, p)).into_owned();
-                return if want == "text/html" { strip_html(&t) } else { t };
+                let mut d = decoded(raw, p);
+                let more = d.len().saturating_sub(max);
+                d.truncate(max);
+                let t = String::from_utf8_lossy(&d).into_owned();
+                return (if want == "text/html" { strip_html(&t) } else { t }, more);
             }
         }
     }
-    String::new()
+    (String::new(), 0)
 }
 
 /// Parts that are files: those with a name, and every leaf that is not text or multipart.
@@ -498,6 +512,19 @@ fn entity(s: &str) -> Option<(char, usize)> {
     Some((c, semi.checked_add(1)?))
 }
 
+/// Characters never put on the screen as they are: control characters, and the invisible
+/// format characters that hide or reorder text (zero-width, bidi embeddings and isolates, BOM).
+#[never_panics]
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// `s` for the screen: each hidden character as `?`.
+#[never_panics]
+pub fn shown(s: &str) -> String {
+    s.chars().map(|c| if hidden(c) { '?' } else { c }).collect()
+}
+
 /// At most `n` characters of `s`.
 #[never_panics]
 fn cut(s: &str, n: usize) -> String {
@@ -540,46 +567,76 @@ fn short_from(f: &str) -> String {
 }
 
 /// One `ais mail` line: `N  DATE  FROM  SUBJECT` from a message's header bytes, masked,
-/// at most `width` characters.
+/// at most `width` characters. No header bytes: `N  (unreadable)`.
 #[never_panics]
 pub fn row(seq: u32, head: &[u8], width: usize) -> String {
+    if head.is_empty() {
+        return cut(&format!("{seq:>4}  (unreadable)"), width);
+    }
     let (hs, _) = headers(head);
-    let get = |k: &str| join::shown_key(&decode_words(header(&hs, k).unwrap_or("")));
+    let get = |k: &str| shown(&cut(&decode_words(header(&hs, k).unwrap_or("")), 1000));
     let date = short_date(&get("date"));
     let from = cut(&short_from(&get("from")), 24);
     let line = format!("{seq:>4}  {date:<17}  {from:<24}  {}", get("subject"));
     cut(line.trim_end(), width)
 }
 
-/// `text` for the screen: CR dropped, tabs as spaces, other control characters as `?`,
-/// lines broken at spaces (or anywhere in a longer word) to at most `width` characters.
+/// `text` for the screen: CR dropped, tabs as spaces, hidden characters as `?`, lines
+/// broken at spaces (or anywhere in a longer word) to at most `width` characters.
+/// One pass, holding at most one screen line.
 #[never_panics]
 pub fn wrap(text: &str, width: usize) -> String {
     let w = width.max(1);
     let mut out = String::new();
-    for (n, raw) in text.split('\n').enumerate() {
-        if n > 0 {
+    let mut cur = String::new();
+    let mut n: usize = 0;
+    // The last space in `cur`: its byte offset and the characters before it.
+    let mut sp: Option<(usize, usize)> = None;
+    for c in text.chars() {
+        if c == '\n' {
+            out.push_str(&cur);
             out.push('\n');
+            cur.clear();
+            n = 0;
+            sp = None;
+            continue;
         }
-        let line: Vec<char> = join::shown_key(&raw.replace('\r', "").replace('\t', " ")).chars().collect();
-        let mut start: usize = 0;
-        while line.len().saturating_sub(start) > w {
-            let end = start.saturating_add(w);
-            let mut brk = end;
-            let mut i = end;
-            while i > start {
-                if line.get(i) == Some(&' ') {
-                    brk = i;
-                    break;
-                }
-                i = i.saturating_sub(1);
+        if c == '\r' {
+            continue;
+        }
+        let c = if c == '\t' { ' ' } else if hidden(c) { '?' } else { c };
+        if n >= w {
+            if c == ' ' {
+                out.push_str(&cur);
+                out.push('\n');
+                cur.clear();
+                n = 0;
+                sp = None;
+                continue;
             }
-            out.extend(line.get(start..brk).unwrap_or(&[]).iter());
+            match sp {
+                Some((b, k)) => {
+                    let rest = cur.get(b.saturating_add(1)..).unwrap_or("").to_string();
+                    out.push_str(cur.get(..b).unwrap_or(""));
+                    cur = rest;
+                    n = n.saturating_sub(k).saturating_sub(1);
+                }
+                None => {
+                    out.push_str(&cur);
+                    cur.clear();
+                    n = 0;
+                }
+            }
             out.push('\n');
-            start = if line.get(brk) == Some(&' ') { brk.saturating_add(1) } else { brk };
+            sp = None;
         }
-        out.extend(line.get(start..).unwrap_or(&[]).iter());
+        if c == ' ' {
+            sp = Some((cur.len(), n));
+        }
+        cur.push(c);
+        n = n.saturating_add(1);
     }
+    out.push_str(&cur);
     out
 }
 
@@ -596,8 +653,8 @@ pub fn size_text(n: usize) -> String {
     format!("{}.{} MB", tenths / 10, tenths % 10)
 }
 
-/// `ais mail read`: From, To, Date, Subject, the text, then `attachments:` lines
-/// `K  NAME  SIZE  TYPE`; all masked and wrapped to `width`.
+/// `ais mail read`: From, To, Date, Subject (2,000 characters each at most), the text (its
+/// first 256 KiB), then `attachments:` lines `K  NAME  SIZE  TYPE`; all masked and wrapped.
 #[never_panics]
 pub fn render(raw: &[u8], width: usize) -> String {
     let (hs, _) = headers(raw);
@@ -605,13 +662,17 @@ pub fn render(raw: &[u8], width: usize) -> String {
     for k in ["From", "To", "Date", "Subject"] {
         head.push_str(k);
         head.push_str(": ");
-        head.push_str(&decode_words(header(&hs, k).unwrap_or("")));
+        head.push_str(&cut(&decode_words(header(&hs, k).unwrap_or("")), 2000));
         head.push('\n');
     }
     let mut out = wrap(&head, width);
     out.push('\n');
-    out.push_str(&wrap(text(raw).trim_end(), width));
+    let (t, more) = text_cut(raw, MAX_TEXT);
+    out.push_str(&wrap(t.trim_end(), width));
     out.push('\n');
+    if more > 0 {
+        out.push_str(&format!("[{} more of the text not shown; only the first 256 KiB is]\n", size_text(more)));
+    }
     let atts = attachments(raw);
     if !atts.is_empty() {
         out.push_str("\nattachments:\n");

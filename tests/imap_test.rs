@@ -10,7 +10,9 @@ fn commands_quote_and_refuse() {
     assert_eq!(cmd("a4", "LOGIN", &["u", "pa\rss"]), None);
     assert_eq!(cmd("a4", "LOGIN", &["u\n", "x"]), None);
     assert_eq!(cmd("a4", "LOGIN", &["u", "x\0"]), None);
-    assert_eq!(cmd("a4", "LOGIN", &["u", "pässword"]), None);
+    // 8-bit or control bytes: a LITERAL+ literal, byte for byte.
+    assert_eq!(cmd("a4", "LOGIN", &["u", "pässword"]).unwrap(), "a4 LOGIN \"u\" {9+}\r\npässword\r\n".as_bytes());
+    assert_eq!(cmd("a4", "LOGIN", &["u", "a\x07b"]).unwrap(), b"a4 LOGIN \"u\" {3+}\r\na\x07b\r\n");
     assert_eq!(cmd("a4", "NOOP\r\nX", &[]), None);
     assert_eq!(cmd("a 4", "NOOP", &[]), None);
     assert_eq!(cmd("", "NOOP", &[]), None);
@@ -50,7 +52,19 @@ fn incomplete_and_oversized() {
     let long = vec![b'x'; MAX_LINE + 1];
     assert!(matches!(parse(&long), Parse::Bad(_)));
     let huge = format!("* 1 FETCH (BODY[] {{{}}}\r\n", MAX_LITERAL + 1);
-    assert!(matches!(parse(huge.as_bytes()), Parse::Bad(_)));
+    assert_eq!(parse(huge.as_bytes()), Parse::Bad(TOO_MUCH.to_string()));
+    assert_eq!(parse(&long), Parse::Bad(TOO_MUCH.to_string()));
+    // Too many literals in one response.
+    let many = "* 1 FETCH (X {1}\r\na".to_string() + &" Y {1}\r\nb".repeat(MAX_LITERALS) + ")\r\n";
+    assert_eq!(parse(many.as_bytes()), Parse::Bad(TOO_MUCH.to_string()));
+    let fine = "* 1 FETCH (X {1}\r\na".to_string() + &" Y {1}\r\nb".repeat(MAX_LITERALS - 1) + ")\r\n";
+    assert!(matches!(parse(fine.as_bytes()), Parse::Done(..)));
+    // Literals that add up past 17 MiB, each under the literal limit.
+    let big = format!("* 1 FETCH (A {{{}}}\r\n", MAX_LITERAL);
+    let mut b = big.into_bytes();
+    b.extend(std::iter::repeat(b'x').take(MAX_LITERAL));
+    b.extend_from_slice(format!(" B {{{}}}\r\n", 2 * 1024 * 1024).as_bytes());
+    assert_eq!(parse(&b), Parse::Bad(TOO_MUCH.to_string()));
 }
 
 const FETCH: &[u8] = b"* 12 FETCH (UID 345 RFC822.SIZE 2048 BODY[HEADER.FIELDS (DATE FROM SUBJECT)] {37}\r\nFrom: a@b.c\r\nSubject: Hi\r\nDate: x\r\n\r\n FLAGS (\\Seen))\r\na3 OK Fetch completed.\r\n";
@@ -70,28 +84,28 @@ fn literals_split_across_feeds() {
     let (r, n) = done(FETCH);
     assert_eq!(r.tag, "*");
     assert_eq!(r.literals[0], b"From: a@b.c\r\nSubject: Hi\r\nDate: x\r\n\r\n");
-    let f = fetch_item(&r).unwrap();
+    let f = fetch_item(r.clone()).unwrap();
     assert_eq!(f.seq, 12);
     assert_eq!(f.uid, Some(345));
     assert_eq!(f.size, Some(2048));
     assert_eq!(f.data, r.literals[0]);
     let (t, _) = done(&FETCH[n..]);
     assert_eq!(t.tag, "a3");
-    assert_eq!(fetch_item(&t), None);
+    assert_eq!(fetch_item(t.clone()), None);
 }
 
 #[test]
 fn fetch_items_without_literal_or_with_nil() {
     let (r, _) = done(b"* 5 FETCH (RFC822.SIZE 99 UID 7)\r\n");
-    let f = fetch_item(&r).unwrap();
+    let f = fetch_item(r.clone()).unwrap();
     assert_eq!((f.seq, f.uid, f.size), (5, Some(7), Some(99)));
     assert!(f.data.is_empty());
     let (r, _) = done(b"* 5 FETCH (BODY[] NIL)\r\n");
-    assert_eq!(fetch_item(&r).unwrap().size, None);
+    assert_eq!(fetch_item(r.clone()).unwrap().size, None);
     let (r, _) = done(b"* 5 EXPUNGE\r\n");
-    assert_eq!(fetch_item(&r), None);
+    assert_eq!(fetch_item(r.clone()), None);
     let (r, _) = done(b"* x FETCH (UID 1)\r\n");
-    assert_eq!(fetch_item(&r), None);
+    assert_eq!(fetch_item(r.clone()), None);
 }
 
 #[test]

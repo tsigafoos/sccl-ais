@@ -230,7 +230,8 @@ fn list_rows() {
     assert_eq!(row(3, b"From: \"Bob B\" <b@x.y>\r\nDate: 1 Jan 2027 08:05:09 -0500\r\n\r\n", 80), "   3  1 Jan 2027 08:05   Bob B");
     assert_eq!(row(4, b"From: <only@x.y>\r\n\r\n", 80), "   4                     only@x.y");
     assert_eq!(row(5, b"From: bare@x.y\r\nSubject: long subject here\r\n\r\n", 54).chars().count(), 54);
-    assert_eq!(row(1, b"", 80), "   1");
+    assert_eq!(row(1, b"", 80), "   1  (unreadable)");
+    assert!(row(2, "Subject: a\u{202E}b\u{200B}c\r\n\r\n".as_bytes(), 80).ends_with("  a?b?c"));
 }
 
 #[test]
@@ -257,4 +258,37 @@ fn rendered_message() {
     assert!(r.ends_with("\nattachments:\n  1  menu.pdf  9 B  application/pdf\n"), "{r}");
     let plain = render(b"Subject: x\n\nhi\n", 80);
     assert_eq!(plain, "From: \nTo: \nDate: \nSubject: x\n\nhi\n");
+}
+
+#[test]
+fn encoded_word_search_is_bounded() {
+    // 1 MB of `=?` openers with no end: each search stops after 75 bytes, so this is linear.
+    // (Unbounded, it is about 10^11 byte steps and never finishes in a test run.)
+    let s = "=?utf-8?q?x".repeat(100_000);
+    assert_eq!(decode_words(&s), s);
+    let s = "=?".repeat(500_000);
+    assert_eq!(decode_words(&s).len(), s.len());
+    // An encoded word longer than 75 bytes is left as it is.
+    let long = format!("=?utf-8?q?{}?=", "a".repeat(80));
+    assert_eq!(decode_words(&long), long);
+}
+
+#[test]
+fn read_shows_at_most_256_kib_of_text() {
+    let mut raw = b"Subject: x\r\nContent-Type: text/html\r\n\r\n".to_vec();
+    raw.extend(std::iter::repeat(0xFFu8).take(1_000_000));
+    let (t, more) = text_cut(&raw, MAX_TEXT);
+    assert_eq!(more, 1_000_000 - MAX_TEXT);
+    assert_eq!(t.chars().count(), MAX_TEXT);
+    let r = render(&raw, 80);
+    assert!(r.len() < 3 * MAX_TEXT + 10_000, "{}", r.len());
+    assert!(r.ends_with("[721 KB more of the text not shown; only the first 256 KiB is]\n"), "{}", &r[r.len() - 100..]);
+    assert_eq!(text_cut(b"\nshort", MAX_TEXT), ("short".to_string(), 0));
+}
+
+#[test]
+fn hidden_characters_are_masked() {
+    assert_eq!(shown("a\u{202E}b\u{2066}c\u{FEFF}d\u{200D}e\x07f"), "a?b?c?d?e?f");
+    assert_eq!(wrap("x\u{202E}y", 80), "x?y");
+    assert_eq!(shown("café — ok"), "café — ok");
 }
