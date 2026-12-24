@@ -420,8 +420,8 @@ meanwhile. Ctrl+N starts a new conversation. The panel runs no commands: when th
 configured, the link down) go into the panel. Each line sent is logged in the papertrail as `ais ask` is.
 
 On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one and Nano's file) is written
-to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens it,
-Nano's file included; `station FILE` opens FILE in Nano. Bad values in the file fall back to the defaults.
+to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens the layout
+with an empty scratch buffer in Nano; `station FILE` opens FILE in Nano. Bad values in the file fall back to the defaults.
 
 On the console, rsh binds Ctrl+arrows to xterm's `ESC[1;5A..D` (with Ctrl+Shift+C/V); elsewhere in rsh they
 move like plain arrows. The Agent cannot open the station (`ais act station` is refused: it cannot type).
