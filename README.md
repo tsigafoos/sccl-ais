@@ -120,7 +120,7 @@ rsh:/# exit
 | `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
-| Other `src/*.rt` (30 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| Other `src/*.rt` (29 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 40 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
@@ -262,7 +262,8 @@ Message text from the server is untrusted: control characters, and zero-width an
 `?`. A server's answer is held to limits (64 KiB lines, 17 MiB a response, 1,000 untagged responses a command,
 100 lines and 64 KiB an SMTP reply); past one the command fails with `server sent too much`. The list fetches at
 most 8 KiB of each message's headers, and a message the server gives nothing for shows as `(unreadable)`.
-A password with 8-bit or control characters is sent as an IMAP literal (`{n+}`, LITERAL+).
+A password with 8-bit or control characters is sent as an IMAP literal: `{n+}` when the server lists LITERAL+,
+else `{n}`, waiting for the server's `+` before the rest.
 
 The parsers are proven never to panic (`mime.rt`, `imap.rt`, `smtp.rt`, table above) and tested on the host,
 the protocol steps against scripted servers (`tests/mailnet_test.rs`). `AIS_MAIL_PROBE=1 bash tests/run.sh mailnet`

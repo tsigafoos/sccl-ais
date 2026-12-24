@@ -123,3 +123,16 @@ fn send_arguments() {
     assert!(run("mail send x@y.z --subject a").is_err());
     assert!(run("mail send x@y.z --cc q --body c").is_err());
 }
+
+#[test]
+fn folding_never_leaves_a_blank_continuation() {
+    for subject in ["a".repeat(68) + "          b", "word ".repeat(40), "x".repeat(70) + "      ", "a  ".repeat(50)] {
+        let m = message("a@b.c", "d@e.f", &subject, "x", "D", "<i@b.c>");
+        let s = String::from_utf8(m.clone()).unwrap();
+        let lines: Vec<&str> = s.lines().skip_while(|l| !l.starts_with("Subject:")).take_while(|l| !l.starts_with("Date:")).collect();
+        assert!(lines.iter().skip(1).all(|l| !l.trim().is_empty()), "{subject:?}: {lines:?}");
+        assert!(lines.iter().all(|l| l.len() <= 998));
+        let (hs, _) = mime::headers(&m);
+        assert_eq!(mime::header(&hs, "subject").unwrap(), subject.trim_end(), "{subject:?}");
+    }
+}

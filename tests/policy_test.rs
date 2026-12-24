@@ -182,4 +182,15 @@ fn papertrail_keeps_no_mail_text() {
     assert!(!history_ok("ais   discretion ais mail send a@b.c --body x"));
     assert!(history_ok("ais mail send a@b.c"));
     assert!(history_ok("ls -1"));
+    assert_eq!(logged(&["ais", "act", "ais", "mail", "send", "a@b.c", "--body", "x"]), "ais act ais mail send a@b.c");
+    assert_eq!(mail_send_at(&["ais", "mail", "send", "a@b.c"]), Some(1));
+    assert_eq!(mail_send_at(&["ais", "discretion", "ais", "mail", "send", "a@b.c"]), Some(3));
+    // Other commands that merely hold the words are shown and logged in full.
+    for w in [&["mv", "mail", "send", "x@y.z", "--body", "/vault/data/report.csv", "/tmp/gone"][..],
+              &["rm", "-r", "mail", "send", "--body"][..], &["cp", "ais", "mail", "send", "--body", "/tmp/x"][..],
+              &["ais", "discretion", "mv", "mail", "send", "--body", "f"][..], &["echo", "ais", "mail", "send", "x", "--body", "y"][..]] {
+        assert_eq!(mail_send_at(w), None, "{w:?}");
+        assert_eq!(logged(w), w.join(" "));
+        assert!(history_ok(&w.join(" ")));
+    }
 }

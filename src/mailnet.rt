@@ -202,6 +202,8 @@ pub struct Imap {
     link: Link,
     tag: u32,
     pub exists: u32,
+    /// Whether the server lists LITERAL+ (None: not known yet).
+    literal_plus: Option<bool>,
 }
 
 /// Logs in over TLS on `port` and opens INBOX read-only.
@@ -223,7 +225,11 @@ impl Imap {
     /// Reads the server's greeting (`* OK`). Closes the link on failure.
     pub fn greet(mut link: Link) -> Result<Imap, String> {
         match link.imap_response() {
-            Ok(r) if r.tag == "*" && r.status() == "OK" => Ok(Imap { link, tag: 0, exists: 0 }),
+            Ok(r) if r.tag == "*" && r.status() == "OK" => {
+                // Dovecot and most servers list their capabilities in the greeting.
+                let literal_plus = if r.text.contains("[CAPABILITY ") { Some(imap::has_capability(&r.text, "LITERAL+")) } else { None };
+                Ok(Imap { link, tag: 0, exists: 0, literal_plus })
+            }
             Ok(r) => {
                 let host = link.host.clone();
                 link.close();
@@ -241,8 +247,10 @@ impl Imap {
     fn run(&mut self, verb: &str, args: &[&str]) -> Result<Vec<Response>, String> {
         self.tag = self.tag.saturating_add(1);
         let tag = format!("a{}", self.tag);
-        let line = imap::cmd(&tag, verb, args).ok_or("a line break, NUL or non-ASCII character in the input".to_string())?;
-        self.link.send(&line)?;
+        let pieces = imap::cmd(&tag, verb, args, self.literal_plus == Some(true)).ok_or("a line break or NUL character in the input".to_string())?;
+        let mut pieces = pieces.into_iter();
+        // A synchronizing literal: each further piece only after the server's `+`.
+        self.link.send(&pieces.next().unwrap_or_default())?;
         let mut got: Vec<Response> = Vec::new();
         let mut bytes: usize = 0;
         loop {
@@ -254,7 +262,13 @@ impl Imap {
                 return Err(format!("{} closed the session: {}", self.link.host, shown(r.text.as_bytes())));
             }
             if r.tag == "+" {
-                return Err(format!("{} asked for more input", self.link.host));
+                match pieces.next() {
+                    Some(p) => {
+                        self.link.send(&p)?;
+                        continue;
+                    }
+                    None => return Err(format!("{} asked for more input", self.link.host)),
+                }
             }
             bytes = r.literals.iter().fold(bytes.saturating_add(r.text.len()), |b, l| b.saturating_add(l.len()));
             if got.len() >= MAX_UNTAGGED || bytes > imap::MAX_RESPONSE {
@@ -269,7 +283,19 @@ impl Imap {
         if self.link.tls.is_none() {
             return Err("refusing to log in without TLS".to_string());
         }
+        self.capabilities()?;
         self.run("LOGIN", &[user, pass]).map(|_| ())
+    }
+
+    /// Whether the server lists LITERAL+: from the greeting, else from a CAPABILITY command.
+    pub fn capabilities(&mut self) -> Result<bool, String> {
+        if let Some(b) = self.literal_plus {
+            return Ok(b);
+        }
+        let rs = self.run("CAPABILITY", &[])?;
+        let b = rs.iter().any(|r| r.status().eq_ignore_ascii_case("CAPABILITY") && imap::has_capability(&r.text, "LITERAL+"));
+        self.literal_plus = Some(b);
+        Ok(b)
     }
 
     /// EXAMINE INBOX; sets and gives `exists`.

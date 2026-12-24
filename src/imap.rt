@@ -11,18 +11,21 @@ pub const MAX_RESPONSE: usize = 17 * 1024 * 1024;
 /// The error for every limit a server's answer runs into.
 pub const TOO_MUCH: &str = "server sent too much";
 
-/// A command line: `tag verb arg arg\r\n`. `verb` is ours (it may hold atoms like
-/// `FETCH 1:20 (UID)`). Each arg is a quoted string, or a non-synchronizing literal
-/// (`{n+}`, LITERAL+) when it holds 8-bit or control bytes. None when the tag is not 1-16
-/// letters or digits, the verb is not printable ASCII, or an arg holds CR, LF or NUL.
+/// A command: `tag verb arg arg\r\n`, in the pieces to send. `verb` is ours (it may hold
+/// atoms like `FETCH 1:20 (UID)`). Each arg is a quoted string, or a literal when it holds
+/// 8-bit or control bytes: with `literal_plus` (the server's LITERAL+) a `{n+}` literal and one
+/// piece; else `{n}` ends a piece, and the next piece goes only after the server's `+`.
+/// None when the tag is not 1-16 letters or digits, the verb is not printable ASCII, or an
+/// arg holds CR, LF or NUL.
 #[never_panics]
-pub fn cmd(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
+pub fn cmd(tag: &str, verb: &str, args: &[&str], literal_plus: bool) -> Option<Vec<Vec<u8>>> {
     if tag.is_empty() || tag.len() > 16 || !tag.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
     if verb.is_empty() || !verb.bytes().all(|c| c >= b' ' && c < 0x7f) {
         return None;
     }
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(tag.as_bytes());
     out.push(b' ');
@@ -32,7 +35,13 @@ pub fn cmd(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
             return None;
         }
         if a.bytes().any(|c| c < b' ' || c >= 0x7f) {
-            out.extend_from_slice(format!(" {{{}+}}\r\n", a.len()).as_bytes());
+            if literal_plus {
+                out.extend_from_slice(format!(" {{{}+}}\r\n", a.len()).as_bytes());
+            } else {
+                out.extend_from_slice(format!(" {{{}}}\r\n", a.len()).as_bytes());
+                pieces.push(out);
+                out = Vec::new();
+            }
             out.extend_from_slice(a.as_bytes());
             continue;
         }
@@ -46,7 +55,15 @@ pub fn cmd(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
         out.push(b'"');
     }
     out.extend_from_slice(b"\r\n");
-    Some(out)
+    pieces.push(out);
+    Some(pieces)
+}
+
+/// True when a CAPABILITY list (a greeting's `[CAPABILITY ..]` or a CAPABILITY response)
+/// names `cap`, in any case.
+#[never_panics]
+pub fn has_capability(text: &str, cap: &str) -> bool {
+    text.split(|c: char| c == ' ' || c == '[' || c == ']').any(|w| w.eq_ignore_ascii_case(cap))
 }
 
 /// One whole response. `tag` is `*`, `+` or the command's tag; `text` is the rest of the

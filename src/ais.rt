@@ -545,7 +545,7 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     // A mail send shows its recipient, subject and body on lines of their own instead.
     let shown: String = policy::logged(words).chars().map(|c| if c.is_control() { '.' } else { c }).collect();
     let mut lines = vec![("Command", mime::shown(&shown))];
-    if let Some(i) = words.windows(2).position(|w| w == ["mail", "send"]) {
+    if let Some(i) = policy::mail_send_at(words) {
         let rest = words.get(i..).unwrap_or(&[]);
         lines.push(("To", mime::shown(rest.get(2).copied().unwrap_or(""))));
         match smtp::send_args(rest) {

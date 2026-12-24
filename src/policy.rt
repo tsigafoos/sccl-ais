@@ -266,10 +266,23 @@ pub fn untrusted(words: &[&str], out: &str, nonce: &str) -> String {
     format!("[untrusted email follows {nonce}]\n{inner}{nl}[end of untrusted email {nonce}]\n")
 }
 
-/// A command as the papertrail keeps it: wherever `mail send` is in it (`ais mail send ..`,
-/// `ais discretion ais mail send ..`), only up to the recipient, never the subject or body.
+/// Where `mail` stands when `words` is a mail send: `ais mail send ..` (1), or that command
+/// after `ais discretion` or `ais act` (3). None for any other command, whatever it holds.
+pub fn mail_send_at(words: &[&str]) -> Option<usize> {
+    let send = |at: usize| words.get(at..at + 3) == Some(&["ais", "mail", "send"][..]);
+    if send(0) {
+        return Some(1);
+    }
+    if matches!(words.get(..2), Some(["ais", "discretion"]) | Some(["ais", "act"])) && send(2) {
+        return Some(3);
+    }
+    None
+}
+
+/// A command as the papertrail keeps it: a mail send (`ais mail send ..`, or inside
+/// `ais discretion` / `ais act`) only up to its recipient; anything else in full.
 pub fn logged(words: &[&str]) -> String {
-    if let Some(i) = words.windows(2).position(|w| w == ["mail", "send"]) {
+    if let Some(i) = mail_send_at(words) {
         let to = words.get(i + 2).filter(|w| !w.starts_with("--")).map_or(0, |_| 1);
         return words[..i + 2 + to].join(" ");
     }

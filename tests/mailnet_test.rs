@@ -307,3 +307,15 @@ fn hostile_servers_hit_limits() {
     let mut im = mailnet::Imap::greet(mailnet::Link::connect("localhost", 143).unwrap()).unwrap();
     assert_eq!(im.examine().unwrap_err(), "server sent too much");
 }
+
+#[test]
+fn literal_plus_comes_from_the_capabilities() {
+    script(&[b"* OK [CAPABILITY IMAP4rev1 LITERAL+] ready\r\n"]);
+    let mut im = mailnet::Imap::greet(mailnet::Link::connect("localhost", 143).unwrap()).unwrap();
+    assert_eq!(im.capabilities(), Ok(true));
+    assert_eq!(written(), "");
+    script(&[b"* OK ready\r\n", b"* CAPABILITY IMAP4rev1 IDLE\r\na1 OK done\r\n"]);
+    let mut im = mailnet::Imap::greet(mailnet::Link::connect("localhost", 143).unwrap()).unwrap();
+    assert_eq!(im.capabilities(), Ok(false));
+    assert_eq!(written(), "a1 CAPABILITY\r\n");
+}

@@ -118,7 +118,8 @@ fn header_value(name_len: usize, s: &str) -> String {
         let mut fits = true;
         for (i, w) in s.split(' ').enumerate() {
             if i > 0 {
-                if col.saturating_add(1).saturating_add(w.len()) > 78 {
+                // Fold only before a word: a continuation line is never only whitespace.
+                if !w.is_empty() && col.saturating_add(1).saturating_add(w.len()) > 78 {
                     out.push_str("\r\n ");
                     col = 1;
                 } else {

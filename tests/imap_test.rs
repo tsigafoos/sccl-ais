@@ -2,20 +2,41 @@
 mod imap;
 use imap::*;
 
+/// The command as one byte string (LITERAL+ servers get it in one piece).
+fn one(tag: &str, verb: &str, args: &[&str]) -> Option<Vec<u8>> {
+    cmd(tag, verb, args, true).map(|p| { assert_eq!(p.len(), 1); p.concat() })
+}
+
 #[test]
 fn commands_quote_and_refuse() {
-    assert_eq!(cmd("a1", "LOGIN", &["tim@x.com", "p\"a\\ss"]).unwrap(), b"a1 LOGIN \"tim@x.com\" \"p\\\"a\\\\ss\"\r\n");
-    assert_eq!(cmd("a2", "EXAMINE", &["INBOX"]).unwrap(), b"a2 EXAMINE \"INBOX\"\r\n");
-    assert_eq!(cmd("a3", "FETCH 1:20 (RFC822.SIZE)", &[]).unwrap(), b"a3 FETCH 1:20 (RFC822.SIZE)\r\n");
-    assert_eq!(cmd("a4", "LOGIN", &["u", "pa\rss"]), None);
-    assert_eq!(cmd("a4", "LOGIN", &["u\n", "x"]), None);
-    assert_eq!(cmd("a4", "LOGIN", &["u", "x\0"]), None);
+    assert_eq!(one("a1", "LOGIN", &["tim@x.com", "p\"a\\ss"]).unwrap(), b"a1 LOGIN \"tim@x.com\" \"p\\\"a\\\\ss\"\r\n");
+    assert_eq!(one("a2", "EXAMINE", &["INBOX"]).unwrap(), b"a2 EXAMINE \"INBOX\"\r\n");
+    assert_eq!(one("a3", "FETCH 1:20 (RFC822.SIZE)", &[]).unwrap(), b"a3 FETCH 1:20 (RFC822.SIZE)\r\n");
+    assert_eq!(one("a4", "LOGIN", &["u", "pa\rss"]), None);
+    assert_eq!(one("a4", "LOGIN", &["u\n", "x"]), None);
+    assert_eq!(one("a4", "LOGIN", &["u", "x\0"]), None);
     // 8-bit or control bytes: a LITERAL+ literal, byte for byte.
-    assert_eq!(cmd("a4", "LOGIN", &["u", "pässword"]).unwrap(), "a4 LOGIN \"u\" {9+}\r\npässword\r\n".as_bytes());
-    assert_eq!(cmd("a4", "LOGIN", &["u", "a\x07b"]).unwrap(), b"a4 LOGIN \"u\" {3+}\r\na\x07b\r\n");
-    assert_eq!(cmd("a4", "NOOP\r\nX", &[]), None);
-    assert_eq!(cmd("a 4", "NOOP", &[]), None);
-    assert_eq!(cmd("", "NOOP", &[]), None);
+    assert_eq!(one("a4", "LOGIN", &["u", "pässword"]).unwrap(), "a4 LOGIN \"u\" {9+}\r\npässword\r\n".as_bytes());
+    assert_eq!(one("a4", "LOGIN", &["u", "a\x07b"]).unwrap(), b"a4 LOGIN \"u\" {3+}\r\na\x07b\r\n");
+    assert_eq!(one("a4", "NOOP\r\nX", &[]), None);
+    assert_eq!(one("a 4", "NOOP", &[]), None);
+    assert_eq!(one("", "NOOP", &[]), None);
+}
+
+#[test]
+fn synchronizing_literals_without_literal_plus() {
+    // Without LITERAL+: `{n}`, then the rest only after the server's `+`.
+    let p = cmd("a4", "LOGIN", &["ü", "pässword"], false).unwrap();
+    assert_eq!(p, vec![b"a4 LOGIN {2}\r\n".to_vec(), "ü {9}\r\n".as_bytes().to_vec(), "pässword\r\n".as_bytes().to_vec()]);
+    assert_eq!(cmd("a5", "LOGIN", &["u", "p"], false).unwrap(), vec![b"a5 LOGIN \"u\" \"p\"\r\n".to_vec()]);
+}
+
+#[test]
+fn capabilities() {
+    assert!(has_capability("OK [CAPABILITY IMAP4rev1 SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.", "LITERAL+"));
+    assert!(has_capability("CAPABILITY IMAP4rev1 literal+", "LITERAL+"));
+    assert!(!has_capability("OK [CAPABILITY IMAP4rev1 LITERAL-] ready", "LITERAL+"));
+    assert!(!has_capability("OK ready LITERAL+ICE", "LITERAL+"));
 }
 
 fn done(b: &[u8]) -> (Response, usize) {
