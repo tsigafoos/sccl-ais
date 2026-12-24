@@ -1,0 +1,496 @@
+//! Mail messages (RFC 5322 + MIME): headers, RFC 2047 encoded words, quoted-printable,
+//! base64, multipart parts, the readable text and the attachments. Pure: no I/O.
+//! Every byte comes from a mail server and is untrusted; nothing here may panic.
+
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// A leaf part: its body is `raw[start..end]`, still transfer-encoded.
+/// `ctype` and `encoding` are lowercase; `name` is the decoded file name or "".
+#[derive(Debug, Clone, PartialEq, Drop)]
+pub struct Part {
+    pub ctype: String,
+    pub name: String,
+    pub encoding: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub const MAX_HEADERS: usize = 1000;
+/// A multipart nested deeper than this is skipped (its parts are not listed).
+pub const MAX_DEPTH: usize = 8;
+pub const MAX_PARTS: usize = 200;
+
+/// The header block of `raw`, unfolded, and where the body starts (after the blank line;
+/// `raw.len()` when there is none). Lines without a colon are skipped. At most 1,000 headers.
+#[never_panics]
+pub fn headers(raw: &[u8]) -> (Vec<Header>, usize) {
+    let mut out: Vec<Header> = Vec::new();
+    let mut p: usize = 0;
+    while p < raw.len() {
+        let rest = raw.get(p..).unwrap_or(&[]);
+        let nl = rest.iter().position(|&c| c == b'\n');
+        let (line, next) = match nl {
+            Some(i) => (rest.get(..i).unwrap_or(&[]), p.saturating_add(i).saturating_add(1)),
+            None => (rest, raw.len()),
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return (out, next);
+        }
+        let text = String::from_utf8_lossy(line).into_owned();
+        if line.first() == Some(&b' ') || line.first() == Some(&b'\t') {
+            if let Some(h) = out.last_mut() {
+                h.value.push_str(&text);
+            }
+        } else if out.len() < MAX_HEADERS {
+            if let Some(c) = text.find(':') {
+                if let Some(n) = text.get(..c) {
+                    if let Some(v) = text.get(c.saturating_add(1)..) {
+                        out.push(Header { name: n.trim().to_string(), value: v.trim_start().to_string() });
+                    }
+                }
+            }
+        }
+        p = next;
+    }
+    (out, raw.len())
+}
+
+/// The first header named `name` (any case).
+#[never_panics]
+pub fn header<'a>(hs: &'a [Header], name: &str) -> Option<&'a str> {
+    for h in hs.iter() {
+        if h.name.eq_ignore_ascii_case(name) {
+            return Some(h.value.trim_end());
+        }
+    }
+    None
+}
+
+/// Decodes RFC 2047 encoded words (`=?charset?B|Q?text?=`) in utf-8, us-ascii or latin-1.
+/// Whitespace between two encoded words is dropped. Anything else stays as it is.
+#[never_panics]
+pub fn decode_words(s: &str) -> String {
+    let mut out = String::new();
+    let mut ws = String::new();
+    let mut after_word = false;
+    let mut skip: usize = 0;
+    for (i, c) in s.char_indices() {
+        if i < skip {
+            continue;
+        }
+        if c == '=' {
+            if let Some((w, len)) = word(s.get(i..).unwrap_or("")) {
+                if !after_word {
+                    out.push_str(&ws);
+                }
+                ws.clear();
+                out.push_str(&w);
+                after_word = true;
+                skip = i.saturating_add(len);
+                continue;
+            }
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            ws.push(c);
+        } else {
+            out.push_str(&ws);
+            ws.clear();
+            out.push(c);
+            after_word = false;
+        }
+    }
+    out.push_str(&ws);
+    out
+}
+
+/// One encoded word at the start of `s`: its text and its length in bytes.
+#[never_panics]
+fn word(s: &str) -> Option<(String, usize)> {
+    let r = s.strip_prefix("=?")?;
+    let q = r.find('?')?;
+    let charset = r.get(..q)?;
+    let r2 = r.get(q.checked_add(1)?..)?;
+    let enc = r2.get(..1)?;
+    let r3 = r2.get(1..)?.strip_prefix('?')?;
+    let e = r3.find("?=")?;
+    let body = r3.get(..e)?;
+    if body.contains(' ') || body.contains('\t') || charset.is_empty() {
+        return None;
+    }
+    let bytes = match enc {
+        "B" | "b" => b64(body.as_bytes()),
+        "Q" | "q" => {
+            let mut v: Vec<u8> = Vec::new();
+            for &c in body.as_bytes().iter() {
+                v.push(if c == b'_' { b' ' } else { c });
+            }
+            qp(&v)
+        }
+        _ => return None,
+    };
+    let cs = charset.split('*').next().unwrap_or("").to_ascii_lowercase();
+    let text = match cs.as_str() {
+        "utf-8" | "utf8" => String::from_utf8_lossy(&bytes).into_owned(),
+        "us-ascii" | "iso-8859-1" | "latin1" => latin1(&bytes),
+        _ => return None,
+    };
+    let len = charset.len().checked_add(e)?.checked_add(7)?;
+    Some((text, len))
+}
+
+#[never_panics]
+fn latin1(b: &[u8]) -> String {
+    let mut s = String::new();
+    for &c in b.iter() {
+        s.push(char::from(c));
+    }
+    s
+}
+
+#[never_panics]
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(c.wrapping_sub(b'A').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+/// Quoted-printable: `=XX` is a byte, `=` before a line end (after optional blanks) is a
+/// soft break, any other `=` stays.
+#[never_panics]
+pub fn qp(b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while let Some(&c) = b.get(i) {
+        i = i.saturating_add(1);
+        if c != b'=' {
+            out.push(c);
+            continue;
+        }
+        let h = b.get(i).copied().and_then(hex);
+        let l = b.get(i.saturating_add(1)).copied().and_then(hex);
+        if let Some(h) = h {
+            if let Some(l) = l {
+                out.push(h.wrapping_mul(16).wrapping_add(l));
+                i = i.saturating_add(2);
+                continue;
+            }
+        }
+        let mut j = i;
+        while b.get(j) == Some(&b' ') || b.get(j) == Some(&b'\t') {
+            j = j.saturating_add(1);
+        }
+        if b.get(j) == Some(&b'\r') && b.get(j.saturating_add(1)) == Some(&b'\n') {
+            i = j.saturating_add(2);
+        } else if b.get(j) == Some(&b'\n') {
+            i = j.saturating_add(1);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[never_panics]
+fn sextet(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some(u32::from(c.wrapping_sub(b'A'))),
+        b'a'..=b'z' => Some(u32::from(c.wrapping_sub(b'a')).wrapping_add(26)),
+        b'0'..=b'9' => Some(u32::from(c.wrapping_sub(b'0')).wrapping_add(52)),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Base64; whitespace is skipped, decoding stops at `=` or any other bad byte.
+#[never_panics]
+pub fn b64(b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &c in b.iter() {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            continue;
+        }
+        let v = match sextet(c) {
+            Some(v) => v,
+            None => break,
+        };
+        acc = (acc << 6 | v) & 0xFFFFFF;
+        bits = bits.saturating_add(6);
+        if bits >= 8 {
+            bits = bits.saturating_sub(8);
+            out.push((acc.wrapping_shr(bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// The parameter `key` of a header value like `type/sub; key="v"` (also RFC 2231 `key*=cs''v%20`).
+#[never_panics]
+fn param(value: &str, key: &str) -> Option<String> {
+    for piece in value.split(';').skip(1) {
+        let piece = piece.trim();
+        let eq = match piece.find('=') {
+            Some(e) => e,
+            None => continue,
+        };
+        let k = piece.get(..eq).unwrap_or("").trim();
+        let v = piece.get(eq.saturating_add(1)..).unwrap_or("").trim();
+        if k.eq_ignore_ascii_case(key) {
+            let v = v.strip_prefix('"').unwrap_or(v);
+            return Some(v.strip_suffix('"').unwrap_or(v).to_string());
+        }
+        if let Some(base) = k.strip_suffix('*') {
+            if base.eq_ignore_ascii_case(key) {
+                if let Some(q) = v.find("''") {
+                    return Some(String::from_utf8_lossy(&percent(v.get(q.saturating_add(2)..).unwrap_or(""))).into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn percent(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while let Some(&c) = b.get(i) {
+        i = i.saturating_add(1);
+        if c == b'%' {
+            if let Some(h) = b.get(i).copied().and_then(hex) {
+                if let Some(l) = b.get(i.saturating_add(1)).copied().and_then(hex) {
+                    out.push(h.wrapping_mul(16).wrapping_add(l));
+                    i = i.saturating_add(2);
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Where each body part of a multipart body starts and ends: the spans between `--boundary`
+/// lines, up to `--boundary--` or the end of `raw` (a cut message keeps its last part).
+#[never_panics]
+fn split(raw: &[u8], from: usize, to: usize, boundary: &str) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut dash: Vec<u8> = b"--".to_vec();
+    dash.extend_from_slice(boundary.as_bytes());
+    let mut p = from;
+    while p < to {
+        let rest = raw.get(p..to).unwrap_or(&[]);
+        let next = match rest.iter().position(|&c| c == b'\n') {
+            Some(i) => p.saturating_add(i).saturating_add(1),
+            None => to,
+        };
+        let line = raw.get(p..next).unwrap_or(&[]);
+        if let Some(after) = line.strip_prefix(dash.as_slice()) {
+            let close = after.starts_with(b"--");
+            let tail = if close { after.get(2..).unwrap_or(&[]) } else { after };
+            if tail.iter().all(|&c| c == b' ' || c == b'\t' || c == b'\r' || c == b'\n') {
+                if let Some(s) = open {
+                    // The line break before the delimiter belongs to it.
+                    let mut e = p;
+                    if e > s && raw.get(e.saturating_sub(1)) == Some(&b'\n') {
+                        e = e.saturating_sub(1);
+                        if e > s && raw.get(e.saturating_sub(1)) == Some(&b'\r') {
+                            e = e.saturating_sub(1);
+                        }
+                    }
+                    if out.len() >= MAX_PARTS {
+                        return out;
+                    }
+                    out.push((s, e));
+                }
+                if close {
+                    return out;
+                }
+                open = Some(next);
+            }
+        }
+        p = next;
+    }
+    if let Some(s) = open {
+        if out.len() < MAX_PARTS {
+            out.push((s, to));
+        }
+    }
+    out
+}
+
+/// The leaf parts of `raw` in order: multiparts are opened (to depth 8; a deeper one is
+/// skipped), every other part is a leaf. A multipart without a boundary is a leaf.
+/// At most 200 parts.
+#[never_panics]
+pub fn parts(raw: &[u8]) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    // Spans still to read, last one first: (start, end, depth).
+    let mut todo: Vec<(usize, usize, usize)> = vec![(0, raw.len(), 0)];
+    let mut steps: usize = 0;
+    while let Some((s, e, depth)) = todo.pop() {
+        steps = steps.saturating_add(1);
+        if out.len() >= MAX_PARTS || steps > 2000 {
+            break;
+        }
+        let span = raw.get(s..e).unwrap_or(&[]);
+        let (hs, off) = headers(span);
+        let body = s.saturating_add(off).min(e);
+        let ct = header(&hs, "content-type").unwrap_or("text/plain");
+        let mut ctype = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if ctype.is_empty() {
+            ctype = "text/plain".to_string();
+        }
+        if ctype.starts_with("multipart/") {
+            if let Some(b) = param(ct, "boundary") {
+                if !b.is_empty() {
+                    if depth < MAX_DEPTH {
+                        let kids = split(raw, body, e, &b);
+                        for k in kids.iter().rev() {
+                            todo.push((k.0, k.1, depth.saturating_add(1)));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let disp = header(&hs, "content-disposition").unwrap_or("");
+        let name = param(disp, "filename").or_else(|| param(ct, "name")).unwrap_or_default();
+        let encoding = header(&hs, "content-transfer-encoding").unwrap_or("").trim().to_ascii_lowercase();
+        out.push(Part { ctype, name: decode_words(&name), encoding, start: body, end: e });
+    }
+    out
+}
+
+/// A part's body bytes with the transfer encoding removed.
+#[never_panics]
+pub fn decoded(raw: &[u8], p: &Part) -> Vec<u8> {
+    let b = raw.get(p.start..p.end).unwrap_or(&[]);
+    match p.encoding.as_str() {
+        "base64" => b64(b),
+        "quoted-printable" => qp(b),
+        _ => b.to_vec(),
+    }
+}
+
+/// The readable text: the first unnamed text/plain part, else the first unnamed text/html
+/// part with tags removed; decoded as lossy utf-8. "" when there is neither.
+#[never_panics]
+pub fn text(raw: &[u8]) -> String {
+    let ps = parts(raw);
+    for want in ["text/plain", "text/html"] {
+        for p in ps.iter() {
+            if p.ctype == want && p.name.is_empty() {
+                let t = String::from_utf8_lossy(&decoded(raw, p)).into_owned();
+                return if want == "text/html" { strip_html(&t) } else { t };
+            }
+        }
+    }
+    String::new()
+}
+
+/// Parts that are files: those with a name, and every leaf that is not text or multipart.
+#[never_panics]
+pub fn attachments(raw: &[u8]) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    for p in parts(raw) {
+        if !p.name.is_empty() || !(p.ctype.starts_with("text/") || p.ctype.starts_with("multipart/")) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// HTML to text: tags removed (`<br>`, `</p>`, `</div>`, `</tr>`, `</li>` end a line), the
+/// content of `<style>` and `<script>` dropped, entities `&amp; &lt; &gt; &quot; &nbsp; &#N; &#xN;` decoded.
+#[never_panics]
+pub fn strip_html(s: &str) -> String {
+    let mut out = String::new();
+    let mut tag = String::new();
+    let mut in_tag = false;
+    let mut hidden: Option<&str> = None;
+    let mut skip: usize = 0;
+    for (i, c) in s.char_indices() {
+        if i < skip {
+            continue;
+        }
+        if in_tag {
+            if c == '>' {
+                in_tag = false;
+                let t = tag.to_ascii_lowercase();
+                let name = t.split(|x: char| x == ' ' || x == '\t' || x == '\n').next().unwrap_or("");
+                match hidden {
+                    Some(h) => {
+                        if name.strip_prefix('/') == Some(h) {
+                            hidden = None;
+                        }
+                    }
+                    None => {
+                        if name == "style" {
+                            hidden = Some("style");
+                        } else if name == "script" {
+                            hidden = Some("script");
+                        } else if name == "br" || name == "br/" || name == "/p" || name == "/div" || name == "/tr" || name == "/li" {
+                            out.push('\n');
+                        }
+                    }
+                }
+                tag.clear();
+            } else if tag.len() < 64 {
+                tag.push(c);
+            }
+            continue;
+        }
+        if c == '<' {
+            in_tag = true;
+            continue;
+        }
+        if hidden.is_some() {
+            continue;
+        }
+        if c == '&' {
+            if let Some((d, len)) = entity(s.get(i..).unwrap_or("")) {
+                out.push(d);
+                skip = i.saturating_add(len);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// One entity at the start of `s` (`&...;`, at most 10 bytes): its character and length.
+#[never_panics]
+fn entity(s: &str) -> Option<(char, usize)> {
+    let semi = s.as_bytes().iter().take(10).position(|&c| c == b';')?;
+    let name = s.get(1..semi)?;
+    let c = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "nbsp" => ' ',
+        _ => {
+            let n = name.strip_prefix('#')?;
+            let v = match n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                Some(h) => u32::from_str_radix(h, 16).ok()?,
+                None => n.parse::<u32>().ok()?,
+            };
+            char::from_u32(v)?
+        }
+    };
+    Some((c, semi.checked_add(1)?))
+}
