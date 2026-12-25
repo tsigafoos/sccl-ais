@@ -1,13 +1,18 @@
 //! aisui's colours: the built-in themes and /vault/theme.conf. Pure: the caller reads the file.
 //! The file is `key=#rrggbb` lines (blank lines and `#` comments allowed), every key once:
 //! bg panel title title_text text dim accent warn approve. Parsing is strict: an unknown key, a
-//! bad colour, a repeat or a missing key is an error naming the line or the key.
+//! bad colour, a repeat or a missing key is an error naming the line or the key. So that no theme
+//! can hide text, `text`, `approve` and `title_text` must each differ in brightness from `bg`,
+//! `panel` and `title` by at least MIN_CONTRAST (of 255); the built-in themes pass the same rule.
 
 /// The largest theme file read.
 pub const MAX_BYTES: usize = 4_096;
 
 /// The built-in themes; the first is the default.
 pub const NAMES: [&str; 3] = ["teal", "amber", "mono"];
+
+/// The least brightness difference (luma, 0 to 255) between a text colour and a background.
+pub const MIN_CONTRAST: u32 = 64;
 
 const KEYS: [&str; 9] = ["bg", "panel", "title", "title_text", "text", "dim", "accent", "warn", "approve"];
 
@@ -44,10 +49,36 @@ pub fn builtin(name: &str) -> Option<Theme> {
         "teal" => Some(teal()),
         // Amber on black, like an old terminal.
         "amber" => Some(from([0x0d0a04, 0x161107, 0x3d2c0a, 0xffd27a, 0xf2b84b, 0x8a6a2e, 0xffb000, 0xff7f2a, 0xff5050])),
-        // Grey shades only.
-        "mono" => Some(from([0x101010, 0x1a1a1a, 0x3a3a3a, 0xf0f0f0, 0xd0d0d0, 0x707070, 0xb8b8b8, 0xe8e8e8, 0xffffff])),
+        // Grey shades only; Approve? is white over grey text.
+        "mono" => Some(from([0x101010, 0x1a1a1a, 0x3a3a3a, 0xf0f0f0, 0xbcbcbc, 0x707070, 0x9c9c9c, 0xe0e0e0, 0xffffff])),
         _ => None,
     }
+}
+
+/// A colour's brightness, 0 to 255 (Rec. 601 luma).
+#[never_panics]
+pub fn luma(c: u32) -> u32 {
+    let r = (c >> 16) & 0xff;
+    let g = (c >> 8) & 0xff;
+    let b = c & 0xff;
+    r.saturating_mul(299).saturating_add(g.saturating_mul(587)).saturating_add(b.saturating_mul(114)) / 1000
+}
+
+/// The first text colour too close to a background, as "text on panel", or None if all are readable.
+#[never_panics]
+pub fn unreadable(t: &Theme) -> Option<String> {
+    let fg = [("text", t.text), ("approve", t.approve), ("title_text", t.title_text)];
+    let bg = [("bg", t.bg), ("panel", t.panel), ("title", t.title)];
+    for (f, fc) in fg.iter() {
+        for (b, bc) in bg.iter() {
+            let (x, y) = (luma(*fc), luma(*bc));
+            let d = if x > y { x.saturating_sub(y) } else { y.saturating_sub(x) };
+            if d < MIN_CONTRAST {
+                return Some(format!("{f} on {b}"));
+            }
+        }
+    }
+    None
 }
 
 /// `#rrggbb` as 0x00RRGGBB.
@@ -108,5 +139,9 @@ pub fn parse(text: &str) -> Result<Theme, String> {
         }
         i = i.saturating_add(1);
     }
-    Ok(from(out))
+    let t = from(out);
+    if let Some(pair) = unreadable(&t) {
+        return Err(format!("theme.conf: {pair} is too hard to read (brightness must differ by {MIN_CONTRAST} of 255)"));
+    }
+    Ok(t)
 }

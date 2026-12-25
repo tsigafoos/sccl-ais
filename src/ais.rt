@@ -1376,21 +1376,26 @@ pub fn ui_theme() -> (theme::Theme, String, Option<String>) {
         Some(t) => (t, name),
         None => (theme::teal(), "teal".to_string()),
     };
-    match fs::metadata(THEME_FILE) {
-        Err(_) => (base, name, None),
-        Ok(m) if m.len() > theme::MAX_BYTES as u64 => (base, name, Some(format!("theme.conf is over {} bytes", theme::MAX_BYTES))),
-        Ok(_) => match fs::read_to_string(THEME_FILE) {
-            Err(e) => (base, name, Some(format!("theme.conf: {e}"))),
-            Ok(text) => match theme::parse(&text) {
-                Ok(t) => (t, THEME_FILE.to_string(), None),
-                Err(e) => (base, name, Some(e)),
-            },
-        },
+    // Bounded: a regular file only, and no more than MAX_BYTES + 1 read (parse refuses the extra byte).
+    let f = match fs::File::open(THEME_FILE) {
+        Err(_) => return (base, name, None),
+        Ok(f) => f,
+    };
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return (base, name, Some("theme.conf is not a regular file".to_string()));
+    }
+    let mut text = String::new();
+    if let Err(e) = io::Read::read_to_string(&mut io::Read::take(f, theme::MAX_BYTES as u64 + 1), &mut text) {
+        return (base, name, Some(format!("theme.conf: {e}")));
+    }
+    match theme::parse(&text) {
+        Ok(t) => (t, THEME_FILE.to_string(), None),
+        Err(e) => (base, name, Some(e)),
     }
 }
 
 /// `ais theme [NAME]`: shows aisui's theme, or sets `theme=NAME` in ais.conf (a built-in).
-fn theme_cmd(args: &[&str]) -> Result<(), String> {
+fn theme_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     match args.get(1).copied() {
         None => {
             let (_, name, err) = ui_theme();
@@ -1402,8 +1407,12 @@ fn theme_cmd(args: &[&str]) -> Result<(), String> {
             if theme::builtin(n).is_none() {
                 return Err(format!("no theme {n}: {}", theme::NAMES.join(", ")));
             }
-            set_conf("theme", n)?;
-            println!("Theme: {n}{}", if fs::metadata(THEME_FILE).is_ok() { format!(" ({THEME_FILE} still overrides it)") } else { String::new() });
+            // Journaled like ais orders edit: undo puts the old theme back.
+            let mut c = vault::read_conf().ok_or("AIS is not configured")?;
+            c.insert("theme".to_string(), n.to_string());
+            let change = journal.save_file(vault::CONF, &crate::conf::render(&c))?;
+            journal.push(format!("ais theme {n}"), vec![change]);
+            println!("Theme: {n} (undo reverts it){}", if fs::metadata(THEME_FILE).is_ok() { format!("; {THEME_FILE} still overrides it") } else { String::new() });
         }
         _ => return Err("usage: ais theme [NAME]".to_string()),
     }
@@ -2175,7 +2184,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "skills" => skills_cmd(args)?,
         "mission" => mission_cmd(args)?,
         "role" => role_cmd(args)?,
-        "theme" => theme_cmd(args)?,
+        "theme" => theme_cmd(args, journal)?,
         "orders" => orders_cmd(args, journal)?,
         "net" => net_cmd(args)?,
         "link" => link_cmd(args)?,

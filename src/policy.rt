@@ -130,6 +130,7 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
         },
         // Starting or turning off aisui is Control's, at PID 1's prompt.
         "ui" => Class::Unknown,
+        "kill" => Class::Unknown,
         c if NETWORK.contains(&c) => Class::Unissued,
         c if installed(c) => Class::Irreversible,
         _ => Class::Unknown,

@@ -108,6 +108,12 @@ pub fn secret_path(path: &str) -> bool {
         || under(VAULT_DIR) || under(TMP_DIR)
 }
 
+/// True when `path` is the Controller's alone, out of the Agent's reach though Control may read and
+/// edit it: a secret, or aisui's theme file (a theme could hide what Control must see). However spelt.
+pub fn control_only(path: &str) -> bool {
+    secret_path(path) || resolve(path) == "/vault/theme.conf"
+}
+
 /// True when undoing these changes would touch a secret (so the Agent may not, nor see them listed).
 pub fn names_secret(changes: &[Change]) -> bool {
     names(changes, secret_path)

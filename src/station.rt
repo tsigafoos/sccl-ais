@@ -793,6 +793,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("ais", "role", "use") | ("ais", "role", "clear") => return Some(ROLE_CONTROL),
         ("ais", "orders", "edit") => return Some(ASKS),
         ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
+        ("ais", "theme", t) if !t.is_empty() => return Some("ais theme NAME changes the screen: run it at the plain prompt"),
         _ => {}
     }
     match (first, second) {
@@ -801,6 +802,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("ais", "ask") => Some("ais ask runs in the Agent panel (Ctrl+O to focus it)"),
         ("exit", _) => Some("leave the station with Ctrl+Q first"),
         ("ui", _) => Some("ui starts aisui from the plain prompt (PID 1's console, Ctrl+Alt+F2)"),
+        ("kill", _) => Some("kill ends processes: run it at the plain prompt (Ctrl+Alt+F2)"),
         _ => None,
     }
 }

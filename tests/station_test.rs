@@ -492,7 +492,7 @@ fn terminal_refuses_interactive_commands() {
                  // Changing the Agent's role is Control's, at the prompt.
                  "ais role use author", "ais role clear", "ais orders edit",
                  // aisui is started at PID 1's prompt.
-                 "ui", "ui off"] {
+                 "ui", "ui off", "kill 42", "kill -9 7", "ais theme amber"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_some(), "{line}");
     }

@@ -54,3 +54,28 @@ fn colours() {
     assert_eq!(color("123456"), None);
     assert_eq!(color("#12345é"), None);
 }
+
+#[test]
+fn every_built_in_is_readable_and_mono_approve_stands_out() {
+    for n in NAMES {
+        let t = builtin(n).unwrap();
+        assert_eq!(unreadable(&t), None, "{n}");
+    }
+    let m = builtin("mono").unwrap();
+    assert!(luma(m.approve) >= luma(m.text) + 48, "mono approve must stand out from text");
+}
+
+#[test]
+fn a_theme_that_hides_text_is_refused() {
+    assert_eq!(luma(0xffffff), 255);
+    assert_eq!(luma(0), 0);
+    // Text the colour of the panel: hidden.
+    let e = parse(&FULL.replace("text=#d6e2df", "text=#142326")).unwrap_err();
+    assert!(e.contains("text on") && e.contains("hard to read"), "{e}");
+    // Approve? close to bg.
+    let e = parse(&FULL.replace("approve=#e06c6c", "approve=#1a1a1a")).unwrap_err();
+    assert!(e.contains("approve on bg"), "{e}");
+    // A title bar the colour of its text.
+    let e = parse(&FULL.replace("title=#2c4a45", "title=#cfe9e0")).unwrap_err();
+    assert!(e.contains("on title"), "{e}");
+}

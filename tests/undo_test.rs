@@ -319,3 +319,16 @@ fn cross_device_revert_copies() {
     fs::remove_dir_all(&shm).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn theme_conf_is_control_only_but_not_a_secret() {
+    for p in ["/vault/theme.conf", "/vault/../vault/theme.conf", "/vault//theme.conf", "/vault/ais.conf", "a.key"] {
+        assert!(undo::control_only(p), "{p}");
+    }
+    // Control still opens it with edit and cat (secret_path refuses everyone).
+    assert!(!undo::secret_path("/vault/theme.conf"));
+    assert!(!undo::control_only("/vault/theme.confX"));
+    let c = vec![undo::Change::MadeFile("/vault/theme.conf".to_string())];
+    assert!(undo::names(&c, undo::control_only));
+    assert!(!undo::names_secret(&c));
+}
