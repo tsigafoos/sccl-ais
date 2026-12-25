@@ -240,3 +240,12 @@ fn agent_mail_rules() {
         }
     }
 }
+
+// A mail save with no PATH lands in the working folder: that folder counts for the role and
+// mission protection, so `cd /vault/roles; ais mail save 3 1` is asked.
+#[test]
+fn a_pathless_mail_save_is_protected_by_its_folder() {
+    let body = AIS.split("fn agent_limits(").nth(1).expect("agent_limits");
+    assert!(body.contains(r#"stage.starts_with(&["ais", "mail", "save"])"#));
+    assert!(body.contains("role::protected(&rws)"));
+}

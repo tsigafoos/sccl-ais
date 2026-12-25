@@ -712,6 +712,8 @@ fn agent_limits(words: &[&str], c: policy::Class, d: Disposition, ctx: policy::C
     let mut top = c;
     let mut resolved: Vec<String> = Vec::new();
     let mut fixed: Vec<String> = Vec::new();
+    // A mail save with no PATH writes into the working folder, under a name the sender chose.
+    let mut saves: Vec<String> = Vec::new();
     let mut switch = false;
     for stage in words.split(|w| *w == "|") {
         top = role::higher(top, class(stage));
@@ -720,13 +722,17 @@ fn agent_limits(words: &[&str], c: policy::Class, d: Disposition, ctx: policy::C
         }
         let (rs, f) = role_words(stage);
         resolved.extend(rs);
+        if stage.starts_with(&["ais", "mail", "save"]) {
+            saves.extend(f.clone());
+        }
         fixed.extend(f);
         switch = switch || switches_role(stage);
     }
     let rw: Vec<&str> = resolved.iter().map(|s| s.as_str()).collect();
+    let rws: Vec<&str> = rw.iter().copied().chain(saves.iter().map(|s| s.as_str())).collect();
     let c = if switch {
         policy::Class::Unknown
-    } else if matches!(top, policy::Class::Reversible | policy::Class::Overwrite) && role::protected(&rw) {
+    } else if matches!(top, policy::Class::Reversible | policy::Class::Overwrite) && role::protected(&rws) {
         policy::Class::Irreversible
     } else {
         top
