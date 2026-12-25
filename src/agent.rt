@@ -348,6 +348,10 @@ fn action(block: &Json) -> Action {
         Some(format!("there is no tool named {}", block.s("name")))
     } else if words.is_empty() || words[0].is_empty() {
         Some("words must name a command".to_string())
+    } else if words.len() == 1 && words[0].contains(char::is_whitespace) {
+        // As one word it is an unknown command, which reads as "cat is not available".
+        let list: Vec<Json> = words[0].split_whitespace().map(json::s).collect();
+        Some(format!("not run: words takes one item per word, so send {} (an argument with spaces is one item)", Json::Arr(list).text()))
     } else if words.iter().any(|w| w.contains('\0')) {
         Some("words may not contain NUL".to_string())
     } else { None };

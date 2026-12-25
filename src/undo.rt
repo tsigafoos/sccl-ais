@@ -7,7 +7,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,12 +121,30 @@ fn resolve_in(full: &str, depth: u32) -> String {
     absolute(full)
 }
 
+/// The name `path` was made from: without a temp file's `.PID.rsh-tmp` or `.PID.tmp`, and without
+/// `.kept` or `.kept-N`, as often as they are there.
+fn original(path: &str) -> &str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((base, end)) = path.rsplit_once('.') else { return path };
+    let made = match end {
+        "rsh-tmp" | "tmp" => base.rsplit_once('.').filter(|(_, pid)| digits(pid)).map(|(name, _)| name),
+        "kept" => Some(base),
+        _ => end.strip_prefix("kept-").filter(|n| digits(n)).map(|_| base),
+    };
+    match made {
+        Some(name) => original(name),
+        None => path,
+    }
+}
+
 /// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
 /// configuration with the access-code seal (its .bak and temp files too), a key file in /tmp, or the
 /// undo store (it keeps old copies of whatever was overwritten, secrets too, and says what undo
-/// restores where). However the path is spelt: `.`, `..`, `//`, relative, or through symlinks.
+/// restores where). However the path is spelt: `.`, `..`, `//`, relative, or through symlinks. A
+/// secret's temp file and the copy an undo kept beside it (NAME.kept) are secret too.
 pub fn secret_path(path: &str) -> bool {
-    let r = resolve(path);
+    let full = resolve(path);
+    let r = original(&full);
     let under = |d: &str| r == d || r.starts_with(&format!("{d}/"));
     r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || r == "/vault/net/wifi.conf"
         || r.starts_with("/vault/ais.conf") || r.starts_with("/tmp/.ais") || r.ends_with(".key")
@@ -340,18 +358,75 @@ fn reverted(c: &Change) -> bool {
     }
 }
 
-fn revert(change: &Change) -> io::Result<()> {
+/// Whether `a` and `b` are two regular files (not one under two names, not links) with one content.
+fn identical(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(x), Ok(y)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else { return false };
+    if !x.is_file() || !y.is_file() || x.len() != y.len() || (x.dev() == y.dev() && x.ino() == y.ino()) { return false; }
+    let (Ok(f), Ok(g)) = (files::open_regular(a, a), files::open_regular(b, b)) else { return false };
+    let (mut f, mut g) = (io::BufReader::new(f), io::BufReader::new(g));
+    loop {
+        let (Ok(p), Ok(q)) = (f.fill_buf(), g.fill_buf()) else { return false };
+        let n = p.len().min(q.len());
+        if n == 0 { return p.len() == q.len(); }
+        if p[..n] != q[..n] { return false; }
+        f.consume(n);
+        g.consume(n);
+    }
+}
+
+/// Moves what is at `path`, if anything, to a free name beside it (PATH.kept, PATH.kept-2, ..) and
+/// notes both names in `kept`.
+fn keep_newer(path: &str, kept: &mut Vec<(String, String)>) -> io::Result<()> {
+    if !there(path) { return Ok(()); }
+    let mut name = format!("{path}.kept");
+    let mut n = 1;
+    while there(&name) {
+        n += 1;
+        name = format!("{path}.kept-{n}");
+    }
+    fs::rename(path, name.as_str())?;
+    sync_dir(path);
+    kept.push((path.to_string(), name));
+    Ok(())
+}
+
+/// Moves `to` back to `from`. A newer file that has the old name by now stays, under a free name.
+fn move_back(from: &str, to: &str, kept: &mut Vec<(String, String)>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(to)?;
+    keep_newer(from, kept)?;
+    if fs::rename(to, from).is_ok() {
+        sync_dir(from);
+        return Ok(());
+    }
+    // Across file systems, as `Act::Move` went.
+    let tmp = temp_for(from);
+    write_temp(&tmp, &mut files::open_regular(to, to).map_err(io::Error::other)?, meta.permissions().mode() & 0o7777)?;
+    // The copy may have taken long: a log, say, may be there again.
+    if let Err(e) = keep_newer(from, kept).and_then(|_| fs::rename(tmp.as_str(), from)) {
+        let _ = fs::remove_file(tmp.as_str());
+        return Err(e);
+    }
+    sync_dir(from);
+    fs::remove_file(to)
+}
+
+fn revert(change: &Change, kept: &mut Vec<(String, String)>) -> io::Result<()> {
     match change {
         Change::ConfKeys { path, old } => patch_conf(path, old),
         Change::MadeDir(p) => fs::remove_dir(p.as_str()),
         Change::MadeFile(p) => fs::remove_file(p.as_str()),
-        Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()).map(|_| sync_dir(from))
-            .or_else(|_| {
-                // Across file systems, as `Act::Move` went.
-                let mode = fs::symlink_metadata(to.as_str())?.permissions().mode() & 0o7777;
-                write_synced(from, &mut files::open_regular(to, to).map_err(io::Error::other)?, mode)?;
-                fs::remove_file(to.as_str())
-            }),
+        Change::Moved { from, to } => {
+            let before = kept.len();
+            let r = move_back(from, to, kept);
+            // Not moved back after all: the newer file gets its name back.
+            if r.is_err() && !there(from) && kept.len() > before {
+                if let Some((path, name)) = kept.pop() {
+                    if fs::rename(name.as_str(), path.as_str()).is_err() { kept.push((path, name)); }
+                }
+            }
+            r
+        }
         Change::Replaced { path, backup } => fs::rename(backup.as_str(), path.as_str()).map(|_| sync_dir(path))
             .or_else(|_| {
                 let mode = fs::metadata(backup.as_str())?.permissions().mode() & 0o7777;
@@ -371,6 +446,11 @@ pub enum Act<'a> {
     /// These keys (each in CONF_KEYS) of the `key=value` file PATH. Undo puts back only their old
     /// values, not the whole file: a standdown or role set since stays.
     Conf { path: &'a str, keys: &'a [(&'a str, &'a str)] },
+}
+
+/// What `pending` says while `e` is undone; the pid names the temp files.
+fn undo_note(e: &Entry) -> String {
+    json::obj(vec![("undo", json::s(&encode(e))), ("pid", json::s(&std::process::id().to_string()))]).text()
 }
 
 /// How far an act has to go to be done, as `pending` keeps it.
@@ -402,6 +482,8 @@ pub struct Journal {
     pub entries: Vec<Entry>,
     /// The Agent is acting: what is pushed is its own, and `undo` reverts only what is its own.
     pub agent: bool,
+    /// What the last `undo` moved out of the way: (its path, the name it has now).
+    pub kept: Vec<(String, String)>,
     dir: String,
     /// The highest backup number in use; the next backup is at least one more.
     last: u64,
@@ -418,7 +500,7 @@ impl Journal {
     /// lines are skipped with one warning, and then the file is rewritten without them (so a torn last
     /// line can't swallow the next entry). Deletes no backup: another shell may be making it.
     pub fn open(dir: &str) -> Journal {
-        let mut j = Journal { entries: Vec::new(), agent: false, dir: dir.to_string(), last: 0, unsaved: Vec::new(), made: Vec::new(), count: 0 };
+        let mut j = Journal { entries: Vec::new(), agent: false, kept: Vec::new(), dir: dir.to_string(), last: 0, unsaved: Vec::new(), made: Vec::new(), count: 0 };
         let held = files::lock(dir);
         if let Err(e) = &held { eprintln!("rsh: {e}"); }
         match j.read(held.is_ok()) {
@@ -475,7 +557,8 @@ impl Journal {
         named
     }
 
-    /// Deletes the backups no entry names (their entry was dropped or never written). Only for PID 1 at
+    /// Deletes the backups no entry names (their entry was dropped or never written) and the folder's
+    /// own temp files. Only for PID 1 at
     /// boot, before any other shell runs: they may hold what one of those can still undo.
     pub fn clean(&mut self) {
         let Ok(_held) = self.lock() else { return };
@@ -483,6 +566,9 @@ impl Journal {
         let Ok(list) = fs::read_dir(self.dir.as_str()) else { return };
         for e in list.flatten() {
             let name = format!("{}/{}", self.dir, e.file_name().to_string_lossy());
+            // What a write of the journal or of `pending` left, killed before its rename.
+            let ours = name.starts_with(&format!("{}.", self.pending())) || name.starts_with(&format!("{}.", self.file()));
+            if ours && name.ends_with(TEMP_END) { let _ = fs::remove_file(name.as_str()); }
             let Some(n) = backup_number(&self.dir, &name) else { continue };
             if !named.contains(&n) { let _ = fs::remove_file(name.as_str()); }
         }
@@ -720,6 +806,16 @@ impl Journal {
         let Ok(v) = json::parse(&text) else { return self.finish() };
         if let Some(mut e) = v.get("undo").and_then(|x| x.str()).and_then(|l| decode(l, &self.dir)) {
             if self.entries.iter().any(|x| x.id == e.id && (!e.id.is_empty() || *x == e)) { return self.finish(); }
+            // The temp file of the change it was at, from a copy between file systems.
+            if let Ok(pid) = v.s("pid").parse::<u32>() {
+                if let Some(Change::Moved { from: path, .. }) | Some(Change::Replaced { path, .. }) = e.changes.last() {
+                    let _ = fs::remove_file(format!("{path}.{pid}{TEMP_END}"));
+                }
+            }
+            // Copied back but not removed yet. With other contents both stay, and undo keeps both.
+            if let Some(Change::Moved { from, to }) = e.changes.last() {
+                if identical(from, to) { let _ = fs::remove_file(to.as_str()); }
+            }
             // The newest go first, so a used backup means all from there on are reverted. A missing file or
             // folder does not: someone may have removed it.
             let used = |c: &Change| matches!(c, Change::Replaced { .. }) && reverted(c);
@@ -825,6 +921,8 @@ impl Journal {
     /// nothing is reverted. A file or directory to remove that is already gone counts as reverted. A
     /// change that can't be reverted is reported and dropped (so it never blocks older undos); the
     /// changes older than it stay on top for the next `undo`. Backups of reverted changes are deleted.
+    /// A file that has a moved one's old name by now is never overwritten: it goes to a free name beside
+    /// it, listed in `kept` for the caller to say.
     /// While the Agent acts, only an entry it made itself: the newest may be the Controller's, from
     /// another window, since the Agent looked.
     pub fn undo(&mut self) -> Result<Entry, String> {
@@ -832,13 +930,8 @@ impl Journal {
         if self.agent && !self.made.contains(&last.id) {
             return Err("nothing undone: the newest change is not one the Agent made since this shell started; the Controller can undo it".to_string());
         }
-        for c in &last.changes {
-            if let Change::Moved { from, to } = c {
-                if there(from) && there(to) { return Err(format!("nothing undone: {from} exists again and would be lost; move it away, then undo")); }
-            }
-        }
-        let line = json::obj(vec![("undo", json::s(&encode(last)))]).text();
-        if let Err(e) = self.note(&line) { return Err(format!("nothing undone: {e}")); }
+        self.kept.clear();
+        if let Err(e) = self.note(&undo_note(last)) { return Err(format!("nothing undone: {e}")); }
         let Some(Entry { command: cmd, changes, id }) = self.entries.pop() else { return Err("nothing to undo".to_string()) };
         if let Err(e) = self.rewrite() {
             self.entries.push(Entry { command: cmd, changes, id });
@@ -852,9 +945,11 @@ impl Journal {
 
     fn revert_all(&mut self, cmd: String, changes: Vec<Change>, id: String) -> Result<Entry, String> {
         for i in (0..changes.len()).rev() {
-            let e = match revert(&changes[i]) {
+            let e = match revert(&changes[i], &mut self.kept) {
                 Ok(()) => {
                     if let Change::Replaced { backup, .. } = &changes[i] { self.remove_backup(backup); }
+                    // `pending` names what is left, so `recover` looks only at the change it stopped in.
+                    if i > 0 { let _ = self.note(&undo_note(&Entry { command: cmd.clone(), changes: changes[..i].to_vec(), id: id.clone() })); }
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound

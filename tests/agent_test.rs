@@ -250,3 +250,14 @@ fn reply_continues_the_conversation() {
     assert_eq!(roles, vec!["user", "assistant", "user"]);
     assert_eq!(c.messages[2].s("content"), "apples and pears");
 }
+
+/// The whole command in one item (some models do that) is told how to send it, not run as a program's name.
+#[test]
+fn a_command_in_one_word_is_explained() {
+    let mut c = agent::Conversation::new("claude-opus-5-5", "", "x");
+    let r = json::parse(r#"{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"act","input":{"words":["cat /tmp/a.txt"],"reason":"r"}},
+        {"type":"tool_use","id":"u","name":"act","input":{"words":["pwd"],"reason":"r"}}]}"#).unwrap();
+    let agent::Step::Act(a) = c.absorb(&r).step else { panic!() };
+    assert!(a[0].problem.as_deref().unwrap().contains("[\"cat\",\"/tmp/a.txt\"]"), "{:?}", a[0].problem);
+    assert!(a[1].problem.is_none());
+}

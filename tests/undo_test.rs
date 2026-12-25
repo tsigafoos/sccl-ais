@@ -111,7 +111,8 @@ fn trim_keeps_the_newest_and_names_dropped_backups() {
 fn secret_paths_however_spelt() {
     for p in ["/vault/./.undo/x", "/vault//.undo", "/vault/.undo", "/vault/x/../.undo/journal.jsonl",
               "/nonexistent/../vault/.undo/3", "/tmp/.rsh-undo/1", "/vault/secrets/k", "/vault/ais.conf",
-              "/vault/ais.conf.12.tmp", "/vault/ais.conf.12.rsh-tmp", "/vault/ais.conf.bak", "a.key"] {
+              "/vault/ais.conf.12.tmp", "/vault/ais.conf.12.rsh-tmp", "/vault/ais.conf.bak", "a.key",
+              "a.key.12.rsh-tmp", "a.key.kept", "a.key.kept-2.7.rsh-tmp", "/vault/net/wifi.conf.7.rsh-tmp", "/vault/net/wifi.conf.7.tmp", "/vault/net/wifi.conf.kept"] {
         assert!(undo::secret_path(p), "{p}");
     }
     for p in ["/vault/.undone", "/vault/notes", "/tmp/x"] {
@@ -617,11 +618,111 @@ fn a_failed_replace_leaves_no_trace() {
     assert!(j.entries.is_empty());
     assert_eq!(names(&dir), vec!["from", "store", "to"]);
     assert_eq!(names(&store), vec!["journal.jsonl"]);
-    // A move whose old place is taken again: undo must not write over that.
-    fs::remove_dir(&to).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The old name of a moved file is in use again (a log starts afresh): undo keeps both and goes on.
+#[test]
+fn undo_of_a_move_keeps_the_newer_file() {
+    let dir = scratch("kept");
+    let (s, a, log, old) = (format!("{dir}/s"), format!("{dir}/a"), format!("{dir}/log"), format!("{dir}/old"));
+    let mut j = Journal::open(&format!("{dir}/store"));
+    fs::write(&s, "s").unwrap();
+    for (i, n) in [(1, "log.kept"), (2, "log.kept-2")] {
+        fs::write(&log, "first").unwrap();
+        j.run("cp", vec![], &[Act::Copy { from: &s, to: &a }]).unwrap();
+        j.run("mv", vec![], &[Act::Move { from: &log, to: &old }]).unwrap();
+        fs::write(&log, format!("newer {i}")).unwrap();
+        j.undo().unwrap();
+        assert_eq!(j.kept, vec![(log.clone(), format!("{dir}/{n}"))]);
+        assert_eq!((read(&log).as_deref(), read(&old)), (Some("first"), None));
+        assert_eq!(read(&format!("{dir}/{n}")), Some(format!("newer {i}")));
+        assert_eq!(j.undo().unwrap().command, "cp", "the older entry can be undone");
+        assert!(j.kept.is_empty() && read(&a).is_none());
+    }
+    // What was moved is gone: undo says so, skips it, and leaves the newer file's name alone.
+    j.run("mv", vec![], &[Act::Move { from: &log, to: &old }]).unwrap();
+    fs::remove_file(&old).unwrap();
+    fs::write(&log, "newer 3").unwrap();
+    assert!(j.undo().unwrap_err().contains("skipped"));
+    assert_eq!(read(&log).as_deref(), Some("newer 3"));
+    assert!(j.kept.is_empty() && j.entries.is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Undo of a `mv` over a file, with the old name in use again, stopped at each step: a new shell's
+/// undo gets both files back, keeps the newer one, and leaves no temp file.
+#[test]
+fn a_stopped_undo_of_a_move_loses_nothing() {
+    let shm = format!("/dev/shm/undo_kept_{}", std::process::id());
+    let xdev = fs::create_dir_all(&shm).is_ok();
+    for other in [false, true] {
+        if other && !xdev { continue; }
+        // 0: noted; 1: the newer file kept; 2: part of the copy in a temp file; 3: copied back, the
+        // second copy still there; 4: moved back; 5: that noted; 6: the replaced file copied back, its
+        // backup still there; 7: all done but `pending`.
+        for stop in 0..=7 {
+            if !other && (stop == 2 || stop == 3) { continue; }
+            let what = format!("other={other} stop={stop}");
+            let dir = scratch("stopkept");
+            let store = format!("{dir}/store");
+            let (from, to) = (if other { format!("{shm}/f") } else { format!("{dir}/f") }, format!("{dir}/to"));
+            let kept = format!("{from}.kept");
+            fs::write(&from, "moved").unwrap();
+            fs::write(&to, "replaced").unwrap();
+            let mut j = Journal::open(&store);
+            j.run("mv", vec![], &[Act::Move { from: &from, to: &to }]).unwrap();
+            fs::write(&from, "newer").unwrap();
+            let note = |e: &Entry| fs::write(format!("{store}/pending.json"),
+                json::obj(vec![("undo", json::s(&undo::encode(e))), ("pid", json::s("4242"))]).text()).unwrap();
+            let e = j.entries[0].clone();
+            note(&e);
+            fs::write(format!("{store}/journal.jsonl"), "").unwrap();
+            if stop >= 1 { fs::rename(&from, &kept).unwrap(); }
+            if stop == 2 { fs::write(format!("{from}.4242.rsh-tmp"), "mo").unwrap(); }
+            if stop >= 3 { fs::write(&from, "moved").unwrap(); }
+            if stop >= 4 { fs::remove_file(&to).unwrap(); }
+            if stop >= 5 { note(&Entry { changes: e.changes[..1].to_vec(), ..e.clone() }); }
+            if stop >= 6 { fs::write(&to, "replaced").unwrap(); }
+            if stop == 7 { fs::remove_file(format!("{store}/1")).unwrap(); }
+            drop(j);
+
+            let mut j = Journal::open(&store);
+            j.clean();
+            assert_eq!(j.entries.len(), if stop == 7 { 0 } else { 1 }, "{what}");
+            if stop < 7 { j.undo().unwrap(); }
+            assert_eq!((read(&from).as_deref(), read(&to).as_deref(), read(&kept).as_deref()),
+                (Some("moved"), Some("replaced"), Some("newer")), "{what}");
+            let mut all = names(&dir);
+            if other { all.extend(names(&shm)); }
+            assert_eq!(all.len(), 4, "{what}: {all:?}");
+            assert_eq!(names(&store), vec!["journal.jsonl"], "{what}");
+            fs::remove_dir_all(&dir).unwrap();
+            let _ = fs::remove_file(&kept);
+        }
+    }
+    let _ = fs::remove_dir_all(&shm);
+}
+
+/// Both names in use with different contents after a stop: neither is deleted.
+#[test]
+fn recovery_deletes_no_file_that_differs() {
+    let dir = scratch("differs");
+    let store = format!("{dir}/store");
+    let (from, to) = (format!("{dir}/f"), format!("{dir}/to"));
+    fs::write(&from, "aaaa").unwrap();
+    let mut j = Journal::open(&store);
     j.run("mv", vec![], &[Act::Move { from: &from, to: &to }]).unwrap();
-    fs::write(&from, "other\n").unwrap();
-    assert!(j.undo().unwrap_err().contains("exists again"));
-    assert_eq!((read(&from).as_deref(), read(&to).as_deref()), (Some("other\n"), Some("new\n")));
+    fs::write(&from, "aaab").unwrap(); // as long, but not the same
+    let line = undo::encode(&j.entries[0]);
+    fs::write(format!("{store}/pending.json"), json::obj(vec![("undo", json::s(&line))]).text()).unwrap();
+    fs::write(format!("{store}/journal.jsonl"), "").unwrap();
+    for n in ["pending.json.9.rsh-tmp", "journal.jsonl.9.rsh-tmp"] { fs::write(format!("{store}/{n}"), "x").unwrap(); }
+    let mut j = Journal::open(&store);
+    j.clean();
+    assert_eq!((read(&from).as_deref(), read(&to).as_deref()), (Some("aaab"), Some("aaaa")));
+    assert_eq!(names(&store), vec!["journal.jsonl"], "clean removes the store's own temp files");
+    j.undo().unwrap();
+    assert_eq!((read(&from).as_deref(), read(&format!("{from}.kept")).as_deref()), (Some("aaaa"), Some("aaab")));
     fs::remove_dir_all(&dir).unwrap();
 }
