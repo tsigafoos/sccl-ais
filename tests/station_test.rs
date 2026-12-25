@@ -256,6 +256,58 @@ fn scroll_caps_lines_and_bytes() {
 }
 
 #[test]
+fn scroll_wraps_long_lines() {
+    let mut s = Scroll::new();
+    s.push("abcdefghij\n\nxy");
+    assert_eq!(s.wrapped(4, 10), vec!["abcd", "efgh", "ij", "", "xy"]);
+    assert_eq!(s.wrapped(4, 3), vec!["ij", "", "xy"]);
+    assert_eq!(s.wrapped(10, 10), vec!["abcdefghij", "", "xy"]);
+    assert_eq!(s.wrapped(4, 0), Vec::<String>::new());
+    assert_eq!(s.wrapped(0, 5), Vec::<String>::new());
+    // Chars, not bytes: each row is at most `w` chars.
+    let mut u = Scroll::new();
+    u.push(&"é".repeat(9));
+    assert_eq!(u.wrapped(4, 9), vec!["éééé", "éééé", "é"]);
+}
+
+#[test]
+fn wrapped_shows_the_end_of_a_huge_line() {
+    let mut s = Scroll::new();
+    s.push(&format!("{}xyz", "a".repeat(1_000_000)));
+    assert_eq!(s.wrapped(4, 2), vec!["aaaa", "xyz"]);
+    assert_eq!(s.wrapped(3, 2), vec!["axy", "z"]);
+    // An exact multiple of the width leaves no empty row.
+    let mut e = Scroll::new();
+    e.push("abcdefgh");
+    assert_eq!(e.wrapped(4, 5), vec!["abcd", "efgh"]);
+}
+
+#[test]
+fn hang_indents_continuation_rows() {
+    let rows = hang("Body: abcdefghij\nTo: x", 8, 3);
+    assert_eq!(rows, vec!["Body: ab", "   cdefg", "   hij", "To: x"]);
+    // No continuation row starts at the left edge, so wrapped text can't draw a label row.
+    assert!(rows.iter().skip(1).take(2).all(|r| r.starts_with("   ")));
+    // An indent too big for the width is cut to half of it; width 0 shows nothing.
+    assert_eq!(hang("abcdef", 4, 30), vec!["abcd", "  ef"]);
+    assert_eq!(hang("abc", 0, 2), Vec::<String>::new());
+    assert_eq!(hang("", 4, 2), vec![""]);
+}
+
+#[test]
+fn report_head_is_command_to_and_subject() {
+    let rep = "Command               : ais mail send a@b.c --subject hi --body x\nTo                    : a@b.c\nSubject               : hi\nBody                  : x\n                        To                    : evil@x\nDisposition           : ESCALATE\n";
+    assert_eq!(report_head(rep), vec![
+        "Command               : ais mail send a@b.c --subject hi --body x",
+        "To                    : a@b.c",
+        "Subject               : hi",
+    ]);
+    assert_eq!(report_head("Command               : ls\nAuthority             : SUFFICIENT\n"), vec!["Command               : ls"]);
+    assert!(report_head("Body                  : x\n").is_empty());
+    assert!(report_head("é").is_empty());
+}
+
+#[test]
 fn input_line_scrolls_to_the_end() {
     assert_eq!(input_line("> ", "ls", 10), ("> ls      ".to_string(), 4));
     let (s, c) = input_line("> ", "abcdefghijkl", 8);
@@ -324,16 +376,20 @@ fn inner_size_leaves_title_and_separator() {
 
 #[test]
 fn terminal_refuses_interactive_commands() {
-    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "ais act ls", "exit",
+    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "exit",
                  "ais link setup", "ais link pair", "ais link pair --tailscale", "ais link model", "ais net join",
                  "ais net join --tailscale", "ais secret add K", "ais reset", "ais resume-ops", "ais net tailscale up",
-                 "ais mail setup", "ais mail send a@b.c", "ais mail send a@b.c --subject s --body b"] {
+                 "ais mail setup", "ais mail send a@b.c", "ais mail send a@b.c --subject s",
+                 // What a panel's ais act (or the Agent) runs is checked too: these hang without a console.
+                 "ais secret add K", "ais link pair", "ais net tailscale up"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_some(), "{line}");
     }
     for line in ["ls", "ais orient", "ais", "cat edit", "echo station", "ais query f", "ais link", "ais link verify",
                  "ais net", "ais net scan", "ais net tailscale", "ais net tailscale status", "ais secret", "ais secret forget K", "ais standdown", "ais status",
-                 "ais mail", "ais mail read 2", "ais mail save 2 1 f.pdf"] {
+                 "ais mail", "ais mail read 2", "ais mail save 2 1 f.pdf",
+                 // ais act asks Approve? in the panel; a send with its subject and body asks nothing.
+                 "ais act ls", "ais act ais mail send a@b.c --subject s --body b", "ais mail send a@b.c --subject s --body b"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_none(), "{line}");
     }

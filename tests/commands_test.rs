@@ -101,12 +101,14 @@ fn agent_can_fetch() {
 
 #[test]
 fn station_terminal_refuses_every_prompting_builtin() {
-    // Functions in ais.rt that read the console (or wait on a phone page). The station's Terminal runs
-    // commands with stdin from /dev/null, so station::refused must cover every command reaching one:
+    // Functions in ais.rt that read the console (or wait on a phone page). The station runs commands
+    // (the Terminal's, and in a panel what `ais act` and the Agent run) with stdin from /dev/null, so
+    // station::refused must cover every command reaching one (act and agent_act apply it in a panel):
     // first_boot (ais reset), ask_code (login: ais reset, ais resume-ops), net_cmd (ais net join),
-    // approve (only through the Agent's gate: ais act), read_secret and link_setup (ais link setup),
-    // choose_model (ais link setup|pair|model), ask_phone (ais net join, ais secret add, link_pair),
-    // mail_setup and mail_send (ais mail setup|send).
+    // approve (only through the Agent's gate: ais act, which the Terminal runs with the gate asking in
+    // the panel), read_secret and link_setup (ais link setup), choose_model (ais link setup|pair|model),
+    // ask_phone (ais net join, ais secret add, link_pair), mail_setup (ais mail setup) and mail_send
+    // (ais mail send without --body; with --subject and --body it asks nothing).
     // A new one fails here until it is added to station::refused and this list.
     let mut found = BTreeSet::new();
     for part in AIS.split("\nfn ").chain(AIS.split("\npub fn ")).skip(1) {
@@ -124,9 +126,52 @@ fn station_terminal_refuses_every_prompting_builtin() {
     let station = include_str!("../src/station.rt");
     for c in ["(\"ais\", \"link\", \"setup\")", "(\"ais\", \"link\", \"pair\")", "(\"ais\", \"link\", \"model\")",
               "(\"ais\", \"net\", \"join\")", "(\"ais\", \"secret\", \"add\")", "(\"ais\", \"reset\", _)", "(\"ais\", \"resume-ops\", _)",
-              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\")"] {
+              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\") if !words.contains(&\"--body\")"] {
         assert!(station.contains(c), "station::refused is missing {c}");
     }
+}
+
+#[test]
+fn station_panels_act_through_the_gate() {
+    // The Agent panel runs the model's actions as ais ask does: agent_act, the gate, the papertrail.
+    let turns = between(MAIN, "fn talk_turns(", "\n}\n");
+    assert!(turns.contains("agent_act(sh, &ws, say)"), "talk_turns must run actions through agent_act in every Say");
+    assert!(!MAIN.contains("PANEL_NO_ACT"), "the Agent panel runs commands now");
+    // ESCALATE asks where the command was typed; in a panel only a typed `yes` approves.
+    assert!(between(MAIN, "fn gate(", "\n}\n").contains("say.approve("));
+    let ask = between(MAIN, "fn approve(&mut self", "\n    }\n");
+    assert!(ask.contains("ais::approve()") && ask.contains("== \"yes\""), "{ask}");
+    // The Terminal's ais act goes through act (the gate) with its prompt in the panel, never with stdin from /dev/null.
+    let term = between(MAIN, "fn terminal_run(", "\n}\n");
+    let at = term.find("act(sh, rest, &mut Say::Panel(").expect("terminal_run runs ais act in the panel");
+    assert!(at < term.find("station::refused(").unwrap() && at < term.find("terminal_capture(").unwrap());
+    // In a panel, what hangs without a console is refused before the gate: Terminal
+    // `ais act ais secret add K`, or the Agent asking for `ais link pair`.
+    for f in ["fn act(", "fn agent_act("] {
+        let body = between(MAIN, f, "\n}\n");
+        let refuse = body.find("station::refused(words)").unwrap_or_else(|| panic!("{f} does not apply station::refused"));
+        assert!(refuse < body.find("gate(d, words").unwrap(), "{f} applies station::refused after the gate");
+    }
+    // choose_model gives up on an empty answer with no default (EOF) instead of asking forever.
+    assert!(between(AIS, "fn choose_model(", "\n}\n").contains("_ if a.is_empty() && def.is_empty() => return Err("));
+}
+
+#[test]
+fn panel_question_is_answered_only_by_keys_typed_for_it() {
+    // A paste still being typed, a queued middle-click or keys typed ahead must not answer Approve?:
+    // the paste child is ended, the mice drained, input flushed, then dropped until 150 ms are quiet;
+    // the mouse can't paste while the question is open.
+    let ask = between(MAIN, "fn panel_ask(", "\n}\n");
+    let order = ["m.no_paste = true", "sys::paste_end()", "m.drain()", "sys::raw_flushed()", "input(m, 150)", "next_ev("];
+    let at: Vec<usize> = order.iter().map(|o| ask.find(o).unwrap_or_else(|| panic!("panel_ask lacks {o}"))).collect();
+    assert!(at.windows(2).all(|p| p[0] < p[1]), "{order:?} out of order in panel_ask");
+    assert!(ask.contains("m.no_paste = false"));
+    assert!(between(MAIN, "fn input(", "\n}\n").contains("mouse::Action::Paste if m.no_paste => true"));
+    // The approval head stays pinned above the prompt; too short a panel is not asked in.
+    assert!(ask.contains("make the panel bigger (Ctrl+X)"));
+    let c = include_str!("../c/rsh_sys.c");
+    let reap = between(c, "void rsh_reap(void) {", "\n}\n");
+    assert!(reap.contains("if (p == paste_pid) paste_pid = 0;"), "a collected paste pid is forgotten");
 }
 
 #[test]
