@@ -256,6 +256,21 @@ fn scroll_caps_lines_and_bytes() {
 }
 
 #[test]
+fn scroll_wraps_long_lines() {
+    let mut s = Scroll::new();
+    s.push("abcdefghij\n\nxy");
+    assert_eq!(s.wrapped(4, 10), vec!["abcd", "efgh", "ij", "", "xy"]);
+    assert_eq!(s.wrapped(4, 3), vec!["ij", "", "xy"]);
+    assert_eq!(s.wrapped(10, 10), vec!["abcdefghij", "", "xy"]);
+    assert_eq!(s.wrapped(4, 0), Vec::<String>::new());
+    assert_eq!(s.wrapped(0, 5), Vec::<String>::new());
+    // Chars, not bytes: each row is at most `w` chars.
+    let mut u = Scroll::new();
+    u.push(&"é".repeat(9));
+    assert_eq!(u.wrapped(4, 9), vec!["éééé", "éééé", "é"]);
+}
+
+#[test]
 fn input_line_scrolls_to_the_end() {
     assert_eq!(input_line("> ", "ls", 10), ("> ls      ".to_string(), 4));
     let (s, c) = input_line("> ", "abcdefghijkl", 8);
@@ -324,16 +339,18 @@ fn inner_size_leaves_title_and_separator() {
 
 #[test]
 fn terminal_refuses_interactive_commands() {
-    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "ais act ls", "exit",
+    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "exit",
                  "ais link setup", "ais link pair", "ais link pair --tailscale", "ais link model", "ais net join",
                  "ais net join --tailscale", "ais secret add K", "ais reset", "ais resume-ops", "ais net tailscale up",
-                 "ais mail setup", "ais mail send a@b.c", "ais mail send a@b.c --subject s --body b"] {
+                 "ais mail setup", "ais mail send a@b.c", "ais mail send a@b.c --subject s"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_some(), "{line}");
     }
     for line in ["ls", "ais orient", "ais", "cat edit", "echo station", "ais query f", "ais link", "ais link verify",
                  "ais net", "ais net scan", "ais net tailscale", "ais net tailscale status", "ais secret", "ais secret forget K", "ais standdown", "ais status",
-                 "ais mail", "ais mail read 2", "ais mail save 2 1 f.pdf"] {
+                 "ais mail", "ais mail read 2", "ais mail save 2 1 f.pdf",
+                 // ais act asks Approve? in the panel; a send with its subject and body asks nothing.
+                 "ais act ls", "ais act ais mail send a@b.c --subject s --body b", "ais mail send a@b.c --subject s --body b"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_none(), "{line}");
     }

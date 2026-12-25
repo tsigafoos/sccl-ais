@@ -94,7 +94,7 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 40 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
-| `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 33 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type). |
+| `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 34 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type). |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
@@ -256,7 +256,7 @@ For the Agent: `ais mail` and `ais mail read N` are reads, and what they print r
 is clipped inside them, and in a mail that looks like a marker every bracket becomes a parenthesis);
 `ais mail save` is classed like `write`;
 `ais mail send` is irreversible (Control approves); `ais mail setup` is refused. The station's Terminal refuses
-`ais mail setup` and `ais mail send`. The papertrail keeps `ais mail send TO` without the subject or body, also
+`ais mail setup` and an `ais mail send` without `--body`; `ais mail send TO --subject TEXT --body TEXT` runs there. The papertrail keeps `ais mail send TO` without the subject or body, also
 inside another command (`ais discretion ais mail send ..`).
 Message text from the server is untrusted: control characters, and zero-width and bidi format characters, show as
 `?`. A server's answer is held to limits (64 KiB lines, 17 MiB a response, 1,000 untagged responses a command,
@@ -457,16 +457,25 @@ Ctrl+F find); in a scratch buffer Ctrl+S asks for a new file's name (an existing
 Terminal runs a typed line as the prompt would and shows its output under `> line`: stdin is /dev/null (nothing
 run can read the console's keys), at most 1 MiB of output is shown (the rest is cut, with a note), a program
 may write at most 2 MiB to a file (past that it is stopped, so the capture in /tmp stays small), and Ctrl+C
-stops a program. It refuses `edit`, `station`, `ais ask` (use the Agent panel), `ais act` (it needs Control at
-the console), `exit`, and the commands that ask questions at the console or show a pairing page: `ais link
-setup|pair|model`, `ais net join`, `ais net tailscale up`, `ais secret add`, `ais reset` and `ais resume-ops`. Nano's file is made
-absolute when it is opened or saved as, so a `cd` in the Terminal does not move it. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`.
+stops a program. `ais act CMD..` runs as at the prompt: the approval report goes into the panel and, when the
+gate escalates, `Approve? (yes/no)` is answered by typing in the panel (only `yes` approves; keys typed before
+the question are dropped). It refuses `edit`, `station`, `ais ask` (use the Agent panel), `exit`, `ais mail send`
+without `--body` (it asks for the subject and opens the editor), and the commands that ask questions at the
+console or show a pairing page: `ais link setup|pair|model`, `ais mail setup`, `ais net join`, `ais net tailscale
+up`, `ais secret add`, `ais reset` and `ais resume-ops`. Nano's file is made
+absolute when it is opened or saved as, so a `cd` in the Terminal does not move it. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`;
+long lines in the Agent and Terminal panels wrap at the panel's width instead of being cut at its edge.
 
 The Agent panel is `ais ask` in a panel: Enter sends the line (the first starts a conversation, later ones
 answer the Agent), and the reply is added to the panel, with `[<agent name> is working]` in the input line
-meanwhile. Ctrl+N starts a new conversation. The panel runs no commands: when the Agent asks for one it shows
-`(the Agent asked to run commands; use ais act in the shell)` and tells the Agent so. Errors (AIS not
-configured, the link down) go into the panel. Each line sent is logged in the papertrail as `ais ask` is.
+meanwhile. Ctrl+N starts a new conversation. The commands the Agent asks for run as in `ais ask`, through the
+same gate under the current autonomy: what PROCEEDs (observe commands such as `ais mail`, `ais mail read N`,
+`ls`, `cat`, `ais query`) runs at once; otherwise the approval report (Command, and To, Subject and Body for a
+mail send) goes into the panel and `Approve? (yes/no)` is answered there; only `yes` runs it. Output goes into
+the panel; mail the Agent reads reaches it between the untrusted markers, as at the prompt; each action is in
+the papertrail as actor `agent`, and changes are journaled (`undo` reverts them). Secrets, `edit`, `station`
+and `ais mail setup` stay refused to the Agent. Errors (AIS not configured, the link down) go into the panel.
+Each line sent is logged in the papertrail as `ais ask` is.
 
 On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one and Nano's file) is written
 to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens the layout

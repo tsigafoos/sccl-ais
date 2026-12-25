@@ -426,6 +426,42 @@ impl Scroll {
         }
     }
 
+    /// The last `h` rows of the scrollback, each line wrapped every `w` chars (none when `w` is 0),
+    /// so a long line shows whole in a panel instead of clipped at its right edge.
+    #[never_panics]
+    pub fn wrapped(&self, w: usize, h: usize) -> Vec<String> {
+        // Newest row first, so only the lines that show are wrapped.
+        let mut rows: Vec<String> = Vec::new();
+        if w == 0 {
+            return rows;
+        }
+        for l in self.lines.iter().rev() {
+            if rows.len() >= h {
+                break;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            let mut cur = String::new();
+            let mut n = 0usize;
+            for c in l.chars() {
+                if n >= w {
+                    parts.push(cur.clone());
+                    cur.clear();
+                    n = 0;
+                }
+                cur.push(c);
+                n = n.saturating_add(1);
+            }
+            parts.push(cur);
+            for p in parts.iter().rev() {
+                if rows.len() >= h {
+                    break;
+                }
+                rows.push(p.clone());
+            }
+        }
+        rows.iter().rev().cloned().collect()
+    }
+
     /// The last `h` lines.
     #[never_panics]
     pub fn tail(&self, h: usize) -> Vec<String> {
@@ -452,13 +488,16 @@ pub fn inner(r: Rect, cols: u16) -> (u16, u16) {
     (w, r.h.saturating_sub(1))
 }
 
+const SEND_ASKS: &str = "without --body it asks for the subject and opens the editor: give --subject TEXT --body TEXT, or leave the station (Ctrl+Q)";
+
 const ASKS: &str = "it asks questions at the console (or shows a pairing page): leave the station (Ctrl+Q) to use it";
 
 /// Why the Terminal panel won't run `words`, if it won't: commands that take the screen, and the
 /// builtins that read the console (their stdin would be /dev/null): the access code (`ais reset`,
 /// which also runs the setup wizard, and `ais resume-ops`), `ais link setup|pair|model`,
-/// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting) and
-/// `ais secret add`.
+/// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting),
+/// `ais secret add`, `ais mail setup` and `ais mail send` without `--body` (it asks for the subject
+/// and opens the editor). `ais act` runs: its `Approve?` is asked in the panel.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
     let first = words.first().copied().unwrap_or("");
@@ -467,7 +506,8 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
     match (first, second, third) {
         ("ais", "link", "setup") | ("ais", "link", "pair") | ("ais", "link", "model") => return Some(ASKS),
         ("ais", "net", "join") | ("ais", "secret", "add") => return Some(ASKS),
-        ("ais", "mail", "setup") | ("ais", "mail", "send") => return Some(ASKS),
+        ("ais", "mail", "setup") => return Some(ASKS),
+        ("ais", "mail", "send") if !words.contains(&"--body") => return Some(SEND_ASKS),
         ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
         ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
         _ => {}
@@ -476,7 +516,6 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("edit", _) => Some("edit takes the whole screen: use the Nano panel, or leave the station (Ctrl+Q)"),
         ("station", _) => Some("this is the station"),
         ("ais", "ask") => Some("ais ask runs in the Agent panel (Ctrl+O to focus it)"),
-        ("ais", "act") => Some("ais act needs Control at the console: leave the station (Ctrl+Q) to use it"),
         ("exit", _) => Some("leave the station with Ctrl+Q first"),
         _ => None,
     }

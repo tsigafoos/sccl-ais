@@ -104,9 +104,10 @@ fn station_terminal_refuses_every_prompting_builtin() {
     // Functions in ais.rt that read the console (or wait on a phone page). The station's Terminal runs
     // commands with stdin from /dev/null, so station::refused must cover every command reaching one:
     // first_boot (ais reset), ask_code (login: ais reset, ais resume-ops), net_cmd (ais net join),
-    // approve (only through the Agent's gate: ais act), read_secret and link_setup (ais link setup),
-    // choose_model (ais link setup|pair|model), ask_phone (ais net join, ais secret add, link_pair),
-    // mail_setup and mail_send (ais mail setup|send).
+    // approve (only through the Agent's gate: ais act, which the Terminal runs with the gate asking in
+    // the panel), read_secret and link_setup (ais link setup), choose_model (ais link setup|pair|model),
+    // ask_phone (ais net join, ais secret add, link_pair), mail_setup (ais mail setup) and mail_send
+    // (ais mail send without --body; with --subject and --body it asks nothing).
     // A new one fails here until it is added to station::refused and this list.
     let mut found = BTreeSet::new();
     for part in AIS.split("\nfn ").chain(AIS.split("\npub fn ")).skip(1) {
@@ -124,9 +125,25 @@ fn station_terminal_refuses_every_prompting_builtin() {
     let station = include_str!("../src/station.rt");
     for c in ["(\"ais\", \"link\", \"setup\")", "(\"ais\", \"link\", \"pair\")", "(\"ais\", \"link\", \"model\")",
               "(\"ais\", \"net\", \"join\")", "(\"ais\", \"secret\", \"add\")", "(\"ais\", \"reset\", _)", "(\"ais\", \"resume-ops\", _)",
-              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\")"] {
+              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\") if !words.contains(&\"--body\")"] {
         assert!(station.contains(c), "station::refused is missing {c}");
     }
+}
+
+#[test]
+fn station_panels_act_through_the_gate() {
+    // The Agent panel runs the model's actions as ais ask does: agent_act, the gate, the papertrail.
+    let turns = between(MAIN, "fn talk_turns(", "\n}\n");
+    assert!(turns.contains("agent_act(sh, &ws, say)"), "talk_turns must run actions through agent_act in every Say");
+    assert!(!MAIN.contains("PANEL_NO_ACT"), "the Agent panel runs commands now");
+    // ESCALATE asks where the command was typed; in a panel only a typed `yes` approves.
+    assert!(between(MAIN, "fn gate(", "\n}\n").contains("say.approve()"));
+    let ask = between(MAIN, "fn approve(&mut self", "\n    }\n");
+    assert!(ask.contains("ais::approve()") && ask.contains("== \"yes\""), "{ask}");
+    // The Terminal's ais act goes through act (the gate) with its prompt in the panel, never with stdin from /dev/null.
+    let term = between(MAIN, "fn terminal_run(", "\n}\n");
+    let at = term.find("act(sh, rest, &mut Say::Panel(").expect("terminal_run runs ais act in the panel");
+    assert!(at < term.find("station::refused(").unwrap() && at < term.find("terminal_capture(").unwrap());
 }
 
 #[test]
