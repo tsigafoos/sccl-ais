@@ -89,6 +89,12 @@ impl Mouse {
         }
     }
 
+    /// The pointer's position in sixteenths of a cell, 0-based (aisui draws it to the pixel).
+    #[never_panics]
+    pub fn at16(&self) -> (i64, i64) {
+        (self.px, self.py)
+    }
+
     /// The touchpad's absolute range for ABS_X (0) or ABS_Y (1). Other axes are ignored.
     #[never_panics]
     pub fn set_abs_range(&mut self, axis: u16, min: i32, max: i32) {

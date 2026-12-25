@@ -91,6 +91,26 @@ unsafe extern "C" {
     safe fn rsh_paste_end();
     #[unconfined]
     safe fn rsh_console_keys() -> i32;
+    #[unconfined]
+    safe fn rsh_fb_open(out: &mut [u32]) -> i32;
+    #[unconfined]
+    safe fn rsh_fb_flush(px: &[u32], w: u32, h: u32, rects: &[i32]) -> i32;
+    #[unconfined]
+    safe fn rsh_vt_graphics(on: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_vt_active() -> i32;
+    #[unconfined]
+    safe fn rsh_vt_activate(n: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_console_to(n: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_ui_spawn() -> i32;
+    #[unconfined]
+    safe fn rsh_ui_running() -> i32;
+    #[unconfined]
+    safe fn rsh_ui_ended() -> i32;
+    #[unconfined]
+    safe fn rsh_kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -386,4 +406,65 @@ pub fn paste_end() {
 /// (plain Ctrl+C stays ^C), and Ctrl+arrows to ESC[1;5A..D. False if not a VT or not allowed.
 pub fn console_keys() -> bool {
     rsh_console_keys() == 0
+}
+
+/// Maps /dev/fb0: (width, height) in pixels, or -errno (-95: not 32 bits per pixel).
+pub fn fb_open() -> Result<(u32, u32), i32> {
+    let mut out = [0u32; 4];
+    match rsh_fb_open(&mut out) {
+        0 => Ok((out[0], out[1])),
+        e => Err(e),
+    }
+}
+
+/// Copies the damaged rectangles of the `w` x `h` back buffer to the mapped screen.
+pub fn fb_flush(px: &[u32], w: u32, h: u32, rects: &[(i32, i32, u32, u32)]) -> i32 {
+    let mut flat: Vec<i32> = Vec::with_capacity(rects.len() * 4);
+    for &(x, y, rw, rh) in rects {
+        flat.extend_from_slice(&[x, y, rw.min(i32::MAX as u32) as i32, rh.min(i32::MAX as u32) as i32]);
+    }
+    rsh_fb_flush(px, w, h, &flat)
+}
+
+/// Graphics mode (true; Ctrl+Alt+Fn still switches, through VT_PROCESS) or text mode on this process's virtual terminal.
+pub fn vt_graphics(on: bool) -> i32 {
+    rsh_vt_graphics(if on { 1 } else { 0 })
+}
+
+/// The foreground virtual terminal's number, or -errno.
+pub fn vt_active() -> i32 {
+    rsh_vt_active()
+}
+
+/// Brings virtual terminal `n` to the front.
+pub fn vt_activate(n: u32) -> i32 {
+    rsh_vt_activate(n)
+}
+
+/// Makes /dev/ttyN this process's stdin, stdout, stderr and controlling terminal.
+pub fn console_to(n: u32) -> i32 {
+    rsh_console_to(n)
+}
+
+/// Starts `aisui --ui` on tty1 in its own session: its pid, or -errno.
+pub fn ui_spawn() -> i32 {
+    rsh_ui_spawn()
+}
+
+/// True while the aisui started by ui_spawn runs (PID 1 reaps it in `reap`).
+pub fn ui_running() -> bool {
+    rsh_ui_running() == 1
+}
+
+/// How aisui ended, once: its exit status or 128 + signal; None while it runs or once read.
+pub fn ui_ended() -> Option<i32> {
+    match rsh_ui_ended() {
+        e if e >= 0 => Some(e),
+        _ => None,
+    }
+}
+
+/// Sends signal `sig` to process `pid` (never PID 1). Gives 0, or -errno.
+pub fn kill(pid: i32, sig: i32) -> i32 {
+    rsh_kill(pid, sig)
 }

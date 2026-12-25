@@ -76,6 +76,10 @@ mod wizard;
 mod x25519;
 mod x509;
 mod zones;
+mod fb;
+mod psf;
+mod theme;
+mod ui;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -458,7 +462,7 @@ fn health(args: &[&str]) -> Result<(), String> {
 // ---- schema ------------------------------------------------------------------
 
 /// Each builtin: name, usage, what it prints, and what it changes.
-const SCHEMA: [(&str, &str, &str, &str); 31] = [
+const SCHEMA: [(&str, &str, &str, &str); 33] = [
     ("hello", "hello", "text", "none"),
     ("echo", "echo WORD..", "text", "none"),
     ("ls", "ls [-1] [-c N] [--json] [DIR]", "text, or json [{name,path,type,size}]", "none"),
@@ -479,6 +483,7 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("undo", "undo [--list]", "text", "reverts the last journaled change (the last 50 survive a reboot with the vault)"),
     ("uptime", "uptime", "text", "none"),
     ("mem", "mem", "text", "none"),
+    ("kill", "kill [-9] PID", "none", "ends process PID (SIGTERM, or SIGKILL with -9); never PID 1"),
     ("ps", "ps [-a] [--json]", "text, or json [{pid,ppid,state,rss_kb,name}]", "none"),
     ("health", "health [--json]",
      "text, or json {uptime_s,load,mem_total_kb,mem_available_kb,mem_used_pct,processes,disks}",
@@ -491,9 +496,11 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
+    ("ui", "ui [off]", "none",
+     "PID 1 only, at its prompt (Ctrl+Alt+F2): starts aisui, the pixel station, on tty1 (Ctrl+Alt+F1); ui off keeps it from starting at boot"),
     ("help", "help", "text", "none"),
     ("exit", "exit", "none", "powers the machine off when PID 1"),
     ("(program)", "NAME ARGS..", "whatever the program prints",
@@ -553,6 +560,8 @@ struct Shell {
     notes: BTreeMap<String, String>,
     watches: Vec<Watch>,
     next_watch: u32,
+    /// PID 1's watch over aisui.
+    sup: Sup,
 }
 
 /// The time of day, UTC, as HH:MM:SS.
@@ -761,7 +770,7 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         return Err("edit needs the console".to_string());
     }
     let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(2, 0xffff) as u16);
-    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false, pointer: mouse::Mouse::new(cols, rows) };
+    let mut mice = Mice::new(cols, rows);
     mice.rescan();
     out("\x1b[?1049h");
     match cells {
@@ -827,8 +836,12 @@ fn out(s: &str) {
     let _ = o.flush();
 }
 
-/// A decoded key, a mouse selection (single cell: a click), or the end of input.
-enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End }
+/// A decoded key, a mouse selection (single cell: a click), or the end of input. In aisui also: the
+/// pointer moved, and Ctrl+Shift+C (copy the selection).
+enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy }
+
+/// Ctrl+Shift+C as rsh's console keymap sends it (sys::console_keys).
+const COPY_KEY: &[u8] = b"\x1b[27;6;99~";
 
 /// The next editor event. A lone ESC waits 50 ms for the rest of a sequence, then is Esc.
 fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
@@ -840,17 +853,31 @@ fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
 /// As next_ev; with `tick`, None when no input came for 2 s (the station refreshes instruments then).
 fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
     loop {
+        if m.ui && pend.starts_with(COPY_KEY) {
+            pend.drain(..COPY_KEY.len());
+            return Some(Ev::Copy);
+        }
         if let Some((k, n)) = editor::decode(pend) {
             pend.drain(..n.min(pend.len()));
             return Some(Ev::Key(k));
         }
-        match input(m, if pend.is_empty() { 2000 } else { 50 }) {
+        // aisui wakes 4 times a second: the clock, and a full redraw after Ctrl+Alt+F1.
+        match input(m, if !pend.is_empty() { 50 } else if m.ui { 250 } else { 2000 }) {
             Input::Byte(b) => pend.push(b),
             Input::Select(xs, ys, xe, ye) => return Some(Ev::Select(xs, ys, xe, ye)),
+            Input::Mouse if m.paste => {
+                m.paste = false;
+                return Some(Ev::Key(editor::Key::Paste));
+            }
+            Input::Mouse if m.moved => {
+                m.moved = false;
+                return Some(Ev::Pointer);
+            }
             Input::Mouse => {}
             Input::Timeout if pend.is_empty() => {
-                m.rescan();
-                if tick { return None; }
+                m.idle = m.idle.wrapping_add(1);
+                if !m.ui || m.idle % 8 == 0 { m.rescan(); }
+                if tick || m.ui { return None; }
             }
             Input::Timeout => {
                 // A lone ESC is the Esc key; a sequence cut short is dropped.
@@ -913,6 +940,7 @@ fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m:
                 hold = true; // redrawing would clear the kernel's highlight
                 continue;
             }
+            Ev::Pointer | Ev::Copy => continue,
             Ev::End => return,
         };
         if matches!(k, editor::Key::Paste) {
@@ -947,7 +975,7 @@ fn compose() -> Option<String> {
         return None;
     }
     let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(2, 0xffff) as u16);
-    let mut m = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false, pointer: mouse::Mouse::new(cols, rows) };
+    let mut m = Mice::new(cols, rows);
     m.rescan();
     out("\x1b[?1049h");
     let mut ed = editor::Editor::new("", rows - 1, cols);
@@ -958,6 +986,7 @@ fn compose() -> Option<String> {
         let k = match next_ev(&mut m, &mut pend) {
             Ev::Key(k) => k,
             Ev::Select(xs, ys, _, _) => { ed.click(xs, ys); continue; }
+            Ev::Pointer | Ev::Copy => continue,
             Ev::End => break None,
         };
         if matches!(k, editor::Key::Paste) {
@@ -1004,7 +1033,7 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
 
 /// What a question on the station's status bar is for. `SaveAs(true)`: leave once saved. `Open`:
 /// the Ctrl+P menu, with the names it lists.
-enum Ask { Find, SaveAs(bool), Quit, Open(String) }
+enum Ask { Find, SaveAs(bool), Quit, Open(String), Leave }
 
 /// The station's panels and what is being typed into them.
 struct Station {
@@ -1032,6 +1061,8 @@ struct Station {
     insts: Vec<Inst>,
     /// The Agent's role for the status bar ("" for none): it changes only at the prompt.
     agent_role: String,
+    /// aisui's screen; None for the station drawn as text on the console.
+    ui: Option<Ui>,
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
@@ -1042,6 +1073,11 @@ const INPUT_MAX: usize = 64 * 1024;
 
 /// `station [FILE]`: the Controller's full-screen workspace: Agent, Nano, Terminal and instrument panels.
 fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+    station_run(sh, args, None)
+}
+
+/// The station, as text on the console (`ui` None) or as aisui's pixels.
+fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), String> {
     if args.len() > 1 {
         return Err("usage: station [FILE]".to_string());
     }
@@ -1083,10 +1119,7 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     if !sys::raw(true) {
         return Err("station needs the console".to_string());
     }
-    let (cols, rows) = station_size();
-    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false, pointer: mouse::Mouse::new(cols, rows) };
-    mice.rescan();
-    out("\x1b[?1049h\x1b[2J");
+    let plain = ui.is_none();
     let mut st = Station {
         layout,
         path,
@@ -1103,15 +1136,24 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         asking: None,
         insts,
         agent_role: ais::role_name(),
+        ui,
     };
+    let (cols, rows) = station_size(&st);
+    let mut mice = Mice::new(cols, rows);
+    mice.ui = !plain;
+    mice.rescan();
+    if plain { out("\x1b[?1049h\x1b[2J"); }
     // Restored instruments fill now; on their own, so only Observe commands run.
     for i in 0..st.insts.len() {
-        station_draw(&mut st);
+        station_draw(&mut st, &mice);
         inst_refresh(sh, &mut st, &mut mice, i, true);
     }
     station_loop(sh, &mut st, &mut mice);
-    out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l");
+    if plain { out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l"); }
     sys::raw(false);
+    if let Some(u) = &st.ui {
+        if !u.left { return Err("aisui: the keyboard closed".to_string()); }
+    }
     while !mice.fds.is_empty() { mice.close(0); }
     st.layout.file = st.path.clone();
     match station_io::save(vault::ROOT, &st.layout) {
@@ -1120,8 +1162,281 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn station_size() -> (u16, u16) {
-    (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(1, 0xffff) as u16)
+/// The station's grid: aisui's cells, or the console's.
+fn station_size(st: &Station) -> (u16, u16) {
+    match &st.ui {
+        Some(u) => ui::grid(u.canvas.w, u.canvas.h, &u.font),
+        None => (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(1, 0xffff) as u16),
+    }
+}
+
+// ---- aisui: the station in pixels on /dev/fb0 (rsh --ui, started by PID 1 on tty1) -------------
+
+/// Where the initramfs keeps the Terminus fonts (ter-v16n.psf, ter-v24n.psf, ter-v32n.psf).
+const FONT_DIR: &str = "/etc/ais/fonts";
+/// Cells kept free at the right of the status bar for the clock.
+const CLOCK_ROOM: u16 = 7;
+/// The panel list station_draw builds: slot, cells, title, lines, focused.
+type Panels = Vec<(station::Slot, station::Rect, String, Vec<String>, bool)>;
+
+/// aisui's screen: the back buffer (the only full-screen copy), the font and theme, what was painted
+/// last (None: paint everything next time), the pointer drawn (tip and the pixels under it), the
+/// selection and the clipboard.
+struct Ui {
+    canvas: fb::Canvas,
+    font: psf::Font,
+    theme: theme::Theme,
+    stamp: (Option<SystemTime>, Option<SystemTime>),
+    last: Option<(Panels, String, String, Option<(u16, u16)>, Option<(u16, u16, u16, u16)>, bool)>,
+    ptr: Option<(i32, i32, Vec<u32>)>,
+    sel: Option<(u16, u16, u16, u16)>,
+    clip: String,
+    /// The user answered y to "Leave the UI?".
+    left: bool,
+}
+
+/// When ais.conf and theme.conf last changed (a change reloads the theme).
+fn theme_stamp() -> (Option<SystemTime>, Option<SystemTime>) {
+    let t = |p: &str| fs::metadata(p).ok().and_then(|m| m.modified().ok());
+    (t(vault::CONF), t(ais::THEME_FILE))
+}
+
+/// Maps the framebuffer and loads the font (ais.conf font_size 16, 24 or 32, default 24; the next
+/// smaller one while the screen would have under 80 columns) and the theme.
+fn ui_open() -> Result<Ui, String> {
+    let (w, h) = sys::fb_open().map_err(|e| match e {
+        -95 => "aisui: /dev/fb0 is not 32 bits per pixel".to_string(),
+        e => format!("aisui: /dev/fb0: error {e}"),
+    })?;
+    let want = vault::read_conf().and_then(|c| c.get("font_size").cloned()).unwrap_or_default();
+    let sizes: &[u32] = match want.as_str() { "16" => &[16], "32" => &[32, 24, 16], _ => &[24, 16] };
+    let mut font = None;
+    let mut why = String::from("no font");
+    for &px in sizes {
+        let path = format!("{FONT_DIR}/ter-v{px}n.psf");
+        match fs::read(&path).map_err(|e| format!("{path}: {e}")).and_then(|b| psf::parse(&b).map_err(|e| format!("{path}: {e}"))) {
+            Ok(f) => {
+                let fits = ui::grid(w, h, &f).0 >= 80;
+                font = Some(f);
+                if fits { break; }
+            }
+            Err(e) => why = e,
+        }
+    }
+    let font = font.ok_or(why)?;
+    let (theme, _, _) = ais::ui_theme();
+    Ok(Ui { canvas: fb::Canvas::new(w, h, theme.bg), font, theme, stamp: theme_stamp(), last: None, ptr: None, sel: None, clip: String::new(), left: false })
+}
+
+/// The local time as HH:MM (ais.conf's timezone).
+fn ui_clock() -> String {
+    let tz = vault::read_conf().and_then(|c| c.get("timezone").cloned()).unwrap_or_default();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let local = now + zones::offset_minutes(&tz, now) * 60;
+    let mins = local.rem_euclid(86_400) / 60;
+    format!("{:02}:{:02}", mins / 60, mins % 60)
+}
+
+/// Paints the station when it changed, moves the pointer, and copies the damage to the screen; only
+/// while tty1 is in front (after Ctrl+Alt+F1 everything is painted again).
+fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool) {
+    let Some(u) = st.ui.as_mut() else { return };
+    if sys::vt_active() != 1 {
+        u.last = None;
+        u.ptr = None;
+        return;
+    }
+    if theme_stamp() != u.stamp {
+        u.stamp = theme_stamp();
+        u.theme = ais::ui_theme().0;
+        u.last = None;
+    }
+    let (w, h) = (u.canvas.w, u.canvas.h);
+    let mut dmg = fb::Damage::new(w, h);
+    let scene = (panels, status, ui_clock(), cursor, u.sel, first);
+    if u.last.as_ref() != Some(&scene) {
+        ui::paint(&mut u.canvas, &u.font, &u.theme, &ui::Scene { panels: &scene.0, status: &scene.1, clock: &scene.2, cursor, sel: u.sel, first_run: first });
+        u.ptr = None;
+        dmg.all();
+        u.last = Some(scene);
+    }
+    if !m.fds.is_empty() {
+        let (fx, fy) = m.pointer.at16();
+        let (cw, ch) = ui::pitch(&u.font);
+        let (ox, oy) = ui::cell_px(w, h, &u.font, 0, 0);
+        let x = (ox as i64 + fx * cw as i64 / 16).clamp(0, w as i64) as i32;
+        let y = (oy as i64 + fy * ch as i64 / 16).clamp(0, h as i64) as i32;
+        if !matches!(&u.ptr, Some((px, py, _)) if (*px, *py) == (x, y)) {
+            if let Some((px, py, under)) = u.ptr.take() {
+                let r = fb::Canvas::pointer_rect(px, py);
+                u.canvas.restore(r, &under);
+                dmg.add(r);
+            }
+            let r = fb::Canvas::pointer_rect(x, y);
+            let under = u.canvas.save(r);
+            u.canvas.pointer(x, y, 0xffffff, 0);
+            dmg.add(r);
+            u.ptr = Some((x, y, under));
+        }
+    }
+    let rects: Vec<(i32, i32, u32, u32)> = dmg.take().iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+    if !rects.is_empty() {
+        sys::fb_flush(&u.canvas.px, w, h, &rects);
+    }
+}
+
+/// A mouse selection in aisui: a click focuses the panel under it and clears the selection; a drag
+/// selects (Ctrl+Shift+C copies it).
+fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16)) {
+    let (cols, rows) = station_size(st);
+    let Some(u) = st.ui.as_mut() else { return };
+    let (xs, ys, xe, ye) = sel;
+    if xs == xe && ys == ye {
+        u.sel = None;
+        for (slot, r) in station::rects(&st.layout, cols, rows) {
+            if xs > r.x && xs <= r.x + r.w && ys > r.y && ys <= r.y + r.h { st.layout.focus = slot; }
+        }
+    } else {
+        u.sel = Some(sel);
+    }
+}
+
+/// Ctrl+Shift+C in aisui: the selected text to aisui's clipboard.
+fn ui_copy(st: &mut Station) {
+    let (cols, rows) = station_size(st);
+    let Some(u) = st.ui.as_mut() else { return };
+    let (Some(sel), Some(last)) = (u.sel, u.last.as_ref()) else {
+        st.msg = Some("nothing selected: drag over text first".to_string());
+        return;
+    };
+    u.clip = ui::text_at(&last.0, cols, rows, sel);
+    st.msg = Some(format!("copied {} characters", u.clip.chars().count()));
+}
+
+/// Ctrl+Shift+V or a two-finger click in aisui: the clipboard typed into the focused input (Nano, the
+/// Agent's or the Terminal's line; a line break becomes a space there). Never while a question is open.
+fn ui_paste(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
+    if st.ask.is_some() || st.asking.is_some() {
+        return;
+    }
+    let clip = match &st.ui { Some(u) => u.clip.clone(), None => return };
+    let nano = matches!(st.layout.focus, station::Slot::Nano);
+    if !nano && !matches!(st.layout.focus, station::Slot::Agent | station::Slot::Terminal) {
+        return;
+    }
+    for c in clip.chars().take(INPUT_MAX) {
+        let k = match c {
+            '\n' if nano => editor::Key::Enter,
+            c if c.is_control() => editor::Key::Char(' '),
+            c => editor::Key::Char(c),
+        };
+        station_key(sh, st, m, k);
+    }
+}
+
+/// `rsh --ui`: aisui. The station on the framebuffer of tty1 (KD_GRAPHICS), until Ctrl+Q and y
+/// (status 0: PID 1 leaves it stopped). Any other end is a non-zero status, which PID 1 restarts.
+fn aisui() -> i32 {
+    let mut u = match ui_open() {
+        Ok(u) => u,
+        Err(e) => { eprintln!("{e}"); return 2; }
+    };
+    let conf = vault::read_conf().unwrap_or_default();
+    let mut sh = Shell {
+        pid1: false,
+        ais: ais::Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() },
+        journal: undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }),
+        events: Vec::new(),
+        notes: BTreeMap::new(),
+        watches: Vec::new(),
+        next_watch: 0,
+        sup: Sup { crashes: Vec::new(), on_tty2: false },
+    };
+    u.sel = None;
+    sys::vt_graphics(true);
+    let r = station_run(&mut sh, &[], Some(u));
+    sys::vt_graphics(false);
+    match r {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+/// PID 1's watch over aisui: crash times (unix seconds) in the last minute, and whether PID 1's prompt
+/// has moved to tty2.
+struct Sup { crashes: Vec<u64>, on_tty2: bool }
+
+/// Whether PID 1 starts aisui at boot: a framebuffer, and ais.conf `ui` not `off`.
+fn ui_wanted() -> bool {
+    fs::metadata("/dev/fb0").is_ok() && vault::read_conf().and_then(|c| c.get("ui").cloned()).as_deref() != Some("off")
+}
+
+/// Starts aisui on tty1 (PID 1's prompt moves to tty2 first) and brings tty1 to the front.
+fn ui_start(sup: &mut Sup) -> Result<(), String> {
+    if fs::metadata("/dev/fb0").is_err() {
+        return Err("no /dev/fb0: aisui needs a framebuffer".to_string());
+    }
+    if sys::ui_running() {
+        sys::vt_activate(1);
+        return Ok(());
+    }
+    if !sup.on_tty2 {
+        let r = sys::console_to(2);
+        if r < 0 { return Err(format!("could not move to tty2 (error {r})")); }
+        sup.on_tty2 = true;
+        println!("rsh: PID 1's console on tty2. aisui is on tty1 (Ctrl+Alt+F1).");
+    }
+    let pid = sys::ui_spawn();
+    if pid < 0 { return Err(format!("aisui did not start (error {pid})")); }
+    sys::vt_activate(1);
+    Ok(())
+}
+
+/// Collects aisui's end: restarts it after a crash unless that is the third in 60 s; otherwise says
+/// so on tty2 and brings tty2 to the front.
+fn ui_watch(sup: &mut Sup) {
+    sys::reap();
+    let Some(code) = sys::ui_ended() else { return };
+    if code != 0 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        sup.crashes.retain(|t| now.saturating_sub(*t) < 60);
+        sup.crashes.push(now);
+        if sup.crashes.len() < 3 && sys::ui_spawn() > 0 {
+            println!("\r\naisui stopped (status {code}); restarted");
+            sys::vt_activate(1);
+            return;
+        }
+    }
+    println!("\r\naisui stopped (status {code}); type ui to start it");
+    sys::vt_activate(2);
+}
+
+/// `ui [off]`: starts aisui (PID 1 only); `ui off` keeps it from starting at boot.
+fn ui_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+    match args.first().copied() {
+        Some("off") if args.len() == 1 => {
+            let mut c = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
+            c.insert("ui".to_string(), "off".to_string());
+            vault::write_conf(&c)?;
+            println!("aisui will not start at boot; ui starts it (and turns this back on).");
+            Ok(())
+        }
+        None => {
+            if !sh.pid1 {
+                return Err("ui: only PID 1 starts aisui (at its prompt, Ctrl+Alt+F2)".to_string());
+            }
+            sh.sup.crashes.clear();
+            ui_start(&mut sh.sup)?;
+            if let Some(mut c) = vault::read_conf() {
+                if c.get("ui").map(|v| v == "off").unwrap_or(false) {
+                    c.insert("ui".to_string(), "on".to_string());
+                    vault::write_conf(&c)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("usage: ui [off]".to_string()),
+    }
 }
 
 /// The station's keys: a question takes them first, then the station's own, then the focused panel.
@@ -1129,13 +1444,15 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     let mut pend: Vec<u8> = Vec::new();
     loop {
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
-        station_draw(st);
+        station_draw(st, m);
         // Ticks only while an instrument waits to refresh on its own.
         let tick = st.insts.iter().any(|x| x.due != 0);
         let k = match wait_ev(m, &mut pend, tick) {
             Some(Ev::Key(k)) => k,
-            // shortcut: no mouse in the station yet (the console still selects and pastes).
-            Some(Ev::Select(..)) => continue,
+            // aisui: a drag selects, a click focuses the panel under it; Ctrl+Shift+C copies.
+            Some(Ev::Select(xs, ys, xe, ye)) => { ui_select(st, (xs, ys, xe, ye)); continue; }
+            Some(Ev::Copy) => { ui_copy(st); continue; }
+            Some(Ev::Pointer) => continue,
             Some(Ev::End) => return,
             None => {
                 inst_due(sh, st, m);
@@ -1148,6 +1465,7 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
             continue;
         }
         match station::command(k) {
+            station::Cmd::Quit if st.ui.is_some() => st.ask = Some((Ask::Leave, String::new())),
             station::Cmd::Quit => {
                 if !st.ed.dirty() { return; }
                 st.ask = Some((Ask::Quit, String::new()));
@@ -1186,8 +1504,8 @@ fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &s
     (lines, col)
 }
 
-fn station_draw(st: &mut Station) {
-    let (cols, rows) = station_size();
+fn station_draw(st: &mut Station, m: &Mice) {
+    let (cols, rows) = station_size(st);
     let mut panels: Vec<(station::Slot, station::Rect, String, Vec<String>, bool)> = Vec::new();
     let mut cursor: Option<(u16, u16)> = None;
     for (slot, r) in station::rects(&st.layout, cols, rows) {
@@ -1239,6 +1557,7 @@ fn station_draw(st: &mut Station) {
                 Ask::SaveAs(_) => "Save as: ".to_string(),
                 Ask::Quit => "Save Nano's changes? (y/n/Esc) ".to_string(),
                 Ask::Open(names) => format!("Open {names} (NAME down splits down; Esc): "),
+                Ask::Leave => "Leave the UI? (y/n) ".to_string(),
             };
             let s = format!(" {q}{a}");
             cursor = Some(((s.chars().count() + 1).min(cols.saturating_sub(1) as usize) as u16, rows));
@@ -1246,9 +1565,16 @@ fn station_draw(st: &mut Station) {
         }
         None => match &st.msg {
             Some(m) => format!(" {m}"),
-            None => station::status_bar("Controller", &st.agent_role, st.layout.focus, cols),
+            // aisui keeps the right end for the clock.
+            None => station::status_bar("Controller", &st.agent_role, st.layout.focus, if st.ui.is_some() { cols.saturating_sub(CLOCK_ROOM) } else { cols }),
         },
     };
+    if st.ui.is_some() {
+        if panels.is_empty() { cursor = None; }
+        let first = st.agent.len() == 0 && st.talk.is_none();
+        ui_show(st, m, panels, status, cursor, first);
+        return;
+    }
     let mut frame = station::compose(&panels, &status, cols, rows);
     if panels.is_empty() { cursor = None; }
     if let Some((x, y)) = cursor {
@@ -1264,6 +1590,15 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
         editor::Key::Esc | editor::Key::Quit => {}
         editor::Key::Backspace => { a.pop(); st.ask = Some((ask, a)); }
         editor::Key::Char(c) => match ask {
+            Ask::Leave => match c {
+                'y' | 'Y' => {
+                    if let Some(u) = st.ui.as_mut() { u.left = true; }
+                    if !st.ed.dirty() { return true; }
+                    st.ask = Some((Ask::Quit, String::new()));
+                }
+                'n' | 'N' => {}
+                _ => st.ask = Some((ask, a)),
+            },
             Ask::Quit => match c {
                 'y' | 'Y' if st.path.is_empty() => st.ask = Some((Ask::SaveAs(true), String::new())),
                 'y' | 'Y' => {
@@ -1300,7 +1635,7 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
                     Err(e) => st.msg = Some(e),
                 }
             }
-            Ask::Quit => st.ask = Some((ask, a)),
+            Ask::Quit | Ask::Leave => st.ask = Some((ask, a)),
             Ask::Open(_) => station_open(sh, st, m, &a),
         },
         _ => st.ask = Some((ask, a)),
@@ -1320,7 +1655,11 @@ fn nano_save(sh: &mut Shell, st: &mut Station) -> String {
 /// A key for the focused panel.
 fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
     if matches!(k, editor::Key::Paste) {
-        let _ = sys::console_paste(); // the kernel types it back as keys
+        if st.ui.is_some() {
+            ui_paste(sh, st, m);
+        } else {
+            let _ = sys::console_paste(); // the kernel types it back as keys
+        }
         return;
     }
     match st.layout.focus {
@@ -1379,7 +1718,7 @@ fn agent_send(sh: &mut Shell, st: &mut Station, m: &mut Mice, text: &str) {
         }
     };
     st.working = Some(format!("[{} is working]", t.name));
-    station_draw(st);
+    station_draw(st, m);
     let r = talk_turns(sh, &mut t, &mut Say::Panel(st, m, station::Slot::Agent));
     st.working = None;
     st.agent_role = ais::role_name();
@@ -1744,7 +2083,7 @@ fn station_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, answer: &str) {
                 Ok(_) => {
                     st.insts.push(x);
                     let i = st.insts.len().saturating_sub(1);
-                    station_draw(st);
+                    station_draw(st, m);
                     inst_refresh(sh, st, m, i, false);
                     Ok(())
                 }
@@ -1774,7 +2113,7 @@ fn grid_loop(sh: &mut Shell, real: &str, shape: (char, bool, bool), g: &mut grid
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
             // shortcut: the mouse does nothing in the table; add click-to-cell if asked.
-            Ev::Select(..) => continue,
+            Ev::Select(..) | Ev::Pointer | Ev::Copy => continue,
             Ev::End => return,
         };
         if matches!(k, editor::Key::Paste) {
@@ -2448,11 +2787,11 @@ impl Say<'_> {
     fn rows(&mut self, rows: &[String]) {
         match self {
             Say::Out => for r in rows { println!("{r}"); },
-            Say::Panel(st, _, slot) => {
+            Say::Panel(st, m, slot) => {
                 for r in rows {
                     scroll_of(st, *slot).push(r);
                 }
-                station_draw(st);
+                station_draw(st, m);
             }
         }
     }
@@ -2513,7 +2852,7 @@ const HANG: usize = 24;
 
 /// The text area (width, height) of the panel `slot` on the screen now; (0, 0) when it doesn't show.
 fn panel_size(st: &Station, slot: station::Slot) -> (u16, u16) {
-    let (cols, rows) = station_size();
+    let (cols, rows) = station_size(st);
     station::rects(&st.layout, cols, rows).iter()
         .find(|(s, _)| *s == slot)
         .map(|(_, r)| station::inner(*r, cols))
@@ -2553,10 +2892,10 @@ fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head:
     let mut small = false;
     loop {
         if !head_fits(st, slot, head) { small = true; break; }
-        station_draw(st);
+        station_draw(st, m);
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
-            Ev::Select(..) => continue,
+            Ev::Select(..) | Ev::Pointer | Ev::Copy => continue,
             Ev::End => editor::Key::Quit,
         };
         let a = match st.asking.as_mut() { Some((_, _, a, _)) => a, None => break };
@@ -2659,7 +2998,8 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
             println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
             println!("station:  station [FILE]  (Agent, Nano, Terminal and instrument panels: ^P opens one, ^O focus, ^W closes, ^Q leaves)");
-            println!("system:   uptime mem ps [-a] [--json] health [--json]");
+            println!("screen:   ui [off]  (aisui, the station in pixels on tty1; Ctrl+Alt+F2 is this console)   ais theme [NAME]  (teal, amber, mono)");
+            println!("system:   uptime mem ps [-a] [--json] health [--json]   kill [-9] PID");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
             println!("agent:    ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster");
@@ -2709,10 +3049,21 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "write" => write_text(sh, words),
         "edit" => edit(sh, args),
         "station" => station_cmd(sh, args),
+        "ui" => ui_cmd(sh, args),
         "cat" => cat(args),
         "plan" => plan(args),
         "undo" => undo(sh, args),
         "uptime" => uptime(),
+        "kill" => {
+            let (sig, pid) = if args.first() == Some(&"-9") { (9, args.get(1)) } else { (15, args.first()) };
+            match pid.and_then(|p| p.parse::<i32>().ok()) {
+                Some(p) if args.len() == if sig == 9 { 2 } else { 1 } => match sys::kill(p, sig) {
+                    0 => Ok(()),
+                    e => Err(format!("kill: {p}: error {e}")),
+                },
+                _ => Err("usage: kill [-9] PID".to_string()),
+            }
+        }
         "mem" => mem(),
         "ps" => ps(args),
         "find" => find(args),
@@ -2759,6 +3110,10 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
 }
 
 fn main() {
+    // aisui is this program started again by PID 1 as `aisui --ui` (/proc/self/cmdline).
+    if fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--ui")).unwrap_or(false) {
+        std::process::exit(aisui());
+    }
     let pid1 = sys::init();
     if pid1 {
         let _ = env::set_current_dir("/");
@@ -2774,18 +3129,23 @@ fn main() {
         notes: if pid1 { ais::load_notes() } else { BTreeMap::new() },
         watches: Vec::new(),
         next_watch: 0,
+        sup: Sup { crashes: Vec::new(), on_tty2: false },
     };
+    if pid1 && ui_wanted() {
+        if let Err(e) = ui_start(&mut sh.sup) { println!("rsh: {e}"); }
+    }
     let stdin = io::stdin();
     let mut history: Vec<String> = if pid1 { load_history() } else { Vec::new() };
     let mut status = 0;
     if pid1 {
         let _ = sys::console_keys(); // Ctrl+Shift+C/V; on failure (not a VT) the keys stay as they were
     }
-    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false,
-        pointer: mouse::Mouse::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16) };
+    let mut mice = Mice::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16);
     loop {
         if pid1 {
-            sys::reap();
+            ui_watch(&mut sh.sup);
+            // The mice are aisui's while it runs.
+            if sys::ui_running() { while !mice.fds.is_empty() { mice.close(0); } }
         }
         let dir = match env::current_dir() {
             Ok(d) => d.as_path().display().to_string(),
@@ -2806,7 +3166,8 @@ fn main() {
             let read = {
                 mice.drain();
                 mice.rescan();
-                let mut next = || key_or_mouse(&mut mice);
+                let mut sup = if pid1 { Some(&mut sh.sup) } else { None };
+                let mut next = || key_or_mouse(&mut mice, sup.as_deref_mut());
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
                 // Keep 3 blank lines under the prompt: at the bottom row this scrolls up, elsewhere it is a no-op.
                 out("\r\n\r\n\r\n\x1b[3A");
@@ -2881,12 +3242,20 @@ fn parse_line(line: &str) -> Line {
 
 /// The pointer devices open at the prompt, by fd and N of /dev/input/eventN, and the one pointer they move.
 /// `no_paste`: a question is open in a station panel, and the mouse can't paste into its answer.
-struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool }
+/// `ui`: aisui draws the pointer and keeps the selection itself (no console selection); `moved` and
+/// `paste` are what the last mouse frames asked of it. `idle`: timeouts counted, to look for new mice
+/// every 2 s.
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, idle: u32 }
 
 impl Mice {
+    fn new(cols: u16, rows: u16) -> Mice {
+        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off: false, no_paste: false, ui: false, moved: false, paste: false, idle: 0 }
+    }
+
     /// Opens pointer devices plugged in since the last sweep. At most 8, all rsh_wait2 polls.
     fn rescan(&mut self) {
-        if self.off { return; }
+        // PID 1 leaves the mice to aisui while it runs.
+        if self.off || sys::ui_running() { return; }
         let mut skip = 0u32;
         for &n in &self.ns { skip |= 1u32 << (n & 31); }
         for (fd, n) in sys::mouse_open(skip, 8 - self.fds.len().min(8)) {
@@ -2920,12 +3289,16 @@ impl Mice {
 
 /// The next key byte, serving the mouse while it waits and looking for new mice every 2 s.
 /// Keys are read one byte per read, so bytes the line editor doesn't take stay in the kernel, in order.
-fn key_or_mouse(m: &mut Mice) -> Option<u8> {
+fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
     loop {
         match input(m, 2000) {
             Input::Byte(b) => return Some(b),
             Input::End => return None,
-            Input::Timeout => m.rescan(),
+            Input::Timeout => {
+                // PID 1 watches aisui while its prompt waits.
+                if let Some(s) = sup.as_deref_mut() { ui_watch(s); }
+                m.rescan();
+            }
             Input::Mouse | Input::Select(..) => {}
         }
     }
@@ -2953,7 +3326,19 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                 let mut at = 0;
                 while at + 24 <= b.len() {
                     let e = mouse::Event { kind: le(&b, at + 16, 2) as u16, code: le(&b, at + 18, 2) as u16, value: le(&b, at + 20, 4) as i32 };
-                    let ok = match m.pointer.feed(e) {
+                    let before = m.pointer.at16();
+                    let act = m.pointer.feed(e);
+                    if m.ui {
+                        if m.pointer.at16() != before { m.moved = true; }
+                        match act {
+                            mouse::Action::Select { xs, ys, xe, ye } => sel = Some((xs, ys, xe, ye)),
+                            mouse::Action::Paste if !m.no_paste => m.paste = true,
+                            _ => {}
+                        }
+                        at += 24;
+                        continue;
+                    }
+                    let ok = match act {
                         mouse::Action::None => true,
                         mouse::Action::Pointer { x, y } => sys::console_sel(x, y, x, y, sys::SEL_POINTER) >= 0,
                         mouse::Action::Select { xs, ys, xe, ye } => {

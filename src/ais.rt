@@ -42,6 +42,7 @@ use crate::sources_io;
 use crate::lineage;
 use crate::lineage_io;
 use crate::undo;
+use crate::theme;
 use crate::sys;
 use crate::vault;
 use crate::wizard::{self, Io};
@@ -1364,6 +1365,51 @@ fn opt(args: &[&str], name: &str) -> String {
     args[i + 1..].iter().take_while(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ")
 }
 
+/// aisui's theme file in the vault.
+pub const THEME_FILE: &str = "/vault/theme.conf";
+
+/// aisui's colours: /vault/theme.conf when it parses, else the built-in named by `theme=` in ais.conf
+/// (teal when unset or unknown). Also the name shown, and the theme file's error if it has one.
+pub fn ui_theme() -> (theme::Theme, String, Option<String>) {
+    let name = vault::read_conf().and_then(|c| c.get("theme").cloned()).unwrap_or_default();
+    let (base, name) = match theme::builtin(&name) {
+        Some(t) => (t, name),
+        None => (theme::teal(), "teal".to_string()),
+    };
+    match fs::metadata(THEME_FILE) {
+        Err(_) => (base, name, None),
+        Ok(m) if m.len() > theme::MAX_BYTES as u64 => (base, name, Some(format!("theme.conf is over {} bytes", theme::MAX_BYTES))),
+        Ok(_) => match fs::read_to_string(THEME_FILE) {
+            Err(e) => (base, name, Some(format!("theme.conf: {e}"))),
+            Ok(text) => match theme::parse(&text) {
+                Ok(t) => (t, THEME_FILE.to_string(), None),
+                Err(e) => (base, name, Some(e)),
+            },
+        },
+    }
+}
+
+/// `ais theme [NAME]`: shows aisui's theme, or sets `theme=NAME` in ais.conf (a built-in).
+fn theme_cmd(args: &[&str]) -> Result<(), String> {
+    match args.get(1).copied() {
+        None => {
+            let (_, name, err) = ui_theme();
+            println!("Theme: {name}");
+            if let Some(e) = err { println!("{} is not used: {e}", THEME_FILE); }
+            println!("Built in: {} (ais theme NAME; {} overrides them)", theme::NAMES.join(", "), THEME_FILE);
+        }
+        Some(n) if args.len() == 2 => {
+            if theme::builtin(n).is_none() {
+                return Err(format!("no theme {n}: {}", theme::NAMES.join(", ")));
+            }
+            set_conf("theme", n)?;
+            println!("Theme: {n}{}", if fs::metadata(THEME_FILE).is_ok() { format!(" ({THEME_FILE} still overrides it)") } else { String::new() });
+        }
+        _ => return Err("usage: ais theme [NAME]".to_string()),
+    }
+    Ok(())
+}
+
 fn set_conf(key: &str, value: &str) -> Result<(), String> {
     let mut c = vault::read_conf().ok_or("AIS is not configured")?;
     c.insert(key.to_string(), value.to_string());
@@ -2103,7 +2149,7 @@ fn mail_setup(args: &[&str]) -> Result<(), String> {
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "trace", "papertrail",
-    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role", "orders"];
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role", "orders", "theme"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
@@ -2129,6 +2175,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "skills" => skills_cmd(args)?,
         "mission" => mission_cmd(args)?,
         "role" => role_cmd(args)?,
+        "theme" => theme_cmd(args)?,
         "orders" => orders_cmd(args, journal)?,
         "net" => net_cmd(args)?,
         "link" => link_cmd(args)?,
