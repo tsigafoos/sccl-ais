@@ -522,3 +522,119 @@ fn captured_output_is_cut_at_1_mib() {
     let s = shown_output(&u, u.len() as u64);
     assert!(s.contains("y?\n(output cut"), "{}", &s[s.len() - 60..]);
 }
+
+// ---- aisui's Terminal windows ------------------------------------------------------------------
+
+#[test]
+fn terminal_windows_open_side_by_side_and_close() {
+    let mut l = Layout::first_run();
+    assert_eq!(l.open_term(false), Ok(Slot::Term(0)));
+    assert_eq!(l.open_term(false), Ok(Slot::Term(1)));
+    assert_eq!(l.focus, Slot::Term(1));
+    let rs = rects(&l, 120, 41);
+    assert_eq!(rs, vec![(Slot::Agent, r(0, 0, 48, 40)), (Slot::Term(0), r(48, 0, 36, 40)), (Slot::Term(1), r(84, 0, 36, 40))]);
+    // Down: under the last column.
+    assert_eq!(l.open_term(true), Ok(Slot::Term(2)));
+    let rs = rects(&l, 120, 41);
+    assert_eq!(rs[2], (Slot::Term(1), r(84, 0, 36, 20)));
+    assert_eq!(rs[3], (Slot::Term(2), r(84, 20, 36, 20)));
+    // Focus cycles through them after the instruments, and back to the Agent.
+    l.focus = Slot::Agent;
+    apply(&mut l, &Cmd::FocusNext);
+    assert_eq!(l.focus, Slot::Term(0));
+    apply(&mut l, &Cmd::FocusNext);
+    apply(&mut l, &Cmd::FocusNext);
+    apply(&mut l, &Cmd::FocusNext);
+    assert_eq!(l.focus, Slot::Agent);
+    // Closing the middle one: the next takes its place and its number.
+    l.focus = Slot::Term(1);
+    l.max = Some(Slot::Term(2));
+    apply(&mut l, &Cmd::Close);
+    assert_eq!(l.terms, vec![false, true]);
+    assert_eq!(l.focus, Slot::Term(1));
+    assert_eq!(l.max, Some(Slot::Term(1)));
+    apply(&mut l, &Cmd::Close);
+    assert_eq!((l.focus, l.max), (Slot::Term(0), None));
+    apply(&mut l, &Cmd::Close);
+    assert_eq!(l.focus, Slot::Agent);
+    assert!(l.terms.is_empty());
+    // Never saved: the layout file has no trace of them.
+    let mut l = Layout::first_run();
+    l.open_term(false).unwrap();
+    assert!(!l.to_conf().contains("term"));
+}
+
+#[test]
+fn terminal_windows_are_capped() {
+    let mut l = Layout::first_run();
+    for i in 0..(MAX_PANELS - 1) {
+        assert_eq!(l.open_term(i % 2 == 1), Ok(Slot::Term(i as u8)));
+    }
+    assert!(l.open_term(false).unwrap_err().contains("at most 6 panels"));
+    let mut l = Layout::first_run();
+    l.terms = vec![false; MAX_TERMS];
+    assert!(l.open_term(false).unwrap_err().contains("at most 8 Terminal windows"));
+}
+
+fn tk(b: &[u8], alt: bool, app: bool) -> (String, usize) {
+    match term_key(b, alt, app) {
+        None => ("incomplete".to_string(), 0),
+        Some((TermKey::Send(v), n)) => (format!("send {:?}", String::from_utf8_lossy(&v)), n),
+        Some((TermKey::Back(up), n)) => (format!("back {up}"), n),
+        Some((TermKey::Station(k), n)) => (
+            match k {
+                Key::Ctrl(c) => format!("station ^{c}"),
+                Key::Quit => "station quit".to_string(),
+                Key::Paste => "station paste".to_string(),
+                Key::Ignore => "station ignore".to_string(),
+                _ => "station other".to_string(),
+            },
+            n,
+        ),
+    }
+}
+
+#[test]
+fn terminal_keys() {
+    let s = |v: &str, n: usize| (format!("send {v:?}"), n);
+    // Plain bytes in one run, up to an ESC or a station key.
+    assert_eq!(tk(b"ls -l\r\x1b[A", false, false), s("ls -l\r", 6));
+    assert_eq!(tk("é€".as_bytes(), false, false), s("é€", 5));
+    // Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+A go to the program.
+    assert_eq!(tk(b"\x03\x04\x1a\x01", false, false), s("\u{3}\u{4}\u{1a}\u{1}", 4));
+    // The station's Ctrl keys, unless a full-screen program runs.
+    assert_eq!(tk(b"\x0fa", false, false), ("station ^o".to_string(), 1));
+    assert_eq!(tk(b"\x11", false, false), ("station quit".to_string(), 1));
+    assert_eq!(tk(b"a\x17", false, false), s("a", 1));
+    assert_eq!(tk(b"\x0f\x17\x10\x18\x11", true, false), s("\u{f}\u{17}\u{10}\u{18}\u{11}", 5));
+    assert_eq!(tk(b"\x1b[1;5A", false, false), ("station ^↑".to_string(), 6));
+    assert_eq!(tk(b"\x1b[1;5A", true, false), s("\x1b[1;5A", 6));
+    // Ctrl+Shift forms always.
+    for (seq, want) in [("\x1b[27;6;113~", "station quit"), ("\x1b[27;6;111~", "station ^o"), ("\x1b[27;6;119~", "station ^w"), ("\x1b[27;6;112~", "station ^p"), ("\x1b[27;6;120~", "station ^x"), ("\x1b[1;6D", "station ^←"), ("\x1b[27;6;118~", "station paste")] {
+        assert_eq!(tk(seq.as_bytes(), true, false), (want.to_string(), seq.len()), "{seq:?}");
+    }
+    // Arrows: ESC O in application mode.
+    assert_eq!(tk(b"\x1b[B", false, false), s("\x1b[B", 3));
+    assert_eq!(tk(b"\x1b[B", false, true), s("\x1bOB", 3));
+    // The console's Home/End become xterm's; F1-F5 too; F6-F12, Delete, PgUp pass as they are.
+    assert_eq!(tk(b"\x1b[1~", false, false), s("\x1b[H", 4));
+    assert_eq!(tk(b"\x1b[4~", false, true), s("\x1bOF", 4));
+    assert_eq!(tk(b"\x1b[[A", false, false), s("\x1bOP", 4));
+    assert_eq!(tk(b"\x1b[[E", false, false), s("\x1b[15~", 4));
+    assert_eq!(tk(b"\x1b[24~", false, false), s("\x1b[24~", 5));
+    assert_eq!(tk(b"\x1b[3~", false, false), s("\x1b[3~", 4));
+    assert_eq!(tk(b"\x1b[5~", false, false), s("\x1b[5~", 4));
+    // Shift+PgUp/PgDn: the scrollback.
+    assert_eq!(tk(b"\x1b[5;2~", false, false), ("back true".to_string(), 6));
+    assert_eq!(tk(b"\x1b[6;2~", true, false), ("back false".to_string(), 6));
+    // Alt is an ESC prefix; a lone ESC and cut sequences wait.
+    assert_eq!(tk(b"\x1bx", false, false), s("\x1b", 1));
+    assert_eq!(tk(b"\x1b", false, false).0, "incomplete");
+    assert_eq!(tk(b"\x1b[1;", false, false).0, "incomplete");
+    assert_eq!(tk(b"\x1b[[", false, false).0, "incomplete");
+    // A broken or endless sequence is dropped, never sent.
+    assert_eq!(tk(b"\x1b[1\x01", false, false), s("", 3));
+    let long = [b"\x1b[".to_vec(), vec![b'1'; 40]].concat();
+    assert_eq!(tk(&long, false, false), s("", 32));
+    assert_eq!(tk(b"", false, false).0, "incomplete");
+}

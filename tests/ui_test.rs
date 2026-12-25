@@ -10,6 +10,8 @@ mod fb;
 mod psf;
 #[path = "../src/theme.rt"]
 mod theme;
+#[path = "../src/vt.rt"]
+mod vt;
 #[path = "../src/ui.rt"]
 mod ui;
 use station::{Layout, Rect, Slot};
@@ -26,7 +28,7 @@ fn hash(c: &fb::Canvas) -> u64 {
 fn teal() -> theme::Theme { theme::builtin("teal").unwrap() }
 type Panels = Vec<(Slot, Rect, String, Vec<String>, bool)>;
 fn scene<'a>(p: &'a Panels, status: &'a str, first: bool) -> Scene<'a> {
-    Scene { panels: p, status, clock: "12:00", cursor: None, sel: None, first_run: first, ask: None }
+    Scene { panels: p, status, clock: "12:00", cursor: None, sel: None, first_run: first, ask: None, cells: &[] }
 }
 /// The station's own panel list for a layout on a cols x rows grid, each with `lines`.
 fn panels(l: &Layout, cols: u16, rows: u16, lines: &[&str]) -> Panels {
@@ -89,7 +91,7 @@ fn small_canvas_golden() {
     l.open = [true, true, true];
     let p = panels(&l, cols, rows, &["hello", "Approve? (yes/no)"]);
     let mut c = fb::Canvas::new(420, 230, 0);
-    let s = Scene { panels: &p, status: " ROLE: Controller", clock: "09:30", cursor: Some((2, 3)), sel: Some((1, 2, 3, 2)), first_run: false, ask: Some((2, 3)) };
+    let s = Scene { panels: &p, status: " ROLE: Controller", clock: "09:30", cursor: Some((2, 3)), sel: Some((1, 2, 3, 2)), first_run: false, ask: Some((2, 3)), cells: &[] };
     paint(&mut c, &f, &teal(), &s);
     assert!(c.px.iter().any(|&p| p == teal().approve));
     assert_eq!(hash(&c), SMALL);
@@ -110,7 +112,7 @@ fn too_small_says_so() {
     let mut c2 = fb::Canvas::new(1280, 800, 0);
     let wild: Panels = vec![(Slot::Agent, Rect { x: 60000, y: 60000, w: 60000, h: 60000 }, "x".into(), vec!["y".repeat(9999)], true),
         (Slot::Nano, Rect { x: 0, y: 0, w: 60000, h: 60000 }, "\x1b[2J".into(), vec!["\u{10ffff}".into()], false)];
-    let s = Scene { panels: &wild, status: &"z".repeat(5000), clock: &"9".repeat(500), cursor: Some((u16::MAX, u16::MAX)), sel: Some((u16::MAX, 0, 0, u16::MAX)), first_run: true, ask: Some((u16::MAX, 1)) };
+    let s = Scene { panels: &wild, status: &"z".repeat(5000), clock: &"9".repeat(500), cursor: Some((u16::MAX, u16::MAX)), sel: Some((u16::MAX, 0, 0, u16::MAX)), first_run: true, ask: Some((u16::MAX, 1)), cells: &[] };
     paint(&mut c2, &f, &teal(), &s);
 }
 
@@ -154,8 +156,8 @@ fn repaint_matches_a_full_paint() {
     let (_, r0, _, _, _) = a[0];
     let cur_old = Some((r0.x + 2, r0.y + 2));
     let cur_new = Some((r0.x + 4, r0.y + 3));
-    let old = Scene { panels: &a, status: " old", clock: "12:00", cursor: cur_old, sel: None, first_run: false, ask: None };
-    let new = Scene { panels: &b, status: " new", clock: "12:01", cursor: cur_new, sel: None, first_run: false, ask: None };
+    let old = Scene { panels: &a, status: " old", clock: "12:00", cursor: cur_old, sel: None, first_run: false, ask: None, cells: &[] };
+    let new = Scene { panels: &b, status: " new", clock: "12:01", cursor: cur_new, sel: None, first_run: false, ask: None, cells: &[] };
     let mut c = fb::Canvas::new(w, h, th.bg);
     paint(&mut c, &f, &th, &old);
     let rects = repaint(&mut c, &f, &th, &new, &old).expect("same layout repaints rows");
@@ -170,7 +172,7 @@ fn repaint_matches_a_full_paint() {
     assert_eq!(repaint(&mut c, &f, &th, &new, &new).map(|r| r.len()), Some(0));
     assert!(c.px == full.px);
     // A cursor on the status bar (a question typed there) repaints it and still matches.
-    let asking = Scene { panels: &b, status: " Find: x", clock: "12:01", cursor: Some((9, rows)), sel: None, first_run: false, ask: None };
+    let asking = Scene { panels: &b, status: " Find: x", clock: "12:01", cursor: Some((9, rows)), sel: None, first_run: false, ask: None, cells: &[] };
     repaint(&mut c, &f, &th, &asking, &new).unwrap();
     paint(&mut full, &f, &th, &asking);
     assert!(c.px == full.px, "status cursor");
@@ -203,10 +205,61 @@ fn the_asking_row_is_approve_coloured() {
     let (_, r, _, _, _) = p[0];
     let count = |c: &fb::Canvas| c.px.iter().filter(|&&x| x == th.approve).count();
     let mut plain = fb::Canvas::new(w, h, th.bg);
-    paint(&mut plain, &f, &th, &Scene { panels: &p, status: "", clock: "", cursor: None, sel: None, first_run: false, ask: None });
+    paint(&mut plain, &f, &th, &Scene { panels: &p, status: "", clock: "", cursor: None, sel: None, first_run: false, ask: None, cells: &[] });
     assert_eq!(count(&plain), 0, "a line starting Approve? is not coloured by its words");
     let mut asked = fb::Canvas::new(w, h, th.bg);
     let ask = Some((r.x + 4, r.y + 3));
-    paint(&mut asked, &f, &th, &Scene { panels: &p, status: "", clock: "", cursor: ask, sel: None, first_run: false, ask });
+    paint(&mut asked, &f, &th, &Scene { panels: &p, status: "", clock: "", cursor: ask, sel: None, first_run: false, ask, cells: &[] });
     assert!(count(&asked) > 0, "the row being answered is");
+}
+
+#[test]
+fn terminal_cells_are_drawn_in_colour() {
+    let f = psf::parse(TER16).unwrap();
+    let th = teal();
+    let mut l = Layout::first_run();
+    l.open_term(false).unwrap();
+    let rs = station::rects(&l, 80, 30);
+    let (cols, rows) = (80u16, 30u16);
+    let (w, h) = ((cols as u32) * 10 + 8, (rows as u32) * 18 + 8);
+    let (tr, tw, th_) = (rs[1].1, station::inner(rs[1].1, cols).0, station::inner(rs[1].1, cols).1);
+    let mut v = vt::Screen::new(tw, th_);
+    v.feed(b"\x1b[31mred\x1b[0m \x1b[7mrev\x1b[0m \x1b[48;2;1;2;3mx");
+    let shown = v.shown(0);
+    let lines: Vec<String> = shown.iter().map(|r| vt::text(r)).collect();
+    let p: Panels = vec![(Slot::Agent, rs[0].1, "Agent".into(), vec![], false), (Slot::Term(0), tr, "Terminal 1".into(), lines.clone(), true)];
+    let cells = vec![(1usize, shown.clone())];
+    let mut c = fb::Canvas::new(w, h, 0);
+    paint(&mut c, &f, &th, &Scene { panels: &p, status: " s", clock: "", cursor: None, sel: None, first_run: false, ask: None, cells: &cells });
+    // 'r' of "red" has pixels in Approve's red; "rev" is the text colour behind; x's cell is #010203.
+    let px = |col: u16, row: u16| -> Vec<u32> {
+        let (x, y) = cell_px(w, h, &f, tr.x + col, tr.y + 1 + row);
+        let mut out = Vec::new();
+        for dy in 0..18 { for dx in 0..10 { out.push(c.get(x + dx, y + dy).unwrap()); } }
+        out
+    };
+    assert!(px(0, 0).contains(&th.approve));
+    assert!(px(4, 0).iter().filter(|p| **p == th.text).count() > 100);
+    assert!(px(8, 0).contains(&0x010203));
+    // Colour alone changes a row: repaint finds it and matches a full paint.
+    let mut v2 = v.shown(0);
+    v2[0][0].fg = 2;
+    let cells2 = vec![(1usize, v2)];
+    let old = Scene { panels: &p, status: " s", clock: "", cursor: None, sel: None, first_run: false, ask: None, cells: &cells };
+    let new = Scene { cells: &cells2, ..old };
+    let mut a = fb::Canvas::new(w, h, 0);
+    paint(&mut a, &f, &th, &old);
+    let rows_painted = repaint(&mut a, &f, &th, &new, &old).unwrap();
+    assert_eq!(rows_painted.len(), 1);
+    let mut b = fb::Canvas::new(w, h, 0);
+    paint(&mut b, &f, &th, &new);
+    assert_eq!(hash(&a), hash(&b));
+    // Theme mapping.
+    assert_eq!(color(&th, vt::DEFAULT, 7), 7);
+    assert_eq!(color(&th, 0, 7), th.bg);
+    assert_eq!(color(&th, 2, 7), th.accent);
+    assert_eq!(color(&th, 196, 7), 0xff0000);
+    assert_eq!(color(&th, vt::RGB | 0x123456, 7), 0x123456);
+    let bold = vt::Cell { ch: 'b', fg: 0, bg: vt::DEFAULT, bold: true, reverse: true };
+    assert_eq!(cell_colors(&th, &bold), (th.panel, th.dim));
 }

@@ -80,6 +80,7 @@ mod fb;
 mod psf;
 mod theme;
 mod ui;
+mod vt;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -838,7 +839,8 @@ fn out(s: &str) {
 
 /// A decoded key, a mouse selection (single cell: a click), or the end of input. In aisui also: the
 /// pointer moved, and Ctrl+Shift+C (copy the selection).
-enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy }
+/// In a focused aisui Terminal window also: bytes for its program, and Shift+PgUp/PgDn (true: back).
+enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy, Send(Vec<u8>), Back(bool) }
 
 /// Ctrl+Shift+C as rsh's console keymap sends it (sys::console_keys).
 const COPY_KEY: &[u8] = b"\x1b[27;6;99~";
@@ -863,7 +865,16 @@ fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
             pend.drain(..COPY_KEY.len());
             return Some(Ev::Copy);
         }
-        if let Some((k, n)) = editor::decode(pend) {
+        if let Some((alt, app)) = m.term {
+            if let Some((k, n)) = station::term_key(pend, alt, app) {
+                pend.drain(..n.min(pend.len()));
+                return Some(match k {
+                    station::TermKey::Send(b) => Ev::Send(b),
+                    station::TermKey::Station(k) => Ev::Key(k),
+                    station::TermKey::Back(up) => Ev::Back(up),
+                });
+            }
+        } else if let Some((k, n)) = editor::decode(pend) {
             pend.drain(..n.min(pend.len()));
             return Some(Ev::Key(k));
         }
@@ -880,6 +891,8 @@ fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
                 return Some(Ev::Pointer);
             }
             Input::Mouse => {}
+            // A Terminal window has output: the caller draws (and so reads it).
+            Input::Pty => return Some(Ev::Pointer),
             Input::Timeout if pend.is_empty() => {
                 m.idle = m.idle.wrapping_add(1);
                 if !m.ui || m.idle % 8 == 0 { m.rescan(); }
@@ -946,7 +959,7 @@ fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m:
                 hold = true; // redrawing would clear the kernel's highlight
                 continue;
             }
-            Ev::Pointer | Ev::Copy => continue,
+            Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
             Ev::End => return,
         };
         if matches!(k, editor::Key::Paste) {
@@ -992,7 +1005,7 @@ fn compose() -> Option<String> {
         let k = match next_ev(&mut m, &mut pend) {
             Ev::Key(k) => k,
             Ev::Select(xs, ys, _, _) => { ed.click(xs, ys); continue; }
-            Ev::Pointer | Ev::Copy => continue,
+            Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
             Ev::End => break None,
         };
         if matches!(k, editor::Key::Paste) {
@@ -1069,7 +1082,19 @@ struct Station {
     agent_role: String,
     /// aisui's screen; None for the station drawn as text on the console.
     ui: Option<Ui>,
+    /// aisui's Terminal windows, in the order of `layout.terms`.
+    terms: Vec<Term>,
+    /// Closed Terminal windows' shells not yet collected (waitpid WNOHANG on every frame).
+    reap: Vec<i32>,
 }
+
+/// An aisui Terminal window: its pseudo-terminal's master (-1 once it hung up), the rsh on it, the
+/// screen, how far back it is scrolled, bytes not yet written to it, and how the rsh ended (None
+/// while it runs).
+struct Term { fd: i32, pid: i32, vt: vt::Screen, scroll: usize, out: Vec<u8>, end: Option<i32> }
+
+/// What one frame reads from a Terminal window at most; the rest waits, so a flood never freezes aisui.
+const TERM_FRAME: usize = 256 * 1024;
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
 /// The Terminal's capture file: one per process (aisui and a plain station may both run).
@@ -1146,7 +1171,21 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         insts,
         agent_role: ais::role_name(),
         ui,
+        terms: Vec::new(),
+        reap: Vec::new(),
     };
+    // In aisui the Terminal is a window with its own shell: a saved open Terminal opens one.
+    if st.ui.is_some() && st.layout.open.get(2).copied().unwrap_or(false) {
+        if let Some(o) = st.layout.open.get_mut(2) { *o = false; }
+        let (max, focus) = (st.layout.max, st.layout.focus);
+        match term_open(&mut st, false) {
+            Ok(t) => {
+                if max == Some(station::Slot::Terminal) { st.layout.max = Some(t); }
+                st.layout.focus = if focus == station::Slot::Terminal { t } else { focus };
+            }
+            Err(e) => st.msg = Some(e),
+        }
+    }
     let (cols, rows) = station_size(&st);
     let mut mice = Mice::new(cols, rows);
     mice.ui = !plain;
@@ -1158,6 +1197,21 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         inst_refresh(sh, &mut st, &mut mice, i, true);
     }
     station_loop(sh, &mut st, &mut mice);
+    // The Terminal windows' shells get SIGHUP; any still running when aisui ends are PID 1's to collect.
+    let open_terms = !st.terms.is_empty();
+    let max_term = matches!(st.layout.max, Some(station::Slot::Term(_)));
+    while !st.terms.is_empty() { term_drop(&mut st, 0); }
+    for _ in 0..20 {
+        st.reap.retain(|p| sys::waitpid(*p).is_none());
+        if st.reap.is_empty() { break; }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if st.ui.is_some() {
+        st.layout.terms.clear();
+        if let Some(o) = st.layout.open.get_mut(2) { *o = open_terms; }
+        if max_term { st.layout.max = if open_terms { Some(station::Slot::Terminal) } else { None }; }
+        if matches!(st.layout.focus, station::Slot::Term(_)) { st.layout.focus = station::Slot::Agent; }
+    }
     if plain { out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l"); }
     sys::raw(false);
     if let Some(u) = &st.ui {
@@ -1187,6 +1241,8 @@ const FONT_DIR: &str = "/etc/ais/fonts";
 const CLOCK_ROOM: u16 = 7;
 /// The panel list station_draw builds: slot, cells, title, lines, focused.
 type Panels = Vec<(station::Slot, station::Rect, String, Vec<String>, bool)>;
+/// Terminal windows' cells: (index in Panels, the rows shown).
+type Cells = Vec<(usize, Vec<Vec<vt::Cell>>)>;
 
 /// aisui's screen: the back buffer (the only full-screen copy), the font and theme, what was painted
 /// last (None: paint everything next time), the pointer drawn (tip and the pixels under it), the
@@ -1196,7 +1252,7 @@ struct Ui {
     font: psf::Font,
     theme: theme::Theme,
     stamp: (Option<SystemTime>, Option<SystemTime>),
-    last: Option<(Panels, String, String, Option<(u16, u16)>, Option<(u16, u16, u16, u16)>, bool, Option<(u16, u16)>)>,
+    last: Option<(Panels, String, String, Option<(u16, u16)>, Option<(u16, u16, u16, u16)>, bool, Option<(u16, u16)>, Cells)>,
     ptr: Option<(i32, i32, Vec<u32>)>,
     sel: Option<(u16, u16, u16, u16)>,
     clip: String,
@@ -1261,7 +1317,7 @@ fn ui_clock(tz: &str) -> String {
 
 /// Paints the station when it changed, moves the pointer, and copies the damage to the screen; only
 /// while tty1 is in front (after Ctrl+Alt+F1 everything is painted again).
-fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool, ask: Option<(u16, u16)>) {
+fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool, ask: Option<(u16, u16)>, cells: Cells) {
     let Some(u) = st.ui.as_mut() else { return };
     if sys::vt_active() != 1 {
         u.last = None;
@@ -1276,7 +1332,7 @@ fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: O
     }
     let (w, h) = (u.canvas.w, u.canvas.h);
     let mut dmg = fb::Damage::new(w, h);
-    let scene = (panels, status, ui_clock(&u.tz), cursor, u.sel, first, ask);
+    let scene = (panels, status, ui_clock(&u.tz), cursor, u.sel, first, ask, cells);
     if u.last.as_ref() != Some(&scene) {
         // Take the pointer off first: rows painted under it would leave its saved pixels stale.
         if let Some((px, py, under)) = u.ptr.take() {
@@ -1284,11 +1340,11 @@ fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: O
             u.canvas.restore(r, &under);
             dmg.add(r);
         }
-        let new = ui::Scene { panels: &scene.0, status: &scene.1, clock: &scene.2, cursor, sel: u.sel, first_run: first, ask };
+        let new = ui::Scene { panels: &scene.0, status: &scene.1, clock: &scene.2, cursor, sel: u.sel, first_run: first, ask, cells: &scene.7 };
         // Only the changed rows when the layout is the same (ui::repaint); otherwise all of it.
         let rows = match &u.last {
             Some(o) => {
-                let old = ui::Scene { panels: &o.0, status: &o.1, clock: &o.2, cursor: o.3, sel: o.4, first_run: o.5, ask: o.6 };
+                let old = ui::Scene { panels: &o.0, status: &o.1, clock: &o.2, cursor: o.3, sel: o.4, first_run: o.5, ask: o.6, cells: &o.7 };
                 ui::repaint(&mut u.canvas, &u.font, &u.theme, &new, &old)
             }
             None => None,
@@ -1362,6 +1418,26 @@ fn ui_paste(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         return;
     }
     let clip = match &st.ui { Some(u) => u.clip.clone(), None => return };
+    // A Terminal window: the text as it is (line breaks as Enter), between ESC[200~ and ESC[201~
+    // when its program asked (?2004). Control characters are dropped, so a paste cannot end that early.
+    if let station::Slot::Term(i) = st.layout.focus {
+        let Some(t) = st.terms.get(i as usize) else { return };
+        if t.end.is_some() { return; }
+        let mut b: Vec<u8> = Vec::new();
+        let bracket = t.vt.bracketed_paste();
+        if bracket { b.extend_from_slice(b"\x1b[200~"); }
+        for c in clip.chars().take(INPUT_MAX) {
+            match c {
+                '\n' => b.push(b'\r'),
+                '\t' => b.push(b'\t'),
+                c if c.is_control() => {}
+                c => { let mut u8s = [0u8; 4]; b.extend_from_slice(c.encode_utf8(&mut u8s).as_bytes()); }
+            }
+        }
+        if bracket { b.extend_from_slice(b"\x1b[201~"); }
+        term_send(st, i as usize, &b);
+        return;
+    }
     let nano = matches!(st.layout.focus, station::Slot::Nano);
     if !nano && !matches!(st.layout.focus, station::Slot::Agent | station::Slot::Terminal) {
         return;
@@ -1515,8 +1591,23 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         station_draw(st, m);
         // Ticks only while an instrument waits to refresh on its own.
         let tick = st.insts.iter().any(|x| x.due != 0);
-        let k = match wait_ev(m, &mut pend, tick) {
+        // Terminal windows' output wakes the loop; the focused one's keys are read as a terminal's.
+        m.ptys = st.terms.iter().filter(|t| t.fd >= 0).map(|t| t.fd).take(station::MAX_TERMS).collect();
+        m.term = term_keys(st);
+        let ev = wait_ev(m, &mut pend, tick);
+        m.ptys.clear();
+        m.term = None;
+        let k = match ev {
             Some(Ev::Key(k)) => k,
+            Some(Ev::Send(b)) => {
+                st.msg = None;
+                if let station::Slot::Term(i) = st.layout.focus { term_send(st, i as usize, &b); }
+                continue;
+            }
+            Some(Ev::Back(up)) => {
+                if let station::Slot::Term(i) = st.layout.focus { term_back(st, i as usize, up); }
+                continue;
+            }
             // aisui: a drag selects, a click focuses the panel under it; Ctrl+Shift+C copies.
             Some(Ev::Select(xs, ys, xe, ye)) => { ui_select(st, (xs, ys, xe, ye)); continue; }
             Some(Ev::Copy) => { ui_copy(st); continue; }
@@ -1551,6 +1642,9 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                 if let (station::Cmd::Close, station::Slot::Inst(i)) = (&c, st.layout.focus) {
                     if (i as usize) < st.insts.len() { st.insts.remove(i as usize); }
                 }
+                if let (station::Cmd::Close, station::Slot::Term(i)) = (&c, st.layout.focus) {
+                    term_drop(st, i as usize);
+                }
                 station::apply(&mut st.layout, &c);
             }
         }
@@ -1573,14 +1667,18 @@ fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &s
 }
 
 fn station_draw(st: &mut Station, m: &Mice) {
+    term_pump(st);
     let (cols, rows) = station_size(st);
     let mut panels: Vec<(station::Slot, station::Rect, String, Vec<String>, bool)> = Vec::new();
+    let mut cells: Cells = Vec::new();
     let mut cursor: Option<(u16, u16)> = None;
     // aisui paints the row where an Approve? is being answered in `approve`.
     let mut ask_cell: Option<(u16, u16)> = None;
     for (slot, r) in station::rects(&st.layout, cols, rows) {
         let (w, h) = station::inner(r, cols);
         let focused = slot == st.layout.focus;
+        // A Terminal window whose program hid the cursor, or scrolled back, or ended: none drawn.
+        let mut hide = false;
         let (title, lines, (cx, cy)) = match slot {
             station::Slot::Agent => {
                 let (l, c) = match &st.asking {
@@ -1612,13 +1710,32 @@ fn station_draw(st: &mut Station, m: &Mice) {
                 }
                 None => (String::new(), Vec::new(), (1, 1)),
             },
+            station::Slot::Term(i) => match st.terms.get_mut(i as usize) {
+                Some(t) => {
+                    if t.vt.size() != (w.max(1), h.max(1)) {
+                        t.vt.resize(w, h);
+                        t.scroll = t.scroll.min(t.vt.back_len());
+                        if t.fd >= 0 { sys::pty_resize(t.fd, w.max(1), h.max(1)); }
+                    }
+                    let shown = t.vt.shown(t.scroll);
+                    let lines: Vec<String> = shown.iter().map(|r| vt::text(r)).collect();
+                    cells.push((panels.len(), shown));
+                    hide = t.scroll > 0 || !t.vt.cursor_shown() || t.end.is_some();
+                    let (x, y) = t.vt.cursor();
+                    let mut title = format!("Terminal {}", (i as usize) + 1);
+                    if t.scroll > 0 { title.push_str(&format!("  [{} lines back: Shift+PgDn]", t.scroll)); }
+                    if t.end.is_some() { title.push_str("  [ended: any key closes]"); }
+                    (title, lines, (x.saturating_add(1), y.saturating_add(1)))
+                }
+                None => (String::new(), Vec::new(), (1, 1)),
+            },
         };
         // An instrument panel shows its selection, not a cursor, unless it asks.
         let asks_here = matches!(&st.asking, Some((s, ..)) if *s == slot);
         if asks_here {
             ask_cell = Some((r.x.saturating_add(cx), r.y.saturating_add(1).saturating_add(cy)));
         }
-        if focused && (asks_here || !matches!(slot, station::Slot::Inst(_))) {
+        if focused && !hide && (asks_here || !matches!(slot, station::Slot::Inst(_))) {
             cursor = Some((r.x.saturating_add(cx), r.y.saturating_add(1).saturating_add(cy)));
         }
         panels.push((slot, r, title, lines, focused));
@@ -1639,13 +1756,22 @@ fn station_draw(st: &mut Station, m: &Mice) {
         None => match &st.msg {
             Some(m) => format!(" {m}"),
             // aisui keeps the right end for the clock.
-            None => station::status_bar("Controller", &st.agent_role, st.layout.focus, if st.ui.is_some() { cols.saturating_sub(CLOCK_ROOM) } else { cols }),
+            None => {
+                let room = if st.ui.is_some() { cols.saturating_sub(CLOCK_ROOM) } else { cols };
+                // A full-screen program in the focused Terminal window has the plain Ctrl keys.
+                let full = match st.layout.focus {
+                    station::Slot::Term(i) => st.terms.get(i as usize).map(|t| t.vt.alt() && t.end.is_none()).unwrap_or(false),
+                    _ => false,
+                };
+                let keys = if full { station::ALT_HINTS } else { station::HINTS };
+                station::status_keys("Controller", &st.agent_role, st.layout.focus, room, keys)
+            }
         },
     };
     if st.ui.is_some() {
         if panels.is_empty() { cursor = None; }
         let first = st.agent.len() == 0 && st.talk.is_none();
-        ui_show(st, m, panels, status, cursor, first, ask_cell);
+        ui_show(st, m, panels, status, cursor, first, ask_cell, cells);
         return;
     }
     let mut frame = station::compose(&panels, &status, cols, rows);
@@ -1764,7 +1890,122 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             _ => {}
         },
         station::Slot::Inst(i) => inst_key(sh, st, m, i as usize, k),
+        station::Slot::Term(i) => {
+            let i = i as usize;
+            match st.terms.get(i).map(|t| t.end.is_some()) {
+                // `[process exited N]`: any key closes the window.
+                Some(true) | None => {
+                    term_drop(st, i);
+                    st.layout.remove_term(i);
+                }
+                // The lone Esc the key reader let go of after its wait; station keys never get here.
+                Some(false) => if matches!(k, editor::Key::Esc) { term_send(st, i, b"\x1b"); },
+            }
+        }
     }
+}
+
+// ---- aisui's Terminal windows: a pseudo-terminal each, running its own rsh -------------------
+
+/// Opens a new Terminal window (split right or `down`) with its own rsh, and focuses it.
+fn term_open(st: &mut Station, down: bool) -> Result<station::Slot, String> {
+    let slot = st.layout.open_term(down).map_err(|e| e.to_string())?;
+    // 80x24 until the first frame gives the window's size (TIOCSWINSZ).
+    match sys::pty_spawn(80, 24) {
+        Ok((fd, pid)) => {
+            st.terms.push(Term { fd, pid, vt: vt::Screen::new(80, 24), scroll: 0, out: Vec::new(), end: None });
+            Ok(slot)
+        }
+        Err(e) => {
+            if let station::Slot::Term(i) = slot { st.layout.remove_term(i as usize); }
+            Err(format!("terminal: no pseudo-terminal (error {e})"))
+        }
+    }
+}
+
+/// Drops Terminal window `i` (not its layout slot): its shell gets SIGHUP and is collected later.
+fn term_drop(st: &mut Station, i: usize) {
+    if i >= st.terms.len() { return; }
+    let t = st.terms.remove(i);
+    if t.end.is_none() {
+        sys::kill(t.pid, 1);
+        st.reap.push(t.pid);
+    }
+    // Closing the master hangs the terminal up: its foreground programs get SIGHUP too.
+    if t.fd >= 0 { sys::close(t.fd); }
+}
+
+/// Keys or a paste for Terminal window `i`: written now as far as its input takes them, the rest on
+/// later frames (at most INPUT_MAX waits). Back to the bottom of the scrollback.
+fn term_send(st: &mut Station, i: usize, b: &[u8]) {
+    let Some(t) = st.terms.get_mut(i) else { return };
+    if t.end.is_some() || t.fd < 0 { return; }
+    t.scroll = 0;
+    let room = INPUT_MAX.saturating_sub(t.out.len());
+    t.out.extend_from_slice(&b[..b.len().min(room)]);
+    term_flush(t);
+}
+
+fn term_flush(t: &mut Term) {
+    while !t.out.is_empty() && t.fd >= 0 {
+        let n = sys::pty_write(t.fd, &t.out);
+        if n > 0 {
+            t.out.drain(..(n as usize).min(t.out.len()));
+        } else {
+            if n != -11 { t.out.clear(); } // -11: full for now; anything else: it is gone
+            break;
+        }
+    }
+}
+
+/// Shift+PgUp (`up`) or Shift+PgDn: a page back or forward in Terminal window `i`'s scrollback.
+fn term_back(st: &mut Station, i: usize, up: bool) {
+    let Some(t) = st.terms.get_mut(i) else { return };
+    let page = (t.vt.size().1 as usize).saturating_sub(1).max(1);
+    t.scroll = if up { t.scroll.saturating_add(page).min(t.vt.back_len()) } else { t.scroll.saturating_sub(page) };
+}
+
+/// The focused Terminal window's key mode, while its keys go to it: (full-screen program, ESC O arrows).
+fn term_keys(st: &Station) -> Option<(bool, bool)> {
+    if st.ui.is_none() || st.ask.is_some() || st.asking.is_some() { return None; }
+    let station::Slot::Term(i) = st.layout.focus else { return None };
+    let t = st.terms.get(i as usize)?;
+    if t.end.is_some() { return None; }
+    Some((t.vt.alt(), t.vt.app_cursor()))
+}
+
+/// Every Terminal window's output since the last frame (at most TERM_FRAME each) into its screen,
+/// the screen's replies and waiting keys written back, and shells that ended collected (WNOHANG).
+fn term_pump(st: &mut Station) {
+    for t in st.terms.iter_mut() {
+        let mut got = 0usize;
+        while t.fd >= 0 && got < TERM_FRAME {
+            match sys::read_fd(t.fd, 65_536) {
+                Ok(b) if !b.is_empty() => {
+                    got += b.len();
+                    t.vt.feed(&b);
+                }
+                Err(-11) => break,
+                // End of file, or EIO: every program on it has gone.
+                _ => {
+                    sys::close(t.fd);
+                    t.fd = -1;
+                }
+            }
+        }
+        let replies = t.vt.take_replies();
+        if !replies.is_empty() && t.out.len() < INPUT_MAX { t.out.extend_from_slice(&replies); }
+        term_flush(t);
+        if t.end.is_none() {
+            if let Some(code) = sys::waitpid(t.pid) {
+                t.end = Some(code);
+                let said = if code >= 0 { format!("\r\n[process exited {code}]") } else { "\r\n[process exited]".to_string() };
+                t.vt.feed(said.as_bytes());
+                t.scroll = 0;
+            }
+        }
+    }
+    st.reap.retain(|p| sys::waitpid(*p).is_none());
 }
 
 /// Enter in the Agent panel: the first line starts a conversation (`ais ask`'s), later lines answer.
@@ -2151,6 +2392,8 @@ fn station_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, answer: &str) {
             Ok(())
         }
         "nano" => st.layout.open(station::Slot::Nano).map_err(|e| e.to_string()),
+        // aisui: a new Terminal window each time; the console's station has its one Terminal panel.
+        "terminal" if st.ui.is_some() => term_open(st, down).map(|_| ()),
         "terminal" => st.layout.open(station::Slot::Terminal).map_err(|e| e.to_string()),
         _ => match inst_load(name) {
             Ok(x) => match st.layout.open_inst(name, down) {
@@ -2187,7 +2430,7 @@ fn grid_loop(sh: &mut Shell, real: &str, shape: (char, bool, bool), g: &mut grid
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
             // shortcut: the mouse does nothing in the table; add click-to-cell if asked.
-            Ev::Select(..) | Ev::Pointer | Ev::Copy => continue,
+            Ev::Select(..) | Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
             Ev::End => return,
         };
         if matches!(k, editor::Key::Paste) {
@@ -2977,7 +3220,7 @@ fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head:
         station_draw(st, m);
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
-            Ev::Select(..) | Ev::Pointer | Ev::Copy => continue,
+            Ev::Select(..) | Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
             Ev::End => editor::Key::Quit,
         };
         let a = match st.asking.as_mut() { Some((_, _, a, _)) => a, None => break };
@@ -3218,12 +3461,23 @@ fn main() {
         std::process::exit(sleep_main());
     }
     let pid1 = sys::init();
+    // A Terminal window's rsh (aisui started it on a pseudo-terminal): Ctrl+C and Ctrl+\ are for
+    // the command it runs (its own children reset them), and what Tim types is logged as the Controller.
+    let pty = !pid1 && env::var_os("AIS_PTY").is_some();
+    if pty { sys::ui_signals(); }
     if pid1 {
         let _ = env::set_current_dir("/");
         println!();
         println!("rsh: a Rattle shell running as PID 1. Try 'hello', 'help', or 'exit' to power off.");
     }
-    let session = if pid1 { ais::boot(pid1) } else { ais::Session { agent: None, sphere: None } };
+    let session = if pid1 {
+        ais::boot(pid1)
+    } else if pty {
+        let conf = vault::read_conf().unwrap_or_default();
+        ais::Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
+    } else {
+        ais::Session { agent: None, sphere: None }
+    };
     let mut sh = Shell {
         pid1,
         ais: session,
@@ -3348,11 +3602,15 @@ fn parse_line(line: &str) -> Line {
 /// `ui`: aisui draws the pointer and keeps the selection itself (no console selection); `moved` and
 /// `paste` are what the last mouse frames asked of it. `idle`: timeouts counted, to look for new mice
 /// every 2 s.
-struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, idle: u32 }
+/// `ptys` and `term`: while the station waits, its Terminal windows' masters (they wake it too) and
+/// the focused one's key mode (station::term_key reads the keys then).
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, idle: u32, ptys: Vec<i32>, term: Option<(bool, bool)> }
 
 impl Mice {
     fn new(cols: u16, rows: u16) -> Mice {
-        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off: false, no_paste: false, ui: false, moved: false, paste: false, idle: 0 }
+        // A Terminal window's rsh (AIS_PTY) leaves the mice to aisui.
+        let off = env::var_os("AIS_PTY").is_some();
+        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off, no_paste: false, ui: false, moved: false, paste: false, idle: 0, ptys: Vec::new(), term: None }
     }
 
     /// Opens pointer devices plugged in since the last sweep. At most 8, all rsh_wait2 polls.
@@ -3405,21 +3663,25 @@ fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
                 }
                 m.rescan();
             }
-            Input::Mouse | Input::Select(..) => {}
+            Input::Mouse | Input::Select(..) | Input::Pty => {}
         }
     }
 }
 
 /// What one wait gave: a key byte, mouse frames already served (with the last Select, if any), nothing in `ms`, or the end of input.
-enum Input { Byte(u8), Mouse, Select(u16, u16, u16, u16), Timeout, End }
+/// `Pty`: only a Terminal window's master (Mice::ptys) is readable.
+enum Input { Byte(u8), Mouse, Select(u16, u16, u16, u16), Timeout, End, Pty }
 
 /// Waits up to `ms` for a key byte or the mouse; draws the pointer, selects and pastes as the mouse asks.
 fn input(m: &mut Mice, ms: u32) -> Input {
-    let r = sys::wait2(0, &m.fds, ms);
+    let r = sys::wait3(0, &m.fds, &m.ptys, ms);
     if r == 0 {
         return Input::Timeout;
     }
-    if r != 2 {
+    if r > 0 && r & 3 == 0 {
+        return Input::Pty;
+    }
+    if r < 0 || r & 1 != 0 {
         // 1, or -1 (poll failed): a plain blocking read.
         return match sys::read_fd(0, 1) { Ok(b) if b.len() == 1 => Input::Byte(b[0]), _ => Input::End };
     }
