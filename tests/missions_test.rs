@@ -13,10 +13,12 @@ fn tmp(tag: &str) -> String {
 fn lifecycle() {
     let r = tmp("m");
     assert!(missions::active(&r).is_none());
-    let a = missions::create(&r, "Recon", "map the Sphere", "20261220", 1).unwrap();
+    let a = missions::create(&r, "Recon", "map the Sphere", "20261220", 1, "").unwrap();
     assert_eq!(a.id, "20261220-01");
-    let b = missions::create(&r, "Second", "", "20261220", 2).unwrap();
+    let b = missions::create(&r, "Second", "", "20261220", 2, "accountant").unwrap();
     assert_eq!(b.id, "20261220-02");
+    assert_eq!(b.get("role"), "accountant");
+    assert_eq!(a.get("role"), "");
     assert_eq!(missions::active(&r).unwrap().id, "20261220-02");
     missions::resume(&r, "20261220-01").unwrap();
     assert_eq!(missions::active(&r).unwrap().get("name"), "Recon");
@@ -28,7 +30,7 @@ fn lifecycle() {
     assert!(missions::resume(&r, "20261220-01").is_err());
     missions::close(&r, "20261220-02", "aborted", 4).unwrap();
     assert_eq!(missions::list(&r)[1].get("status"), "aborted");
-    assert!(missions::create(&r, " ", "", "20261220", 5).is_err());
+    assert!(missions::create(&r, " ", "", "20261220", 5, "").is_err());
 }
 
 #[test]

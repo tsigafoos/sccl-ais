@@ -491,7 +491,7 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("help", "help", "text", "none"),
@@ -2364,6 +2364,7 @@ history:  why [PATH] (change journal)
 agent:    ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills
           ais mission new NAME --objective TEXT | ais mission status | list | ais debrief --outcome T --lessons T
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
+          ais role (your role and its limits; only Control changes it)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
           ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md]
           ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key, exactly; read-only)
@@ -2571,7 +2572,14 @@ fn talk_open(task: &str) -> Result<Talk, String> {
     let model = link.model.clone();
     let name = conf.get("agent").cloned().unwrap_or_else(|| "Agent".to_string());
     let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
-    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &skills::briefing(&ais::skill_list()), &ais::local_now());
+    // A role adds its purpose, orders and limits, and briefs only its own skills.
+    let agent_role = ais::active_role();
+    let orders = match &agent_role {
+        Some(r) => format!("{orders}{}", role::orders(r)),
+        None => orders,
+    };
+    let briefed = skills::briefing(&role::skills_for(agent_role.as_ref(), &ais::skill_list()));
+    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &briefed, &ais::local_now());
     let convo = agent::Conversation::on(link.p.wire, link.p.id, &model, &system, task);
     Ok(Talk { link, model, name, convo, usage: agent::Usage::default() })
 }
@@ -2642,7 +2650,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
             println!("agent:    ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster");
             println!("          ais skills [--search W] | --restock | install PATH|--stick [--replace] | remove NAME");
-            println!("          ais mission new NAME --objective TEXT | status | list | resume ID | abort");
+            println!("          ais mission new NAME --objective TEXT [--role NAME] | status | list | resume ID | abort  (resume takes on the mission's role)");
             println!("          ais debrief [--outcome T] [--lessons T]   ais papertrail [--last N]");
             println!("          ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]");
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
@@ -2651,6 +2659,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key; --left keeps unmatched A rows; read-only)");
             println!("          ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates ..] [--locale ..] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (added, removed, changed per field; exact difference and %, 2 places half-even; read-only)");
             println!("          ais sources | show NAME | add NAME FILE  (versioned source files in /vault/sources; NAME@N or NAME@latest is a FILE for inspect, transform, query, join, diff)");
+            println!("          ais role | list | show NAME | use NAME | clear  (the Agent's role: skills, orders and limits that only narrow; use and clear are the Controller's)");
             println!("          ais instruments  (the station's instruments: built-in and /vault/instruments/NAME.ais-instrument, with any error)");
             println!("          ais trace VALUE  (where VALUE in a delivered output came from: source row and cells, recipe, steps; read-only)");
             println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");

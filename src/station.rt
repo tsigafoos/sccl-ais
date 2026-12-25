@@ -769,12 +769,15 @@ const SEND_ASKS: &str = "without --body it asks for the subject and opens the ed
 
 const ASKS: &str = "it asks questions at the console (or shows a pairing page): leave the station (Ctrl+Q) to use it";
 
+const ROLE_CONTROL: &str = "the Agent's role is changed at the prompt only: leave the station (Ctrl+Q) to use it";
+
 /// Why the Terminal panel won't run `words`, if it won't: commands that take the screen, and the
 /// builtins that read the console (their stdin would be /dev/null): the access code (`ais reset`,
 /// which also runs the setup wizard, and `ais resume-ops`), `ais link setup|pair|model`,
 /// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting),
 /// `ais secret add`, `ais mail setup` and `ais mail send` without `--body` (it asks for the subject
-/// and opens the editor). `ais act` runs: its `Approve?` is asked in the panel.
+/// and opens the editor), and `ais role use|clear` (the Agent's role is Control's, at the prompt).
+/// `ais act` runs: its `Approve?` is asked in the panel.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
     let first = words.first().copied().unwrap_or("");
@@ -786,6 +789,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("ais", "mail", "setup") => return Some(ASKS),
         ("ais", "mail", "send") if !words.contains(&"--body") => return Some(SEND_ASKS),
         ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
+        ("ais", "role", "use") | ("ais", "role", "clear") => return Some(ROLE_CONTROL),
         ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
         _ => {}
     }

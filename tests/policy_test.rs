@@ -60,6 +60,19 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "net", "resolve", "example.com"], no, no), Class::Unissued);
     assert_eq!(classify(&["ais", "net", "join"], no, no), Class::Irreversible);
     assert_eq!(classify(&["ais", "net", "tailscale"], no, no), Class::Observe);
+    // Roles: looking is fine; changing the Agent's role is Control's alone, so Unknown for the Agent.
+    assert_eq!(classify(&["ais", "role"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "role", "list"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "role", "show", "author"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "role", "use", "author"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "role", "clear"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "role", "other"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "mission", "new", "x", "--role", "author"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "mission", "new", "x"], no, no), Class::Reversible);
+    for a in [Disposition::Proceed, Disposition::Escalate, Disposition::Investigate, Disposition::StandDown] {
+        assert_eq!(stricter(a, Disposition::Proceed), a);
+        assert_eq!(stricter(Disposition::StandDown, a), Disposition::StandDown);
+    }
     assert_eq!(classify(&["ais", "net", "tailscale", "logout"], no, no), Class::Irreversible);
     assert_eq!(classify(&["ais", "link"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "link", "status"], no, no), Class::Observe);
@@ -111,7 +124,7 @@ fn context_from_conf_is_strict_by_default() {
 }
 #[test]
 fn report_matches_example_shape() {
-    let lines = report(Class::Unissued, ctx(Autonomy::Report, Escalation::Destructive), None);
+    let lines = report(Class::Unissued, decide(Class::Unissued, ctx(Autonomy::Report, Escalation::Destructive)), None);
     let text = render(&lines);
     assert!(text.contains("Authority             : INSUFFICIENT\n"));
     assert!(text.contains("Disposition           : REQUISITION\n"));

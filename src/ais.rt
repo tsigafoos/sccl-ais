@@ -31,6 +31,7 @@ use crate::dhcp;
 use crate::wifi;
 use crate::tailscale;
 use crate::policy::{self, Disposition};
+use crate::role;
 use crate::instrument;
 use crate::report::{self, VaultFacts};
 use crate::trail::{self, Entry};
@@ -546,8 +547,140 @@ pub fn class(words: &[&str]) -> policy::Class {
     policy::classify(words, exists, installed)
 }
 
-/// The most files `instruments` reads from /vault/instruments.
+/// The most files `instruments` reads from /vault/instruments (and `roles` from /vault/roles).
 const MAX_INSTRUMENT_FILES: usize = 64;
+
+/// The names of the files in `dir` ending in `ext`, sorted, at most MAX_INSTRUMENT_FILES.
+fn manifest_files(dir: &str, ext: &str) -> Vec<String> {
+    let mut files: Vec<String> = match fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|d| d.ok()).map(|d| d.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(ext)).collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    files.truncate(MAX_INSTRUMENT_FILES);
+    files
+}
+
+/// Every Agent role: the built-ins, then the vault's `/vault/roles/NAME.ais-role`, each with where
+/// it is from and its manifest, or why it can't be used: unreadable, a parse error, or a name unlike
+/// its file's or a built-in's. Read as instruments are (instrument_text: no symlinks, one link).
+pub fn roles() -> Vec<(String, &'static str, Result<role::Role, String>)> {
+    let mut out = Vec::new();
+    for (name, text) in role::BUILTIN {
+        out.push((name.to_string(), "built-in", role::parse(text)));
+    }
+    for file in manifest_files(role::DIR, ".ais-role") {
+        let stem = file.strip_suffix(".ais-role").unwrap_or("").to_string();
+        let r = instrument_text(&format!("{}/{file}", role::DIR)).and_then(|t| role::parse(&t)).and_then(|r| {
+            if r.name != stem {
+                Err(format!("its name is {}, but the file is {stem}.ais-role", r.name))
+            } else if role::BUILTIN.iter().any(|(b, _)| *b == r.name) {
+                Err(format!("{stem} is a built-in role's name"))
+            } else {
+                Ok(r)
+            }
+        });
+        out.push((mime::shown(&stem), "vault", r));
+    }
+    out
+}
+
+/// The role named `name`, or why it can't be used.
+fn load_role(name: &str) -> Result<role::Role, String> {
+    match roles().into_iter().find(|(n, _, _)| n == name) {
+        Some((_, _, r)) => r,
+        None => Err(format!("no role {name} (ais role list)")),
+    }
+}
+
+/// The Agent's role name (`role` in ais.conf), or "".
+pub fn role_name() -> String {
+    vault::read_conf().and_then(|c| c.get("role").cloned()).unwrap_or_default()
+}
+
+/// The Agent's role, if one is set. One that no longer loads (deleted, or a parse error) still
+/// limits: nothing above Observe without asking.
+pub fn active_role() -> Option<role::Role> {
+    let name = role_name();
+    if name.is_empty() {
+        return None;
+    }
+    Some(load_role(&name).unwrap_or_else(|e| role::Role {
+        name: name.clone(), title: format!("(can't be used: {e})"), purpose: String::new(), skills: Vec::new(),
+        procedures: Vec::new(), max: policy::Class::Observe, paths: Vec::new(), mail_to: Vec::new(), exit: String::new(),
+    }))
+}
+
+/// `ais role [list | show NAME | use NAME | clear]`. `use` and `clear` are the Controller's: the
+/// policy classes them Unknown for the Agent, and the station's Terminal refuses them.
+fn role_cmd(args: &[&str]) -> Result<(), String> {
+    let show = |r: &role::Role| {
+        println!("{} ({}): {}", mime::shown(&r.title), r.name, mime::shown(&r.purpose));
+        println!("Limits: {}", role::limits(r));
+        if !r.skills.is_empty() {
+            println!("Skills: {}", r.skills.join(", "));
+        }
+        for p in r.procedures.iter() {
+            println!("- {}", mime::shown(p));
+        }
+        if !r.exit.is_empty() {
+            println!("Done when: {}", mime::shown(&r.exit));
+        }
+    };
+    match (args.get(1).copied(), args.get(2).copied()) {
+        (None, _) => match active_role() {
+            Some(r) => {
+                print!("Agent role: ");
+                show(&r);
+            }
+            None => println!("No Agent role: ais.conf alone decides what the Agent may do (ais role list; ais role use NAME)."),
+        },
+        (Some("list"), None) => {
+            for (name, from, r) in roles() {
+                match r {
+                    Ok(r) => println!("{name:<16} {from:<9} {}: {}", mime::shown(&r.title), role::limits(&r)),
+                    Err(e) => println!("{name:<16} {from:<9} error: {}", mime::shown(&e)),
+                }
+            }
+            println!("(yours go in /vault/roles/NAME.ais-role; ais role use NAME)");
+        }
+        (Some("show"), Some(n)) => show(&load_role(n)?),
+        (Some("use"), Some(n)) => {
+            let r = load_role(n)?;
+            set_conf("role", &r.name)?;
+            println!("The Agent's role is now {} ({}).", mime::shown(&r.title), r.name);
+        }
+        (Some("clear"), None) => {
+            set_conf("role", "")?;
+            println!("The Agent has no role: ais.conf alone decides what it may do.");
+        }
+        _ => return Err("usage: ais role [list | show NAME | use NAME | clear]".to_string()),
+    }
+    Ok(())
+}
+
+/// `words` with each path argument made absolute and resolved (undo::resolve), for role::narrow and
+/// role::protected: a word with a `/` or starting with `.`, one naming something that exists, the
+/// value after `--out`, the arguments of mkdir, touch, cp, mv and edit, write's first and mail save's PATH.
+// shortcut: another command's new bare file name is not seen as a path; add it here when a role needs it.
+fn role_words(words: &[&str]) -> Vec<String> {
+    let cmd = words.first().copied().unwrap_or("");
+    let save = words.get(1..3) == Some(&["mail", "save"][..]);
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let path = i > 0 && !w.starts_with('-') && (w.contains('/') || w.starts_with('.') || fs::symlink_metadata(w).is_ok()
+            || words.get(i - 1) == Some(&"--out") || matches!(cmd, "mkdir" | "touch" | "cp" | "mv" | "edit")
+            || (cmd == "write" && i == 1) || (save && i == 4));
+        out.push(if path { undo::resolve(w) } else { w.to_string() });
+    }
+    out
+}
+
+/// Whether `words` would switch the Agent's role: resuming a mission that names one.
+fn switches_role(words: &[&str]) -> bool {
+    words.get(..3) == Some(&["ais", "mission", "resume"][..])
+        && words.get(3).map_or(false, |id| missions::list(vault::ROOT).iter().any(|m| m.id == *id && !m.get("role").is_empty()))
+}
 
 /// Every instrument: the built-ins, then the vault's `/vault/instruments/NAME.ais-instrument` (by
 /// name, at most MAX_INSTRUMENT_FILES), each with where it is from (`built-in` or `vault`) and its
@@ -559,13 +692,7 @@ pub fn instruments() -> Vec<(String, &'static str, Result<instrument::Manifest, 
         out.push((name.to_string(), "built-in", instrument::parse(text).and_then(checked)));
     }
     let dir = format!("{}/instruments", vault::ROOT);
-    let mut files: Vec<String> = match fs::read_dir(&dir) {
-        Ok(rd) => rd.filter_map(|d| d.ok()).map(|d| d.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".ais-instrument")).collect(),
-        Err(_) => Vec::new(),
-    };
-    files.sort();
-    files.truncate(MAX_INSTRUMENT_FILES);
-    for file in files {
+    for file in manifest_files(&dir, ".ais-instrument") {
         let stem = file.strip_suffix(".ais-instrument").unwrap_or("").to_string();
         let r = instrument_text(&format!("{dir}/{file}")).and_then(|t| instrument::parse(&t)).and_then(|m| {
             if m.name != stem {
@@ -637,6 +764,23 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     let get = |k: &str| conf.get(k).map(|s| s.as_str()).unwrap_or("");
     let ctx = policy::Context::from_conf(get("autonomy"), get("escalation"), get("standdown"));
     let (class, d) = policy::decide_pipe(words, ctx, exists, installed);
+    // A role is Control's: switching it is not the Agent's, and writing one is always asked.
+    let resolved = role_words(words);
+    let rw: Vec<&str> = resolved.iter().map(|s| s.as_str()).collect();
+    let class = if switches_role(words) {
+        policy::Class::Unknown
+    } else if matches!(class, policy::Class::Reversible | policy::Class::Overwrite) && role::protected(&rw) {
+        policy::Class::Irreversible
+    } else {
+        class
+    };
+    let d = policy::stricter(d, policy::decide(class, ctx));
+    // The Agent's role only narrows: never less strict than ais.conf alone.
+    let agent_role = active_role();
+    let d = match &agent_role {
+        Some(r) => role::narrow(d, class, &rw, r),
+        None => d,
+    };
     let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
     // The full command (URL included) heads the report Control approves; control bytes shown as '.'.
     // A mail send shows its recipient, subject and body on lines of their own instead.
@@ -659,7 +803,10 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
             Err(e) => lines.push(("Arguments", e)),
         }
     }
-    lines.extend(policy::report(class, ctx, mission.as_deref()));
+    if let Some(r) = &agent_role {
+        lines.push(("Agent role", format!("{} ({})", r.name, role::limits(r))));
+    }
+    lines.extend(policy::report(class, d, mission.as_deref()));
     (d, policy::render(&lines))
 }
 
@@ -676,9 +823,12 @@ pub fn approve() -> bool {
 pub fn log(actor: &str, words: &[&str], disposition: &str, status: &str) {
     if !configured() { return; }
     let mission = missions::active(vault::ROOT).map(|m| m.id).unwrap_or_default();
+    // What the Agent does is logged with its role.
+    let r = if actor == "controller" { String::new() } else { role_name() };
+    let status = if r.is_empty() { status.to_string() } else { format!("{status} role={r}") };
     let _ = trail::append(&trail_path(), &Entry {
         time: now(), actor: actor.to_string(), mission, disposition: disposition.to_string(),
-        status: status.to_string(), command: policy::logged(words),
+        status, command: policy::logged(words),
     });
 }
 
@@ -1149,12 +1299,23 @@ fn mission_cmd(args: &[&str]) -> Result<(), String> {
     match args.get(1).copied() {
         Some("new") => {
             let name = args[2..].iter().take_while(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
-            let m = missions::create(vault::ROOT, &name, &opt(args, "--objective"), &zones::ymd(now() as i64), now())?;
+            let r = opt(args, "--role");
+            if !r.is_empty() {
+                load_role(&r)?;
+            }
+            let m = missions::create(vault::ROOT, &name, &opt(args, "--objective"), &zones::ymd(now() as i64), now(), &r)?;
             println!("Mission {} established: {}", m.id, m.get("name"));
+            if !r.is_empty() {
+                println!("Its Agent role, {r}, is taken on when the mission is resumed (or now: ais role use {r}).");
+            }
         }
         Some("resume") => {
             let m = missions::resume(vault::ROOT, args.get(2).ok_or("usage: ais mission resume ID")?)?;
             println!("Resuming mission {}: {}", m.id, m.get("name"));
+            if !m.get("role").is_empty() {
+                set_conf("role", m.get("role"))?;
+                println!("Agent role: {}", m.get("role"));
+            }
         }
         Some("abort") => {
             let id = match args.get(2) { Some(i) => i.to_string(), None => missions::active(vault::ROOT).ok_or("no active mission")?.id };
@@ -1859,7 +2020,7 @@ fn mail_setup(args: &[&str]) -> Result<(), String> {
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "trace", "papertrail",
-    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments"];
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
@@ -1867,6 +2028,8 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "status" => {
             let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
             print!("{}", report_text(&conf));
+            let r = role_name();
+            println!("Agent role: {}", if r.is_empty() { "none" } else { &r });
         }
         "sitrep" => {
             let conf = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
@@ -1882,6 +2045,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "quartermaster" => print!("{}", intel::quartermaster(&gather()?, flag(args) == "--missing")),
         "skills" => skills_cmd(args)?,
         "mission" => mission_cmd(args)?,
+        "role" => role_cmd(args)?,
         "net" => net_cmd(args)?,
         "link" => link_cmd(args)?,
         "secret" => secret_cmd(args)?,

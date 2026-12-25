@@ -113,6 +113,11 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
             Some("skills") => Class::Irreversible,
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
+            // Roles: looking is fine; changing the Agent's role is Control's alone (role.rt), so the
+            // Agent can never switch its own, nor start a mission that would.
+            Some("role") if matches!(args.get(1).copied(), None | Some("list") | Some("show")) => Class::Observe,
+            Some("role") => Class::Unknown,
+            Some("mission") if args.contains(&"--role") => Class::Unknown,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting
             Some(_) => Class::Irreversible, // reset, standdown, resume-ops, forget
@@ -147,7 +152,7 @@ pub fn decide(class: Class, ctx: Context) -> Disposition {
 }
 
 /// How strict a disposition is: PROCEED, then ESCALATE (Control may still approve), then the refusals.
-fn strictness(d: Disposition) -> u8 {
+pub fn strictness(d: Disposition) -> u8 {
     match d {
         Disposition::Proceed => 0,
         Disposition::Escalate => 1,
@@ -156,6 +161,11 @@ fn strictness(d: Disposition) -> u8 {
         Disposition::Requisition => 4,
         Disposition::StandDown => 5,
     }
+}
+
+/// The stricter of two dispositions.
+pub fn stricter(a: Disposition, b: Disposition) -> Disposition {
+    if strictness(b) > strictness(a) { b } else { a }
 }
 
 /// Class and disposition for `words`; with `|` words, each stage is classed on its own and the strictest wins.
@@ -170,8 +180,8 @@ pub fn decide_pipe(words: &[&str], ctx: Context, exists: fn(&str) -> bool, insta
 }
 
 /// The discretion report lines (label, value), as in Tim's example.
-pub fn report(class: Class, ctx: Context, mission: Option<&str>) -> Vec<(&'static str, String)> {
-    let d = decide(class, ctx);
+/// `d` is the disposition given (the policy's, narrowed by the Agent's role).
+pub fn report(class: Class, d: Disposition, mission: Option<&str>) -> Vec<(&'static str, String)> {
     let reversibility = match class {
         Class::Observe => "FULL",
         Class::Reversible => "FULL",
