@@ -1,4 +1,13 @@
 // `ais sources` against a scratch vault: add, unchanged, list, show, NAME@rev and undo.
+mod sys {
+    unsafe extern "C" { fn renameat2(a: i32, from: *const i8, b: i32, to: *const i8, flags: u32) -> i32; }
+    /// As c/rsh_sys.c does it: RENAME_NOREPLACE.
+    pub fn rename_new(from: &str, to: &str) -> i32 {
+        let c = |s: &str| std::ffi::CString::new(s).unwrap();
+        let (f, t) = (c(from), c(to));
+        if unsafe { renameat2(-100, f.as_ptr(), -100, t.as_ptr(), 1) } == 0 { 0 } else { -std::io::Error::last_os_error().raw_os_error().unwrap() }
+    }
+}
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/undo.rt"] mod undo;
 #[path = "../src/files.rt"] mod files;
