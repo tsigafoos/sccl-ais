@@ -111,6 +111,10 @@ unsafe extern "C" {
     safe fn rsh_ui_ended() -> i32;
     #[unconfined]
     safe fn rsh_kill(pid: i32, sig: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_ui_signals();
+    #[unconfined]
+    safe fn rsh_stdin_vt() -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -467,4 +471,14 @@ pub fn ui_ended() -> Option<i32> {
 /// Sends signal `sig` to process `pid` (never PID 1). Gives 0, or -errno.
 pub fn kill(pid: i32, sig: i32) -> i32 {
     rsh_kill(pid, sig)
+}
+
+/// aisui ignores Ctrl+C and Ctrl+\\ itself; the commands it runs still get them.
+pub fn ui_signals() {
+    rsh_ui_signals()
+}
+
+/// True if stdin is a virtual terminal (not a serial line).
+pub fn stdin_vt() -> bool {
+    rsh_stdin_vt() == 1
 }
