@@ -314,6 +314,9 @@ int32_t rsh_init(void) {
     sc5(SYS_mount, "sysfs", "/sys", "sysfs", 0, 0);
     sc5(SYS_mount, "devtmpfs", "/dev", "devtmpfs", 0, 0);
     sc5(SYS_mount, "tmpfs", "/tmp", "tmpfs", 0, 0);
+    // aisui's Terminal windows open /dev/ptmx, which needs devpts at /dev/pts.
+    sc3(SYS_mkdirat, AT_FDCWD, "/dev/pts", 0755);
+    sc5(SYS_mount, "devpts", "/dev/pts", "devpts", 0, "ptmxmode=0666,mode=0620");
     load_modules();
 
     // The kernel gave us /dev/console as 0, 1, 2 from the initramfs. Reopen it
@@ -1066,6 +1069,21 @@ int32_t rsh_console_keys(void) {
     if (r >= 0) r = bind_key(4, 108, 253, "\x1b[1;5B");
     if (r >= 0) r = bind_key(4, 106, 254, "\x1b[1;5C");
     if (r >= 0) r = bind_key(4, 105, 255, "\x1b[1;5D");
+    // aisui's Terminal windows: Ctrl+Shift+Q, O, W, P, X and Ctrl+Shift+arrows are the station's keys
+    // even while a full-screen program has the plain Ctrl ones (xterm's modifyOtherKeys and
+    // modifier forms), and Shift+PgUp/PgDn scroll back (the shift keymap, table 1, otherwise has the
+    // console's own scrollback there, which this kernel no longer keeps).
+    if (r >= 0) r = bind_key(1 | 4, 16, 239, "\x1b[27;6;113~");
+    if (r >= 0) r = bind_key(1 | 4, 24, 240, "\x1b[27;6;111~");
+    if (r >= 0) r = bind_key(1 | 4, 17, 241, "\x1b[27;6;119~");
+    if (r >= 0) r = bind_key(1 | 4, 25, 242, "\x1b[27;6;112~");
+    if (r >= 0) r = bind_key(1 | 4, 45, 243, "\x1b[27;6;120~");
+    if (r >= 0) r = bind_key(1 | 4, 103, 244, "\x1b[1;6A");
+    if (r >= 0) r = bind_key(1 | 4, 108, 245, "\x1b[1;6B");
+    if (r >= 0) r = bind_key(1 | 4, 106, 246, "\x1b[1;6C");
+    if (r >= 0) r = bind_key(1 | 4, 105, 247, "\x1b[1;6D");
+    if (r >= 0) r = bind_key(1, 104, 248, "\x1b[5;2~");
+    if (r >= 0) r = bind_key(1, 109, 249, "\x1b[6;2~");
     return r;
 }
 
@@ -1353,4 +1371,126 @@ int32_t rsh_ui_ended(void) {
 int32_t rsh_kill(int32_t pid, int32_t sig) {
     if (pid <= 1) return -1;  // EPERM
     return (int32_t)sc2(SYS_kill, pid, sig);
+}
+
+// ---- aisui: Terminal windows (pseudo-terminals) ------------------------------------------------
+
+#define TIOCSPTLCK 0x40045431
+#define TIOCGPTN 0x80045430
+#define TIOCGPTPEER 0x5441
+#define TIOCSWINSZ 0x5414
+#define O_NONBLOCK 04000
+#define O_NOCTTY 0400
+
+// The Terminal window's rsh: not PID 1, and it knows it runs in a window (AIS_PTY: it logs what
+// Tim types as the Controller and leaves the mice to aisui).
+static const char *const PTY_ENVP[] = {"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=linux",
+                                       "DM_DISABLE_UDEV=1", "AIS_PTY=1", 0};
+
+// A new pseudo-terminal of `cols` x `rows` running this program again (/bin/rsh, else /proc/self/exe; no --ui)
+// as its own session leader with the terminal as its controlling tty and stdio, signals reset.
+// No file size limit here: the shell's own builtins copy and log (it limits the programs it runs,
+// rsh_child_fsize). out[0] gets the master (non-blocking, close-on-exec). Gives the
+// child's pid, or -errno. The caller reaps it (rsh_waitpid).
+int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len) {
+    if (out_len < 1) return -22;
+    long m = sc4(SYS_openat, AT_FDCWD, "/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK, 0);
+    if (m < 0) return (int32_t)m;
+    int unlock = 0;
+    long r = sc3(SYS_ioctl, m, TIOCSPTLCK, &unlock);
+    if (r < 0) { sc1(SYS_close, m); return (int32_t)r; }
+    struct { unsigned short rows, cols, xpixel, ypixel; } ws = {(unsigned short)rows, (unsigned short)cols, 0, 0};
+    sc3(SYS_ioctl, m, TIOCSWINSZ, &ws);
+    // The slave without a path (Linux 4.13); else /dev/pts/N.
+    long s = sc3(SYS_ioctl, m, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (s < 0) {
+        uint32_t n = 0;
+        r = sc3(SYS_ioctl, m, TIOCGPTN, &n);
+        if (r < 0) { sc1(SYS_close, m); return (int32_t)r; }
+        char path[24] = "/dev/pts/";
+        char digits[12];
+        int k = 0;
+        do { digits[k++] = (char)('0' + n % 10); n /= 10; } while (n && k < 11);
+        int at = 9;
+        while (k > 0) path[at++] = digits[--k];
+        path[at] = 0;
+        s = sc4(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+        if (s < 0) { sc1(SYS_close, m); return (int32_t)s; }
+    }
+    long pid = sc0(SYS_fork);
+    if (pid < 0) {
+        sc1(SYS_close, s);
+        sc1(SYS_close, m);
+        return (int32_t)pid;
+    }
+    if (pid == 0) {
+        reset_signals();  // aisui ignores SIGINT and SIGQUIT; the window's shell starts clean
+        sc0(SYS_setsid);
+        if (sc3(SYS_ioctl, s, TIOCSCTTY, 0) < 0) die(126);
+        sc2(SYS_dup2, s, 0);
+        sc2(SYS_dup2, s, 1);
+        sc2(SYS_dup2, s, 2);
+        if (s > 2) sc1(SYS_close, s);
+        char *argv[] = {"rsh", 0};
+        sc3(SYS_execve, "/bin/rsh", argv, PTY_ENVP);  // the initramfs's link to /init (ps shows rsh)
+        sc3(SYS_execve, "/proc/self/exe", argv, PTY_ENVP);
+        die(126);
+    }
+    sc1(SYS_close, s);
+    out[0] = (int32_t)m;
+    return (int32_t)pid;
+}
+
+// TIOCSWINSZ on a Terminal window's master: the kernel tells its programs (SIGWINCH). 0, or -errno.
+int32_t rsh_pty_resize(int32_t fd, uint32_t cols, uint32_t rows) {
+    struct { unsigned short rows, cols, xpixel, ypixel; } ws = {(unsigned short)rows, (unsigned short)cols, 0, 0};
+    return (int32_t)sc3(SYS_ioctl, fd, TIOCSWINSZ, &ws);
+}
+
+// Whether something runs in a Terminal window: 1 while its terminal is in line mode. rsh's prompt
+// (and its editor, which is full-screen) reads in raw mode and sets line mode for every command, a
+// built-in one too, so this also sees a long cp, which TIOCGPGRP would not: commands stay in the
+// shell's process group. The master's TCGETS gives the terminal's settings. 0 at the prompt, or -errno.
+int32_t rsh_pty_busy(int32_t fd) {
+    uint32_t t[15] = {0};
+    long r = sc3(SYS_ioctl, fd, TCGETS, t);
+    if (r < 0) return (int32_t)r;
+    return (t[3] & ICANON_FLAG) ? 1 : 0;
+}
+
+// One write to a (non-blocking) fd: bytes written, or -errno (-11 when it is full).
+int32_t rsh_pty_write(int32_t fd, const uint8_t *data, size_t len) {
+    long r;
+    do r = sc3(SYS_write, fd, data, len); while (r == -EINTR);
+    return (int32_t)r;
+}
+
+// waitpid(pid, WNOHANG) for a child of this process (pid > 1): its exit status or 128 + signal once
+// it has ended, -1 while it runs, or -2 when it is not this process's child (already collected).
+int32_t rsh_waitpid(int32_t pid) {
+    if (pid <= 1) return -2;
+    int status = 0;
+    long r;
+    do r = sc4(SYS_wait4, pid, &status, WNOHANG, 0); while (r == -EINTR);
+    if (r == 0) return -1;
+    if (r < 0) return -2;
+    return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f);
+}
+
+// As rsh_wait2, also waiting on up to 8 pseudo-terminal masters. Gives -1 on error, 0 on
+// timeout, else bits: 1 fd_a is readable (or closed), 2 a mouse is, 4 a master is.
+int32_t rsh_wait3(int32_t fd_a, const int32_t *mice, size_t n, const int32_t *ptys, size_t k, uint32_t ms) {
+    struct { int32_t fd; int16_t events, revents; } p[17];
+    if (n > 8) n = 8;
+    if (k > 8) k = 8;
+    p[0].fd = fd_a; p[0].events = 1; p[0].revents = 0;
+    for (size_t i = 0; i < n; i++) { p[1 + i].fd = mice[i]; p[1 + i].events = 1; p[1 + i].revents = 0; }
+    for (size_t i = 0; i < k; i++) { p[1 + n + i].fd = ptys[i]; p[1 + n + i].events = 1; p[1 + n + i].revents = 0; }
+    long r = poll_ms(p, (long)(1 + n + k), ms);
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    int32_t bits = p[0].revents ? 1 : 0;
+    for (size_t i = 0; i < n; i++) if (p[1 + i].revents) bits |= 2;
+    for (size_t i = 0; i < k; i++) if (p[1 + n + i].revents) bits |= 4;
+    return bits;
 }

@@ -1,0 +1,43 @@
+//! `remember`'s notes, a key=value file that every shell reads again for each command: with several
+//! shells running, a copy kept in memory would write back over the others' notes.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+
+use crate::{conf, files, vault};
+
+/// The notes in `path`, or if there is no such file yet those in `before` (kept until AIS was set
+/// up). A file that is there but can't be read is an error, never an empty set of notes.
+fn read(path: &str, before: &str) -> Result<BTreeMap<String, String>, String> {
+    for p in [path, before] {
+        match fs::read_to_string(p) {
+            Ok(t) => return Ok(conf::parse(&t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{p}: {e}; the notes are left as they are")),
+        }
+    }
+    Ok(BTreeMap::new())
+}
+
+/// Every note, read under the lock.
+pub fn load(path: &str, before: &str) -> Result<BTreeMap<String, String>, String> {
+    let _held = files::lock(path)?;
+    read(path, before)
+}
+
+/// Sets `key` (None: removes it) in the file as it is now, atomically. Gives whether the key was there.
+pub fn set(path: &str, before: &str, key: &str, value: Option<&str>) -> Result<bool, String> {
+    let _held = files::lock(path)?;
+    let mut notes = read(path, before)?;
+    let had = notes.contains_key(key);
+    match value {
+        Some(v) => { notes.insert(key.to_string(), v.to_string()); }
+        None => {
+            if !had { return Ok(false); }
+            notes.remove(key);
+        }
+    }
+    vault::write_atomic(path, &conf::render(&notes))?;
+    Ok(had)
+}

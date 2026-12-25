@@ -10,7 +10,8 @@ use crate::join::shown_key as shown;
 use crate::records;
 use crate::seal;
 use crate::sources::{self, Entry, Rev};
-use crate::undo::{self, Change};
+use crate::files;
+use crate::undo::{self, Act, Change};
 
 /// The most a source file may hold (as `read_data`).
 const MAX: u64 = 64 * 1024 * 1024;
@@ -30,16 +31,8 @@ fn root(vault: &str) -> Result<String, String> {
 /// open would block) or a device is never opened, then again on the handle in case it was swapped;
 /// the read is bounded, so a file that grows meanwhile cannot pass the cap.
 pub fn read_capped(path: &str, label: &str, max: u64) -> Result<Vec<u8>, String> {
-    if !fs::metadata(path).map_err(|e| format!("{label}: {e}"))?.is_file() {
-        return Err(format!("{label}: not a regular file"));
-    }
-    let f = fs::File::open(path).map_err(|e| format!("{label}: {e}"))?;
-    let md = f.metadata().map_err(|e| format!("{label}: {e}"))?;
-    if !md.is_file() {
-        return Err(format!("{label}: not a regular file"));
-    }
     let mut bytes = Vec::new();
-    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
+    files::open_regular(path, label)?.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
     if bytes.len() as u64 > max {
         return Err(format!("{label}: more than {} MiB; at most {} MiB", max / (1024 * 1024), max / (1024 * 1024)));
     }
@@ -91,6 +84,8 @@ pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::
     }
     let bytes = read_capped(file, file, MAX)?;
     let sha = seal::hex(&seal::sha256(&bytes));
+    // Held from the index read to the journal entry, so two shells never take one revision number.
+    let _held = journal.lock()?;
     let mut text = index_text(&root, name)?;
     let entries = sources::parse_index(&text);
     if let Some(e) = sources::pick(&entries, &Rev::Latest) {
@@ -112,26 +107,24 @@ pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::
     if text.len() as u64 > MAX_INDEX {
         return Err(format!("{name}: index would pass 4 MiB; start a new source name"));
     }
-    let mut changes: Vec<Change> = Vec::new();
-    let r = write(&root, name, &e, &bytes, &text, journal, &mut changes);
-    // Journal whatever was made, even on failure, so `undo` can clear a half-done add.
-    if !changes.is_empty() {
-        journal.push(format!("ais sources add {name} {file}"), changes);
-    }
-    r?;
+    write(&root, name, &e, &bytes, &text, journal, &format!("ais sources add {name} {file}"))?;
     Ok(format!("added {name}@{}  sha256 {}  {} rows, {} columns\n", e.rev, e.sha256, e.rows, e.columns.len()))
 }
 
-fn write(root: &str, name: &str, e: &Entry, bytes: &[u8], index: &str, journal: &mut undo::Journal, changes: &mut Vec<Change>) -> Result<(), String> {
+fn write(root: &str, name: &str, e: &Entry, bytes: &[u8], index: &str, journal: &mut undo::Journal, command: &str) -> Result<(), String> {
+    let mut made: Vec<Change> = Vec::new();
     for d in [root.to_string(), format!("{root}/{name}")] {
         if fs::metadata(&d).is_err() {
-            fs::create_dir(&d).map_err(|err| format!("{d}: {err}"))?;
-            changes.push(Change::MadeDir(d));
+            if let Err(err) = fs::create_dir(&d) {
+                if !made.is_empty() { journal.push(command.to_string(), made); }
+                return Err(format!("{d}: {err}"));
+            }
+            made.push(Change::MadeDir(d));
         }
     }
-    changes.push(journal.save_bytes(&format!("{root}/{name}/{}.{}", e.rev, e.ext), bytes)?);
-    changes.push(journal.save_file(&format!("{root}/{name}/index.jsonl"), index)?);
-    Ok(())
+    // The folders are journaled also when the files fail, so `undo` can clear a half-done add.
+    let (rev, idx) = (format!("{root}/{name}/{}.{}", e.rev, e.ext), format!("{root}/{name}/index.jsonl"));
+    journal.run(command, made, &[Act::Write { path: &rev, bytes }, Act::Write { path: &idx, bytes: index.as_bytes() }]).map(|_| ())
 }
 
 /// `ais sources`: one line per source, sorted by name.

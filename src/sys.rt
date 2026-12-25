@@ -115,6 +115,18 @@ unsafe extern "C" {
     safe fn rsh_ui_signals();
     #[unconfined]
     safe fn rsh_stdin_vt() -> i32;
+    #[unconfined]
+    safe fn rsh_pty_spawn(cols: u32, rows: u32, out: &mut [i32]) -> i32;
+    #[unconfined]
+    safe fn rsh_pty_resize(fd: i32, cols: u32, rows: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_pty_busy(fd: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_pty_write(fd: i32, data: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_waitpid(pid: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_wait3(fd_a: i32, mice: &[i32], ptys: &[i32], ms: u32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -481,4 +493,43 @@ pub fn ui_signals() {
 /// True if stdin is a virtual terminal (not a serial line).
 pub fn stdin_vt() -> bool {
     rsh_stdin_vt() == 1
+}
+
+/// A Terminal window: a new pseudo-terminal of `cols` x `rows` running rsh (not PID 1, AIS_PTY=1)
+/// as its session leader. Gives (master fd, pid), or -errno. The master is non-blocking.
+pub fn pty_spawn(cols: u16, rows: u16) -> Result<(i32, i32), i32> {
+    let mut out = [0i32; 1];
+    let pid = rsh_pty_spawn(cols as u32, rows as u32, &mut out);
+    if pid < 0 { Err(pid) } else { Ok((out[0], pid)) }
+}
+
+/// Tells a Terminal window's programs its new size (TIOCSWINSZ). Gives 0, or -errno.
+pub fn pty_resize(fd: i32, cols: u16, rows: u16) -> i32 {
+    rsh_pty_resize(fd, cols as u32, rows as u32)
+}
+
+/// Whether a Terminal window's shell is running a command (a built-in too), not at its prompt.
+pub fn pty_busy(fd: i32) -> bool {
+    rsh_pty_busy(fd) == 1
+}
+
+/// One non-blocking write: bytes written, or -errno (-11 when the terminal's input is full).
+pub fn pty_write(fd: i32, data: &[u8]) -> i32 {
+    rsh_pty_write(fd, data)
+}
+
+/// waitpid(WNOHANG): Some(status, or 128 + signal) once the child has ended (Some(-1) if it was
+/// already collected elsewhere), None while it runs.
+pub fn waitpid(pid: i32) -> Option<i32> {
+    match rsh_waitpid(pid) {
+        -1 => None,
+        -2 => Some(-1),
+        s => Some(s),
+    }
+}
+
+/// As wait2, also waiting on Terminal windows' masters. 0: timeout, -1: error; else bits: 1 `fd`
+/// is readable, 2 a mouse, 4 a master.
+pub fn wait3(fd: i32, mice: &[i32], ptys: &[i32], ms: u32) -> i32 {
+    rsh_wait3(fd, mice, ptys, ms)
 }

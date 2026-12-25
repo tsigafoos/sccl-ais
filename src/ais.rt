@@ -27,6 +27,8 @@ use crate::records;
 use crate::intel::{self, Facts};
 use crate::missions;
 use crate::net;
+use crate::notes;
+use crate::files;
 use crate::dhcp;
 use crate::wifi;
 use crate::tailscale;
@@ -635,9 +637,11 @@ fn orders_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> 
             c.extend(answers.clone());
             // Only these keys are journaled, so undo never puts back the rest of ais.conf (a standdown, a role).
             let set: Vec<(&str, &str)> = answers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let a = journal.set_conf(vault::CONF, &set)?;
-            let b = journal.save_file(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&c))?;
-            journal.push("ais orders edit".to_string(), vec![a, b]);
+            {
+                let _held = journal.lock()?;
+                journal.run("ais orders edit", Vec::new(), &[undo::Act::Conf { path: vault::CONF, keys: &set },
+                    undo::Act::Write { path: &format!("{}/orders.md", vault::ROOT), bytes: wizard::orders_md(&c).as_bytes() }])?;
+            }
             print!("{}", wizard::orders_summary(&c));
             println!("Standing orders issued (undo reverts them).");
         }
@@ -910,15 +914,21 @@ pub fn log(actor: &str, words: &[&str], disposition: &str, status: &str) {
     });
 }
 
-/// Persistent notes for remember/recall/forget.
-pub fn load_notes() -> BTreeMap<String, String> {
-    fs::read_to_string(format!("{}/memory.conf", vault::ROOT)).map(|t| crate::conf::parse(&t)).unwrap_or_default()
+/// Where the notes are until AIS is set up: every shell sees them, until power off.
+const TMP_NOTES: &str = "/tmp/.ais-memory.conf";
+
+fn notes_path() -> String {
+    if configured() { format!("{}/memory.conf", vault::ROOT) } else { TMP_NOTES.to_string() }
 }
 
-pub fn save_notes(notes: &BTreeMap<String, String>) {
-    if configured() {
-        let _ = vault::write_atomic(&format!("{}/memory.conf", vault::ROOT), &crate::conf::render(notes));
-    }
+/// The notes for recall, as the file has them now.
+pub fn notes() -> Result<BTreeMap<String, String>, String> {
+    notes::load(&notes_path(), TMP_NOTES)
+}
+
+/// `remember` (Some) and `forget` (None). Gives whether the key was there.
+pub fn set_note(key: &str, value: Option<&str>) -> Result<bool, String> {
+    notes::set(&notes_path(), TMP_NOTES, key, value)
 }
 
 fn flag<'a>(args: &[&'a str]) -> &'a str {
@@ -961,9 +971,7 @@ fn read_data(file: &str, input: Option<(&str, Vec<u8>)>) -> Result<(String, Vec<
     const MAX: u64 = 64 * 1024 * 1024;
     if file == "--stdin" { return input.map(|(n, b)| (n.to_string(), b)).ok_or_else(|| "--stdin needs a pipe".to_string()); }
     if let Some(r) = sources_io::read_ref(vault::ROOT, file) { return r; }
-    let len = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
-    if len > MAX { return Err(format!("{file}: {len} bytes; at most 64 MiB")); }
-    fs::read(file).map(|b| (file.to_string(), b)).map_err(|e| format!("{file}: {e}"))
+    sources_io::read_capped(file, file, MAX).map(|b| (file.to_string(), b))
 }
 
 /// A pipe stage's `--stdin`: always the previous query's comma CSV, so nothing is detected.
@@ -1016,7 +1024,7 @@ fn transform_cmd(args: &[&str], input: Option<(&str, Vec<u8>)>, journal: &mut un
     let (mut r, recipe_sha) = match recipe.as_str() {
         "" => (transform::Recipe::default(), String::new()),
         p => {
-            let text = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+            let text = String::from_utf8(sources_io::read_capped(p, p, 1024 * 1024)?).map_err(|_| format!("{p}: not UTF-8"))?;
             (transform::Recipe::parse(&text).map_err(|e| format!("{p}: {e}"))?, seal::hex(&seal::sha256(text.as_bytes())))
         }
     };
@@ -1316,8 +1324,10 @@ fn deliver(o: &transform::Outcome, r: &transform::Recipe, recipe: (&str, &str), 
     if out == file { return Err("--out must differ from the source file".into()); }
     let text = format::render(o, fmt);
     // Like `write`: atomic, durable, and journaled, so `undo` brings back a replaced file (or removes a new one).
-    let change = journal.save_file(out, &text)?;
-    journal.push(format!("ais {} ({} bytes)", args.join(" "), text.len()), vec![change]);
+    {
+        let _held = journal.lock()?;
+        journal.save(&format!("ais {} ({} bytes)", args.join(" "), text.len()), out, text.as_bytes())?;
+    }
     let sum = seal::hex(&seal::sha256(text.as_bytes()));
     // From a pipe, `src` hashes the CSV the previous stage sent, not FILE's bytes: say so.
     // Absolute, so trace finds the files again from any working directory (a source ref stays NAME@N).
@@ -1337,6 +1347,7 @@ fn deliver(o: &transform::Outcome, r: &transform::Recipe, recipe: (&str, &str), 
             Err(e) => eprintln!("lineage not recorded: {e}"),
         }
         let path = format!("{}/receipts.log", vault::ROOT);
+        let _held = files::lock(&path)?;
         let mut all = fs::read_to_string(&path).unwrap_or_default();
         all.push_str(&receipt);
         all.push('\n');
@@ -1420,8 +1431,10 @@ fn theme_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
             // Journaled like ais orders edit: undo puts the old theme back.
             vault::read_conf().ok_or("AIS is not configured")?;
             // Only the theme key is journaled: undo puts back the old theme and nothing else.
-            let change = journal.set_conf(vault::CONF, &[("theme", n)])?;
-            journal.push(format!("ais theme {n}"), vec![change]);
+            {
+                let _held = journal.lock()?;
+                journal.run(&format!("ais theme {n}"), Vec::new(), &[undo::Act::Conf { path: vault::CONF, keys: &[("theme", n)] }])?;
+            }
             println!("Theme: {n} (undo reverts it){}", if fs::metadata(THEME_FILE).is_ok() { format!("; {THEME_FILE} still overrides it") } else { String::new() });
         }
         _ => return Err("usage: ais theme [NAME]".to_string()),
@@ -1430,9 +1443,7 @@ fn theme_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
 }
 
 fn set_conf(key: &str, value: &str) -> Result<(), String> {
-    let mut c = vault::read_conf().ok_or("AIS is not configured")?;
-    c.insert(key.to_string(), value.to_string());
-    vault::write_conf(&c)
+    vault::update_conf(&[(key, Some(value))])
 }
 
 fn mission_cmd(args: &[&str]) -> Result<(), String> {
@@ -1773,13 +1784,10 @@ fn link_setup(conf: &BTreeMap<String, String>) -> Result<(), String> {
             println!("  That does not look like a key for {}. Try again, or Enter to stop.", p.name);
         }
     }
-    let mut c = conf.clone();
-    c.insert("provider".to_string(), p.id.to_string());
-    c.insert("endpoint".to_string(), endpoint.clone());
-    c.insert("model".to_string(), if same { get("model") } else { p.model.to_string() });
-    c.remove("link_verified");
-    vault::write_conf(&c)?;
-    let link = link::Link { p, endpoint, model: c["model"].clone(), key: link::key(p.id) };
+    let model = if same { get("model") } else { p.model.to_string() };
+    // Only these keys: a standdown set while the questions were asked stays.
+    vault::update_conf(&[("provider", Some(p.id)), ("endpoint", Some(endpoint.as_str())), ("model", Some(model.as_str())), ("link_verified", None)])?;
+    let link = link::Link { p, endpoint, model, key: link::key(p.id) };
     let m = choose_model(&link)?;
     set_conf("model", &m)?;
     println!("Verifying the link...");
@@ -2072,8 +2080,10 @@ fn mail_save(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     if bytes.len() > mailnet::MAX_MESSAGE as usize {
         return Err("the attachment is over 16 MiB".to_string());
     }
-    let change = journal.save_bytes(path, &bytes)?;
-    journal.push(format!("ais mail save {n} {k} {path} ({} bytes)", bytes.len()), vec![change]);
+    {
+        let _held = journal.lock()?;
+        journal.save(&format!("ais mail save {n} {k} {path} ({} bytes)", bytes.len()), path, &bytes)?;
+    }
     println!("saved {} ({}) to {path} (undo reverts)", mime::shown(&p.name), mime::size_text(bytes.len()));
     Ok(())
 }
@@ -2127,6 +2137,7 @@ fn mail_send(args: &[&str], compose: fn() -> Option<String>) -> Result<(), Strin
     println!("sent to {to}");
     if fs::metadata(vault::ROOT).map(|m| m.is_dir()).unwrap_or(false) {
         let path = format!("{}/receipts.log", vault::ROOT);
+        let _held = files::lock(&path)?;
         let mut all = fs::read_to_string(&path).unwrap_or_default();
         let sum = seal::hex(&seal::sha256(&msg));
         all.push_str(&format!("{}T{}Z mail to={to} id={id} bytes={} sha256={sum}\n", zones::iso_date(t as i64), trail::hhmm(t), msg.len()));

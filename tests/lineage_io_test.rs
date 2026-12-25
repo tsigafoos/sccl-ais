@@ -6,6 +6,7 @@ mod sys {
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
 }
+#[path = "../src/files.rt"] mod files;
 #[path = "../src/conf.rt"] mod conf;
 #[path = "../src/vault.rt"] mod vault;
 #[path = "../src/json.rt"] mod json;

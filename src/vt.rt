@@ -1,0 +1,971 @@
+//! The Terminal window's emulator (aisui): an xterm subset. Bytes a pseudo-terminal gives go in; a
+//! screen of cells, the cursor, the scrollback, the alternate screen and the terminal's replies come
+//! out. Pure: the caller reads and writes the pseudo-terminal.
+//!
+//! Safe by construction: an unknown or broken sequence is ignored, never shown; OSC, DCS, APC, PM and
+//! SOS strings are swallowed whole (a title never comes back); a string longer than MAX_STRING ends
+//! there and the rest shows as text. The only replies are DA1 and DSR 5 (fixed) and DSR 6 (two
+//! numbers), so nothing a program prints can type into the shell. Parameters: at most MAX_PARAMS,
+//! each at most MAX_PARAM. Every character takes one cell.
+
+/// A colour: an index 0-255 (the 16 ANSI colours, then xterm's 256), DEFAULT, or RGB | 0xRRGGBB.
+pub const DEFAULT: u32 = 0x0100_0000;
+pub const RGB: u32 = 0x0200_0000;
+
+/// The scrollback: at most this many lines and bytes per window, as `line_bytes` counts them.
+pub const MAX_LINES: usize = 2_000;
+pub const MAX_BYTES: usize = 1_048_576;
+const CELL_BYTES: usize = 16;
+/// What a kept line costs beside its cells: its 24-byte Vec header, twice as `back` may have grown to
+/// double what it holds, and the allocator's own.
+const LINE_BYTES: usize = 64;
+/// A full scrollback makes this much room at once, so dropping is not a copy per line.
+const DROP_LINES: usize = 256;
+const DROP_BYTES: usize = MAX_BYTES / 8;
+pub const MAX_PARAMS: usize = 32;
+pub const MAX_PARAM: u16 = 9999;
+/// The longest OSC, DCS, APC, PM or SOS string swallowed.
+pub const MAX_STRING: usize = 4096;
+/// Replies waiting to be written back, at most; more are dropped.
+pub const MAX_REPLY: usize = 1024;
+/// The largest screen; a bigger size is cut to it.
+pub const MAX_COLS: u16 = 1000;
+pub const MAX_ROWS: u16 = 500;
+const TAB: u16 = 8;
+const BAD: char = '\u{fffd}';
+
+/// The device attributes reply (DA1): a VT100 with advanced video.
+pub const DA1: &[u8] = b"\x1b[?1;2c";
+/// The status reply (DSR 5): OK.
+pub const DSR_OK: &[u8] = b"\x1b[0n";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool,
+    pub reverse: bool,
+}
+
+pub const BLANK: Cell = Cell { ch: ' ', fg: DEFAULT, bg: DEFAULT, bold: false, reverse: false };
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Ground,
+    Esc,
+    /// ESC and a byte that takes one more (a character set): that byte is dropped.
+    Skip,
+    Csi,
+    /// Inside an OSC, DCS, APC, PM or SOS string.
+    Str,
+    /// ESC inside a string: `\` ends it; anything else ends it and starts a new sequence.
+    StrEsc,
+}
+
+#[derive(Drop)]
+pub struct Screen {
+    cols: u16,
+    rows: u16,
+    /// The shown screen, `rows` lines of `cols` cells.
+    lines: Vec<Vec<Cell>>,
+    /// The main screen's lines while the alternate screen is shown.
+    main: Vec<Vec<Cell>>,
+    alt: bool,
+    /// Lines scrolled off the top of the main screen, oldest first, trailing blanks cut.
+    back: Vec<Vec<Cell>>,
+    back_bytes: usize,
+    x: u16,
+    y: u16,
+    /// The last column was written: the next character wraps first (xterm's deferred wrap).
+    wrap: bool,
+    pen: Cell,
+    /// ESC 7's cursor and pen for the shown screen; the other screen has its own in `other_saved`.
+    saved: (u16, u16, Cell),
+    other_saved: (u16, u16, Cell),
+    /// The main screen's cursor row while the alternate screen is shown.
+    main_y: u16,
+    top: u16,
+    bottom: u16,
+    show_cursor: bool,
+    autowrap: bool,
+    app_cursor: bool,
+    paste: bool,
+    state: State,
+    params: Vec<u16>,
+    /// `?`, `>`, `=` or `<` before the parameters (0: none).
+    mark: u8,
+    /// An intermediate byte or a misplaced one: the sequence is ignored.
+    odd: bool,
+    slen: usize,
+    utf: u32,
+    need: u8,
+    min: u32,
+    reply: Vec<u8>,
+}
+
+/// The memory a scrollback line of `cells` cells takes.
+#[never_panics]
+fn line_bytes(cells: usize) -> usize {
+    cells.saturating_mul(CELL_BYTES).saturating_add(LINE_BYTES)
+}
+
+#[never_panics]
+fn blank_row(cols: u16, c: Cell) -> Vec<Cell> {
+    vec![c; cols as usize]
+}
+
+#[never_panics]
+fn blank_lines(cols: u16, rows: u16) -> Vec<Vec<Cell>> {
+    let mut v: Vec<Vec<Cell>> = Vec::new();
+    for _ in 0..rows {
+        v.push(blank_row(cols, BLANK));
+    }
+    v
+}
+
+/// The text of a row of cells.
+#[never_panics]
+pub fn text(cells: &[Cell]) -> String {
+    let mut s = String::new();
+    for c in cells.iter() {
+        s.push(c.ch);
+    }
+    s
+}
+
+/// xterm's colour `i` as 0xRRGGBB (16-231 the 6x6x6 cube, 232-255 greys; 0-15 the usual ANSI set).
+#[never_panics]
+pub fn rgb(i: u8) -> u32 {
+    const ANSI: [u32; 16] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff,
+        0x00ffff, 0xffffff,
+    ];
+    if i < 16 {
+        return ANSI.get(i as usize).copied().unwrap_or(0);
+    }
+    if i >= 232 {
+        let g = 8u32.saturating_add((i.saturating_sub(232) as u32).saturating_mul(10));
+        return (g << 16) | (g << 8) | g;
+    }
+    let n = i.saturating_sub(16) as u32;
+    let r = cube(n / 36);
+    let g = cube((n / 6) % 6);
+    let b = cube(n % 6);
+    (r << 16) | (g << 8) | b
+}
+
+/// One axis of xterm's colour cube: 0, 95, 135, 175, 215, 255.
+#[never_panics]
+fn cube(v: u32) -> u32 {
+    if v == 0 { 0 } else { 55u32.saturating_add(v.saturating_mul(40)).min(255) }
+}
+
+impl Screen {
+    /// An empty `cols` x `rows` screen (at least 1 x 1, at most MAX_COLS x MAX_ROWS).
+    #[never_panics]
+    pub fn new(cols: u16, rows: u16) -> Screen {
+        let cols = cols.clamp(1, MAX_COLS);
+        let rows = rows.clamp(1, MAX_ROWS);
+        Screen {
+            cols,
+            rows,
+            lines: blank_lines(cols, rows),
+            main: Vec::new(),
+            alt: false,
+            back: Vec::new(),
+            back_bytes: 0,
+            x: 0,
+            y: 0,
+            wrap: false,
+            pen: BLANK,
+            saved: (0, 0, BLANK),
+            other_saved: (0, 0, BLANK),
+            main_y: 0,
+            top: 0,
+            bottom: rows.saturating_sub(1),
+            show_cursor: true,
+            autowrap: true,
+            app_cursor: false,
+            paste: false,
+            state: State::Ground,
+            params: Vec::new(),
+            mark: 0,
+            odd: false,
+            slen: 0,
+            utf: 0,
+            need: 0,
+            min: 0,
+            reply: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// The 0-based cursor cell.
+    #[never_panics]
+    pub fn cursor(&self) -> (u16, u16) {
+        (self.x, self.y)
+    }
+
+    /// The cursor is shown (?25).
+    #[never_panics]
+    pub fn cursor_shown(&self) -> bool {
+        self.show_cursor
+    }
+
+    /// The alternate screen is shown (?1049): a full-screen program runs.
+    #[never_panics]
+    pub fn alt(&self) -> bool {
+        self.alt
+    }
+
+    /// Arrows send ESC O instead of ESC [ (?1).
+    #[never_panics]
+    pub fn app_cursor(&self) -> bool {
+        self.app_cursor
+    }
+
+    /// A paste goes between ESC [200~ and ESC [201~ (?2004).
+    #[never_panics]
+    pub fn bracketed_paste(&self) -> bool {
+        self.paste
+    }
+
+    /// Lines in the scrollback.
+    #[never_panics]
+    pub fn back_len(&self) -> usize {
+        self.back.len()
+    }
+
+    /// The scrollback's size in bytes, as counted against MAX_BYTES.
+    #[never_panics]
+    pub fn back_bytes(&self) -> usize {
+        self.back_bytes
+    }
+
+    /// The replies to write back to the program, taken.
+    #[never_panics]
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        let mut r: Vec<u8> = Vec::new();
+        std::mem::swap(&mut r, &mut self.reply);
+        r
+    }
+
+    /// The `rows` lines to show, `scroll` lines back into the scrollback (0: the screen itself).
+    #[never_panics]
+    pub fn shown(&self, scroll: usize) -> Vec<Vec<Cell>> {
+        let nb = self.back.len();
+        let scroll = scroll.min(nb);
+        let start = nb.saturating_sub(scroll);
+        let mut out: Vec<Vec<Cell>> = Vec::new();
+        for i in 0..(self.rows as usize) {
+            let k = start.saturating_add(i);
+            let line = if k < nb { self.back.get(k) } else { self.lines.get(k.saturating_sub(nb)) };
+            let mut row = match line {
+                Some(l) => l.clone(),
+                None => Vec::new(),
+            };
+            row.resize(self.cols as usize, BLANK);
+            out.push(row);
+        }
+        out
+    }
+
+    /// Takes the program's output.
+    #[never_panics]
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for b in bytes.iter() {
+            self.byte(*b);
+        }
+    }
+
+    #[never_panics]
+    fn byte(&mut self, b: u8) {
+        if self.need > 0 {
+            if b & 0xc0 == 0x80 {
+                self.utf = self.utf.wrapping_shl(6) | (b & 0x3f) as u32;
+                self.need = self.need.saturating_sub(1);
+                if self.need == 0 {
+                    // Overlong forms and surrogates are bad bytes too.
+                    let c = if self.utf < self.min { None } else { char::from_u32(self.utf) };
+                    self.print(c.unwrap_or(BAD));
+                }
+                return;
+            }
+            self.need = 0;
+            self.print(BAD);
+        }
+        match self.state {
+            State::Ground => self.ground(b),
+            State::Esc => self.esc(b),
+            State::Skip => self.state = State::Ground,
+            State::Csi => self.csi(b),
+            State::Str => match b {
+                0x1b => self.state = State::StrEsc,
+                0x07 | 0x18 | 0x1a => self.state = State::Ground,
+                _ => {
+                    self.slen = self.slen.saturating_add(1);
+                    if self.slen >= MAX_STRING {
+                        self.state = State::Ground;
+                    }
+                }
+            },
+            State::StrEsc => {
+                self.state = State::Ground;
+                if b != b'\\' {
+                    self.esc(b);
+                }
+            }
+        }
+    }
+
+    #[never_panics]
+    fn ground(&mut self, b: u8) {
+        match b {
+            0x1b => self.state = State::Esc,
+            0..=0x1f => self.control(b),
+            0x20..=0x7e => self.print(b as char),
+            0x7f => {}
+            0xc2..=0xdf => self.start(b & 0x1f, 1, 0x80),
+            0xe0..=0xef => self.start(b & 0x0f, 2, 0x800),
+            0xf0..=0xf4 => self.start(b & 0x07, 3, 0x1_0000),
+            _ => self.print(BAD),
+        }
+    }
+
+    #[never_panics]
+    fn start(&mut self, bits: u8, need: u8, min: u32) {
+        self.utf = bits as u32;
+        self.need = need;
+        self.min = min;
+    }
+
+    /// C0 controls; BEL and the rest are ignored.
+    #[never_panics]
+    fn control(&mut self, b: u8) {
+        match b {
+            0x08 => {
+                self.x = self.x.saturating_sub(1);
+                self.wrap = false;
+            }
+            0x09 => {
+                let next = (self.x / TAB).saturating_add(1).saturating_mul(TAB);
+                self.x = next.min(self.cols.saturating_sub(1));
+                self.wrap = false;
+            }
+            0x0a..=0x0c => self.index(),
+            0x0d => {
+                self.x = 0;
+                self.wrap = false;
+            }
+            0x18 | 0x1a => self.state = State::Ground,
+            _ => {}
+        }
+    }
+
+    #[never_panics]
+    fn esc(&mut self, b: u8) {
+        self.state = State::Ground;
+        match b {
+            b'[' => {
+                self.state = State::Csi;
+                self.params.clear();
+                self.mark = 0;
+                self.odd = false;
+            }
+            b']' | b'P' | b'_' | b'^' | b'X' => {
+                self.state = State::Str;
+                self.slen = 0;
+            }
+            b'7' => self.save(),
+            b'8' => self.restore(),
+            b'M' => self.reverse_index(),
+            b'D' => self.index(),
+            b'E' => {
+                self.x = 0;
+                self.index();
+            }
+            b'c' => self.reset(),
+            b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => self.state = State::Skip,
+            0x1b => self.state = State::Esc,
+            0x18 | 0x1a => {}
+            0..=0x1f => {
+                self.control(b);
+                self.state = State::Esc;
+            }
+            _ => {}
+        }
+    }
+
+    #[never_panics]
+    fn csi(&mut self, b: u8) {
+        match b {
+            b'0'..=b'9' => {
+                if self.params.is_empty() {
+                    self.params.push(0);
+                }
+                if let Some(p) = self.params.last_mut() {
+                    *p = p.saturating_mul(10).saturating_add(b.saturating_sub(b'0') as u16).min(MAX_PARAM);
+                }
+            }
+            b';' | b':' => {
+                if self.params.is_empty() {
+                    self.params.push(0);
+                }
+                // Past MAX_PARAMS the rest run into the last one (still at most MAX_PARAM).
+                if self.params.len() < MAX_PARAMS {
+                    self.params.push(0);
+                }
+            }
+            b'<' | b'=' | b'>' | b'?' => {
+                if self.params.is_empty() && self.mark == 0 {
+                    self.mark = b;
+                } else {
+                    self.odd = true;
+                }
+            }
+            0x20..=0x2f => self.odd = true,
+            0x40..=0x7e => {
+                self.state = State::Ground;
+                if !self.odd {
+                    self.dispatch(b);
+                }
+            }
+            0x1b => self.state = State::Esc,
+            0x18 | 0x1a => self.state = State::Ground,
+            0..=0x1f => self.control(b),
+            _ => {}
+        }
+    }
+
+    /// Parameter `i`, or `d` when it is missing or 0.
+    #[never_panics]
+    fn p(&self, i: usize, d: u16) -> u16 {
+        match self.params.get(i) {
+            Some(&v) if v != 0 => v,
+            _ => d,
+        }
+    }
+
+    /// Parameter `i` as a colour byte (at most 255).
+    #[never_panics]
+    fn byte_at(&self, i: usize) -> u32 {
+        (self.params.get(i).copied().unwrap_or(0) as u32).min(255)
+    }
+
+    #[never_panics]
+    fn dispatch(&mut self, f: u8) {
+        if self.mark == b'?' {
+            match f {
+                b'h' => self.modes(true),
+                b'l' => self.modes(false),
+                _ => {}
+            }
+            return;
+        }
+        if self.mark != 0 {
+            return; // DA2, xterm's key options and the like: no reply, no change
+        }
+        let n = self.p(0, 1);
+        let raw = self.params.first().copied().unwrap_or(0);
+        match f {
+            b'A' => {
+                let lim = if self.y >= self.top { self.top } else { 0 };
+                self.goto(self.x, self.y.saturating_sub(n).max(lim));
+            }
+            b'B' => {
+                let lim = if self.y <= self.bottom { self.bottom } else { self.rows.saturating_sub(1) };
+                self.goto(self.x, self.y.saturating_add(n).min(lim));
+            }
+            b'C' => self.goto(self.x.saturating_add(n), self.y),
+            b'D' => self.goto(self.x.saturating_sub(n), self.y),
+            b'E' => self.goto(0, self.y.saturating_add(n)),
+            b'F' => self.goto(0, self.y.saturating_sub(n)),
+            b'G' | b'`' => self.goto(n.saturating_sub(1), self.y),
+            b'H' | b'f' => self.goto(self.p(1, 1).saturating_sub(1), n.saturating_sub(1)),
+            b'd' => self.goto(self.x, n.saturating_sub(1)),
+            b'J' => self.erase_display(raw),
+            b'K' => self.erase_line(raw),
+            b'L' => self.insert_lines(n),
+            b'M' => self.delete_lines(n),
+            b'P' => self.delete_chars(n),
+            b'@' => self.insert_chars(n),
+            b'X' => {
+                let end = self.x.saturating_add(n);
+                self.erase(self.y, self.x, end);
+            }
+            b'S' => self.scroll_up(n),
+            b'T' => self.scroll_down(n),
+            b'r' => {
+                let t = self.p(0, 1).saturating_sub(1);
+                let b = self.p(1, self.rows).saturating_sub(1).min(self.rows.saturating_sub(1));
+                if t < b {
+                    self.top = t;
+                    self.bottom = b;
+                    self.goto(0, 0);
+                }
+            }
+            b'm' => self.sgr(),
+            b's' => self.save(),
+            b'u' => self.restore(),
+            b'n' => match raw {
+                5 => self.answer(DSR_OK),
+                6 => {
+                    let s = format!("\x1b[{};{}R", (self.y as u32).saturating_add(1), (self.x as u32).saturating_add(1));
+                    self.answer(s.as_bytes());
+                }
+                _ => {}
+            },
+            b'c' if raw == 0 => self.answer(DA1),
+            _ => {}
+        }
+    }
+
+    #[never_panics]
+    fn answer(&mut self, r: &[u8]) {
+        if self.reply.len().saturating_add(r.len()) <= MAX_REPLY {
+            self.reply.extend_from_slice(r);
+        }
+    }
+
+    /// DEC private modes: ?1 cursor keys, ?7 wrap, ?25 cursor, ?47/?1047/?1049 the alternate screen, ?2004 paste.
+    #[never_panics]
+    fn modes(&mut self, on: bool) {
+        let mut i = 0usize;
+        while i < self.params.len() {
+            let m = self.params.get(i).copied().unwrap_or(0);
+            match m {
+                1 => self.app_cursor = on,
+                7 => {
+                    self.autowrap = on;
+                    self.wrap = false;
+                }
+                25 => self.show_cursor = on,
+                2004 => self.paste = on,
+                47 | 1047 | 1049 => self.alternate(on, m == 1049),
+                _ => {}
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    #[never_panics]
+    fn alternate(&mut self, on: bool, cursor: bool) {
+        if on == self.alt {
+            return;
+        }
+        if on {
+            if cursor {
+                self.save();
+            }
+            std::mem::swap(&mut self.lines, &mut self.main);
+            self.lines = blank_lines(self.cols, self.rows);
+            self.alt = true;
+            self.main_y = self.y;
+            self.other_saved = self.saved;
+            self.saved = (0, 0, BLANK);
+        } else {
+            std::mem::swap(&mut self.lines, &mut self.main);
+            self.main = Vec::new();
+            self.alt = false;
+            self.saved = self.other_saved;
+            if cursor {
+                self.restore();
+            }
+        }
+        self.wrap = false;
+    }
+
+    #[never_panics]
+    fn sgr(&mut self) {
+        if self.params.is_empty() {
+            self.pen = BLANK;
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.params.len() {
+            let v = self.params.get(i).copied().unwrap_or(0);
+            match v {
+                0 => self.pen = BLANK,
+                1 => self.pen.bold = true,
+                7 => self.pen.reverse = true,
+                22 => self.pen.bold = false,
+                27 => self.pen.reverse = false,
+                30..=37 => self.pen.fg = v.saturating_sub(30) as u32,
+                39 => self.pen.fg = DEFAULT,
+                40..=47 => self.pen.bg = v.saturating_sub(40) as u32,
+                49 => self.pen.bg = DEFAULT,
+                90..=97 => self.pen.fg = (v.saturating_sub(90) as u32).saturating_add(8),
+                100..=107 => self.pen.bg = (v.saturating_sub(100) as u32).saturating_add(8),
+                38 | 48 => {
+                    let kind = self.params.get(i.saturating_add(1)).copied().unwrap_or(0);
+                    let c = match kind {
+                        5 => {
+                            let c = self.byte_at(i.saturating_add(2));
+                            i = i.saturating_add(2);
+                            Some(c)
+                        }
+                        2 => {
+                            let c = RGB | (self.byte_at(i.saturating_add(2)) << 16) | (self.byte_at(i.saturating_add(3)) << 8) | self.byte_at(i.saturating_add(4));
+                            i = i.saturating_add(4);
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = c {
+                        if v == 38 {
+                            self.pen.fg = c;
+                        } else {
+                            self.pen.bg = c;
+                        }
+                    }
+                }
+                _ => {} // 2 (faint), 4 (underline), blink, italic and the rest: not drawn
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    #[never_panics]
+    fn goto(&mut self, x: u16, y: u16) {
+        self.x = x.min(self.cols.saturating_sub(1));
+        self.y = y.min(self.rows.saturating_sub(1));
+        self.wrap = false;
+    }
+
+    #[never_panics]
+    fn save(&mut self) {
+        self.saved = (self.x, self.y, self.pen);
+    }
+
+    #[never_panics]
+    fn restore(&mut self) {
+        let (x, y, pen) = self.saved;
+        self.pen = pen;
+        self.goto(x, y);
+    }
+
+    /// Full reset (ESC c): a new screen; the scrollback stays.
+    #[never_panics]
+    fn reset(&mut self) {
+        let mut back: Vec<Vec<Cell>> = Vec::new();
+        std::mem::swap(&mut back, &mut self.back);
+        let bytes = self.back_bytes;
+        *self = Screen::new(self.cols, self.rows);
+        self.back = back;
+        self.back_bytes = bytes;
+    }
+
+    /// An erased cell: the pen's background, nothing else (xterm's BCE).
+    #[never_panics]
+    fn blank(&self) -> Cell {
+        Cell { ch: ' ', fg: DEFAULT, bg: self.pen.bg, bold: false, reverse: false }
+    }
+
+    #[never_panics]
+    fn print(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
+        if self.wrap {
+            if self.autowrap {
+                self.x = 0;
+                self.index();
+            }
+            self.wrap = false;
+        }
+        let cell = Cell { ch: c, fg: self.pen.fg, bg: self.pen.bg, bold: self.pen.bold, reverse: self.pen.reverse };
+        if let Some(l) = self.lines.get_mut(self.y as usize) {
+            if let Some(at) = l.get_mut(self.x as usize) {
+                *at = cell;
+            }
+        }
+        if self.x.saturating_add(1) >= self.cols {
+            self.wrap = self.autowrap;
+        } else {
+            self.x = self.x.saturating_add(1);
+        }
+    }
+
+    /// Line feed: down one, scrolling the region at its bottom.
+    #[never_panics]
+    fn index(&mut self) {
+        self.wrap = false;
+        if self.y == self.bottom {
+            self.scroll_up(1);
+        } else if self.y.saturating_add(1) < self.rows {
+            self.y = self.y.saturating_add(1);
+        }
+    }
+
+    #[never_panics]
+    fn reverse_index(&mut self) {
+        self.wrap = false;
+        if self.y == self.top {
+            self.scroll_down(1);
+        } else {
+            self.y = self.y.saturating_sub(1);
+        }
+    }
+
+    /// The region scrolls up `n` lines; from the main screen's top they go to the scrollback.
+    #[never_panics]
+    fn scroll_up(&mut self, n: u16) {
+        let (t, b) = (self.top as usize, self.bottom as usize);
+        let n = (n as usize).min(b.saturating_sub(t).saturating_add(1));
+        let row = blank_row(self.cols, self.blank());
+        for _ in 0..n {
+            if t <= b && b < self.lines.len() {
+                let old = self.lines.remove(t);
+                if t == 0 && !self.alt {
+                    self.push_back(old);
+                }
+                if b <= self.lines.len() {
+                    self.lines.insert(b, row.clone());
+                }
+            }
+        }
+    }
+
+    #[never_panics]
+    fn scroll_down(&mut self, n: u16) {
+        let (t, b) = (self.top as usize, self.bottom as usize);
+        let n = (n as usize).min(b.saturating_sub(t).saturating_add(1));
+        let row = blank_row(self.cols, self.blank());
+        for _ in 0..n {
+            if t <= b && b < self.lines.len() {
+                self.lines.remove(b);
+                if t <= self.lines.len() {
+                    self.lines.insert(t, row.clone());
+                }
+            }
+        }
+    }
+
+    #[never_panics]
+    fn push_back(&mut self, line: Vec<Cell>) {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        for c in line.iter() {
+            i = i.saturating_add(1);
+            if !(c.ch == ' ' && c.fg == DEFAULT && c.bg == DEFAULT && !c.bold && !c.reverse) {
+                n = i;
+            }
+        }
+        // A copy of just these cells: cutting `line` would keep the memory of the full width.
+        let kept = line.get(..n).unwrap_or(&[]).to_vec();
+        self.back_bytes = self.back_bytes.saturating_add(line_bytes(kept.len()));
+        self.back.push(kept);
+        if self.back.len() > MAX_LINES || self.back_bytes > MAX_BYTES {
+            let mut k = 0usize;
+            let mut freed = 0usize;
+            while k < self.back.len()
+                && (self.back.len().saturating_sub(k) > MAX_LINES - DROP_LINES || self.back_bytes.saturating_sub(freed) > MAX_BYTES - DROP_BYTES)
+            {
+                if let Some(l) = self.back.get(k) {
+                    freed = freed.saturating_add(line_bytes(l.len()));
+                }
+                k = k.saturating_add(1);
+            }
+            let rest = if k <= self.back.len() { self.back.split_off(k) } else { Vec::new() };
+            self.back = rest;
+            self.back_bytes = self.back_bytes.saturating_sub(freed);
+        }
+    }
+
+    /// Cells `from..to` of row `y` erased.
+    #[never_panics]
+    fn erase(&mut self, y: u16, from: u16, to: u16) {
+        let c = self.blank();
+        if let Some(l) = self.lines.get_mut(y as usize) {
+            let mut x = from as usize;
+            while x < (to as usize) {
+                if let Some(at) = l.get_mut(x) {
+                    *at = c;
+                } else {
+                    break;
+                }
+                x = x.saturating_add(1);
+            }
+        }
+        self.wrap = false;
+    }
+
+    #[never_panics]
+    fn erase_line(&mut self, mode: u16) {
+        let (x, y, cols) = (self.x, self.y, self.cols);
+        match mode {
+            0 => self.erase(y, x, cols),
+            1 => self.erase(y, 0, x.saturating_add(1)),
+            2 => self.erase(y, 0, cols),
+            _ => {}
+        }
+    }
+
+    #[never_panics]
+    fn erase_display(&mut self, mode: u16) {
+        let (x, y, cols, rows) = (self.x, self.y, self.cols, self.rows);
+        match mode {
+            0 => {
+                self.erase(y, x, cols);
+                let mut r = y.saturating_add(1);
+                while r < rows {
+                    self.erase(r, 0, cols);
+                    r = r.saturating_add(1);
+                }
+            }
+            1 => {
+                let mut r = 0u16;
+                while r < y {
+                    self.erase(r, 0, cols);
+                    r = r.saturating_add(1);
+                }
+                self.erase(y, 0, x.saturating_add(1));
+            }
+            2 => {
+                let mut r = 0u16;
+                while r < rows {
+                    self.erase(r, 0, cols);
+                    r = r.saturating_add(1);
+                }
+            }
+            3 => {
+                self.back = Vec::new();
+                self.back_bytes = 0;
+            }
+            _ => {}
+        }
+    }
+
+    #[never_panics]
+    fn insert_lines(&mut self, n: u16) {
+        if self.y < self.top || self.y > self.bottom {
+            return;
+        }
+        let (y, b) = (self.y as usize, self.bottom as usize);
+        let n = (n as usize).min(b.saturating_sub(y).saturating_add(1));
+        let row = blank_row(self.cols, self.blank());
+        for _ in 0..n {
+            if b < self.lines.len() {
+                self.lines.remove(b);
+                if y <= self.lines.len() {
+                    self.lines.insert(y, row.clone());
+                }
+            }
+        }
+        self.goto(0, self.y);
+    }
+
+    #[never_panics]
+    fn delete_lines(&mut self, n: u16) {
+        if self.y < self.top || self.y > self.bottom {
+            return;
+        }
+        let (y, b) = (self.y as usize, self.bottom as usize);
+        let n = (n as usize).min(b.saturating_sub(y).saturating_add(1));
+        let row = blank_row(self.cols, self.blank());
+        for _ in 0..n {
+            if y <= b && b < self.lines.len() {
+                self.lines.remove(y);
+                if b <= self.lines.len() {
+                    self.lines.insert(b, row.clone());
+                }
+            }
+        }
+        self.goto(0, self.y);
+    }
+
+    #[never_panics]
+    fn delete_chars(&mut self, n: u16) {
+        let c = self.blank();
+        let x = self.x as usize;
+        let n = (n as usize).min((self.cols as usize).saturating_sub(x));
+        if let Some(l) = self.lines.get_mut(self.y as usize) {
+            for _ in 0..n {
+                if x < l.len() {
+                    l.remove(x);
+                    l.push(c);
+                }
+            }
+        }
+        self.wrap = false;
+    }
+
+    #[never_panics]
+    fn insert_chars(&mut self, n: u16) {
+        let c = self.blank();
+        let x = self.x as usize;
+        let n = (n as usize).min((self.cols as usize).saturating_sub(x));
+        if let Some(l) = self.lines.get_mut(self.y as usize) {
+            for _ in 0..n {
+                if x < l.len() {
+                    l.insert(x, c);
+                    l.pop();
+                }
+            }
+        }
+        self.wrap = false;
+    }
+
+    /// A new size, keeping the content: lines are cut or padded on the right; when rows go, the top
+    /// ones go first while the cursor would fall off (to the scrollback on the main screen), then the
+    /// bottom ones. The main screen under an alternate one is cut the same way, by its own cursor. The scroll region becomes the whole screen.
+    #[never_panics]
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.clamp(1, MAX_COLS);
+        let rows = rows.clamp(1, MAX_ROWS);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        for l in self.lines.iter_mut() {
+            l.resize(cols as usize, BLANK);
+        }
+        for l in self.main.iter_mut() {
+            l.resize(cols as usize, BLANK);
+        }
+        while self.lines.len() > rows as usize {
+            if (self.y as usize) >= (rows as usize) && !self.lines.is_empty() {
+                let old = self.lines.remove(0);
+                if !self.alt {
+                    self.push_back(old);
+                }
+                self.y = self.y.saturating_sub(1);
+            } else {
+                self.lines.pop();
+            }
+        }
+        while self.lines.len() < rows as usize {
+            self.lines.push(blank_row(cols, BLANK));
+        }
+        if self.alt {
+            while self.main.len() > rows as usize {
+                if (self.main_y as usize) >= (rows as usize) && !self.main.is_empty() {
+                    let old = self.main.remove(0);
+                    self.push_back(old);
+                    self.main_y = self.main_y.saturating_sub(1);
+                    let (sx, sy, pen) = self.other_saved;
+                    self.other_saved = (sx, sy.saturating_sub(1), pen);
+                } else {
+                    self.main.pop();
+                }
+            }
+            while self.main.len() < rows as usize {
+                self.main.push(blank_row(cols, BLANK));
+            }
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.top = 0;
+        self.bottom = rows.saturating_sub(1);
+        let (x, y) = (self.x, self.y);
+        self.goto(x, y);
+        let (sx, sy, pen) = self.saved;
+        self.saved = (sx.min(cols.saturating_sub(1)), sy.min(rows.saturating_sub(1)), pen);
+        let (sx, sy, pen) = self.other_saved;
+        self.other_saved = (sx.min(cols.saturating_sub(1)), sy.min(rows.saturating_sub(1)), pen);
+    }
+}

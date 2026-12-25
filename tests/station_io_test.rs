@@ -6,6 +6,7 @@ mod sys {
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
 }
+#[path = "../src/files.rt"] mod files;
 #[path = "../src/conf.rt"] mod conf;
 #[path = "../src/vault.rt"] mod vault;
 #[path = "../src/editor.rt"] mod editor;
@@ -39,7 +40,7 @@ fn save_then_load() {
     assert_eq!(station_io::save(&v, &l), Ok(true));
     let text = std::fs::read_to_string(format!("{v}/station.conf")).unwrap();
     assert!(text.contains("open=agent,nano,terminal\nmax=nano\nfile=/vault/todo.txt\n"), "{text}");
-    assert!(!std::path::Path::new(&format!("{v}/station.conf.tmp")).exists());
+    assert!(!std::path::Path::new(&format!("{v}/station.conf.{}.tmp", std::process::id())).exists());
     let back = station_io::load(&v);
     l.focus = Slot::Nano;
     assert_eq!(back, l);

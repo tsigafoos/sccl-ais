@@ -95,7 +95,7 @@ pub fn ip() -> Option<String> {
     if !running() {
         return None;
     }
-    let out = "/tmp/.ais-tsip";
+    let out = &format!("/tmp/.ais-tsip.{}", std::process::id());
     // stderr goes to the file too: boot asks this in a loop, and "NeedsLogin" would fill the screen.
     let st = sys::run_to(&words(&[CLI, "--socket", SOCKET, "ip", "-4"]), out);
     let text = fs::read_to_string(out).unwrap_or_default();

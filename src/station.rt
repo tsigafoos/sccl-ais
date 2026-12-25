@@ -29,7 +29,16 @@ pub const MAX_PANELS: usize = 6;
 
 const FULL: &str = "at most 6 panels: close one first (Ctrl+W)";
 
-const HINTS: &str = "^O focus  ^W close  ^P open  ^X max  ^arrows size  ^Q quit";
+pub const HINTS: &str = "^O focus  ^W close  ^P open  ^X max  ^arrows size  ^Q quit";
+
+/// The station's keys while a full-screen program runs in the focused Terminal window (its own
+/// Ctrl keys are its own then).
+pub const ALT_HINTS: &str = "full screen, Ctrl+Shift: O focus  W close  P open  X max  arrows size  Q quit";
+
+/// The most Terminal windows open at once (aisui).
+pub const MAX_TERMS: usize = 8;
+
+const TERMS_FULL: &str = "at most 8 Terminal windows: close one first (Ctrl+W)";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Slot {
@@ -38,6 +47,8 @@ pub enum Slot {
     Terminal,
     /// The Nth open instrument (`Layout::insts`).
     Inst(u8),
+    /// aisui's Nth Terminal window (`Layout::terms`): a pseudo-terminal running its own rsh.
+    Term(u8),
 }
 
 impl Slot {
@@ -48,6 +59,8 @@ impl Slot {
             Slot::Nano => 1,
             Slot::Terminal => 2,
             Slot::Inst(i) => (i as usize).saturating_add(3),
+            // Never an index of `open`; Layout::pos orders Terminal windows after the instruments.
+            Slot::Term(i) => (i as usize).saturating_add(3).saturating_add(256),
         }
     }
 
@@ -67,7 +80,7 @@ impl Slot {
         match self {
             Slot::Agent => "agent",
             Slot::Nano => "nano",
-            Slot::Terminal => "terminal",
+            Slot::Terminal | Slot::Term(_) => "terminal",
             Slot::Inst(_) => "instrument",
         }
     }
@@ -78,7 +91,7 @@ impl Slot {
         match self {
             Slot::Agent => "Agent",
             Slot::Nano => "Nano",
-            Slot::Terminal => "Terminal",
+            Slot::Terminal | Slot::Term(_) => "Terminal",
             Slot::Inst(_) => "Instrument",
         }
     }
@@ -105,7 +118,9 @@ pub struct Rect {
 /// The workspace: `split_x` is the Agent panel's width in % of the screen, `split_y` Nano's height in
 /// % of the right column; `open` is indexed Agent, Nano, Terminal (the Agent is always open);
 /// `file` is Nano's file (empty: a scratch buffer); `insts` the open instruments' names, each true
-/// when it splits down (it goes under the last column) instead of right (a column of its own).
+/// when it splits down (it goes under the last column) instead of right (a column of its own);
+/// `terms` aisui's Terminal windows, each true when it splits down (never saved: a restart cannot
+/// bring their shells back).
 #[derive(Debug, PartialEq)]
 pub struct Layout {
     pub split_x: u8,
@@ -115,6 +130,7 @@ pub struct Layout {
     pub focus: Slot,
     pub file: String,
     pub insts: Vec<(String, bool)>,
+    pub terms: Vec<bool>,
 }
 
 #[never_panics]
@@ -147,7 +163,7 @@ impl Layout {
     /// No saved layout: only the Agent panel, the overview's minimal first run.
     #[never_panics]
     pub fn first_run() -> Layout {
-        Layout { split_x: SPLIT_X, split_y: SPLIT_Y, open: [true, false, false], max: None, focus: Slot::Agent, file: String::new(), insts: Vec::new() }
+        Layout { split_x: SPLIT_X, split_y: SPLIT_Y, open: [true, false, false], max: None, focus: Slot::Agent, file: String::new(), insts: Vec::new(), terms: Vec::new() }
     }
 
     /// station.conf (`key=value` lines, `#` comments). Bad values give the defaults, splits are
@@ -251,6 +267,7 @@ impl Layout {
     pub fn is_open(&self, s: Slot) -> bool {
         match s {
             Slot::Inst(i) => (i as usize) < self.insts.len(),
+            Slot::Term(i) => (i as usize) < self.terms.len(),
             _ => self.open.get(s.index()).copied().unwrap_or(false),
         }
     }
@@ -258,7 +275,7 @@ impl Layout {
     /// How many panels are open.
     #[never_panics]
     pub fn count(&self) -> usize {
-        let mut n = self.insts.len();
+        let mut n = self.insts.len().saturating_add(self.terms.len());
         for o in self.open.iter() {
             if *o {
                 n = n.saturating_add(1);
@@ -267,15 +284,36 @@ impl Layout {
         n
     }
 
-    /// The open panel after `from`, in the order Agent, Nano, Terminal, the instruments.
+    /// `s`'s place in the order Agent, Nano, Terminal, the instruments, the Terminal windows.
+    #[never_panics]
+    fn pos(&self, s: Slot) -> usize {
+        match s {
+            Slot::Term(i) => self.insts.len().saturating_add(3).saturating_add(i as usize),
+            other => other.index(),
+        }
+    }
+
+    /// The slot at place `i` of that order.
+    #[never_panics]
+    fn slot_at(&self, i: usize) -> Slot {
+        let first = self.insts.len().saturating_add(3);
+        if i >= first {
+            Slot::Term((i.saturating_sub(first) & 0xff) as u8)
+        } else {
+            Slot::at(i)
+        }
+    }
+
+    /// The open panel after `from`, in the order Agent, Nano, Terminal, the instruments, the
+    /// Terminal windows.
     #[never_panics]
     fn next_open(&self, from: Slot) -> Slot {
-        let total = self.insts.len().saturating_add(3);
-        let mut i = from.index();
+        let total = self.insts.len().saturating_add(self.terms.len()).saturating_add(3);
+        let mut i = self.pos(from);
         for _ in 0..total {
             i = if i.saturating_add(1) >= total { 0 } else { i.saturating_add(1) };
-            if self.is_open(Slot::at(i)) {
-                return Slot::at(i);
+            if self.is_open(self.slot_at(i)) {
+                return self.slot_at(i);
             }
         }
         Slot::Agent
@@ -316,6 +354,49 @@ impl Layout {
         Ok(s)
     }
 
+    /// Opens a new Terminal window, split right or `down`, and focuses it. Err: MAX_PANELS panels or
+    /// MAX_TERMS Terminal windows are open.
+    #[never_panics]
+    pub fn open_term(&mut self, down: bool) -> Result<Slot, &'static str> {
+        if self.terms.len() >= MAX_TERMS {
+            return Err(TERMS_FULL);
+        }
+        if self.count() >= MAX_PANELS {
+            return Err(FULL);
+        }
+        let s = Slot::Term((self.terms.len() & 0xff) as u8);
+        self.terms.push(down);
+        self.focus = s;
+        self.max = None;
+        Ok(s)
+    }
+
+    /// Closes Terminal window `i`; the ones after it move up one. Focus goes to the window that
+    /// takes its place, else the one before it, else the Agent.
+    #[never_panics]
+    pub fn remove_term(&mut self, i: usize) {
+        if i >= self.terms.len() {
+            return;
+        }
+        let mut kept: Vec<bool> = Vec::new();
+        for (k, d) in self.terms.iter().enumerate() {
+            if k != i {
+                kept.push(*d);
+            }
+        }
+        self.terms = kept;
+        self.max = match self.max {
+            Some(m) => term_shifted(m, i),
+            None => None,
+        };
+        self.focus = match term_shifted(self.focus, i) {
+            Some(f) => f,
+            None if i < self.terms.len() => Slot::Term((i & 0xff) as u8),
+            None if !self.terms.is_empty() => Slot::Term((self.terms.len().saturating_sub(1) & 0xff) as u8),
+            None => Slot::Agent,
+        };
+    }
+
     /// Closes the instrument panel `i`; the ones after it move up one.
     #[never_panics]
     pub fn remove_inst(&mut self, i: usize) {
@@ -347,6 +428,16 @@ fn shifted(s: Slot, i: usize) -> Option<Slot> {
     match s {
         Slot::Inst(j) if (j as usize) == i => None,
         Slot::Inst(j) if (j as usize) > i => Some(Slot::Inst(j.saturating_sub(1))),
+        other => Some(other),
+    }
+}
+
+/// `s` once Terminal window `i` is closed: None if it was that one.
+#[never_panics]
+fn term_shifted(s: Slot, i: usize) -> Option<Slot> {
+    match s {
+        Slot::Term(j) if (j as usize) == i => None,
+        Slot::Term(j) if (j as usize) > i => Some(Slot::Term(j.saturating_sub(1))),
         other => Some(other),
     }
 }
@@ -396,6 +487,12 @@ pub fn rects(l: &Layout, cols: u16, rows: u16) -> Vec<(Slot, Rect)> {
             ncol = ncol.saturating_add(1);
         }
         at.push((Slot::Inst((i & 0xff) as u8), ncol.saturating_sub(1)));
+    }
+    for (i, down) in l.terms.iter().enumerate() {
+        if !*down {
+            ncol = ncol.saturating_add(1);
+        }
+        at.push((Slot::Term((i & 0xff) as u8), ncol.saturating_sub(1)));
     }
     let aw = if ncol > 1 { part(cols, clamp_split(l.split_x as u32)) } else { cols };
     let others = ncol.saturating_sub(1);
@@ -459,6 +556,182 @@ pub fn command(k: Key) -> Cmd {
     }
 }
 
+/// What a key does in a focused Terminal window.
+#[derive(Drop)]
+pub enum TermKey {
+    /// Bytes for the window's program, in xterm's encoding.
+    Send(Vec<u8>),
+    /// A station key (as `command` reads it), or Paste.
+    Station(Key),
+    /// Shift+PgUp (true) or Shift+PgDn: the window's scrollback.
+    Back(bool),
+}
+
+/// A paste for a Terminal window in at most `room` bytes: line breaks as Enter, control characters
+/// dropped (so it can't end the bracket early), between ESC[200~ and ESC[201~ if `bracket`. Too long:
+/// cut between characters, and the end marker still comes. Empty when not even the markers fit.
+#[never_panics]
+pub fn paste_bytes(text: &str, bracket: bool, room: usize) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::new();
+    let mut room = room;
+    if bracket {
+        if room < 12 {
+            return b;
+        }
+        room = room.saturating_sub(6); // the end marker's
+        b.extend_from_slice(b"\x1b[200~");
+    }
+    for c in text.chars() {
+        let c = if c == '\n' { '\r' } else { c };
+        if c.is_control() && c != '\r' && c != '\t' {
+            continue;
+        }
+        if b.len().saturating_add(c.len_utf8()) > room {
+            break;
+        }
+        let mut u = [0u8; 4];
+        b.extend_from_slice(c.encode_utf8(&mut u).as_bytes());
+    }
+    if bracket {
+        b.extend_from_slice(b"\x1b[201~");
+    }
+    b
+}
+
+/// The longest key sequence `term_key` waits for; past it the bytes are dropped.
+const MAX_KEY_SEQ: usize = 32;
+
+/// One key from the front of `bytes` (as the console sends them, with rsh's keymap) for a focused
+/// Terminal window, and how many bytes it used; None: incomplete (a lone ESC too: the caller sends it
+/// after a short wait). Ctrl+Shift+O, W, P, X, Q and Ctrl+Shift+arrows are always the station's;
+/// plain Ctrl+O, W, P, X, Q and Ctrl+arrows are too, unless `alt` (a full-screen program runs, and
+/// they are its own). `app`: the program asked for ESC O arrows (?1). Other keys are xterm's:
+/// Alt is an ESC prefix, Ctrl+letters are control bytes.
+#[never_panics]
+pub fn term_key(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
+    let b = *bytes.first()?;
+    if b == 0x1b {
+        return term_escape(bytes, alt, app);
+    }
+    if !alt {
+        if let Some(k) = station_byte(b) {
+            return Some((TermKey::Station(k), 1));
+        }
+    }
+    // A run of plain bytes goes in one write.
+    let mut n = 0usize;
+    for c in bytes.iter() {
+        if *c == 0x1b || (!alt && station_byte(*c).is_some()) {
+            break;
+        }
+        n = n.saturating_add(1);
+    }
+    let run = bytes.get(..n).unwrap_or(&[]).to_vec();
+    Some((TermKey::Send(run), n.max(1)))
+}
+
+/// The station's Ctrl keys as the console sends them.
+#[never_panics]
+fn station_byte(b: u8) -> Option<Key> {
+    match b {
+        0x0f => Some(Key::Ctrl('o')),
+        0x17 => Some(Key::Ctrl('w')),
+        0x10 => Some(Key::Ctrl('p')),
+        0x18 => Some(Key::Ctrl('x')),
+        0x11 => Some(Key::Quit),
+        _ => None,
+    }
+}
+
+#[never_panics]
+fn arrow(f: u8) -> Key {
+    match f {
+        b'A' => Key::Ctrl('↑'),
+        b'B' => Key::Ctrl('↓'),
+        b'C' => Key::Ctrl('→'),
+        _ => Key::Ctrl('←'),
+    }
+}
+
+#[never_panics]
+fn send(v: &[u8], n: usize) -> Option<(TermKey, usize)> {
+    Some((TermKey::Send(v.to_vec()), n))
+}
+
+#[never_panics]
+fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
+    let k = *bytes.get(1)?;
+    if k != b'[' && k != b'O' {
+        return send(b"\x1b", 1); // Alt+key: ESC, then the key
+    }
+    if k == b'O' {
+        bytes.get(2)?;
+        return send(bytes.get(..3).unwrap_or(&[]), 3);
+    }
+    // The console's F1-F5: ESC [ [ A..E.
+    if matches!(bytes.get(2), Some(&b'[')) {
+        let f = *bytes.get(3)?;
+        return match f {
+            b'A' => send(b"\x1bOP", 4),
+            b'B' => send(b"\x1bOQ", 4),
+            b'C' => send(b"\x1bOR", 4),
+            b'D' => send(b"\x1bOS", 4),
+            b'E' => send(b"\x1b[15~", 4),
+            _ => send(&[], 4),
+        };
+    }
+    let mut ps: Vec<u32> = vec![0];
+    let mut plain = true;
+    let mut i = 2usize;
+    loop {
+        if i >= MAX_KEY_SEQ {
+            return send(&[], i);
+        }
+        let c = *bytes.get(i)?;
+        if !(0x20..=0x7e).contains(&c) {
+            return send(&[], i); // broken: dropped, the byte kept
+        }
+        i = i.saturating_add(1);
+        if c == b';' {
+            ps.push(0);
+        } else if c.is_ascii_digit() {
+            if let Some(p) = ps.last_mut() {
+                *p = p.saturating_mul(10).saturating_add(c.wrapping_sub(b'0') as u32).min(9999);
+            }
+        } else if c < 0x40 {
+            plain = false;
+        } else {
+            let seq = bytes.get(..i).unwrap_or(&[]);
+            if !plain {
+                return send(seq, i);
+            }
+            return match (c, ps.as_slice()) {
+                (b'A'..=b'D', [0]) => {
+                    if app {
+                        Some((TermKey::Send(vec![0x1b, b'O', c]), i))
+                    } else {
+                        send(seq, i)
+                    }
+                }
+                (b'A'..=b'D', [1, 5]) if !alt => Some((TermKey::Station(arrow(c)), i)),
+                (b'A'..=b'D', [1, 6]) => Some((TermKey::Station(arrow(c)), i)),
+                (b'~', [5, 2]) => Some((TermKey::Back(true), i)),
+                (b'~', [6, 2]) => Some((TermKey::Back(false), i)),
+                (b'~', [27, 6, 118]) => Some((TermKey::Station(Key::Paste), i)),
+                (b'~', [27, 6, 113]) => Some((TermKey::Station(Key::Quit), i)),
+                (b'~', [27, 6, 111]) => Some((TermKey::Station(Key::Ctrl('o')), i)),
+                (b'~', [27, 6, 119]) => Some((TermKey::Station(Key::Ctrl('w')), i)),
+                (b'~', [27, 6, 112]) => Some((TermKey::Station(Key::Ctrl('p')), i)),
+                (b'~', [27, 6, 120]) => Some((TermKey::Station(Key::Ctrl('x')), i)),
+                (b'~', [27, 6, 99]) => Some((TermKey::Station(Key::Ignore), i)),
+                (b'~', [1]) | (b'~', [7]) => send(if app { b"\x1bOH" } else { b"\x1b[H" }, i),
+                (b'~', [4]) | (b'~', [8]) => send(if app { b"\x1bOF" } else { b"\x1b[F" }, i),
+                _ => send(seq, i),
+            };
+        }
+    }
+}
+
 #[never_panics]
 fn grow(v: u8) -> u8 {
     clamp_split((v as u32).saturating_add(STEP as u32))
@@ -483,6 +756,8 @@ pub fn apply(l: &mut Layout, c: &Cmd) {
         Cmd::Close => {
             if let Slot::Inst(i) = l.focus {
                 l.remove_inst(i as usize);
+            } else if let Slot::Term(i) = l.focus {
+                l.remove_term(i as usize);
             } else if !matches!(l.focus, Slot::Agent) {
                 if let Some(o) = l.open.get_mut(l.focus.index()) {
                     *o = false;
@@ -889,8 +1164,15 @@ pub fn input_line(prompt: &str, text: &str, w: u16) -> (String, u16) {
 /// focused panel and the key hints right, in `cols`.
 #[never_panics]
 pub fn status_bar(role: &str, agent: &str, focus: Slot, cols: u16) -> String {
+    status_keys(role, agent, focus, cols, HINTS)
+}
+
+/// As status_bar, with `keys` as the hints (ALT_HINTS while a full-screen program runs in the
+/// focused Terminal window).
+#[never_panics]
+pub fn status_keys(role: &str, agent: &str, focus: Slot, cols: u16, keys: &str) -> String {
     let left = if agent.is_empty() { format!(" ROLE: {role}") } else { format!(" ROLE: {role}  AGENT ROLE: {agent}") };
-    let right = format!("{}  {HINTS} ", focus.title());
+    let right = format!("{}  {keys} ", focus.title());
     let n = cols as usize;
     let used = left.chars().count().saturating_add(right.chars().count());
     if used >= n {

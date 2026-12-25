@@ -1,0 +1,69 @@
+//! File access shared by the shells that run at once (PID 1, aisui, each Terminal window): a lock
+//! between processes, and reads that take regular files only, so a FIFO or a terminal can't hang one.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const O_NOCTTY: i32 = 0o400;
+const O_NONBLOCK: i32 = 0o4000;
+const O_NOFOLLOW: i32 = 0o400000;
+
+/// How long `lock` tries. PID 1 takes these locks too, so it never waits without end.
+const WAIT_MS: u64 = 2000;
+
+/// A held lock. Dropping it lets go, and so does the kernel when the process dies.
+pub struct Lock {
+    _file: fs::File,
+}
+
+/// Takes the lock for `path` (a file or folder that several processes read, change and write back).
+/// Gives an error after WAIT_MS: the caller must then write nothing. Not reentrant.
+pub fn lock(path: &str) -> Result<Lock, String> {
+    lock_for(path, WAIT_MS)
+}
+
+/// `lock`, trying for `ms`. The lock file is /tmp/.ais-lock+PATH: `undo::secret_path` keeps the Agent
+/// off /tmp/.ais*, and it is made once and never removed, so every process locks the same file.
+pub fn lock_for(path: &str, ms: u64) -> Result<Lock, String> {
+    let name = format!("{}/.ais-lock{}", std::env::temp_dir().display(), path.replace('/', "+")); // /tmp in AIS
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK).open(name.as_str())
+        .map_err(|e| format!("{path}: can't lock it ({name}: {e}); nothing was changed"))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Lock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(format!("{path}: can't lock it ({e}); nothing was changed")),
+        }
+        if start.elapsed() >= Duration::from_millis(ms) {
+            return Err(format!("{path}: another shell is using it; nothing was changed, try again"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Opens `path` (errors call it `label`) to read if it is a regular file (through symlinks; /proc and /sys files are). The
+/// check before the open keeps a device from being opened at all; the one on the open file counts,
+/// and O_NONBLOCK keeps a FIFO or terminal swapped in between from hanging the open or a read.
+pub fn open_regular(path: &str, label: &str) -> Result<fs::File, String> {
+    let odd = || format!("{label}: not a regular file");
+    if !fs::metadata(path).map_err(|e| format!("{label}: {e}"))?.is_file() { return Err(odd()); }
+    let f = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOCTTY).open(path)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if !f.metadata().map_err(|e| format!("{label}: {e}"))?.is_file() { return Err(odd()); }
+    Ok(f)
+}
+
+/// `fs::copy` from a regular file only: contents and mode.
+pub fn copy(from: &str, to: &str) -> Result<(), String> {
+    let mut src = open_regular(from, from)?;
+    let mode = src.metadata().map_err(|e| format!("{from}: {e}"))?.permissions().mode() & 0o7777;
+    let mut dst = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(to)
+        .map_err(|e| format!("{to}: {e}"))?;
+    io::copy(&mut src, &mut dst).map_err(|e| format!("{from} to {to}: {e}"))?;
+    fs::set_permissions(to, fs::Permissions::from_mode(mode)).map_err(|e| format!("{to}: {e}"))
+}

@@ -1,6 +1,7 @@
 // `ais sources` against a scratch vault: add, unchanged, list, show, NAME@rev and undo.
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/undo.rt"] mod undo;
+#[path = "../src/files.rt"] mod files;
 #[path = "../src/conf.rt"] mod conf;
 #[path = "../src/sha2.rt"] mod sha2;
 #[path = "../src/seal.rt"] mod seal;

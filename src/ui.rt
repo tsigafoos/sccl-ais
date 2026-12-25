@@ -7,6 +7,7 @@ use crate::fb::{Canvas, Rect as Px};
 use crate::psf::Font;
 use crate::station::{Rect, Slot, MIN_COLS, MIN_ROWS};
 use crate::theme::Theme;
+use crate::vt::{self, Cell};
 
 pub const PAD: u32 = 1;
 pub const MARGIN: u32 = 4;
@@ -32,6 +33,9 @@ pub struct Scene<'a> {
     /// Where an `Approve?` is being answered (station's asking panel, its cursor cell): that row
     /// is painted in the theme's `approve` colour.
     pub ask: Option<(u16, u16)>,
+    /// Terminal windows' cells: (panel index, its text rows). Such a panel is drawn from these, in
+    /// colour; its `lines` are the same rows as text (for copy).
+    pub cells: &'a [(usize, Vec<Vec<Cell>>)],
 }
 
 /// A cell's size in pixels.
@@ -218,7 +222,10 @@ pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene) {
         return;
     }
     let body = rows.saturating_sub(1);
+    let mut k = 0usize;
     for (slot, r, title, lines, focused) in s.panels.iter() {
+        let here = k;
+        k = k.saturating_add(1);
         let Some((_, ph, tw)) = shown(*r, cols, body) else { continue };
         let (x, y) = cell_px(w, h, f, r.x, r.y);
         // The box reaches EDGE pixels left and right into the free space there (the screen margin,
@@ -231,12 +238,17 @@ pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene) {
         let bar_text = if *focused { th.bg } else { th.title_text };
         c.fill(Px::new(x, y, bw, ch), bar);
         text(c, f, r.x, r.y, &format!(" {title}"), tw as usize, bar_text, bar);
-        c.frame(Px::new(x, y, bw, bh), th.dim);
+        let grid = grid_of(s.cells, here);
         let mut i = 1u16;
         while i < ph {
-            panel_row(c, f, th, *r, tw, lines, i, s.ask);
+            match grid {
+                Some(g) => cell_row(c, f, th, *r, tw, g, i),
+                None => panel_row(c, f, th, *r, tw, lines, i, s.ask),
+            }
             i = i.saturating_add(1);
         }
+        // After the rows: a coloured cell on the bottom row reaches the frame's last line.
+        c.frame(Px::new(x, y, bw, bh), th.dim);
         if s.first_run && matches!(slot, Slot::Agent) {
             greet(c, f, th, *r, tw, ph);
         }
@@ -269,6 +281,81 @@ fn panel_row(c: &mut Canvas, f: &Font, th: &Theme, r: Rect, tw: u16, lines: &[St
         };
         let fg = if asks { th.approve } else { th.text };
         text(c, f, r.x, row, l, tw as usize, fg, th.panel);
+    }
+}
+
+/// The cells of panel `k`, when it is a Terminal window.
+#[never_panics]
+fn grid_of(cells: &[(usize, Vec<Vec<Cell>>)], k: usize) -> Option<&Vec<Vec<Cell>>> {
+    for (i, g) in cells.iter() {
+        if *i == k {
+            return Some(g);
+        }
+    }
+    None
+}
+
+/// A terminal colour as 0xRRGGBB: the default `dflt`, 24-bit as it is, the 16 ANSI colours through
+/// the theme (black the background, red Approve's, green the accent, yellow warn, white the text,
+/// grey dim, bright white the title text; the rest xterm's), the 256 as xterm's.
+#[never_panics]
+pub fn color(th: &Theme, c: u32, dflt: u32) -> u32 {
+    if c == vt::DEFAULT {
+        return dflt;
+    }
+    if c & vt::RGB != 0 {
+        return c & 0xff_ffff;
+    }
+    match c {
+        0 => th.bg,
+        1 => th.approve,
+        2 => th.accent,
+        3 => th.warn,
+        7 => th.text,
+        8 => th.dim,
+        15 => th.title_text,
+        n if n < 256 => vt::rgb((n & 0xff) as u8),
+        _ => dflt,
+    }
+}
+
+/// A cell's (foreground, background): bold brightens the 8 dark colours; reverse swaps them.
+#[never_panics]
+pub fn cell_colors(th: &Theme, cell: &Cell) -> (u32, u32) {
+    let fg = if cell.bold && cell.fg < 8 { cell.fg.saturating_add(8) } else { cell.fg };
+    let f = color(th, fg, th.text);
+    let b = color(th, cell.bg, th.panel);
+    if cell.reverse { (b, f) } else { (f, b) }
+}
+
+/// Row `i` (1-based under the title) of a Terminal window at `r`, from its cells.
+#[never_panics]
+fn cell_row(c: &mut Canvas, f: &Font, th: &Theme, r: Rect, tw: u16, grid: &[Vec<Cell>], i: u16) {
+    let row = r.y.saturating_add(i);
+    let Some(line) = grid.get(i.saturating_sub(1) as usize) else { return };
+    let (w, h) = (c.w, c.h);
+    let (cw, ch) = pitch(f);
+    let mut col = 0u16;
+    for cell in line.iter() {
+        if col >= tw {
+            break;
+        }
+        let (fg, bg) = cell_colors(th, cell);
+        let (x, y) = cell_px(w, h, f, r.x.saturating_add(col), row);
+        if bg != th.panel {
+            c.fill(Px::new(x, y, cw, ch), bg);
+        }
+        let shown = if cell.ch.is_control() { '?' } else { cell.ch };
+        if shown != ' ' {
+            let g = match f.glyph(shown) {
+                Some(g) => Some(g),
+                None => f.glyph('?'),
+            };
+            if let Some(g) = g {
+                c.glyph(x.saturating_add(PAD as i32), y.saturating_add(PAD as i32), g, f.w, f.h, fg, bg);
+            }
+        }
+        col = col.saturating_add(1);
     }
 }
 
@@ -309,7 +396,7 @@ fn status_row(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene, cols: u16, rows: 
 /// focus, the same selection, ask and first-run greeting. Only then can rows be painted alone.
 #[never_panics]
 fn same_layout(a: &Scene, b: &Scene) -> bool {
-    if a.panels.len() != b.panels.len() || a.sel.is_some() || b.sel.is_some() || a.first_run || b.first_run {
+    if a.panels.len() != b.panels.len() || a.cells.len() != b.cells.len() || a.sel.is_some() || b.sel.is_some() || a.first_run || b.first_run {
         return false;
     }
     let ask = match (a.ask, b.ask) {
@@ -326,7 +413,7 @@ fn same_layout(a: &Scene, b: &Scene) -> bool {
             (Some((sa, ra, ta, _, fa)), Some((sb, rb, tb, _, fb))) => {
                 let slot = match (sa, sb) {
                     (Slot::Agent, Slot::Agent) | (Slot::Nano, Slot::Nano) | (Slot::Terminal, Slot::Terminal) => true,
-                    (Slot::Inst(x), Slot::Inst(y)) => x == y,
+                    (Slot::Inst(x), Slot::Inst(y)) | (Slot::Term(x), Slot::Term(y)) => x == y,
                     _ => false,
                 };
                 if !slot || ra.x != rb.x || ra.y != rb.y || ra.w != rb.w || ra.h != rb.h || ta != tb || fa != fb {
@@ -338,6 +425,33 @@ fn same_layout(a: &Scene, b: &Scene) -> bool {
         i = i.saturating_add(1);
     }
     true
+}
+
+/// Two rows of cells are the same (both missing counts as the same).
+#[never_panics]
+fn same_cells(a: Option<&Vec<Cell>>, b: Option<&Vec<Cell>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            if a.len() != b.len() {
+                return false;
+            }
+            let mut i = 0usize;
+            while i < a.len() {
+                match (a.get(i), b.get(i)) {
+                    (Some(x), Some(y)) => {
+                        if x.ch != y.ch || x.fg != y.fg || x.bg != y.bg || x.bold != y.bold || x.reverse != y.reverse {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                i = i.saturating_add(1);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The text row (panel index, row under its title) holding the 1-based cell, or None when the
@@ -405,17 +519,26 @@ pub fn repaint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene, old: &Scene) -> 
     let mut k = 0usize;
     while k < s.panels.len() {
         if let (Some((_, r, _, lines, _)), Some((_, _, _, was, _))) = (s.panels.get(k), old.panels.get(k)) {
+            let (grid, grid_was) = (grid_of(s.cells, k), grid_of(old.cells, k));
             if let Some((_, ph, tw)) = shown(*r, cols, body) {
                 let mut any = false;
                 let mut i = 1u16;
                 while i < ph {
                     let n = i.saturating_sub(1) as usize;
                     let force = forced.iter().any(|(fk, fi)| *fk == k && *fi == i);
-                    if force || lines.get(n) != was.get(n) {
+                    let cells_differ = match (grid, grid_was) {
+                        (Some(g), Some(o)) => !same_cells(g.get(n), o.get(n)),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if force || cells_differ || lines.get(n) != was.get(n) {
                         let (x, y) = cell_px(w, h, f, r.x, r.y.saturating_add(i));
                         let px = Px::new(x, y, (tw as u32).saturating_mul(cw), ch);
                         c.fill(px, th.panel);
-                        panel_row(c, f, th, *r, tw, lines, i, s.ask);
+                        match grid {
+                            Some(g) => cell_row(c, f, th, *r, tw, g, i),
+                            None => panel_row(c, f, th, *r, tw, lines, i, s.ask),
+                        }
                         out.push(px);
                         any = true;
                         if matches!(here, Some((hk, hi)) if hk == k && hi == i) {
