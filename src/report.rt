@@ -10,21 +10,29 @@ pub struct VaultFacts {
     pub skills: bool,
 }
 
+const NO_LINK: &str = "NOT CONFIGURED";
+
+/// The Intelligence Link in a few words: the provider and model, and whether `ais link verify` has
+/// passed since they were set. Only these keys of `conf`, never the key or the endpoint.
+pub fn link(conf: &BTreeMap<String, String>) -> String {
+    let get = |k: &str| conf.get(k).map(|s| s.as_str()).unwrap_or("");
+    let provider = get("provider");
+    if provider.is_empty() || provider == "none" { return NO_LINK.to_string(); }
+    let model = if get("model").is_empty() { "no model" } else { get("model") };
+    format!("{provider}, {model}{}", if get("link_verified").is_empty() { " (not verified)" } else { "" })
+}
+
 /// (label, status) lines, then the overall status.
 pub fn readiness(conf: &BTreeMap<String, String>, facts: &VaultFacts, seal_ok: bool)
     -> (Vec<(&'static str, String)>, String) {
     let set = |k: &str| conf.get(k).map(|v| !v.is_empty()).unwrap_or(false);
     let st = |ok: bool, yes: &str| if ok { yes.to_string() } else { "MISSING".to_string() };
-    let link = match conf.get("provider").map(|s| s.as_str()) {
-        None | Some("") | Some("none") => "NOT CONFIGURED".to_string(),
-        Some(_) => "PENDING".to_string(),
-    };
     let lines = vec![
         ("Controller Identity", st(set("controller"), "VERIFIED")),
         ("Security Clearance", st(seal_ok, "ESTABLISHED")),
         ("Sphere of Influence", st(set("sphere"), "DESIGNATED")),
         ("Agent Identity", st(set("agent"), "ASSIGNED")),
-        ("Intelligence Link", link),
+        ("Intelligence Link", link(conf)),
         ("Standing Orders", st(facts.orders, "RECEIVED")),
         ("Standard Operating Procedures", st(facts.orders_has_sop, "ACKNOWLEDGED")),
         ("Equipment", st(facts.armoury, "ISSUED")),
@@ -32,7 +40,7 @@ pub fn readiness(conf: &BTreeMap<String, String>, facts: &VaultFacts, seal_ok: b
         ("Headquarters", st(set("hq"), "ESTABLISHED")),
     ];
     let others_ok = lines.iter().filter(|(l, _)| *l != "Intelligence Link").all(|(_, s)| s != "MISSING");
-    let link_ok = lines[4].1 == "SECURE";
+    let link_ok = link(conf) != NO_LINK && set("link_verified");
     let overall = if others_ok && link_ok { "READY" } else if others_ok { "READY (LIMITED)" } else { "NOT READY" };
     (lines, overall.to_string())
 }

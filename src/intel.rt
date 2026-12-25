@@ -69,7 +69,6 @@ pub fn section(text: &str, heading: &str) -> String {
 }
 
 pub fn orient(f: &Facts, full: bool) -> String {
-    let link = match f.get("provider") { "" | "none" => "NOT CONFIGURED", _ => "PENDING" };
     let clearance = match f.context().autonomy {
         policy::Autonomy::Ask => "RESTRICTED",
         policy::Autonomy::Report => "DELEGATED",
@@ -80,7 +79,7 @@ pub fn orient(f: &Facts, full: bool) -> String {
     s += &line("Identity", &f.get("agent").to_uppercase());
     s += &line("Controller", &f.get("controller").to_uppercase());
     s += &line("Sphere", &f.get("sphere").to_uppercase());
-    s += &line("Intelligence", link);
+    s += &line("Intelligence", &crate::report::link(&f.conf));
     s += &line("Clearance", clearance);
     s += &line("Standing Orders", &format!("{} ACTIVE", orders(&f.orders).len()));
     s += &line("Available Tools", &format!("{issued} OF {}", f.armoury.len()));

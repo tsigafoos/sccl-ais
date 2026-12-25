@@ -6,6 +6,7 @@ mod provider;
 #[path = "../src/verdict.rt"]
 mod verdict;
 #[path = "../src/policy.rt"] mod policy;
+#[path = "../src/report.rt"] mod report;
 #[path = "../src/intel.rt"] mod intel;
 use std::collections::BTreeMap;
 
@@ -28,7 +29,7 @@ fn facts() -> intel::Facts {
 fn orient_block() {
     let o = intel::orient(&facts(), false);
     assert!(o.contains("Identity            : QUILL\n"));
-    assert!(o.contains("Intelligence        : PENDING\n"));
+    assert!(o.contains("Intelligence        : ollama, no model (not verified)\n"));
     assert!(o.contains("Clearance           : DELEGATED\n"));
     assert!(o.contains("Standing Orders     : 6 ACTIVE\n"));
     assert!(o.contains("Available Tools     : 4 OF 7\n"));

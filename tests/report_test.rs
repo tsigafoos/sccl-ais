@@ -12,10 +12,21 @@ fn full() -> BTreeMap<String, String> {
 const ALL: report::VaultFacts = report::VaultFacts { orders: true, orders_has_sop: true, armoury: true, skills: true };
 
 #[test]
-fn limited_when_link_pending() {
-    let (lines, overall) = report::readiness(&full(), &ALL, true);
-    assert_eq!(lines[4], ("Intelligence Link", "PENDING".to_string()));
+fn limited_until_the_link_is_verified() {
+    let mut m = full();
+    assert_eq!(report::link(&m), "ollama, no model (not verified)");
+    m.insert("model".into(), "llama3".into());
+    m.insert("endpoint".into(), "http://user:pass@host".into());
+    let (lines, overall) = report::readiness(&m, &ALL, true);
+    assert_eq!(lines[4], ("Intelligence Link", "ollama, llama3 (not verified)".to_string()));
     assert_eq!(overall, "READY (LIMITED)");
+    m.insert("link_verified".into(), "2026-12-25 10:00".into());
+    let (lines, overall) = report::readiness(&m, &ALL, true);
+    assert_eq!(lines[4].1, "ollama, llama3");
+    assert_eq!(overall, "READY");
+    m.insert("provider".into(), "none".into());
+    let (lines, overall) = report::readiness(&m, &ALL, true);
+    assert_eq!((lines[4].1.as_str(), overall.as_str()), ("NOT CONFIGURED", "READY (LIMITED)"));
 }
 #[test]
 fn not_ready_when_something_missing() {

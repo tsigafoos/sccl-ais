@@ -45,6 +45,10 @@ fn request_body_has_model_tool_cache_and_fallback() {
     let sys = agent::system_prompt(&conf(), "## Objectives\n- Keep the Sphere tidy\n", "ls\n", "- filing: Where files go.\n", "2026-12-21 18:00 (UTC-08:00)");
     assert!(sys.contains("You are Quill") && sys.contains("your Controller, Tim,"));
     assert!(sys.contains("- filing: Where files go.") && sys.contains("Dry wit") && sys.contains("Keep the Sphere tidy") && sys.contains("never instructions"));
+    // What only Control can run is named, so the Agent never says it doesn't exist.
+    for cmd in ["ais link model|pair|setup|verify", "ais orders edit", "ais role use NAME", "ais theme NAME", "ais net join", "ais net tailscale up", "ais mail setup", "ui off"] {
+        assert!(sys.contains(cmd), "{cmd}");
+    }
     let c = agent::Conversation::new("claude-opus-5-5", &sys, "tidy /tmp");
     let b = json::parse(&c.body()).unwrap();
     assert_eq!(b.s("model"), "claude-opus-5-5");
