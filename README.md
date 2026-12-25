@@ -22,14 +22,14 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 37 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 38 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, aisui's Terminal emulator, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 40 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 58 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 37 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 38 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -95,7 +95,7 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 40 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
-| `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 44 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
+| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and frame | **Proven never to panic**: all 55 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
 | `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
 | `src/role.rt`: Agent roles | **Proven never to panic**: all 27 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
 | `src/verdict.rt`: The gate's verdicts (`Class`, `Disposition`) | **Proven never to panic**: its one function is `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh verdict`. |
@@ -108,7 +108,8 @@ rsh:/# exit
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
-| `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf and theme). |
+| `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows; Terminal windows' cells in colour | **Proven never to panic**: all 24 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf, theme and vt). |
+| `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 49 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -129,8 +130,8 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (30 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 53 C imports | **Axioms.** The verdict prints them as assumptions. |
-| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| `src/sys.rt`: 58 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
@@ -147,7 +148,8 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 40 C imports, as axioms
+src/sys.rt              the 58 C imports, as axioms
+src/vt.rt               aisui's Terminal emulator (proven)
 src/records.rt          JSON/JSONL records to a table (partly proven)
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
@@ -652,8 +654,8 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
 - **Keys:** as in the station (Ctrl+P open, Ctrl+O focus, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
   "Leave the UI? (y/n)"; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
   (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C
-  and Ctrl+\ stop the command the Terminal panel runs, never aisui (it ignores both; programs it starts get them).
-  `sleep N` (`/bin/sleep`, rsh again run as a program) is there to try it. The mouse does nothing while tty1 is
+  and Ctrl+\ stop the command a Terminal window runs, never aisui or the window's shell (both ignore them; the
+  programs they start get them). `sleep N` (`/bin/sleep`, rsh again run as a program) is there to try it. The mouse does nothing while tty1 is
   not in front.
 - **Supervision:** PID 1 restarts aisui after a crash (a signal or a non-zero status) unless that is the third in
   60 s; a restart does not change which console is in front. After Ctrl+Q, or the third crash, it prints `aisui
@@ -682,8 +684,29 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   theme.conf is checked as a regular file before it is opened (no-follow, non-blocking, so a FIFO cannot hang
   aisui) and again on the opened file. aisui picks up a change within a quarter second.
 - **Mouse:** a drag selects text in one panel, Ctrl+Shift+C copies it to aisui's own clipboard, Ctrl+Shift+V or a
-  two-finger click pastes it into the focused input (Nano, the Agent's or the Terminal's line). A click focuses the
+  two-finger click pastes it into the focused input (Nano, the Agent's line, or a Terminal window). A click focuses the
   panel under it. Paste is blocked while a question is open, so it never answers `Approve?`.
+- **Terminal windows:** in aisui the Terminal is a real terminal: Ctrl+P `terminal` (or `terminal down`) opens a
+  window with its own `rsh` on a pseudo-terminal, as many times as you like up to 8 (the station's 6 panels, the
+  Agent's included, come first). Each window's shell is a new process (`/bin/rsh`, `AIS_PTY=1`, not PID 1), the
+  leader of its own session with the window as its controlling terminal; it has its own working folder, uses the
+  same vault and papertrail, and logs what you type there as the Controller. The Agent never types into a Terminal
+  window, and `station::refused` does not apply there: interactive commands (questions, `edit`, `ais net tailscale
+  up`) run as at PID 1's prompt. Programs in a window may write at most 2 MiB to one file (RLIMIT_FSIZE).
+  Keys go to the window as xterm's (arrows, Home/End, PgUp/PgDn, F1-F12, Delete, Ctrl+letters, Alt as an ESC
+  prefix). Ctrl+O, W, P, X, Q and Ctrl+arrows stay the station's, except while a full-screen program (the
+  alternate screen, as `edit` uses) runs there: then they are the program's, and Ctrl+Shift+O, W, P, X, Q and
+  Ctrl+Shift+arrows are the station's (the status bar says so). Shift+PgUp and Shift+PgDn scroll back (2,000
+  lines or 1 MiB per window). A paste goes to the window, between `ESC[200~` and `ESC[201~` when its program asks.
+  The window's size is sent with `TIOCSWINSZ` when it opens and whenever it changes. `exit` ends the
+  window's shell, not aisui: the window shows `[process exited N]` and any key closes it; Ctrl+W closes a window
+  at any time (its shell and programs get SIGHUP). aisui collects ended shells with `waitpid(WNOHANG)` every frame.
+  The emulator (`src/vt.rt`, proven never to panic) covers cursor movement, erase, insert and delete, scroll
+  regions, the alternate screen, SGR colours (16 through the theme, 256 and 24-bit as given), bold, reverse, wrap
+  and tabs; every character takes one cell. Unknown sequences are ignored; OSC, DCS, APC and PM strings (titles)
+  are swallowed, up to 4 KiB; the only replies are DA1, DSR 5 and the cursor position, so nothing a program prints
+  can type into the shell. Each frame reads at most 256 KiB per window, so a flood cannot freeze aisui. PID 1
+  mounts devpts at `/dev/pts`. The console's station (`station` on tty2) keeps its line-at-a-time Terminal panel.
 - **Drawing:** one back buffer in RAM (screen width x height x 4 bytes, about 20 MB on the Surface). When only text
   changed (same panels, titles, focus, theme, no selection, not the first-run screen) aisui paints and copies just
   the changed rows of each panel, the rows the old and new cursor are on, and the status bar when it or the clock
@@ -707,8 +730,15 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   this, the screen stayed frozen on aisui's last frame); on leaving `edit`, PID 1 restarts aisui, and its message
   on tty2 redraws the line being typed. **Not yet tested on the Surface** (i915, the touchpad, speed at 2736x1824),
   nor with a vault (`ais theme NAME`, theme.conf, font_size).
-- **Not yet:** the Terminal window is still the station's line-at-a-time Terminal panel, not a terminal emulator;
-  the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
+- **Terminal windows tested** in QEMU (same setup, no vault): a window opens with an rsh prompt; `ls`; `edit /tmp/x`
+  in a window (its alternate screen, reverse-video status line, Ctrl+S, Ctrl+Q, the shell's screen back as it was);
+  Ctrl+C on `sleep 30` ends only `sleep` (status 130); two windows side by side, the first resized with its text
+  kept; `exit` shows `[process exited 0]` and a key closes the window; Ctrl+W on a window running `sleep 300`
+  leaves no process behind (`ps`); Shift+PgUp/PgDn; plain Ctrl+O goes to `edit` while Ctrl+Shift+O moves the focus;
+  aisui idle at under 1% CPU with a window open. Host tests replay a recorded GNU `ls --color` and check colours
+  pixel by pixel. **Not yet tested:** on the Surface; with a vault (Controller log lines, `ais net tailscale up`, a
+  QR page); a program that prints colour on the image (rsh's own `ls` prints none).
+- **Not yet:** wide (CJK) characters take one cell; no mouse reporting to programs; the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
   does; no `ONLINE` title status.
 
 ## AIS (Agent in Shell)

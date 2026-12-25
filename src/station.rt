@@ -33,7 +33,7 @@ pub const HINTS: &str = "^O focus  ^W close  ^P open  ^X max  ^arrows size  ^Q q
 
 /// The station's keys while a full-screen program runs in the focused Terminal window (its own
 /// Ctrl keys are its own then).
-pub const ALT_HINTS: &str = "full screen: ^⇧O focus  ^⇧W close  ^⇧P open  ^⇧X max  ^⇧arrows size  ^⇧Q quit";
+pub const ALT_HINTS: &str = "full screen, Ctrl+Shift: O focus  W close  P open  X max  arrows size  Q quit";
 
 /// The most Terminal windows open at once (aisui).
 pub const MAX_TERMS: usize = 8;
