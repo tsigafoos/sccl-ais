@@ -127,6 +127,10 @@ unsafe extern "C" {
     safe fn rsh_waitpid(pid: i32) -> i32;
     #[unconfined]
     safe fn rsh_wait3(fd_a: i32, mice: &[i32], ptys: &[i32], ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_login_spawn(out: &mut [i32]) -> i32;
+    #[unconfined]
+    safe fn rsh_tty1_graphics(on: u32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -501,6 +505,18 @@ pub fn pty_spawn(cols: u16, rows: u16) -> Result<(i32, i32), i32> {
     let mut out = [0i32; 1];
     let pid = rsh_pty_spawn(cols as u32, rows as u32, &mut out);
     if pid < 0 { Err(pid) } else { Ok((out[0], pid)) }
+}
+
+/// Starts the login page's drawing process: (PID 1's end of the socket pair, pid), or -errno.
+pub fn login_spawn() -> Result<(i32, i32), i32> {
+    let mut out = [0i32; 1];
+    let pid = rsh_login_spawn(&mut out);
+    if pid < 0 { Err(pid) } else { Ok((out[0], pid)) }
+}
+
+/// Graphics (true) or text mode on tty1 (the login page). Gives 0, or -errno.
+pub fn tty1_graphics(on: bool) -> i32 {
+    rsh_tty1_graphics(if on { 1 } else { 0 })
 }
 
 /// Tells a Terminal window's programs its new size (TIOCSWINSZ). Gives 0, or -errno.

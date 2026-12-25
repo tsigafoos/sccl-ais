@@ -32,6 +32,8 @@ mod json;
 mod lex;
 mod lineedit;
 mod link;
+mod login;
+mod login_io;
 mod mailnet;
 mod mime;
 mod missions;
@@ -1285,16 +1287,10 @@ fn theme_stamp() -> (Option<SystemTime>, Option<SystemTime>) {
     (t(vault::CONF), t(ais::THEME_FILE))
 }
 
-/// Maps the framebuffer and loads the font (ais.conf font_size 16, 24 or 32; by default 32 on a
-/// screen over 2000 pixels wide, else 24; the next smaller one while the screen would have under
-/// 80 columns) and the theme.
-fn ui_open() -> Result<Ui, String> {
-    let (w, h) = sys::fb_open().map_err(|e| match e {
-        -95 => "aisui: /dev/fb0 is not 32 bits per pixel".to_string(),
-        e => format!("aisui: /dev/fb0: error {e}"),
-    })?;
-    let want = vault::read_conf().and_then(|c| c.get("font_size").cloned()).unwrap_or_default();
-    let sizes: &[u32] = match want.as_str() {
+/// The font for a `w` x `h` screen: `want` (16, 24 or 32), else 32 over 2000 pixels wide and 24 under;
+/// the next smaller one while the screen would have under 80 columns.
+fn font_for(w: u32, h: u32, want: &str) -> Result<psf::Font, String> {
+    let sizes: &[u32] = match want {
         "16" => &[16],
         "24" => &[24, 16],
         "32" => &[32, 24, 16],
@@ -1314,7 +1310,17 @@ fn ui_open() -> Result<Ui, String> {
             Err(e) => why = e,
         }
     }
-    let font = font.ok_or(why)?;
+    font.ok_or(why)
+}
+
+/// Maps the framebuffer and loads the font (font_for, with ais.conf's font_size) and the theme.
+fn ui_open() -> Result<Ui, String> {
+    let (w, h) = sys::fb_open().map_err(|e| match e {
+        -95 => "aisui: /dev/fb0 is not 32 bits per pixel".to_string(),
+        e => format!("aisui: /dev/fb0: error {e}"),
+    })?;
+    let want = vault::read_conf().and_then(|c| c.get("font_size").cloned()).unwrap_or_default();
+    let font = font_for(w, h, &want)?;
     let (theme, _, _) = ais::ui_theme();
     Ok(Ui { canvas: fb::Canvas::new(w, h, theme.bg), font, theme, stamp: theme_stamp(), last: None, ptr: None, sel: None, clip: String::new(), left: false, tz: ui_tz() })
 }
@@ -1494,6 +1500,35 @@ fn aisui() -> i32 {
             0
         }
         Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+/// `rsh --login`: draws the login page for PID 1 (login_io.rt). Each message on stdin is a whole page;
+/// it answers one byte when that page is on the screen, and ends when PID 1 closes its side. It never
+/// sees the access code, only how many characters are typed.
+fn login_main() -> i32 {
+    let th = theme::teal(); // the theme setting is in the locked vault
+    let mut screen: Option<(fb::Canvas, psf::Font)> = None;
+    let mut tz = String::new();
+    loop {
+        let Some(p) = sys::read_fd(0, login::MAX_MSG).ok().and_then(|m| login::decode(&m)) else { return 1 };
+        if screen.is_none() {
+            let Ok((w, h)) = sys::fb_open() else { return UI_CANNOT };
+            let Ok(f) = font_for(w, h, "") else { return UI_CANNOT };
+            screen = Some((fb::Canvas::new(w, h, th.bg), f));
+        }
+        let Some((c, f)) = screen.as_mut() else { return 1 };
+        // Only once the vault stays open: a file open in it would keep PID 1 from closing it.
+        if p.phase == login::Phase::Progress && tz.is_empty() { tz = ui_tz(); }
+        let clock = match net::clock_unset() {
+            true => String::new(),
+            false if tz.is_empty() => format!("{} UTC", ui_clock("")),
+            false => ui_clock(&tz),
+        };
+        login::paint(c, f, &th, &p, &clock);
+        // shortcut: the whole screen for every key; copy only the box if typing lags on the Surface.
+        let all = [(0, 0, c.w, c.h)];
+        if sys::fb_flush(&c.px, c.w, c.h, &all) != 0 || sys::tcp_write(0, b"k") != 0 { return 1; }
     }
 }
 
@@ -3503,6 +3538,9 @@ fn main() {
     if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--ui")).unwrap_or(false) {
         std::process::exit(aisui());
     }
+    if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--login")).unwrap_or(false) {
+        std::process::exit(login_main());
+    }
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.
     if std::process::id() != 1 && env::args().next().map(|a| a.rsplit('/').next() == Some("sleep")).unwrap_or(false) {
         std::process::exit(sleep_main());
@@ -3521,8 +3559,9 @@ fn main() {
         println!();
         println!("rsh: a Rattle shell running as PID 1. Try 'hello', 'help', or 'exit' to power off.");
     }
+    let mut page = login_io::Login::new();
     let session = if pid1 {
-        ais::boot(pid1)
+        ais::boot(pid1, &mut page)
     } else if pty {
         let conf = vault::read_conf().unwrap_or_default();
         ais::Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
@@ -3542,8 +3581,14 @@ fn main() {
         sh.journal.clean();
         vault::clean_temps(vault::ROOT);
     }
-    if pid1 && ui_wanted() {
-        if let Err(e) = ui_start(&mut sh.sup) { println!("rsh: {e}"); }
+    let ui = pid1 && ui_wanted();
+    // The login page's last picture stays until aisui draws; without aisui the text console comes back.
+    page.end(!ui);
+    if ui {
+        if let Err(e) = ui_start(&mut sh.sup) {
+            sys::tty1_graphics(false);
+            println!("rsh: {e}");
+        }
     }
     let stdin = io::stdin();
     let mut history: Vec<String> = if pid1 { load_history() } else { Vec::new() };

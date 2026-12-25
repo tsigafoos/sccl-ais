@@ -1,0 +1,121 @@
+//! PID 1's side of the login page (login.rt). PID 1 reads the keys and keeps the code; a short-lived
+//! process draws, and is told only what to show. It must answer every message within ANSWER_MS, else
+//! it is killed and tty1 goes back to text. All of this does nothing while no page is up.
+
+use std::fs;
+use std::io::{self, Write};
+use std::thread;
+use std::time::Duration;
+
+use crate::login::{encode, Field, Page, Phase, Press};
+use crate::sys;
+
+const ANSWER_MS: u32 = 3_000;
+/// How often the page is painted again while nothing is typed: the clock, and whether the drawing
+/// process still answers.
+const IDLE_MS: u32 = 5_000;
+
+pub struct Login {
+    /// (PID 1's end of the socket pair, the drawing process) while the page is up.
+    link: Option<(i32, i32)>,
+    page: Page,
+}
+
+impl Login {
+    pub fn new() -> Login {
+        Login { link: None, page: Page::new() }
+    }
+
+    pub fn shown(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// Puts the page up when PID 1's console is tty1, in front, and there is a framebuffer. Keys typed
+    /// ahead stay with the terminal, for whichever prompt comes.
+    pub fn open(&mut self) {
+        if !sys::stdin_vt() || sys::vt_active() != 1 || fs::metadata("/dev/fb0").is_err() || !sys::raw(true) {
+            return;
+        }
+        if sys::tty1_graphics(true) == 0 {
+            self.link = sys::login_spawn().ok();
+            if self.sync() {
+                // Keys typed ahead were echoed on the console under the page: take them off it.
+                print!("\x1b[2J\x1b[H");
+                let _ = io::stdout().flush();
+                return;
+            }
+        }
+        // Never came up. `sync` already cleaned up if it had started.
+        sys::raw(false);
+        sys::tty1_graphics(false);
+    }
+
+    /// Sends the page and waits until it is drawn. False when no page is up (any more).
+    fn sync(&mut self) -> bool {
+        let Some((fd, _)) = self.link else { return false };
+        if sys::tcp_write(fd, &encode(&self.page)) == 0 && !sys::tcp_read(fd, ANSWER_MS).is_empty() {
+            return true;
+        }
+        self.end(true);
+        false
+    }
+
+    /// Takes the drawing process away. With `text`, tty1 is a text console again; else the last
+    /// picture stays (aisui comes next).
+    pub fn end(&mut self, text: bool) {
+        let Some((fd, pid)) = self.link.take() else { return };
+        sys::close(fd);
+        sys::kill(pid, 9);
+        // It must not draw over what comes next; but never wait for good on a stuck one.
+        for _ in 0..50 {
+            if sys::waitpid(pid).is_some() { break; }
+            thread::sleep(Duration::from_millis(10));
+        }
+        sys::raw(false);
+        if text { sys::tty1_graphics(false); }
+    }
+
+    pub fn say(&mut self, phase: Phase) {
+        self.page.phase = phase;
+        if phase != Phase::Verifying { self.page.dots = 0; }
+        self.sync();
+    }
+
+    /// Progress line `step` (login::LABELS) now says `text`.
+    pub fn step(&mut self, step: usize, text: &str) {
+        self.page.step(step, text);
+        self.say(Phase::Progress);
+    }
+
+    /// The code typed on the page; None when there is no page (any more): ask at the text prompt.
+    pub fn ask(&mut self) -> Option<String> {
+        let mut field = Field::new();
+        loop {
+            self.page.dots = field.count().min(0xffff) as u16;
+            let up = self.sync();
+            let Some((fd, _)) = self.link.filter(|_| up) else { break };
+            match sys::wait2(0, &[fd], IDLE_MS) {
+                0 => continue,
+                1 => {}
+                // Only the drawing process: it ended.
+                _ => { self.end(true); break; }
+            }
+            // All the keys that wait, then one paint.
+            loop {
+                match sys::read_fd(0, 1).ok().and_then(|b| b.first().copied()) {
+                    Some(b) if field.key(b) == Press::Submit => {
+                        self.page.dots = field.count().min(0xffff) as u16;
+                        return Some(field.take());
+                    }
+                    Some(_) => {}
+                    None => { self.end(true); break; }
+                }
+                if sys::wait2(0, &[], 0) != 1 { break; }
+            }
+        }
+        // The code starts over at the text prompt: drop its other half too, if one is still unread.
+        if field.count() > 0 && sys::raw_flushed() { sys::raw(false); }
+        field.clear();
+        None
+    }
+}

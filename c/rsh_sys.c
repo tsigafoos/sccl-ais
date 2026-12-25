@@ -1341,6 +1341,48 @@ int32_t rsh_ui_spawn(uint32_t tty2) {
     die(126);
 }
 
+#define SYS_socketpair 53
+#define SOCK_SEQPACKET 5
+
+// Starts this program again as `aisui --login`, the process that draws the login page: stdin is its end
+// of a socket pair, stdout and stderr are /dev/null, and it has no terminal. out[0] gets PID 1's end
+// (close-on-exec). Gives the pid, or -errno; the caller collects it (rsh_waitpid).
+int32_t rsh_login_spawn(int32_t *out, size_t out_len) {
+    if (out_len < 1) return -22;
+    int sv[2] = {-1, -1};
+    long r = sc4(SYS_socketpair, 1 /* AF_UNIX */, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv);
+    if (r < 0) return (int32_t)r;
+    long pid = sc0(SYS_fork);
+    if (pid < 0) {
+        sc1(SYS_close, sv[0]);
+        sc1(SYS_close, sv[1]);
+        return (int32_t)pid;
+    }
+    if (pid == 0) {
+        reset_signals();
+        sc0(SYS_setsid);
+        long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_WRONLY | O_CLOEXEC, 0);
+        if (null < 0 || sc2(SYS_dup2, sv[1], 0) < 0 || sc2(SYS_dup2, null, 1) < 0 || sc2(SYS_dup2, null, 2) < 0) die(126);
+        char *argv[] = {"aisui", "--login", 0};
+        sc3(SYS_execve, "/bin/aisui", argv, ENVP);
+        sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
+        die(126);
+    }
+    sc1(SYS_close, sv[1]);
+    out[0] = sv[0];
+    return (int32_t)pid;
+}
+
+// KD_GRAPHICS (1) or KD_TEXT (0) on tty1, for the login page. The console stays in VT_AUTO mode, where
+// the kernel ignores Ctrl+Alt+Fn while it is in graphics mode. Gives 0, or -errno.
+int32_t rsh_tty1_graphics(uint32_t on) {
+    long t = sc4(SYS_openat, AT_FDCWD, "/dev/tty1", O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+    if (t < 0) return (int32_t)t;
+    long r = sc3(SYS_ioctl, t, KDSETMODE, on ? 1 : 0);
+    sc1(SYS_close, t);
+    return (int32_t)r;
+}
+
 // aisui itself ignores Ctrl+C and Ctrl+\ (SIGINT, SIGQUIT): it leads tty1's foreground group, so
 // they would end it along with the command it runs; that command gets them (its signals are reset
 // before exec).
