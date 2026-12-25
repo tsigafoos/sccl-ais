@@ -1647,7 +1647,7 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
         Some("model") => {
             let link = link::from_conf(&conf)?;
             let m = choose_model(&link)?;
-            set_conf("model", &m)?;
+            set_model(&m)?;
             link_verify()?;
         }
         Some("verify") => link_verify()?,
@@ -1659,7 +1659,7 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
         Some("forget") => {
             let id = args.get(2).copied().unwrap_or(get("provider").as_str()).to_string();
             let p = provider::get(&id).ok_or(format!("no provider named {id}"))?;
-            if link::forget_key(p.id) { println!("{} key removed from the vault.", p.name); } else { println!("No {} key was stored.", p.name); }
+            if link::forget_key(p.id)? { println!("{} key removed from the vault.", p.name); } else { println!("No {} key was stored.", p.name); }
         }
         Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | pair | setup | model | verify | import | forget")),
     }
@@ -1675,8 +1675,9 @@ fn report_import(r: Option<Result<(Vec<&'static str>, String), String>>) -> bool
             let conf = vault::read_conf().unwrap_or_default();
             if link::from_conf(&conf).is_err() {
                 if let Some(p) = ids.first().and_then(|i| provider::get(i)) {
-                    let _ = vault::update_conf(&[("provider", Some(p.id)), ("endpoint", Some(p.endpoint)), ("model", Some(p.model)), ("link_verified", None)]);
-                    if p.model.is_empty() { println!("Pick {}'s model with: ais link model", p.name); }
+                    if let Err(e) = vault::update_conf(&[("provider", Some(p.id)), ("endpoint", Some(p.endpoint)), ("model", Some(p.model)), ("link_verified", None)]) {
+                        println!("{} was not set as the provider: {e}. Run: ais link setup", p.name);
+                    } else if p.model.is_empty() { println!("Pick {}'s model with: ais link model", p.name); }
                 }
             }
             true
@@ -1686,11 +1687,15 @@ fn report_import(r: Option<Result<(Vec<&'static str>, String), String>>) -> bool
     }
 }
 
+/// Sets the link's model, not verified until `link_verify` has checked that the provider offers it.
+fn set_model(model: &str) -> Result<(), String> {
+    vault::update_conf(&[("model", Some(model)), ("link_verified", None)])
+}
+
 fn link_verify() -> Result<(), String> {
     let conf = vault::read_conf().ok_or("AIS is not configured")?;
     let link = link::from_conf(&conf)?;
     let what = link::verify(&link)?;
-    set_conf("link_verified", &local_now())?;
     println!("Intelligence link established: {what}. Your Agent is ready: ais ask WHAT YOU NEED");
     Ok(())
 }
@@ -1784,7 +1789,7 @@ fn link_setup(conf: &BTreeMap<String, String>) -> Result<(), String> {
     vault::update_conf(&[("provider", Some(p.id)), ("endpoint", Some(endpoint.as_str())), ("model", Some(model.as_str())), ("link_verified", None)])?;
     let link = link::Link { p, endpoint, model, key: link::key(p.id) };
     let m = choose_model(&link)?;
-    set_conf("model", &m)?;
+    set_model(&m)?;
     println!("Verifying the link...");
     link_verify()
 }
@@ -1969,7 +1974,7 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
         let link = link::Link { p: prov, endpoint: p.endpoint.clone(), model: prov.model.to_string(), key: link::key(prov.id) };
         choose_model(&link)?
     };
-    set_conf("model", &model)?;
+    set_model(&model)?;
     link_verify()
 }
 
