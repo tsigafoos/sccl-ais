@@ -95,7 +95,7 @@ rsh:/# exit
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 40 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
 | `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 44 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
-| `src/instrument.rt`: Instruments | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
+| `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
@@ -495,7 +495,7 @@ manifest, not code: it names commands rsh already has, and their policy class de
 | `system` | `mem`, `uptime` (load) and `ais net status` | 5 s | |
 | `explorer` | `ls -1` of the panel's folder (rsh's working folder when opened) | only on `r` | Enter opens a folder, or a file in Nano (not while Nano has unsaved changes); `u` goes up |
 | `data` | `ais sources` | only on `r` | `o`: `ais sources show NAME` of the selected line |
-| `mail` | `ais mail` | 60 s | `o`: `ais mail read N` of the selected line |
+| `mail` | `ais mail` | on `r` (a network fetch freezes the station while it runs) | `o`: `ais mail read N` of the selected line |
 | `events` | `ais papertrail --last 20` and `ais receipts --last 5` | 10 s | |
 | `assignments` | `ais mission list` (Reversible in the policy, so `r` asks `Approve?`) | only on `r` | |
 

@@ -121,7 +121,7 @@ fn every_builtin_parses_and_refreshes_only_what_reads() {
     let a = parse(BUILTIN.iter().find(|(n, _)| *n == "assignments").unwrap().1).unwrap();
     assert_eq!((a.refresh, policy::classify(&["ais", "mission", "list"], no, no)), (0, Class::Reversible));
     let r = |n: &str| parse(BUILTIN.iter().find(|(m, _)| *m == n).unwrap().1).unwrap().refresh;
-    assert_eq!((r("system"), r("explorer"), r("data"), r("mail"), r("events"), r("assignments")), (5, 0, 0, 60, 10, 0));
+    assert_eq!((r("system"), r("explorer"), r("data"), r("mail"), r("events"), r("assignments")), (5, 0, 0, 0, 10, 0));
 }
 
 #[test]
