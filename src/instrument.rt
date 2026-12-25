@@ -1,0 +1,305 @@
+//! Instruments: what a station panel other than Agent, Nano and Terminal shows. AIS compiles
+//! everything in and has no interpreter, so an instrument is a manifest, not code: it names commands
+//! that already exist, and their policy class decides what they may do (`policy::auto_ok`): a command
+//! above Observe runs only with Control's yes, and auto-refresh runs only Observe commands.
+//! Pure: parses and checks manifest text, which is untrusted (the Agent will write manifests).
+//!
+//! ```text
+//! name: inbox                    1 to 32 of a-z, 0-9 and -
+//! version: 1
+//! title: Mail
+//! about: Newest mail in INBOX    (optional)
+//! run: ais mail                  fills the panel; several `run` lines show one after the other
+//! refresh: 60                    seconds; 0: only on `r`; 2 at least; 30 when left out
+//! key o: ais mail read {line:1}  {line:N}: the Nth word of the selected output line
+//! ```
+
+/// The most manifest text `parse` reads.
+pub const MAX_TEXT: usize = 16 * 1024;
+/// The most commands (`run` and `key` lines together) in one manifest.
+pub const MAX_COMMANDS: usize = 8;
+pub const DEFAULT_REFRESH: u32 = 30;
+pub const MIN_REFRESH: u32 = 2;
+pub const MAX_REFRESH: u32 = 86_400;
+const MAX_NAME: usize = 32;
+const MAX_TITLE: usize = 64;
+const MAX_ABOUT: usize = 200;
+
+/// The commands an instrument runs without asking (on its own, or on a key), when they are also
+/// Observe (`policy::auto_ok`): ones that only read and change nothing, not even rsh's folder
+/// (`cd`) or a file's time (`touch`). Each is a command's first words.
+pub const QUIET: &[&str] = &[
+    "mem", "uptime", "ps", "health", "ls", "cat", "find", "pwd", "ais net status", "ais mail", "ais papertrail",
+    "ais receipts", "ais sources", "ais status", "ais sitrep", "ais orient", "ais instruments",
+];
+
+#[derive(Debug, PartialEq)]
+pub struct Manifest {
+    pub name: String,
+    pub version: u32,
+    pub title: String,
+    pub about: String,
+    pub run: Vec<String>,
+    pub refresh: u32,
+    pub keys: Vec<(char, String)>,
+}
+
+/// `[a-z0-9-]{1,32}`.
+#[never_panics]
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_NAME && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Whether `words` starts with a QUIET command.
+#[never_panics]
+pub fn quiet(words: &[&str]) -> bool {
+    for q in QUIET.iter() {
+        let mut ok = true;
+        let mut i = 0usize;
+        for w in q.split(' ') {
+            match words.get(i) {
+                Some(x) if *x == w => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// The characters `mime::shown` hides: control characters, zero-width and bidi controls, BOM.
+#[never_panics]
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Whether `s` holds shell syntax that AIS does not run from an instrument: `;` `|` `&` `$` or a backquote.
+#[never_panics]
+fn shell_char(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, ';' | '|' | '&' | '$' | '`'))
+}
+
+/// The N of a `{line:N}` (N 1 to 99) at the start of `s`, and the placeholder's length in bytes.
+#[never_panics]
+fn placeholder(s: &str) -> Option<(usize, usize)> {
+    let rest = match s.strip_prefix("{line:") {
+        Some(r) => r,
+        None => return None,
+    };
+    let end = match rest.find('}') {
+        Some(e) => e,
+        None => return None,
+    };
+    let digits = rest.get(..end).unwrap_or("");
+    if digits.is_empty() || digits.len() > 2 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    match digits.parse::<usize>() {
+        Ok(n) if n > 0 => Some((n, end.saturating_add(7))),
+        _ => None,
+    }
+}
+
+/// A `run` (`key` false) or `key` command: not empty, no shell syntax, braces only as `{line:N}`,
+/// and those only in a key's action.
+#[never_panics]
+fn check_command(cmd: &str, key: bool) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Err("an empty command".to_string());
+    }
+    if shell_char(cmd) {
+        return Err("a command may not hold ; | & $ or a backquote".to_string());
+    }
+    let mut rest = cmd;
+    while let Some(i) = rest.find('{') {
+        let tail = rest.get(i..).unwrap_or("");
+        match placeholder(tail) {
+            Some((_, len)) if key => rest = tail.get(len..).unwrap_or(""),
+            Some(_) => return Err("{line:N} is only for key actions".to_string()),
+            None => return Err("only {line:N} (N 1 to 99) may be in braces".to_string()),
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn twice(n: usize, key: &str) -> String {
+    format!("line {n}: `{key}` is given twice")
+}
+
+/// A manifest from its text, checked strictly: at most MAX_TEXT bytes and MAX_COMMANDS commands, no
+/// control or invisible characters (those `mime::shown` hides), a valid name, a title of at most 64
+/// and an about of at most 200 characters; an unknown key, a bad value or a key given twice is an error
+/// naming the line. `#` lines and blank lines are skipped.
+#[never_panics]
+pub fn parse(text: &str) -> Result<Manifest, String> {
+    if text.len() > MAX_TEXT {
+        return Err(format!("over 16 KiB ({} bytes)", text.len()));
+    }
+    let mut name: Option<String> = None;
+    let mut version: Option<u32> = None;
+    let mut title: Option<String> = None;
+    let mut about: Option<String> = None;
+    let mut refresh: Option<u32> = None;
+    let mut run: Vec<String> = Vec::new();
+    let mut keys: Vec<(char, String)> = Vec::new();
+    let mut n = 0usize;
+    for raw in text.split('\n') {
+        n = n.saturating_add(1);
+        if raw.chars().any(hidden) {
+            return Err(format!("line {n}: a control or invisible character"));
+        }
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let colon = match line.find(':') {
+            Some(c) => c,
+            None => return Err(format!("line {n}: not `key: value`")),
+        };
+        let key = line.get(..colon).unwrap_or("").trim();
+        let val = line.get(colon.saturating_add(1)..).unwrap_or("").trim();
+        match key {
+            "name" => {
+                if name.is_some() {
+                    return Err(twice(n, key));
+                }
+                if !valid_name(val) {
+                    return Err(format!("line {n}: a name is 1 to 32 of a-z, 0-9 and -"));
+                }
+                name = Some(val.to_string());
+            }
+            "version" => {
+                if version.is_some() {
+                    return Err(twice(n, key));
+                }
+                if val != "1" {
+                    return Err(format!("line {n}: version must be 1"));
+                }
+                version = Some(1);
+            }
+            "title" => {
+                if title.is_some() {
+                    return Err(twice(n, key));
+                }
+                if val.is_empty() || val.chars().count() > MAX_TITLE {
+                    return Err(format!("line {n}: a title is 1 to 64 characters"));
+                }
+                title = Some(val.to_string());
+            }
+            "about" => {
+                if about.is_some() {
+                    return Err(twice(n, key));
+                }
+                if val.chars().count() > MAX_ABOUT {
+                    return Err(format!("line {n}: about is at most 200 characters"));
+                }
+                about = Some(val.to_string());
+            }
+            "refresh" => {
+                if refresh.is_some() {
+                    return Err(twice(n, key));
+                }
+                match val.parse::<u32>() {
+                    Ok(s) if s == 0 || (s >= MIN_REFRESH && s <= MAX_REFRESH) => refresh = Some(s),
+                    _ => return Err(format!("line {n}: refresh is 0 (only on r) or 2 to 86400 seconds")),
+                }
+            }
+            "run" => {
+                if let Err(e) = check_command(val, false) {
+                    return Err(format!("line {n}: {e}"));
+                }
+                run.push(val.to_string());
+            }
+            _ => {
+                let k = match key.strip_prefix("key ") {
+                    Some(k) => k,
+                    None => return Err(format!("line {n}: unknown key `{key}`")),
+                };
+                let mut cs = k.chars();
+                let c = match (cs.next(), cs.next()) {
+                    (Some(c), None) if !c.is_whitespace() => c,
+                    _ => return Err(format!("line {n}: a key is one character: `key o: COMMAND`")),
+                };
+                if keys.iter().any(|(d, _)| *d == c) {
+                    return Err(twice(n, key));
+                }
+                if let Err(e) = check_command(val, true) {
+                    return Err(format!("line {n}: {e}"));
+                }
+                keys.push((c, val.to_string()));
+            }
+        }
+        if run.len().saturating_add(keys.len()) > MAX_COMMANDS {
+            return Err(format!("line {n}: at most {MAX_COMMANDS} commands (run and key lines)"));
+        }
+    }
+    let name = match name {
+        Some(v) => v,
+        None => return Err("no `name:` line".to_string()),
+    };
+    let version = match version {
+        Some(v) => v,
+        None => return Err("no `version:` line".to_string()),
+    };
+    let title = match title {
+        Some(v) => v,
+        None => return Err("no `title:` line".to_string()),
+    };
+    if run.is_empty() {
+        return Err("no `run:` line".to_string());
+    }
+    let about = match about {
+        Some(v) => v,
+        None => String::new(),
+    };
+    let refresh = match refresh {
+        Some(v) => v,
+        None => DEFAULT_REFRESH,
+    };
+    Ok(Manifest { name, version, title, about, run, refresh, keys })
+}
+
+/// `template` with each `{line:N}` replaced by the Nth word of `line`. None when a word is missing
+/// or holds `;` `|` `&` `$` or a backquote, or a brace is not a `{line:N}`.
+#[never_panics]
+pub fn fill(template: &str, line: &str) -> Option<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(rest.get(..i).unwrap_or(""));
+        let tail = rest.get(i..).unwrap_or("");
+        let (n, len) = match placeholder(tail) {
+            Some(p) => p,
+            None => return None,
+        };
+        let w = match words.get(n.saturating_sub(1)) {
+            Some(w) => *w,
+            None => return None,
+        };
+        if shell_char(w) {
+            return None;
+        }
+        out.push_str(w);
+        rest = tail.get(len..).unwrap_or("");
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The built-in instruments, (name, manifest text), over commands AIS already has.
+pub const BUILTIN: &[(&str, &str)] = &[
+    ("system", "name: system\nversion: 1\ntitle: System\nabout: Memory, load and network\nrun: mem\nrun: uptime\nrun: ais net status\nrefresh: 5\n"),
+    ("explorer", "name: explorer\nversion: 1\ntitle: Explorer\nabout: A folder: Enter opens a folder or a file in Nano, u goes up\nrun: ls -1\nrefresh: 0\n"),
+    ("data", "name: data\nversion: 1\ntitle: Data\nabout: Source files in the vault\nrun: ais sources\nrefresh: 0\nkey o: ais sources show {line:1}\n"),
+    ("mail", "name: mail\nversion: 1\ntitle: Mail\nabout: Newest mail in INBOX\nrun: ais mail\nrefresh: 0\nkey o: ais mail read {line:1}\n"),
+    ("events", "name: events\nversion: 1\ntitle: Events\nabout: The papertrail and deliveries\nrun: ais papertrail --last 20\nrun: ais receipts --last 5\nrefresh: 10\n"),
+    ("assignments", "name: assignments\nversion: 1\ntitle: Assignments\nabout: Missions\nrun: ais mission list\nrefresh: 0\n"),
+];

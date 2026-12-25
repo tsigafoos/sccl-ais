@@ -1,5 +1,7 @@
 #[path = "../src/editor.rt"]
 mod editor;
+#[path = "../src/instrument.rt"]
+mod instrument;
 #[path = "../src/station.rt"]
 mod station;
 use editor::Key;
@@ -101,6 +103,99 @@ fn too_small_screen_has_no_panels() {
 }
 
 #[test]
+fn instruments_split_right_or_down() {
+    let mut l = Layout::first_run();
+    assert_eq!(l.open_inst("system", false), Ok(Slot::Inst(0)));
+    assert_eq!(rects(&l, 100, 31), vec![(Slot::Agent, r(0, 0, 40, 30)), (Slot::Inst(0), r(40, 0, 60, 30))]);
+    l.open_inst("mail", true).unwrap();
+    assert_eq!(rects(&l, 100, 31), vec![
+        (Slot::Agent, r(0, 0, 40, 30)),
+        (Slot::Inst(0), r(40, 0, 60, 15)),
+        (Slot::Inst(1), r(40, 15, 60, 15)),
+    ]);
+    l.open = [true, true, true];
+    assert_eq!(l.open_inst("data", false), Ok(Slot::Inst(2)));
+    assert_eq!(rects(&l, 100, 31), vec![
+        (Slot::Agent, r(0, 0, 40, 30)),
+        (Slot::Nano, r(40, 0, 20, 18)),
+        (Slot::Terminal, r(40, 18, 20, 12)),
+        (Slot::Inst(0), r(60, 0, 20, 15)),
+        (Slot::Inst(1), r(60, 15, 20, 15)),
+        (Slot::Inst(2), r(80, 0, 20, 30)),
+    ]);
+    // Six panels at most.
+    assert_eq!(l.count(), 6);
+    assert!(l.open_inst("events", false).unwrap_err().contains("at most 6 panels"));
+    l.open[2] = false;
+    l.open_inst("events", false).unwrap();
+    assert!(l.open(Slot::Terminal).is_err());
+    assert_eq!(l.open(Slot::Nano), Ok(())); // already open: focused
+    assert_eq!(l.focus, Slot::Nano);
+    // A down split with only the Agent open goes under the Agent.
+    let mut l = Layout::first_run();
+    l.open_inst("events", true).unwrap();
+    assert_eq!(rects(&l, 100, 31), vec![(Slot::Agent, r(0, 0, 100, 15)), (Slot::Inst(0), r(0, 15, 100, 15))]);
+}
+
+#[test]
+fn closing_an_instrument_moves_the_later_ones_up() {
+    let mut l = Layout::first_run();
+    for n in ["a", "b", "c"] { l.open_inst(n, false).unwrap(); }
+    l.max = Some(Slot::Inst(2));
+    l.focus = Slot::Inst(1);
+    apply(&mut l, &Cmd::Close);
+    assert_eq!(l.insts, vec![("a".to_string(), false), ("c".to_string(), false)]);
+    assert_eq!((l.max, l.focus), (Some(Slot::Inst(1)), Slot::Inst(1)));
+    apply(&mut l, &Cmd::Close);
+    assert_eq!((l.max, l.focus), (None, Slot::Agent));
+    // Focus cycles through instruments after the Terminal.
+    l.open = [true, false, true];
+    apply(&mut l, &Cmd::FocusNext);
+    assert_eq!(l.focus, Slot::Terminal);
+    apply(&mut l, &Cmd::FocusNext);
+    assert_eq!(l.focus, Slot::Inst(0));
+    apply(&mut l, &Cmd::FocusNext);
+    assert_eq!(l.focus, Slot::Agent);
+    l.remove_inst(7); // no such panel: nothing
+    assert_eq!(l.insts.len(), 1);
+}
+
+#[test]
+fn instruments_are_saved_and_restored() {
+    let mut l = Layout::first_run();
+    l.open_inst("system", false).unwrap();
+    l.open_inst("mail", true).unwrap();
+    l.max = Some(Slot::Inst(1));
+    let text = l.to_conf();
+    assert!(text.contains("max=instrument:1\nfile=\ninstruments=system,mail down\n"), "{text}");
+    let back = Layout::from_conf(&text);
+    assert_eq!((back.insts.clone(), back.max, back.focus), (l.insts.clone(), Some(Slot::Inst(1)), Slot::Inst(1)));
+    // Bad names are dropped, a maximized instrument must be open, six panels at most.
+    let l = Layout::from_conf("open=agent,nano,terminal\ninstruments=a,Bad,b c,x;y, c down ,d,e,f\nmax=instrument:9\n");
+    assert_eq!(l.insts, vec![("a".to_string(), false), ("b".to_string(), false), ("c".to_string(), true)]);
+    assert_eq!(l.max, None);
+    assert_eq!(Layout::from_conf("max=instrument:x\n").max, None);
+}
+
+#[test]
+fn picked_keeps_the_selection_in_view() {
+    let mut sc = Scroll::new();
+    assert!(picked(&sc, 0, 20, 5).is_empty());
+    for i in 0..10 { sc.push(&format!("line {i}")); }
+    assert_eq!(picked(&sc, 0, 20, 3), vec!["> line 0", "  line 1", "  line 2"]);
+    assert_eq!(picked(&sc, 7, 20, 3), vec!["  line 5", "  line 6", "> line 7"]);
+    assert_eq!(picked(&sc, 99, 20, 2), vec!["  line 8", "> line 9"]); // past the end: the last
+    // Long lines wrap with continuations under the text.
+    let mut sc = Scroll::new();
+    sc.push("abcdefghij\nk");
+    assert_eq!(picked(&sc, 1, 6, 4), vec!["  abcd", "  efgh", "  ij", "> k"]);
+    assert_eq!(picked(&sc, 0, 6, 2), vec!["> abcd", "  efgh"]);
+    assert!(picked(&sc, 0, 2, 2).is_empty());
+    assert_eq!(sc.line(1), Some("k"));
+    assert_eq!(sc.line(2), None);
+}
+
+#[test]
 fn rects_tile_the_screen() {
     for (sx, sy) in [(20, 20), (40, 60), (80, 80), (35, 45)] {
         for (cols, rows) in [(40u16, 12u16), (80, 25), (213, 61), (65535, 65535)] {
@@ -156,7 +251,7 @@ fn conf_bad_values() {
 fn command_mapping() {
     assert!(matches!(command(Key::Ctrl('o')), Cmd::FocusNext));
     assert!(matches!(command(Key::Ctrl('w')), Cmd::Close));
-    assert!(matches!(command(Key::Ctrl('p')), Cmd::OpenAll));
+    assert!(matches!(command(Key::Ctrl('p')), Cmd::Open));
     assert!(matches!(command(Key::Ctrl('x')), Cmd::Maximize));
     assert!(matches!(command(Key::Ctrl('→')), Cmd::Wider));
     assert!(matches!(command(Key::Ctrl('←')), Cmd::Narrower));
@@ -174,7 +269,7 @@ fn focus_cycles_open_panels() {
     let mut l = Layout::first_run();
     apply(&mut l, &Cmd::FocusNext);
     assert_eq!(l.focus, Slot::Agent); // alone
-    apply(&mut l, &Cmd::OpenAll);
+    l.open = [true, true, true];
     apply(&mut l, &Cmd::FocusNext);
     assert_eq!(l.focus, Slot::Nano);
     apply(&mut l, &Cmd::FocusNext);
@@ -202,8 +297,8 @@ fn close_and_maximize() {
     apply(&mut l, &Cmd::Maximize);
     assert_eq!(l.max, None);
     apply(&mut l, &Cmd::Maximize);
-    apply(&mut l, &Cmd::OpenAll);
-    assert_eq!((l.open, l.max), ([true, true, true], None));
+    assert_eq!(l.open(Slot::Terminal), Ok(()));
+    assert_eq!((l.open, l.max, l.focus), ([true, true, true], None, Slot::Terminal));
 }
 
 #[test]
@@ -237,7 +332,12 @@ fn scroll_caps_lines_and_bytes() {
     for i in 0..2500 { s.push(&format!("line {i}")); }
     assert_eq!(s.len(), MAX_LINES);
     assert_eq!(s.tail(1), vec!["line 2499"]);
-    assert_eq!(s.tail(MAX_LINES).first().map(|x| x.as_str()), Some("line 500"));
+    // The oldest lines make way for a note saying so.
+    assert_eq!(s.tail(MAX_LINES).first().map(|x| x.as_str()), Some(DROPPED));
+    assert_eq!(s.tail(MAX_LINES).get(1).map(|x| x.as_str()), Some("line 501"));
+    assert_eq!(s.line(0), Some(DROPPED));
+    s.push("one more");
+    assert_eq!((s.len(), s.line(0), s.line(1)), (MAX_LINES, Some(DROPPED), Some("line 502"))); // one note only
     // One huge push: linear, still capped.
     let big = "x\n".repeat(1_000_000);
     s.push(&big);
@@ -247,11 +347,14 @@ fn scroll_caps_lines_and_bytes() {
     let long = "y".repeat(2047);
     for _ in 0..1000 { b.push(&long); }
     assert!(b.bytes() <= MAX_BYTES, "{}", b.bytes());
-    assert_eq!(b.len(), MAX_BYTES / 2048);
+    assert_eq!(b.len(), MAX_BYTES / 2048); // the note and 511 lines
+    assert_eq!(b.line(0), Some(DROPPED));
     // A line longer than the cap is cut.
     let mut c = Scroll::new();
     c.push(&"z".repeat(3 * 1024 * 1024));
     assert_eq!(c.len(), 1);
+    c.push(&"w".repeat(3 * 1024 * 1024));
+    assert!(c.len() == 2 && c.line(0) == Some(DROPPED) && c.line(1).unwrap().starts_with('w') && c.bytes() <= MAX_BYTES);
     assert!(c.bytes() <= MAX_BYTES);
 }
 

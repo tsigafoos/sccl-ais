@@ -9,6 +9,7 @@ mod sys {
 #[path = "../src/conf.rt"] mod conf;
 #[path = "../src/vault.rt"] mod vault;
 #[path = "../src/editor.rt"] mod editor;
+#[path = "../src/instrument.rt"] mod instrument;
 #[path = "../src/station.rt"] mod station;
 #[path = "../src/station_io.rt"] mod station_io;
 use station::{Layout, Slot};

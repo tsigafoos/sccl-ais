@@ -82,6 +82,7 @@ const OBSERVE: &[&str] = &[
 const AIS_OBSERVE: &[&str] = &[
     "status", "orient", "whoami", "controller", "sphere", "standing-orders", "clearance", "quartermaster",
     "skills", "papertrail", "discretion", "sitrep", "inspect", "transform", "query", "join", "diff", "trace",
+    "instruments",
 ];
 
 /// The class of `words`. `exists(path)` answers whether a path exists; `installed(name)`
@@ -160,6 +161,12 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
         c if installed(c) => Class::Irreversible,
         _ => Class::Unknown,
     }
+}
+
+/// Whether an instrument (instrument.rt) may run a command of `class` without asking: auto-refresh,
+/// or a key action with no `Approve?`. Observe only.
+pub fn auto_ok(class: Class) -> bool {
+    matches!(class, Class::Observe)
 }
 
 /// The disposition for an action of class `class`. First matching rule wins (spec section 4).
