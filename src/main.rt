@@ -1505,8 +1505,10 @@ fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16), held: bool) {
     let drag = st.drag;
     if !held { st.drag = None; }
     if let Some((border, _)) = drag {
-        if going || (xs, ys) != (xe, ye) {
-            st.layout.drag(border, xe, ye, cols, rows);
+        let moved = (xs, ys) != (xe, ye);
+        if going || moved { st.layout.drag(border, xe, ye, cols, rows); }
+        // Only let go where it began is it a click, which focuses below.
+        if held || moved {
             u.sel = None;
             return;
         }
@@ -3770,8 +3772,9 @@ fn main() {
                 let mut next = || key_or_mouse(&mut mice, sup.as_deref_mut());
                 let mut out = |s: &str| { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); };
                 // Keep 3 blank lines under the prompt: at the bottom row this scrolls up, elsewhere it is a no-op.
-                out("\r\n\r\n\r\n\x1b[3A");
-                lineedit::read_line(&prompt, sys::columns(), &mut history, &mut next, &mut out, &mut || { let _ = sys::console_paste(); })
+                // Not in a short Terminal window, where they would push the last output out of view.
+                if sys::rows() >= 12 { out("\r\n\r\n\r\n\x1b[3A"); }
+                lineedit::read_line(&prompt, &sys::columns, &mut history, &mut next, &mut out, &mut || { let _ = sys::console_paste(); })
             };
             sys::raw(false);
             match read {
