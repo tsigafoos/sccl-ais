@@ -40,6 +40,8 @@ mod net;
 mod p256;
 mod pair;
 mod policy;
+mod role;
+mod verdict;
 mod provider;
 mod qr;
 mod join;
@@ -489,7 +491,7 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("help", "help", "text", "none"),
@@ -1028,6 +1030,8 @@ struct Station {
     asking: Option<(station::Slot, String, String, String)>,
     /// The instrument panels, in the order of `layout.insts`.
     insts: Vec<Inst>,
+    /// The Agent's role for the status bar ("" for none): it changes only at the prompt.
+    agent_role: String,
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
@@ -1098,6 +1102,7 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         talk: None,
         asking: None,
         insts,
+        agent_role: ais::role_name(),
     };
     // Restored instruments fill now; on their own, so only Observe commands run.
     for i in 0..st.insts.len() {
@@ -1241,7 +1246,7 @@ fn station_draw(st: &mut Station) {
         }
         None => match &st.msg {
             Some(m) => format!(" {m}"),
-            None => station::status_bar("Controller", st.layout.focus, cols),
+            None => station::status_bar("Controller", &st.agent_role, st.layout.focus, cols),
         },
     };
     let mut frame = station::compose(&panels, &status, cols, rows);
@@ -1341,6 +1346,8 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             editor::Key::Enter => {
                 let line = std::mem::take(&mut st.term_in);
                 terminal_run(sh, st, m, line.trim());
+                // A command may have changed the Agent's role (ais mission resume, say).
+                st.agent_role = ais::role_name();
             }
             _ => {}
         },
@@ -1375,6 +1382,7 @@ fn agent_send(sh: &mut Shell, st: &mut Station, m: &mut Mice, text: &str) {
     station_draw(st);
     let r = talk_turns(sh, &mut t, &mut Say::Panel(st, m, station::Slot::Agent));
     st.working = None;
+    st.agent_role = ais::role_name();
     agent_log(sh, text, if r.is_ok() { 0 } else { 1 });
     match r {
         Ok(true) => st.talk = Some(t),
@@ -1597,7 +1605,8 @@ fn inst_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, slot: station::Slot,
         if auto {
             return format!("not run on its own: {} is not one of the commands an instrument runs without asking; r runs it, with Approve?", words.join(" "));
         }
-        let (d, report) = ais::discretion(words);
+        // Control's own action: the Agent's role does not limit it.
+        let (d, report) = ais::discretion_for(words, false);
         let mut say = Say::Panel(st, m, slot);
         say.report(&report);
         let d = if d == policy::Disposition::Proceed { policy::Disposition::Escalate } else { d };
@@ -2164,7 +2173,7 @@ fn gate(d: policy::Disposition, words: &[&str], report: &str, say: &mut Say, act
                 return Err("denied by Control".to_string());
             }
             // Conditions may have changed while Control was deciding (standdown, a new file): ask again.
-            match ais::discretion(words).0 {
+            match ais::discretion_for(words, actor != "controller").0 {
                 policy::Disposition::Proceed | policy::Disposition::Escalate => Ok("ESCALATE/approved"),
                 again => {
                     ais::log(actor, words, &format!("ESCALATE/approved/{}", again.name()), "-");
@@ -2270,6 +2279,13 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
             ais::log("agent", words, "REFUSED-SECRET", "-");
             return ("That undo touches the Controller's secrets, which are never yours. Do not try another way; report back.".to_string(), true);
         }
+        // Nor undo a change to a role or a mission (Control's), or outside its role's paths.
+        let paths = ais::active_role().map(|r| r.paths).unwrap_or_default();
+        if words.get(1) != Some(&"--list") && shown.iter().any(|(_, c)| undo::names(c, |p| role::guarded(&undo::resolve(p), &paths))) {
+            say.line("Not carried out: that undo changes a role, a mission or a path outside your role.");
+            ais::log("agent", words, "REFUSED-ROLE", "-");
+            return ("That undo changes a role, a mission or a path outside your role's paths, which are Control's. Do not try another way; report back.".to_string(), true);
+        }
     }
     if interactive(words) {
         let why = no_edit(words);
@@ -2362,6 +2378,7 @@ history:  why [PATH] (change journal)
 agent:    ais orient | whoami | controller | sphere | standing-orders | clearance | quartermaster | skills
           ais mission new NAME --objective TEXT | ais mission status | list | ais debrief --outcome T --lessons T
           ais papertrail [--last N] | ais discretion CMD.. (what the gate would decide, without running)
+          ais role (your role and its limits; only Control changes it)
 data:     ais inspect FILE [--json] | ais transform FILE [options] (preview) | ais transform FILE .. --out PATH
           ais query FILE [--where EXPR].. [--select A,B] [--group-by A] [--agg count,sum:COL,avg:COL,min:COL,max:COL] [--sort COL[:desc]] [--limit N] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md]
           ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key, exactly; read-only)
@@ -2569,7 +2586,14 @@ fn talk_open(task: &str) -> Result<Talk, String> {
     let model = link.model.clone();
     let name = conf.get("agent").cloned().unwrap_or_else(|| "Agent".to_string());
     let orders = fs::read_to_string(format!("{}/orders.md", vault::ROOT)).unwrap_or_default();
-    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &skills::briefing(&ais::skill_list()), &ais::local_now());
+    // A role adds its purpose, orders and limits, and briefs only its own skills.
+    let agent_role = ais::active_role();
+    let orders = match &agent_role {
+        Some(r) => format!("{orders}{}", role::orders(r)),
+        None => orders,
+    };
+    let briefed = skills::briefing(&role::skills_for(agent_role.as_ref(), &ais::skill_list()));
+    let system = agent::system_prompt(&conf, &orders, AGENT_COMMANDS, &briefed, &ais::local_now());
     let convo = agent::Conversation::on(link.p.wire, link.p.id, &model, &system, task);
     Ok(Talk { link, model, name, convo, usage: agent::Usage::default() })
 }
@@ -2640,7 +2664,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
             println!("agent:    ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster");
             println!("          ais skills [--search W] | --restock | install PATH|--stick [--replace] | remove NAME");
-            println!("          ais mission new NAME --objective TEXT | status | list | resume ID | abort");
+            println!("          ais mission new NAME --objective TEXT [--role NAME] | status | list | resume ID | abort  (resume takes on the mission's role)");
             println!("          ais debrief [--outcome T] [--lessons T]   ais papertrail [--last N]");
             println!("          ais inspect FILE [--json] [--locale dot|comma] [--dates dmy|mdy] [--private COLS] [--rows N]");
             println!("          ais transform FILE [--recipe PATH] [--dates ..] [--locale ..] [--drop COLS] [--rename a:b] [--na keep]  (preview)");
@@ -2649,6 +2673,8 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key; --left keeps unmatched A rows; read-only)");
             println!("          ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates ..] [--locale ..] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (added, removed, changed per field; exact difference and %, 2 places half-even; read-only)");
             println!("          ais sources | show NAME | add NAME FILE  (versioned source files in /vault/sources; NAME@N or NAME@latest is a FILE for inspect, transform, query, join, diff)");
+            println!("          ais orders [edit]  (autonomy, communication style, escalation: the most the Agent may do; edit asks screen 09 again, journaled)");
+            println!("          ais role | list | show NAME | use NAME | clear  (the Agent's role: skills, orders and limits that only narrow; use and clear are the Controller's)");
             println!("          ais instruments  (the station's instruments: built-in and /vault/instruments/NAME.ais-instrument, with any error)");
             println!("          ais trace VALUE  (where VALUE in a delivered output came from: source row and cells, recipe, steps; read-only)");
             println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");
@@ -2769,6 +2795,9 @@ fn main() {
             (Some(a), Some(s)) => format!("{a}@{s}"),
             _ => "rsh".to_string(),
         };
+        // The Agent's role heads the prompt, so Control always sees it.
+        let r = if sh.ais.agent.is_some() { ais::role_name() } else { String::new() };
+        let who = if r.is_empty() { who } else { format!("({r}) {who}") };
         let prompt = if status == 0 { format!("{who}:{dir}# ") } else { format!("[{status}] {who}:{dir}# ") };
 
         let mut line = String::new();

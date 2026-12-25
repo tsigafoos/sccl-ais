@@ -1,0 +1,595 @@
+//! Agent roles: an operational role the Agent takes on (developer, author, accountant, IT support,
+//! or one of Control's own). A role supplies the skills, standing orders and limits for the job, and
+//! can only narrow what the Agent may do, never widen it: `narrow` takes the policy's decision and
+//! gives back the same or a stricter one. Changing the role is Control's alone (`ais role use`).
+//! Pure: parses and checks manifest text, which is untrusted (the Agent may draft roles one day).
+//!
+//! ```text
+//! name: accountant               1 to 32 of a-z, 0-9 and -; the file is /vault/roles/NAME.ais-role
+//! version: 1
+//! title: Accountant              1 to 64 characters
+//! purpose: Books and invoices    1 to 200 characters
+//! skills: data-cleanup, verify   (optional) only these skills are in the briefing; at most 32
+//! procedure: Always ais diff ..  (repeatable) a standing order for the role, at most 500 characters
+//! max: reversible                observe (left out), reversible or overwrite: above it, Control is asked
+//! paths: /vault/books, /vault/x  (optional) a path outside these is asked about; at most 64
+//! mail-to: @example.com, a@b.org (optional) `ais mail send` to anyone else is refused
+//! exit: the books balance        (optional) when the job is done
+//! ```
+
+use crate::verdict::{Class, Disposition};
+
+/// The most manifest text `parse` reads.
+pub const MAX_TEXT: usize = 16 * 1024;
+const MAX_NAME: usize = 32;
+const MAX_TITLE: usize = 64;
+const MAX_PURPOSE: usize = 200;
+const MAX_EXIT: usize = 200;
+const MAX_PROCEDURE: usize = 500;
+const MAX_SKILLS: usize = 32;
+const MAX_PATHS: usize = 64;
+const MAX_MAIL_TO: usize = 64;
+const MAX_SKILL_NAME: usize = 64;
+/// Where roles live; writing there is Irreversible for the Agent (`protected`).
+pub const DIR: &str = "/vault/roles";
+/// Where missions live: a mission's `role` is taken on at resume, so writing there is protected too.
+pub const MISSIONS: &str = "/vault/missions";
+
+#[derive(Debug, PartialEq)]
+pub struct Role {
+    pub name: String,
+    pub title: String,
+    pub purpose: String,
+    pub skills: Vec<String>,
+    pub procedures: Vec<String>,
+    pub max: Class,
+    pub paths: Vec<String>,
+    pub mail_to: Vec<String>,
+    pub exit: String,
+}
+
+/// `[a-z0-9-]{1,32}`.
+#[never_panics]
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_NAME && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A skill's name as skills.rt allows it: 1 to 64 of a-z, 0-9 and -, not starting with -.
+#[never_panics]
+fn skill_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_SKILL_NAME && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Control characters, and the invisible format (Cf) and bidi characters text could hide behind.
+#[never_panics]
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{180E}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
+#[never_panics]
+fn twice(n: usize, key: &str) -> String {
+    format!("line {n}: `{key}` is given twice")
+}
+
+/// The comma-separated items of `val`, trimmed; Err when one is empty.
+#[never_panics]
+fn items(val: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in val.split(',') {
+        let t = i.trim();
+        if t.is_empty() {
+            return Err("an empty item in the list".to_string());
+        }
+        out.push(t.to_string());
+    }
+    Ok(out)
+}
+
+/// An absolute path with no empty, `.` or `..` part, without a trailing `/` (but `/` itself).
+#[never_panics]
+fn clean_path(p: &str) -> Option<String> {
+    if !p.starts_with('/') {
+        return None;
+    }
+    if p == "/" {
+        return Some(p.to_string());
+    }
+    let t = match p.strip_suffix('/') {
+        Some(t) => t,
+        None => p,
+    };
+    for (i, part) in t.split('/').enumerate() {
+        if i > 0 && (part.is_empty() || part == "." || part == "..") {
+            return None;
+        }
+    }
+    Some(t.to_string())
+}
+
+/// `@domain` or `local@domain`: one `@`, a domain of letters, digits, `.` and `-`, nothing else odd.
+#[never_panics]
+fn mail_entry(s: &str) -> bool {
+    let at = match s.find('@') {
+        Some(a) => a,
+        None => return false,
+    };
+    let local = s.get(..at).unwrap_or("");
+    let domain = s.get(at.saturating_add(1)..).unwrap_or("");
+    !domain.is_empty()
+        && domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && local.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '@' | ',' | ';' | '<' | '>' | '"' | '(' | ')'))
+}
+
+#[never_panics]
+fn max_of(v: &str) -> Result<Class, String> {
+    match v {
+        "observe" => Ok(Class::Observe),
+        "reversible" => Ok(Class::Reversible),
+        "overwrite" => Ok(Class::Overwrite),
+        "irreversible" => Err("max: irreversible is never allowed: an irreversible action is always asked".to_string()),
+        _ => Err("max is observe, reversible or overwrite".to_string()),
+    }
+}
+
+/// A role from its manifest text, checked strictly: at most MAX_TEXT bytes, no control, Cf or bidi
+/// characters, a valid name, at most 32 skills and 64 paths; an unknown key, a bad value or a key
+/// given twice (but `procedure`) is an error naming the line. `#` lines and blank lines are skipped.
+#[never_panics]
+pub fn parse(text: &str) -> Result<Role, String> {
+    if text.len() > MAX_TEXT {
+        return Err(format!("over 16 KiB ({} bytes)", text.len()));
+    }
+    let mut name: Option<String> = None;
+    let mut version = false;
+    let mut title: Option<String> = None;
+    let mut purpose: Option<String> = None;
+    let mut skills: Option<Vec<String>> = None;
+    let mut procedures: Vec<String> = Vec::new();
+    let mut max: Option<Class> = None;
+    let mut paths: Option<Vec<String>> = None;
+    let mut mail_to: Option<Vec<String>> = None;
+    let mut exit: Option<String> = None;
+    let mut n = 0usize;
+    for raw in text.split('\n') {
+        n = n.saturating_add(1);
+        if raw.chars().any(hidden) {
+            return Err(format!("line {n}: a control or invisible character"));
+        }
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let colon = match line.find(':') {
+            Some(c) => c,
+            None => return Err(format!("line {n}: not `key: value`")),
+        };
+        let key = line.get(..colon).unwrap_or("").trim();
+        let val = line.get(colon.saturating_add(1)..).unwrap_or("").trim();
+        match key {
+            "name" => {
+                if name.is_some() {
+                    return Err(twice(n, key));
+                }
+                if !valid_name(val) {
+                    return Err(format!("line {n}: a name is 1 to 32 of a-z, 0-9 and -"));
+                }
+                name = Some(val.to_string());
+            }
+            "version" => {
+                if version {
+                    return Err(twice(n, key));
+                }
+                if val != "1" {
+                    return Err(format!("line {n}: version must be 1"));
+                }
+                version = true;
+            }
+            "title" => {
+                if title.is_some() {
+                    return Err(twice(n, key));
+                }
+                if val.is_empty() || val.chars().count() > MAX_TITLE {
+                    return Err(format!("line {n}: a title is 1 to 64 characters"));
+                }
+                title = Some(val.to_string());
+            }
+            "purpose" => {
+                if purpose.is_some() {
+                    return Err(twice(n, key));
+                }
+                if val.is_empty() || val.chars().count() > MAX_PURPOSE {
+                    return Err(format!("line {n}: a purpose is 1 to 200 characters"));
+                }
+                purpose = Some(val.to_string());
+            }
+            "exit" => {
+                if exit.is_some() {
+                    return Err(twice(n, key));
+                }
+                if val.chars().count() > MAX_EXIT {
+                    return Err(format!("line {n}: exit is at most 200 characters"));
+                }
+                exit = Some(val.to_string());
+            }
+            "procedure" => {
+                if val.is_empty() || val.chars().count() > MAX_PROCEDURE {
+                    return Err(format!("line {n}: a procedure is 1 to 500 characters"));
+                }
+                procedures.push(val.to_string());
+            }
+            "max" => {
+                if max.is_some() {
+                    return Err(twice(n, key));
+                }
+                match max_of(val) {
+                    Ok(c) => max = Some(c),
+                    Err(e) => return Err(format!("line {n}: {e}")),
+                }
+            }
+            "skills" => {
+                if skills.is_some() {
+                    return Err(twice(n, key));
+                }
+                let list = match items(val) {
+                    Ok(l) => l,
+                    Err(e) => return Err(format!("line {n}: {e}")),
+                };
+                if list.len() > MAX_SKILLS {
+                    return Err(format!("line {n}: at most {MAX_SKILLS} skills"));
+                }
+                for s in list.iter() {
+                    if !skill_name(s) {
+                        return Err(format!("line {n}: a skill name is 1 to 64 of a-z, 0-9 and -"));
+                    }
+                }
+                skills = Some(list);
+            }
+            "paths" => {
+                if paths.is_some() {
+                    return Err(twice(n, key));
+                }
+                let list = match items(val) {
+                    Ok(l) => l,
+                    Err(e) => return Err(format!("line {n}: {e}")),
+                };
+                if list.len() > MAX_PATHS {
+                    return Err(format!("line {n}: at most {MAX_PATHS} paths"));
+                }
+                let mut clean: Vec<String> = Vec::new();
+                for p in list.iter() {
+                    match clean_path(p) {
+                        Some(c) => clean.push(c),
+                        None => return Err(format!("line {n}: a path starts with / and has no empty, . or .. part")),
+                    }
+                }
+                paths = Some(clean);
+            }
+            "mail-to" => {
+                if mail_to.is_some() {
+                    return Err(twice(n, key));
+                }
+                let list = match items(val) {
+                    Ok(l) => l,
+                    Err(e) => return Err(format!("line {n}: {e}")),
+                };
+                if list.len() > MAX_MAIL_TO {
+                    return Err(format!("line {n}: at most {MAX_MAIL_TO} addresses"));
+                }
+                for a in list.iter() {
+                    if !mail_entry(a) {
+                        return Err(format!("line {n}: mail-to is a list of addresses or @domains"));
+                    }
+                }
+                mail_to = Some(list);
+            }
+            _ => return Err(format!("line {n}: unknown key `{key}`")),
+        }
+    }
+    let name = match name {
+        Some(v) => v,
+        None => return Err("no `name:` line".to_string()),
+    };
+    if !version {
+        return Err("no `version:` line".to_string());
+    }
+    let title = match title {
+        Some(v) => v,
+        None => return Err("no `title:` line".to_string()),
+    };
+    let purpose = match purpose {
+        Some(v) => v,
+        None => return Err("no `purpose:` line".to_string()),
+    };
+    let skills = match skills {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let max = match max {
+        Some(v) => v,
+        None => Class::Observe,
+    };
+    let paths = match paths {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let mail_to = match mail_to {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let exit = match exit {
+        Some(v) => v,
+        None => String::new(),
+    };
+    Ok(Role { name, title, purpose, skills, procedures, max, paths, mail_to, exit })
+}
+
+/// How far a class reaches: Observe lowest; Unissued and Unknown above any `max`.
+#[never_panics]
+fn level(c: Class) -> u8 {
+    match c {
+        Class::Observe => 0,
+        Class::Reversible => 1,
+        Class::Overwrite => 2,
+        Class::Irreversible => 3,
+        Class::Unissued => 4,
+        Class::Unknown => 5,
+    }
+}
+
+/// How strict a disposition is, as policy.rt orders them: PROCEED, ESCALATE, then the refusals.
+#[never_panics]
+fn rank(d: Disposition) -> u8 {
+    match d {
+        Disposition::Proceed => 0,
+        Disposition::Escalate => 1,
+        Disposition::Investigate => 2,
+        Disposition::Reconsider => 3,
+        Disposition::Requisition => 4,
+        Disposition::StandDown => 5,
+    }
+}
+
+/// Whether `p` is `pre` or inside it: `/vault/booksX` is not inside `/vault/books`. A path with a
+/// `.` or `..` part is never inside (the caller resolves paths first).
+#[never_panics]
+fn under(p: &str, pre: &str) -> bool {
+    if p.split('/').any(|s| s == "." || s == "..") {
+        return false;
+    }
+    if pre == "/" {
+        return p.starts_with('/');
+    }
+    p == pre || (p.starts_with(pre) && p.get(pre.len()..).map_or(false, |r| r.starts_with('/')))
+}
+
+/// Whether the absolute path `p` is inside one of `paths`.
+#[never_panics]
+pub fn within(p: &str, paths: &[String]) -> bool {
+    for pre in paths.iter() {
+        if under(p, pre) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a command (`words`, path arguments already absolute; every stage of a pipe) names a
+/// path in /vault/roles or /vault/missions.
+#[never_panics]
+pub fn protected(words: &[&str]) -> bool {
+    for w in words.iter().skip(1) {
+        if under(w, DIR) || under(w, MISSIONS) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the Agent may not undo a change to `p`: a role, a mission, or (with `paths`) outside them.
+#[never_panics]
+pub fn guarded(p: &str, paths: &[String]) -> bool {
+    under(p, DIR) || under(p, MISSIONS) || (!paths.is_empty() && !within(p, paths))
+}
+
+/// The class that reaches further: for a pipe, the class of its widest stage.
+#[never_panics]
+pub fn higher(a: Class, b: Class) -> Class {
+    if level(b) > level(a) { b } else { a }
+}
+
+#[never_panics]
+fn arg<'a>(words: &[&'a str], i: usize) -> &'a str {
+    match words.get(i) {
+        Some(w) => *w,
+        None => "",
+    }
+}
+
+/// Whether word `i` of one command (one pipe stage) is a path argument, as far as the words tell:
+/// it has a `/` or starts with `.`, follows `--out`, is an argument of mkdir, touch, cp, mv or edit,
+/// write's first, or `ais mail save N K PATH`'s PATH. The caller adds words that name something.
+#[never_panics]
+pub fn path_arg(words: &[&str], i: usize) -> bool {
+    let w = arg(words, i);
+    if i == 0 || w.is_empty() || w.starts_with('-') || w == "|" {
+        return false;
+    }
+    let cmd = arg(words, 0);
+    let save = cmd == "ais" && arg(words, 1) == "mail" && arg(words, 2) == "save";
+    w.contains('/') || w.starts_with('.') || arg(words, i.saturating_sub(1)) == "--out"
+        || matches!(cmd, "mkdir" | "touch" | "cp" | "mv" | "edit") || (cmd == "write" && i == 1) || (save && i == 5)
+}
+
+/// Where one command writes that is not one of its words: `ais sources add NAME` its source, a
+/// mission or debrief /vault/missions, remember and forget /vault/memory.conf, `ais mail save N K`
+/// with no PATH the working folder ("."). "" for none.
+#[never_panics]
+pub fn fixed_target(words: &[&str]) -> String {
+    match (arg(words, 0), arg(words, 1), arg(words, 2)) {
+        ("ais", "sources", "add") => format!("/vault/sources/{}", arg(words, 3)),
+        ("ais", "mission", _) | ("ais", "debrief", _) => MISSIONS.to_string(),
+        ("remember", _, _) | ("forget", _, _) | ("ais", "remember", _) => "/vault/memory.conf".to_string(),
+        ("ais", "mail", "save") if arg(words, 5).is_empty() || arg(words, 5).starts_with("--") => ".".to_string(),
+        _ => String::new(),
+    }
+}
+
+#[never_panics]
+fn lower(b: u8) -> u8 {
+    if b.is_ascii_uppercase() { b.saturating_add(32) } else { b }
+}
+
+/// `a` and `b` equal, ASCII case aside.
+#[never_panics]
+fn same(a: &str, b: &str) -> bool {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        match (x.get(i), y.get(i)) {
+            (Some(p), Some(q)) if lower(*p) == lower(*q) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether mail to `to` is within `allowed`: an entry `@domain` matches any one address at that
+/// domain, any other entry that address alone; case aside.
+#[never_panics]
+pub fn mail_ok(to: &str, allowed: &[String]) -> bool {
+    if to.chars().filter(|c| *c == '@').count() != 1 {
+        return false;
+    }
+    let at = match to.find('@') {
+        Some(a) => a,
+        None => return false,
+    };
+    if at == 0 {
+        return false;
+    }
+    let domain = to.get(at..).unwrap_or("");
+    for a in allowed.iter() {
+        if a.starts_with('@') {
+            if same(domain, a) {
+                return true;
+            }
+        } else if same(to, a) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The decision with the role's limits applied: never less strict than `d`. Above the role's `max`,
+/// or a path argument outside its `paths`, is at least ESCALATE; `ais mail send` to anyone outside
+/// its `mail-to` is at least INVESTIGATE. `words`' path arguments are absolute and resolved already;
+/// for a pipe, `words` holds every stage and `class` is its widest stage's (`higher`).
+#[never_panics]
+pub fn narrow(d: Disposition, class: Class, words: &[&str], role: &Role) -> Disposition {
+    let mut want = Disposition::Proceed;
+    if level(class) > level(role.max) {
+        want = Disposition::Escalate;
+    }
+    if !role.paths.is_empty() {
+        let mut any = false;
+        for w in words.iter().skip(1) {
+            if w.starts_with('/') {
+                any = true;
+                if !within(w, &role.paths) {
+                    want = Disposition::Escalate;
+                }
+            }
+        }
+        // A change whose target can't be told (no path at all) is outside the paths.
+        if !any && matches!(class, Class::Reversible | Class::Overwrite) {
+            want = Disposition::Escalate;
+        }
+    }
+    if !role.mail_to.is_empty() {
+        // Every stage of a pipe that is a send.
+        for i in 0..words.len() {
+            let start = i == 0 || arg(words, i.saturating_sub(1)) == "|";
+            let send = start && arg(words, i) == "ais" && arg(words, i.saturating_add(1)) == "mail"
+                && arg(words, i.saturating_add(2)) == "send";
+            if send && !mail_ok(arg(words, i.saturating_add(3)), &role.mail_to) {
+                want = Disposition::Investigate;
+            }
+        }
+    }
+    if rank(want) > rank(d) { want } else { d }
+}
+
+#[never_panics]
+fn joined(list: &[String], none: &str) -> String {
+    if list.is_empty() {
+        return none.to_string();
+    }
+    let mut s = String::new();
+    for (i, x) in list.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(x);
+    }
+    s
+}
+
+/// The role's limits on one line, as `ais role` and the briefing show them.
+#[never_panics]
+pub fn limits(r: &Role) -> String {
+    let max = match r.max {
+        Class::Observe => "observe",
+        Class::Reversible => "reversible",
+        _ => "overwrite",
+    };
+    format!("without asking, up to {max}; paths: {}; mail to: {}", joined(&r.paths, "anywhere"),
+        joined(&r.mail_to, "anyone (a send is always asked)"))
+}
+
+/// The role's part of the Agent's briefing: who it is, why, its standing orders and limits.
+#[never_panics]
+pub fn orders(r: &Role) -> String {
+    let mut s = format!("\nAgent role: {} ({})\nPurpose: {}\n", r.title, r.name, r.purpose);
+    if !r.procedures.is_empty() {
+        s.push_str("Standing orders for this role:\n");
+        for p in r.procedures.iter() {
+            s.push_str(&format!("- {p}\n"));
+        }
+    }
+    if !r.exit.is_empty() {
+        s.push_str(&format!("Done when: {}\n", r.exit));
+    }
+    s.push_str(&format!("Limits (Control changes the role, never you): {}\n", limits(r)));
+    s
+}
+
+/// The skills in the briefing: the role's (those installed), or all of them with no role.
+#[never_panics]
+pub fn skills_for(role: Option<&Role>, all: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (n, d) in all.iter() {
+        let keep = match role {
+            Some(r) => r.skills.iter().any(|s| s == n),
+            None => true,
+        };
+        if keep {
+            out.push((n.clone(), d.clone()));
+        }
+    }
+    out
+}
+
+/// The built-in roles, each with conservative limits.
+pub const BUILTIN: &[(&str, &str)] = &[
+    ("developer", "name: developer\nversion: 1\ntitle: Developer\npurpose: Scripts, tools and code in the work folder\nskills: orientation, safe-changes, verify, assumptions, filing, skill-authoring, handoff\nprocedure: Look before changing; prefer a new file to replacing one.\nprocedure: Say what you changed and how to undo it.\nmax: reversible\npaths: /vault/work\nexit: the change is made, checked and reported\n"),
+    ("author", "name: author\nversion: 1\ntitle: Author\npurpose: Drafts, documents and notes\nskills: orientation, document-summary, message-drafting, lists-and-notes, format-and-deliver, filing, privacy-check\nprocedure: Write each draft as a new file; never replace one without asking.\nprocedure: Draft mail for Control to send; do not send it yourself.\nmax: reversible\npaths: /vault/work, /vault/docs\nexit: the draft is saved and Control has its path\n"),
+    ("accountant", "name: accountant\nversion: 1\ntitle: Accountant\npurpose: Books, invoices and reconciliations for the business\nskills: data-inspection, data-cleanup, format-and-deliver, verify, filing\nprocedure: Always run ais diff before replacing a ledger file.\nprocedure: Never send mail without asking.\nmax: reversible\npaths: /vault/books, /vault/data\nexit: the reconciliation for the month is saved\n"),
+    ("it-support", "name: it-support\nversion: 1\ntitle: IT support\npurpose: Health, network and storage checks on this Sphere\nskills: health-check, process-watch, network-check, tailnet-status, vault-status, housekeeping, verify\nprocedure: Observe and report; change nothing without asking.\nprocedure: Never read, copy or move a secret.\nmax: observe\nexit: the check is done and the findings reported\n"),
+];

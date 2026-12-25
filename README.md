@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 31 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 33 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, station instrument manifests, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 31 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 33 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -96,6 +96,8 @@ rsh:/# exit
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
 | `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 44 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
 | `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
+| `src/role.rt`: Agent roles | **Proven never to panic**: all 27 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
+| `src/verdict.rt`: The gate's verdicts (`Class`, `Disposition`) | **Proven never to panic**: its one function is `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh verdict`. |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
@@ -440,7 +442,7 @@ with `edit --text`. The Agent cannot use it, as with `edit`.
 
 `station [FILE]` opens the Controller's full-screen workspace: the Agent panel on the left, Nano (an editor on
 FILE, else a scratch buffer) top right, a Terminal bottom right, and instrument panels (below), with a status bar
-(`ROLE: Controller`, the focused panel and the keys). The first run shows only the Agent panel; Ctrl+P opens the
+(`ROLE: Controller`, then `AGENT ROLE: NAME` when the Agent has a role, the focused panel and the keys). The first run shows only the Agent panel; Ctrl+P opens the
 others. At most 6 panels are open at once. Screens under 40x12 show `screen too small`.
 
 | Key | Does |
@@ -557,6 +559,79 @@ move like plain arrows. The Agent cannot open the station (`ais act station` is 
 `src/station.rt` (layout, keys, scrollback, the frame) is pure and proven never to panic:
 `boot/prove.sh station` (it brings `editor.rt` for the key type).
 
+### Agent roles
+
+The Agent can take on an operational role: `developer`, `author`, `accountant` and `it-support` are built in,
+and yours go in `/vault/roles/NAME.ais-role`. The Controller stays the Controller; the role is the Agent's job.
+
+```text
+name: accountant
+version: 1
+title: Accountant
+purpose: Books, invoices and reconciliations for the business
+skills: bookkeeping, csv-cleanup
+procedure: Always run ais diff before replacing a ledger file.
+procedure: Never send mail outside @2gooddogs.com without asking.
+max: reversible
+paths: /vault/books, /vault/data
+mail-to: @2gooddogs.com
+exit: the reconciliation for the month is saved
+```
+
+What a role does:
+- Its purpose, procedures (standing orders for the role, each at most 500 characters), exit and limits go in the
+  Agent's briefing, and only the skills it lists are briefed (with no role, all of them).
+- `max` (`observe` when left out, `reversible` or `overwrite`): anything above it is ESCALATE, whatever the
+  autonomy in ais.conf. `irreversible` is refused in a manifest: an irreversible action is always asked.
+- `paths`: a path argument outside these (resolved like `secret_path` resolves one: `..` and symlinks) is
+  ESCALATE. `/vault/booksX` is not inside `/vault/books`. Commands that write somewhere their words don't
+  name are checked at that place: `ais sources add NAME` at `/vault/sources/NAME`, `ais mission` and `ais
+  debrief` at `/vault/missions`, `remember` and `forget` at `/vault/memory.conf`, `ais mail save N K` with no
+  PATH at the working folder. A change whose target can't be told (`undo`, say) counts as outside.
+- `mail-to`: `ais mail send` to an address that is not listed, and not at a listed `@domain`, is INVESTIGATE
+  (refused).
+- A pipe counts as its widest stage for `max`, and every stage's paths and sends are checked.
+
+What a role cannot do: widen anything. The decision is the stricter of ais.conf (autonomy, escalation,
+standdown) and the role; `role::narrow` only turns PROCEED into ESCALATE and ESCALATE into INVESTIGATE, and a
+test checks every class, decision and role. A role cannot unlock a secret, lift standdown or make an
+irreversible action run unasked. The Agent cannot change its role: `ais role use` and `ais role clear`, `ais
+mission new .. --role` and resuming a mission that names a role are Unknown to it (INVESTIGATE), and writing
+in `/vault/roles` or `/vault/missions` (a mission's `role` is taken on at resume) is Irreversible for it, so
+always asked. Nor may it `undo` a change to a role, a mission or a path outside its role's paths. A role set in
+ais.conf that no longer loads still limits: nothing above Observe runs unasked. The role limits the Agent only:
+Control's own instrument actions are not narrowed by it.
+
+Commands: `ais role` (the active role and its limits), `ais role list` (built-in and vault roles, with any
+parse error), `ais role show NAME`, and, at the prompt only (the station's Terminal refuses them), `ais role use
+NAME` and `ais role clear`. `ais mission new NAME --role NAME` names a role that `ais mission resume` offers:
+it shows `role: OLD -> NEW` and asks `Switch role? (yes/no)`; only yes switches (in the station's Terminal the
+answer is no).
+The role shows on the station's status bar (`AGENT ROLE: NAME`), before the console prompt (`(accountant)
+agent@sphere:/#`), in `ais status`, on the report of every action the gate weighs, and as `role=NAME` on every
+papertrail entry the Agent writes.
+
+A manifest is untrusted text and parsed strictly: at most 16 KiB, a name of 1 to 32 of `a-z0-9-` that matches
+the file name and is not a built-in's, no control, format (Cf) or bidi characters, at most 32 skills and 64
+paths, and an unknown key, a bad value or a key given twice (but `procedure`) is an error naming the line. Files
+are read as instruments are: a symlink, a file with more than one link and anything but a regular file are
+not. `src/role.rt` is proven never to panic: `boot/prove.sh role`.
+
+### Standing orders (`ais orders`)
+
+The main settings are the most the Agent may ever do; a role only narrows below them. `ais orders` shows them:
+
+```text
+Autonomy: Act and report (report)
+Communication style: Dry wit (wit)
+Escalation: Always confirm destructive actions (destructive)
+```
+
+`ais orders edit` asks screen 09 of the first-boot wizard (Standing Orders) again at the console, then rewrites
+`autonomy`, `tone` and `escalation` in ais.conf and regenerates `/vault/orders.md`. Both writes are journaled:
+`undo` puts them back. Only the Controller changes them: the Agent's `ais orders edit` is Unknown (INVESTIGATE),
+and the station's Terminal refuses it (it asks at the console).
+
 ## AIS (Agent in Shell)
 
 On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `/vault`.
@@ -569,7 +644,7 @@ On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `
 
 Agent commands (v2): `ais orient`, `whoami`, `controller`, `sphere`, `standing-orders`, `clearance`,
 `quartermaster`, `skills`, `mission new|status|list|resume|abort`, `debrief`, `papertrail`, `instruments`
-(the station's instruments; see Station).
+(the station's instruments; see Station), `role` (the Agent's role; see Agent roles).
 `ais discretion CMD..` shows what the gate would decide; `ais act CMD..` runs CMD as the Agent through
 it (PROCEED runs, ESCALATE asks y/N, REQUISITION / INVESTIGATE / STAND DOWN refuse). `ais standdown`
 stops all Agent actions until `ais resume-ops` (access code). `remember`/`recall`/`forget` persist in /vault.

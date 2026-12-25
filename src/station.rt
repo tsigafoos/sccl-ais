@@ -769,12 +769,16 @@ const SEND_ASKS: &str = "without --body it asks for the subject and opens the ed
 
 const ASKS: &str = "it asks questions at the console (or shows a pairing page): leave the station (Ctrl+Q) to use it";
 
+const ROLE_CONTROL: &str = "the Agent's role is changed at the prompt only: leave the station (Ctrl+Q) to use it";
+
 /// Why the Terminal panel won't run `words`, if it won't: commands that take the screen, and the
 /// builtins that read the console (their stdin would be /dev/null): the access code (`ais reset`,
 /// which also runs the setup wizard, and `ais resume-ops`), `ais link setup|pair|model`,
 /// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting),
 /// `ais secret add`, `ais mail setup` and `ais mail send` without `--body` (it asks for the subject
-/// and opens the editor). `ais act` runs: its `Approve?` is asked in the panel.
+/// and opens the editor), `ais orders edit` (screen 09 again), and `ais role use|clear` (the Agent's
+/// role is Control's, at the prompt).
+/// `ais act` runs: its `Approve?` is asked in the panel.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
     let first = words.first().copied().unwrap_or("");
@@ -786,6 +790,8 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("ais", "mail", "setup") => return Some(ASKS),
         ("ais", "mail", "send") if !words.contains(&"--body") => return Some(SEND_ASKS),
         ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
+        ("ais", "role", "use") | ("ais", "role", "clear") => return Some(ROLE_CONTROL),
+        ("ais", "orders", "edit") => return Some(ASKS),
         ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
         _ => {}
     }
@@ -876,10 +882,11 @@ pub fn input_line(prompt: &str, text: &str, w: u16) -> (String, u16) {
     (cell_text(&s, w), (col & 0xffff) as u16)
 }
 
-/// The status bar: `ROLE: <role>` left, the focused panel and the key hints right, in `cols`.
+/// The status bar: `ROLE: <role>` (and `AGENT ROLE: <agent>` when the Agent has one) left, the
+/// focused panel and the key hints right, in `cols`.
 #[never_panics]
-pub fn status_bar(role: &str, focus: Slot, cols: u16) -> String {
-    let left = format!(" ROLE: {role}");
+pub fn status_bar(role: &str, agent: &str, focus: Slot, cols: u16) -> String {
+    let left = if agent.is_empty() { format!(" ROLE: {role}") } else { format!(" ROLE: {role}  AGENT ROLE: {agent}") };
     let right = format!("{}  {HINTS} ", focus.title());
     let n = cols as usize;
     let used = left.chars().count().saturating_add(right.chars().count());

@@ -110,10 +110,15 @@ pub fn secret_path(path: &str) -> bool {
 
 /// True when undoing these changes would touch a secret (so the Agent may not, nor see them listed).
 pub fn names_secret(changes: &[Change]) -> bool {
+    names(changes, secret_path)
+}
+
+/// True when one of these changes touches a path `f` picks (where a backup goes back to, not the backup).
+pub fn names(changes: &[Change], f: impl Fn(&str) -> bool) -> bool {
     changes.iter().any(|c| match c {
-        Change::MadeDir(p) | Change::MadeFile(p) => secret_path(p),
-        Change::Replaced { path, .. } => secret_path(path),
-        Change::Moved { from, to } => secret_path(from) || secret_path(to),
+        Change::MadeDir(p) | Change::MadeFile(p) => f(p),
+        Change::Replaced { path, .. } => f(path),
+        Change::Moved { from, to } => f(from) || f(to),
     })
 }
 

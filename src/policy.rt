@@ -3,47 +3,7 @@
 //! is a program installed), so the whole truth table runs in host tests, and `decide`
 //! is the place to aim Rattle contracts (see the properties at the end of this file's tests).
 
-/// What an action can do to the Sphere.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Class {
-    /// Reads only.
-    Observe,
-    /// Changes that `undo` reverts completely (mkdir, touch of a new file).
-    Reversible,
-    /// Journaled, but replaces existing data (cp/mv onto an existing path).
-    Overwrite,
-    /// Cannot be undone: external programs, forget, power off, ais reset.
-    Irreversible,
-    /// Needs equipment that is NOT YET ISSUED (network, comms, integrations).
-    Unissued,
-    /// Not a builtin and not an installed program.
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Disposition {
-    Proceed,
-    Investigate,
-    /// Reserved for the model (piece 2): it may make a decision stricter, never looser.
-    #[allow(dead_code)]
-    Reconsider,
-    Requisition,
-    Escalate,
-    StandDown,
-}
-
-impl Disposition {
-    pub fn name(self) -> &'static str {
-        match self {
-            Disposition::Proceed => "PROCEED",
-            Disposition::Investigate => "INVESTIGATE",
-            Disposition::Reconsider => "RECONSIDER",
-            Disposition::Requisition => "REQUISITION",
-            Disposition::Escalate => "ESCALATE",
-            Disposition::StandDown => "STAND DOWN",
-        }
-    }
-}
+pub use crate::verdict::{Class, Disposition};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Autonomy { Ask, Report, Discretion }
@@ -153,6 +113,14 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
             Some("skills") => Class::Irreversible,
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
+            // Roles: looking is fine; changing the Agent's role is Control's alone (role.rt), so the
+            // Agent can never switch its own, nor start a mission that would.
+            Some("role") if matches!(args.get(1).copied(), None | Some("list") | Some("show")) => Class::Observe,
+            Some("role") => Class::Unknown,
+            // ais orders: the main settings, the most the Agent may ever do; changing them is Control's.
+            Some("orders") if args.get(1).is_none() => Class::Observe,
+            Some("orders") => Class::Unknown,
+            Some("mission") if args.contains(&"--role") => Class::Unknown,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting
             Some(_) => Class::Irreversible, // reset, standdown, resume-ops, forget
@@ -187,7 +155,7 @@ pub fn decide(class: Class, ctx: Context) -> Disposition {
 }
 
 /// How strict a disposition is: PROCEED, then ESCALATE (Control may still approve), then the refusals.
-fn strictness(d: Disposition) -> u8 {
+pub fn strictness(d: Disposition) -> u8 {
     match d {
         Disposition::Proceed => 0,
         Disposition::Escalate => 1,
@@ -196,6 +164,11 @@ fn strictness(d: Disposition) -> u8 {
         Disposition::Requisition => 4,
         Disposition::StandDown => 5,
     }
+}
+
+/// The stricter of two dispositions.
+pub fn stricter(a: Disposition, b: Disposition) -> Disposition {
+    if strictness(b) > strictness(a) { b } else { a }
 }
 
 /// Class and disposition for `words`; with `|` words, each stage is classed on its own and the strictest wins.
@@ -210,8 +183,8 @@ pub fn decide_pipe(words: &[&str], ctx: Context, exists: fn(&str) -> bool, insta
 }
 
 /// The discretion report lines (label, value), as in Tim's example.
-pub fn report(class: Class, ctx: Context, mission: Option<&str>) -> Vec<(&'static str, String)> {
-    let d = decide(class, ctx);
+/// `d` is the disposition given (the policy's, narrowed by the Agent's role).
+pub fn report(class: Class, d: Disposition, mission: Option<&str>) -> Vec<(&'static str, String)> {
     let reversibility = match class {
         Class::Observe => "FULL",
         Class::Reversible => "FULL",

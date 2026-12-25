@@ -114,19 +114,23 @@ fn station_terminal_refuses_every_prompting_builtin() {
     for part in AIS.split("\nfn ").chain(AIS.split("\npub fn ")).skip(1) {
         let name = part.split('(').next().unwrap();
         let body = part.split("\n}\n").next().unwrap();
-        let reads = ["read_line(", "read_secret(", "ask_phone(", "ask_code(", "choose_model(", "wizard::run("];
+        let reads = ["read_line(", "read_secret(", "ask_phone(", "ask_code(", "choose_model(", "wizard::run(", "wizard::standing_orders(", "ask_yes("];
         if reads.iter().any(|r| body.contains(r) && !body.starts_with(&r[..r.len() - 1])) { found.insert(name); }
     }
     let known: BTreeSet<&str> = ["first_boot", "ask_code", "login", "unseal_login", "net_cmd", "approve", "read_line",
         "read_secret", "choose_model", "link_setup", "link_pair", "secret_cmd", "link_cmd", "command", "boot",
-        "mail_setup", "mail_send"].into_iter().collect();
+        "mail_setup", "mail_send", "orders_cmd",
+        // ask_yes (mission_cmd: ais mission resume's Switch role?) is not refused: /dev/null answers no,
+        // which keeps the role, so the station's resume is safe and resumes without switching.
+        "ask_yes", "mission_cmd"].into_iter().collect();
     assert!(["first_boot", "net_cmd", "link_setup", "choose_model", "secret_cmd", "approve"].iter().all(|f| found.contains(f)), "{found:?}");
     let extra: Vec<&&str> = found.difference(&known).collect();
     assert!(extra.is_empty(), "new prompting functions in ais.rt: {extra:?}; refuse their commands in station::refused");
     let station = include_str!("../src/station.rt");
     for c in ["(\"ais\", \"link\", \"setup\")", "(\"ais\", \"link\", \"pair\")", "(\"ais\", \"link\", \"model\")",
               "(\"ais\", \"net\", \"join\")", "(\"ais\", \"secret\", \"add\")", "(\"ais\", \"reset\", _)", "(\"ais\", \"resume-ops\", _)",
-              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\") if !words.contains(&\"--body\")"] {
+              "(\"ais\", \"mail\", \"setup\")", "(\"ais\", \"mail\", \"send\") if !words.contains(&\"--body\")",
+              "(\"ais\", \"orders\", \"edit\")"] {
         assert!(station.contains(c), "station::refused is missing {c}");
     }
 }
@@ -162,7 +166,7 @@ fn instruments_run_through_the_gate() {
     // gate with Approve? in the panel (even where the policy would proceed), never on auto-refresh;
     // then captured as the Terminal captures.
     let body = between(MAIN, "fn inst_run(", "\n}\n");
-    let order = ["station::refused(words)", "if auto && ais::stood_down()", "policy::auto_ok(ais::class(words)) && instrument::quiet(words)", "if auto {", "ais::discretion(words)", "gate(d, words, &report, &mut say, \"controller\")", "capture_run(sh, words, auto)"];
+    let order = ["station::refused(words)", "if auto && ais::stood_down()", "policy::auto_ok(ais::class(words)) && instrument::quiet(words)", "if auto {", "ais::discretion_for(words, false)", "gate(d, words, &report, &mut say, \"controller\")", "capture_run(sh, words, auto)"];
     let at: Vec<usize> = order.iter().map(|o| body.find(o).unwrap_or_else(|| panic!("inst_run lacks {o}"))).collect();
     assert!(at.windows(2).all(|p| p[0] < p[1]), "{order:?} out of order in inst_run");
     assert!(body.contains("policy::Disposition::Proceed { policy::Disposition::Escalate }"));
@@ -235,4 +239,13 @@ fn agent_mail_rules() {
             assert!(!l.contains("pass}") && !l.contains("&pass)") && !l.contains("{pass"), "{f}: {l}");
         }
     }
+}
+
+// A mail save with no PATH lands in the working folder: that folder counts for the role and
+// mission protection, so `cd /vault/roles; ais mail save 3 1` is asked.
+#[test]
+fn a_pathless_mail_save_is_protected_by_its_folder() {
+    let body = AIS.split("fn agent_limits(").nth(1).expect("agent_limits");
+    assert!(body.contains(r#"stage.starts_with(&["ais", "mail", "save"])"#));
+    assert!(body.contains("role::protected(&rws)"));
 }

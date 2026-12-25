@@ -568,6 +568,41 @@ pub fn run<R: BufRead, W: Write>(io: &mut Io<R, W>, unix_now: u64) -> Option<BTr
     Some(answers)
 }
 
+/// `ais orders edit`: screen 09 (Standing Orders) again, as the first-boot wizard shows it. Gives the
+/// answers (autonomy, tone, escalation), or None when input ends or the Controller goes back.
+pub fn standing_orders<R: BufRead, W: Write>(io: &mut Io<R, W>) -> Option<BTreeMap<String, String>> {
+    let s = SCREENS.iter().find(|s| s.number == "09")?;
+    let _ = writeln!(io.out, "{} / {}\n", s.number, s.title);
+    let mut budget = 160;
+    for para in s.body {
+        type_out(io, para, &mut budget);
+        let _ = writeln!(io.out);
+    }
+    let mut answers = BTreeMap::new();
+    match fields(io, s, &mut answers) {
+        Step::Next => Some(answers),
+        _ => None,
+    }
+}
+
+/// `ais orders`: screen 09's settings in `conf`, one per line, with the option's label.
+pub fn orders_summary(conf: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    let Some(s) = SCREENS.iter().find(|s| s.number == "09") else { return out };
+    for f in s.fields {
+        if let Field::Choice { label, key, options, .. } = f {
+            let v = conf.get(*key).map(|v| v.as_str()).unwrap_or("");
+            let shown = match options.iter().find(|(id, _)| *id == v) {
+                Some((id, l)) => format!("{l} ({id})"),
+                None if v.is_empty() => "(not set)".to_string(),
+                None => v.to_string(),
+            };
+            out.push_str(&format!("{label}: {shown}\n"));
+        }
+    }
+    out
+}
+
 /// Standing Orders text for /vault/orders.md from screen 09's answers.
 pub fn orders_md(a: &BTreeMap<String, String>) -> String {
     let get = |k: &str| a.get(k).map(|s| s.as_str()).unwrap_or("");

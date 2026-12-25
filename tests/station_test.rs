@@ -422,14 +422,18 @@ fn input_line_scrolls_to_the_end() {
 
 #[test]
 fn status_bar_layout() {
-    let s = status_bar("Controller", Slot::Nano, 100);
+    let s = status_bar("Controller", "", Slot::Nano, 100);
     assert_eq!(s.chars().count(), 100);
     assert!(s.starts_with(" ROLE: Controller"));
     assert!(s.trim_end().ends_with("^Q quit"));
     assert!(s.contains("Nano  ^O focus"));
-    let s = status_bar("Controller", Slot::Agent, 30);
+    let s = status_bar("Controller", "", Slot::Agent, 30);
     assert_eq!(s.chars().count(), 30);
     assert!(s.starts_with(" ROLE: Controller  Agent"));
+    let s = status_bar("Controller", "accountant", Slot::Nano, 140);
+    assert_eq!(s.chars().count(), 140);
+    assert!(s.starts_with(" ROLE: Controller  AGENT ROLE: accountant"));
+    assert!(s.trim_end().ends_with("^Q quit"));
 }
 
 #[test]
@@ -484,7 +488,9 @@ fn terminal_refuses_interactive_commands() {
                  "ais net join --tailscale", "ais secret add K", "ais reset", "ais resume-ops", "ais net tailscale up",
                  "ais mail setup", "ais mail send a@b.c", "ais mail send a@b.c --subject s",
                  // What a panel's ais act (or the Agent) runs is checked too: these hang without a console.
-                 "ais secret add K", "ais link pair", "ais net tailscale up"] {
+                 "ais secret add K", "ais link pair", "ais net tailscale up",
+                 // Changing the Agent's role is Control's, at the prompt.
+                 "ais role use author", "ais role clear", "ais orders edit"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_some(), "{line}");
     }
@@ -492,7 +498,7 @@ fn terminal_refuses_interactive_commands() {
                  "ais net", "ais net scan", "ais net tailscale", "ais net tailscale status", "ais secret", "ais secret forget K", "ais standdown", "ais status",
                  "ais mail", "ais mail read 2", "ais mail save 2 1 f.pdf",
                  // ais act asks Approve? in the panel; a send with its subject and body asks nothing.
-                 "ais act ls", "ais act ais mail send a@b.c --subject s --body b", "ais mail send a@b.c --subject s --body b"] {
+                 "ais role", "ais role list", "ais role show author", "ais orders", "ais act ls", "ais act ais mail send a@b.c --subject s --body b", "ais mail send a@b.c --subject s --body b"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_none(), "{line}");
     }
