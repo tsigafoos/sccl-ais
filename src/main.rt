@@ -93,7 +93,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::undo::{absolute, secret_path, Change};
+use crate::undo::{absolute, secret_path, Act, Change};
 
 /// Text as a JSON string, with quotes and escapes.
 fn json_str(text: &str) -> String {
@@ -671,9 +671,27 @@ fn plan(args: &[&str]) -> Result<(), String> {
 fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     let _held = sh.journal.lock()?;
     let steps = plan_steps(words)?;
-    let mut changes: Vec<Change> = Vec::new();
-    let done = write_steps(sh, words, &steps, &mut changes);
     let command = words.join(" ");
+    // cp and mv: the old content is kept for undo and stays in place until the new one is whole.
+    let to = |op: &str| steps.iter().find(|s| s.0 == op).map(|s| s.1.clone());
+    let changes = if let Some(p) = to("write") {
+        sh.journal.run(&command, Vec::new(), &[Act::Copy { from: words[1], to: &p }])?
+    } else if let Some(p) = to("move") {
+        sh.journal.run(&command, Vec::new(), &[Act::Move { from: words[1], to: &p }])?
+    } else {
+        let made = if let Some(p) = to("create_dir") {
+            fs::create_dir(p.as_str()).map_err(|e| format!("{p}: {e}"))?;
+            Change::MadeDir(p)
+        } else if let Some(p) = to("create_file") {
+            // create_new: a file made since the check keeps its content.
+            fs::OpenOptions::new().write(true).create_new(true).open(p.as_str()).map_err(|e| format!("{p}: {e}"))?;
+            Change::MadeFile(p)
+        } else {
+            return Ok(());
+        };
+        sh.journal.push(command.clone(), vec![made.clone()]);
+        vec![made]
+    };
     for change in &changes {
         match change {
             Change::MadeDir(p) => log_event(sh, p, "created directory", &command),
@@ -684,45 +702,6 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
                 log_event(sh, to, &format!("moved here from {}", absolute(from)), &command);
             }
             Change::ConfKeys { path, .. } => log_event(sh, path, "changed", &command),
-        }
-    }
-    // Also after a failure part way: the replaced file is in the undo folder, and undo brings it back.
-    if !changes.is_empty() {
-        sh.journal.push(command, changes);
-    }
-    done
-}
-
-/// Carries out `write_cmd`'s steps; `changes` gets what was done, also when a step fails.
-fn write_steps(sh: &mut Shell, words: &[&str], steps: &[(&'static str, String, String)], changes: &mut Vec<Change>) -> Result<(), String> {
-    for (op, path, _) in steps {
-        match *op {
-            "create_dir" => {
-                fs::create_dir(path.as_str()).map_err(|e| format!("{path}: {e}"))?;
-                changes.push(Change::MadeDir(path.clone()));
-            }
-            "create_file" => {
-                fs::write(path.as_str(), "").map_err(|e| format!("{path}: {e}"))?;
-                changes.push(Change::MadeFile(path.clone()));
-            }
-            "replace" => {
-                // A source that can't be copied is found out before PATH is moved aside.
-                if words[0] == "cp" { files::open_regular(words[1], words[1])?; }
-                let backup = sh.journal.back_up(path)?;
-                changes.push(Change::Replaced { path: path.clone(), backup });
-            }
-            "write" => {
-                let made = files::copy(words[1], path);
-                if fs::metadata(path.as_str()).is_ok() && !changes.iter().any(|c| matches!(c, Change::Replaced { .. })) {
-                    changes.push(Change::MadeFile(path.clone()));
-                }
-                made?;
-            }
-            "move" => {
-                fs::rename(words[1], path.as_str()).map_err(|e| format!("{}: {e}", words[1]))?;
-                changes.push(Change::Moved { from: words[1].to_string(), to: path.clone() });
-            }
-            _ => {}
         }
     }
     Ok(())
@@ -760,12 +739,13 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     }
     let mut text = words[2..].join(" ");
     if !text.ends_with('\n') { text.push('\n'); }
-    let _held = sh.journal.lock()?;
-    let change = sh.journal.save_file(path, &text)?;
     let command = format!("write {path} ({} bytes)", text.len());
+    let change = {
+        let _held = sh.journal.lock()?;
+        sh.journal.save(&command, path, text.as_bytes())?
+    };
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
-    sh.journal.push(command, vec![change]);
     println!("wrote {} bytes to {path}", text.len());
     Ok(())
 }
@@ -1073,11 +1053,10 @@ fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
 /// `save_file` plus the journal entry and the log line; Ok or Err is the status bar's line.
 fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String> {
     let _held = sh.journal.lock().map_err(|e| format!("not saved: {e}"))?;
-    let change = sh.journal.save_file(path, text).map_err(|e| format!("not saved: {e}"))?;
     let command = format!("edit {path} ({} bytes)", text.len());
+    let change = sh.journal.save(&command, path, text.as_bytes()).map_err(|e| format!("not saved: {e}"))?;
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
     log_event(sh, path, what, &command);
-    sh.journal.push(command, vec![change]);
     Ok(format!("saved {} bytes to {path} (undo reverts)", text.len()))
 }
 
@@ -2514,18 +2493,21 @@ fn grid_save(sh: &mut Shell, path: &str, (delim, bom, crlf): (char, bool, bool),
 /// `undo`: reverts the last journaled command. `undo --list` shows the journal.
 fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     // What the other shells did since is in it too.
-    let _held = sh.journal.lock()?;
+    let held = sh.journal.lock()?;
     if args.first() == Some(&"--list") {
+        drop(held); // `entries` is read; a terminal that takes no output must not hold up the other shells
         if sh.journal.entries.is_empty() {
             println!("(nothing to undo)");
         }
-        for (i, (cmd, changes)) in sh.journal.entries.iter().enumerate().rev() {
-            let what: Vec<String> = changes.iter().map(|c| c.describe()).collect();
-            println!("{:>3}  {cmd}  [{}]", i + 1, what.join("; "));
+        for (i, e) in sh.journal.entries.iter().enumerate().rev() {
+            let what: Vec<String> = e.changes.iter().map(|c| c.describe()).collect();
+            println!("{:>3}  {}  [{}]", i + 1, e.command, what.join("; "));
         }
         return Ok(());
     }
-    let (cmd, changes) = sh.journal.undo()?;
+    let undone = sh.journal.undo();
+    drop(held);
+    let undo::Entry { command: cmd, changes, .. } = undone?;
     let undo_cmd = format!("undo of '{cmd}'");
     for change in &changes {
         match change {
@@ -2978,14 +2960,14 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
         }
         let entries = &sh.journal.entries;
         let shown = if words.get(1) == Some(&"--list") { &entries[..] } else { &entries[entries.len().saturating_sub(1)..] };
-        if shown.iter().any(|(_, c)| undo::names_secret(c) || undo::names(c, undo::control_only)) {
+        if shown.iter().any(|e| undo::names_secret(&e.changes) || undo::names(&e.changes, undo::control_only)) {
             say.line("Not carried out: the journal names a secret.");
             ais::log("agent", words, "REFUSED-SECRET", "-");
             return ("That undo touches the Controller's secrets, which are never yours. Do not try another way; report back.".to_string(), true);
         }
         // Nor undo a change to a role or a mission (Control's), or outside its role's paths.
         let paths = ais::active_role().map(|r| r.paths).unwrap_or_default();
-        if words.get(1) != Some(&"--list") && shown.iter().any(|(_, c)| undo::names(c, |p| role::guarded(&undo::resolve(p), &paths))) {
+        if words.get(1) != Some(&"--list") && shown.iter().any(|e| undo::names(&e.changes, |p| role::guarded(&undo::resolve(p), &paths))) {
             say.line("Not carried out: that undo changes a role, a mission or a path outside your role.");
             ais::log("agent", words, "REFUSED-ROLE", "-");
             return ("That undo changes a role, a mission or a path outside your role's paths, which are Control's. Do not try another way; report back.".to_string(), true);
@@ -3536,7 +3518,10 @@ fn main() {
         next_watch: 0,
         sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
     };
-    if pid1 { sh.journal.clean(); }
+    if pid1 {
+        sh.journal.clean();
+        vault::clean_temps(vault::ROOT);
+    }
     if pid1 && ui_wanted() {
         if let Err(e) = ui_start(&mut sh.sup) { println!("rsh: {e}"); }
     }

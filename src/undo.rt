@@ -8,7 +8,8 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::files;
 use crate::json::{self, Json};
@@ -56,7 +57,20 @@ impl Change {
 }
 
 /// One command and its changes.
-pub type Entry = (String, Vec<Change>);
+#[derive(Clone, PartialEq, Debug)]
+pub struct Entry {
+    pub command: String,
+    pub changes: Vec<Change>,
+    /// No other entry's (`new_id`): two commands with the same words are still two entries. Empty in a
+    /// journal from before entries had one.
+    pub id: String,
+}
+
+/// This process, the time and a count: no two entries get the same.
+fn new_id(count: u64) -> String {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{t}-{count}", std::process::id())
+}
 
 /// A path made absolute against the working directory, so `why x` and `why /tmp/x` agree and a
 /// journaled path still means the same file after a reboot. Drops `.` parts and resolves `..`,
@@ -108,14 +122,14 @@ fn resolve_in(full: &str, depth: u32) -> String {
 }
 
 /// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
-/// configuration with the access-code seal, a key file in /tmp, or the undo store (it keeps old
-/// copies of whatever was overwritten, secrets too, and says what undo restores where). However the
-/// path is spelt: `.`, `..`, `//`, relative, or through symlinks.
+/// configuration with the access-code seal (its .bak and temp files too), a key file in /tmp, or the
+/// undo store (it keeps old copies of whatever was overwritten, secrets too, and says what undo
+/// restores where). However the path is spelt: `.`, `..`, `//`, relative, or through symlinks.
 pub fn secret_path(path: &str) -> bool {
     let r = resolve(path);
     let under = |d: &str| r == d || r.starts_with(&format!("{d}/"));
     r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || r == "/vault/net/wifi.conf"
-        || r == "/vault/ais.conf" || r.starts_with("/tmp/.ais") || r.ends_with(".key")
+        || r.starts_with("/vault/ais.conf") || r.starts_with("/tmp/.ais") || r.ends_with(".key")
         || under(VAULT_DIR) || under(TMP_DIR)
 }
 
@@ -155,9 +169,9 @@ pub fn names(changes: &[Change], f: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-/// One journal line (no newline) for `command` and its changes.
-pub fn encode(command: &str, changes: &[Change]) -> String {
-    let items = changes.iter().map(|c| match c {
+/// One journal line (no newline).
+pub fn encode(e: &Entry) -> String {
+    let items = e.changes.iter().map(|c| match c {
         Change::MadeDir(p) => json::obj(vec![("kind", json::s("made_dir")), ("path", json::s(p))]),
         Change::MadeFile(p) => json::obj(vec![("kind", json::s("made_file")), ("path", json::s(p))]),
         Change::Replaced { path, backup } =>
@@ -172,7 +186,7 @@ pub fn encode(command: &str, changes: &[Change]) -> String {
             json::obj(vec![("kind", json::s("conf_keys")), ("path", json::s(path)), ("keys", Json::Arr(keys))])
         }
     }).collect();
-    json::obj(vec![("command", json::s(command)), ("changes", Json::Arr(items))]).text()
+    json::obj(vec![("command", json::s(&e.command)), ("changes", Json::Arr(items)), ("id", json::s(&e.id))]).text()
 }
 
 /// The number of a backup file: `name` is exactly DIR/<digits>.
@@ -213,7 +227,8 @@ pub fn decode(line: &str, dir: &str) -> Option<Entry> {
             _ => return None,
         });
     }
-    if changes.is_empty() { None } else { Some((command, changes)) }
+    if changes.is_empty() { return None; }
+    Some(Entry { command, changes, id: v.s("id").to_string() })
 }
 
 /// The entries in a journal file, oldest first, and how many lines were skipped as unreadable
@@ -235,29 +250,51 @@ pub fn parse(bytes: &[u8], dir: &str) -> (Vec<Entry>, usize) {
 pub fn trim(entries: &mut Vec<Entry>, keep: usize) -> Vec<String> {
     let cut = entries.len().saturating_sub(keep);
     let mut gone = Vec::new();
-    for (_, changes) in entries.drain(..cut) {
-        for c in changes {
+    for e in entries.drain(..cut) {
+        for c in e.changes {
             if let Change::Replaced { backup, .. } = c { gone.push(backup); }
         }
     }
     gone
 }
 
-/// Writes what `src` gives (streamed, so a big file needs no big buffer) to `path` through PATH.PID.rsh-tmp with `mode`: synced, renamed over PATH (a symlink at
-/// PATH is replaced, not followed), then the directory synced. On failure PATH is untouched and the
-/// temporary file is removed.
+/// Where new content for `path` is written before it is renamed over it: the same folder, no other shell's.
+fn temp_for(path: &str) -> String {
+    format!("{path}.{}{TEMP_END}", std::process::id())
+}
+
+const TEMP_END: &str = ".rsh-tmp";
+
+/// Writes what `src` gives (streamed, so a big file needs no big buffer) to the new file `tmp` with
+/// `mode`, synced. On failure `tmp` is removed.
+fn write_temp<R: Read>(tmp: &str, src: &mut R, mode: u32) -> io::Result<()> {
+    let _ = fs::remove_file(tmp); // a leftover from a crash; create_new never follows a planted link
+    let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp)
+        .and_then(|mut f| {
+            io::copy(src, &mut f)?;
+            f.set_permissions(fs::Permissions::from_mode(mode))?; // whatever the umask
+            f.sync_all()
+        });
+    if wrote.is_err() { let _ = fs::remove_file(tmp); }
+    wrote
+}
+
+/// `write_temp` next to `path`, then renamed over it (a symlink at PATH is replaced, not followed) and
+/// the directory synced. On failure PATH is untouched.
 fn write_synced<R: Read>(path: &str, src: &mut R, mode: u32) -> io::Result<()> {
-    let tmp = format!("{path}.{}.rsh-tmp", std::process::id()); // no other shell's
-    let _ = fs::remove_file(tmp.as_str()); // a leftover from a crash; create_new never follows a planted link
-    let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp.as_str())
-        .and_then(|mut f| { io::copy(src, &mut f)?; f.sync_all() })
-        .and_then(|_| fs::rename(tmp.as_str(), path));
-    if wrote.is_err() {
+    let tmp = temp_for(path);
+    write_temp(&tmp, src, mode)?;
+    if let Err(e) = fs::rename(tmp.as_str(), path) {
         let _ = fs::remove_file(tmp.as_str());
-        return wrote;
+        return Err(e);
     }
     sync_dir(path);
     Ok(())
+}
+
+/// True if something is at `path`, a dangling symlink too.
+fn there(path: &str) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 /// Syncs the directory holding `path`, so a new or renamed name in it survives a power cut.
@@ -268,11 +305,10 @@ fn sync_dir(path: &str) {
 
 /// Reverts one change. A backup comes back by rename, or across file systems by an atomic copy.
 /// Sets (Some) or removes (None) `keys` in the `key=value` file at `path`, as it is now; keys outside
-/// CONF_KEYS are left alone. Atomic and durable; the file keeps its mode.
+/// CONF_KEYS are left alone. Atomic and durable; the file becomes 0600.
 fn patch_conf(path: &str, keys: &[(String, Option<String>)]) -> io::Result<()> {
     // The lock vault::update_conf takes for the same file: a standdown set meanwhile stays.
     let _held = files::lock(path).map_err(io::Error::other)?;
-    let mode = fs::metadata(path)?.permissions().mode() & 0o7777;
     let mut map = crate::conf::parse(&fs::read_to_string(path)?);
     for (k, v) in keys {
         if !CONF_KEYS.contains(&k.as_str()) { continue; }
@@ -281,7 +317,27 @@ fn patch_conf(path: &str, keys: &[(String, Option<String>)]) -> io::Result<()> {
             None => { map.remove(k); }
         }
     }
-    write_synced(path, &mut crate::conf::render(&map).as_bytes(), mode)
+    write_synced(path, &mut crate::conf::render(&map).as_bytes(), 0o600) // it holds the access-code seal
+}
+
+fn absolutes(changes: Vec<Change>) -> Vec<Change> {
+    changes.into_iter().map(|c| match c {
+        Change::MadeDir(p) => Change::MadeDir(absolute(&p)),
+        Change::MadeFile(p) => Change::MadeFile(absolute(&p)),
+        Change::Replaced { path, backup } => Change::Replaced { path: absolute(&path), backup },
+        Change::Moved { from, to } => Change::Moved { from: absolute(&from), to: absolute(&to) },
+        Change::ConfKeys { path, old } => Change::ConfKeys { path: absolute(&path), old },
+    }).collect()
+}
+
+/// Whether an `undo` that stopped had reverted this: what it would take is gone.
+fn reverted(c: &Change) -> bool {
+    match c {
+        Change::MadeDir(p) | Change::MadeFile(p) => !there(p),
+        Change::Replaced { backup, .. } => !there(backup),
+        Change::Moved { from, to } => there(from) && !there(to),
+        Change::ConfKeys { .. } => false,
+    }
 }
 
 fn revert(change: &Change) -> io::Result<()> {
@@ -289,13 +345,53 @@ fn revert(change: &Change) -> io::Result<()> {
         Change::ConfKeys { path, old } => patch_conf(path, old),
         Change::MadeDir(p) => fs::remove_dir(p.as_str()),
         Change::MadeFile(p) => fs::remove_file(p.as_str()),
-        Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()).map(|_| sync_dir(from)),
+        Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()).map(|_| sync_dir(from))
+            .or_else(|_| {
+                // Across file systems, as `Act::Move` went.
+                let mode = fs::symlink_metadata(to.as_str())?.permissions().mode() & 0o7777;
+                write_synced(from, &mut files::open_regular(to, to).map_err(io::Error::other)?, mode)?;
+                fs::remove_file(to.as_str())
+            }),
         Change::Replaced { path, backup } => fs::rename(backup.as_str(), path.as_str()).map(|_| sync_dir(path))
             .or_else(|_| {
                 let mode = fs::metadata(backup.as_str())?.permissions().mode() & 0o7777;
                 write_synced(path, &mut fs::File::open(backup.as_str())?, mode)
             }),
     }
+}
+
+/// One file write a command makes, for `Journal::run`.
+pub enum Act<'a> {
+    /// `bytes` as PATH's content; its mode stays (0644 if new).
+    Write { path: &'a str, bytes: &'a [u8] },
+    /// FROM's content as TO's; TO's mode stays (FROM's if new).
+    Copy { from: &'a str, to: &'a str },
+    /// FROM renamed to TO; a file is copied and removed when they are on different file systems.
+    Move { from: &'a str, to: &'a str },
+    /// These keys (each in CONF_KEYS) of the `key=value` file PATH. Undo puts back only their old
+    /// values, not the whole file: a standdown or role set since stays.
+    Conf { path: &'a str, keys: &'a [(&'a str, &'a str)] },
+}
+
+/// How far an act has to go to be done, as `pending` keeps it.
+#[derive(Clone, PartialEq, Debug)]
+enum Step {
+    /// Rename the temp file over `to`.
+    Put { temp: String, to: String },
+    /// Rename the temp file over `to`, then remove `from`.
+    PutMove { temp: String, from: String, to: String },
+    /// Rename `from` to `to`.
+    Move { from: String, to: String },
+    /// Patch the keys. Undoing it undone changes nothing.
+    Conf,
+}
+
+/// A command `Journal::run` is carrying out.
+pub struct Work {
+    id: String,
+    steps: Vec<Step>,
+    /// Each act's changes, in the order of the acts.
+    changes: Vec<Vec<Change>>,
 }
 
 /// The journal and its backup folder. Several shells use one folder at once: whoever changes it holds
@@ -311,8 +407,10 @@ pub struct Journal {
     last: u64,
     /// Entries that couldn't be written to the journal file: this shell alone can undo them.
     unsaved: Vec<Entry>,
-    /// The Agent's entries since this shell started (at most KEEP).
-    made: Vec<Entry>,
+    /// The ids of the Agent's entries since this shell started (at most KEEP).
+    made: Vec<String>,
+    /// Entries made, for `new_id`.
+    count: u64,
 }
 
 impl Journal {
@@ -320,10 +418,13 @@ impl Journal {
     /// lines are skipped with one warning, and then the file is rewritten without them (so a torn last
     /// line can't swallow the next entry). Deletes no backup: another shell may be making it.
     pub fn open(dir: &str) -> Journal {
-        let mut j = Journal { entries: Vec::new(), agent: false, dir: dir.to_string(), last: 0, unsaved: Vec::new(), made: Vec::new() };
+        let mut j = Journal { entries: Vec::new(), agent: false, dir: dir.to_string(), last: 0, unsaved: Vec::new(), made: Vec::new(), count: 0 };
         let held = files::lock(dir);
         if let Err(e) = &held { eprintln!("rsh: {e}"); }
-        if let Err(e) = j.read(held.is_ok()) { eprintln!("rsh: {e}; nothing from earlier can be undone"); }
+        match j.read(held.is_ok()) {
+            Ok(()) => { if held.is_ok() { j.recover(); } }
+            Err(e) => eprintln!("rsh: {e}; nothing from earlier can be undone"),
+        }
         j
     }
 
@@ -332,6 +433,7 @@ impl Journal {
     pub fn lock(&mut self) -> Result<files::Lock, String> {
         let held = files::lock(&self.dir)?;
         self.read(true)?;
+        self.recover();
         Ok(held)
     }
 
@@ -365,8 +467,8 @@ impl Journal {
     /// The backup numbers the entries name.
     fn named(&self) -> Vec<u64> {
         let mut named = Vec::new();
-        for (_, changes) in &self.entries {
-            for c in changes {
+        for e in &self.entries {
+            for c in &e.changes {
                 if let Change::Replaced { backup, .. } = c { named.extend(backup_number(&self.dir, backup)); }
             }
         }
@@ -410,86 +512,277 @@ impl Journal {
         if backup_number(&self.dir, backup).is_some() { let _ = fs::remove_file(backup); }
     }
 
-    /// Moves `path` aside into the undo folder (copies it, across file systems), and gives where it went.
-    pub fn back_up(&mut self, path: &str) -> Result<String, String> {
+    /// Keeps `path` as it is now in the undo folder and gives where. PATH stays: a hard link within one
+    /// file system (its content is only ever replaced by a rename), else a copy.
+    fn back_up(&mut self, path: &str) -> Result<String, String> {
         let backup = self.next_backup()?;
-        // A rename is instant and works within one file system; else copy.
-        if fs::rename(path, backup.as_str()).is_err() {
-            if let Err(e) = files::copy(path, &backup) {
-                self.remove_backup(&backup);
-                return Err(format!("can't keep {path} for undo: {e}"));
-            }
+        let _ = fs::remove_file(backup.as_str());
+        if fs::hard_link(path, backup.as_str()).is_err() {
+            let copied = self.next_backup().and_then(|b| files::copy(path, &b).map(|_| b.clone()).map_err(|e| { self.remove_backup(&b); e }));
+            return match copied {
+                Ok(b) => {
+                    if let Ok(f) = fs::File::open(b.as_str()) { let _ = f.sync_all(); }
+                    Ok(b)
+                }
+                Err(e) => Err(format!("can't keep {path} for undo: {e}")),
+            };
         }
-        if let Ok(f) = fs::File::open(backup.as_str()) { let _ = f.sync_all(); }
         Ok(backup)
     }
 
-    /// Writes `text` to `path` atomically and durably, and gives the change for the journal. The text goes
-    /// to PATH.PID.rsh-tmp in the same directory, with PATH's mode (0644 if new), is synced and renamed over
-    /// PATH, then the directory is synced. An existing PATH is first copied into the undo folder; it stays
-    /// in place until the rename. On any failure PATH is untouched and neither copy is left behind.
-    /// Sets `keys` (each in CONF_KEYS) in the `key=value` file at `path` and gives the change that
-    /// puts back only their old values (not the whole file: a standdown or role set since stays).
-    pub fn set_conf(&mut self, path: &str, keys: &[(&str, &str)]) -> Result<Change, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        let map = crate::conf::parse(&text);
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        for (k, v) in keys {
-            if !CONF_KEYS.contains(k) { return Err(format!("{k} is not a key undo can put back")); }
-            old.push((k.to_string(), map.get(*k).cloned()));
-            new.push((k.to_string(), Some(v.to_string())));
-        }
-        patch_conf(path, &new).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Change::ConfKeys { path: path.to_string(), old })
-    }
-
-    pub fn save_file(&mut self, path: &str, text: &str) -> Result<Change, String> {
-        self.save_bytes(path, text.as_bytes())
-    }
-
-    /// `save_file` for bytes that need not be text (a source file kept by `ais sources add`).
-    pub fn save_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<Change, String> {
-        let old = match fs::metadata(path) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("{path}: {e}")),
-        };
-        let mode = old.as_ref().map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
-        let backup = if old.is_some() {
-            let b = self.next_backup()?;
-            if let Err(e) = files::copy(path, &b) {
-                self.remove_backup(&b);
-                return Err(format!("can't keep {path} for undo: {e}"));
+    /// Carries out one command's file writes and journals it (under `lock`); `done` is what the command
+    /// already did. Gives all its changes.
+    ///
+    /// No interruption loses content. `begin` notes in `pending` what will happen; `prepare` makes the
+    /// backup and the whole new file beside the target; `record` journals the command; only then does
+    /// `apply` rename the new file over the target. Whoever takes the lock next finds `pending` if this
+    /// stopped anywhere, and `recover` removes the temp files and what was journaled but not done.
+    pub fn run(&mut self, command: &str, done: Vec<Change>, acts: &[Act]) -> Result<Vec<Change>, String> {
+        let mut w = match self.begin(acts) {
+            Ok(w) => w,
+            Err(e) => {
+                if !done.is_empty() { self.push(command.to_string(), done); }
+                return Err(e);
             }
-            if let Ok(f) = fs::File::open(b.as_str()) { let _ = f.sync_all(); }
-            Some(b)
-        } else {
-            None
         };
-        let mut src = bytes;
-        if let Err(e) = write_synced(path, &mut src, mode) {
-            if let Some(b) = &backup { let _ = fs::remove_file(b.as_str()); }
-            return Err(format!("{path}: {e}"));
+        for a in acts {
+            if let Err(e) = self.prepare(&mut w, a) {
+                self.abandon(&w);
+                if !done.is_empty() { self.push(command.to_string(), done); }
+                return Err(e);
+            }
         }
-        Ok(match backup {
-            Some(backup) => Change::Replaced { path: path.to_string(), backup },
-            None => Change::MadeFile(path.to_string()),
-        })
+        let all = self.record(&w, command, done);
+        for (i, a) in acts.iter().enumerate() {
+            if let Err(e) = Journal::apply(&w, i, a) {
+                self.recover();
+                return Err(e);
+            }
+        }
+        self.finish();
+        Ok(all)
     }
 
-    /// Journals one command's changes, with absolute paths: the store is synced (so the backups' names
-    /// are on disk), then the line is appended to journal.jsonl and synced before this returns. Past
-    /// KEEP entries the oldest are dropped, with their backups.
-    pub fn push(&mut self, command: String, changes: Vec<Change>) {
-        let changes: Vec<Change> = changes.into_iter().map(|c| match c {
-            Change::MadeDir(p) => Change::MadeDir(absolute(&p)),
-            Change::MadeFile(p) => Change::MadeFile(absolute(&p)),
-            Change::Replaced { path, backup } => Change::Replaced { path: absolute(&path), backup },
-            Change::Moved { from, to } => Change::Moved { from: absolute(&from), to: absolute(&to) },
-            Change::ConfKeys { path, old } => Change::ConfKeys { path: absolute(&path), old },
+    /// `run` for one file's whole content.
+    pub fn save(&mut self, command: &str, path: &str, bytes: &[u8]) -> Result<Change, String> {
+        self.run(command, Vec::new(), &[Act::Write { path, bytes }])?.pop().ok_or_else(|| "nothing saved".to_string())
+    }
+
+    fn pending(&self) -> String {
+        format!("{}/pending.json", self.dir)
+    }
+
+    /// Notes in `pending` the temp files and moves to come.
+    pub fn begin(&mut self, acts: &[Act]) -> Result<Work, String> {
+        let mut steps = Vec::new();
+        for a in acts {
+            steps.push(match a {
+                Act::Write { path, .. } => Step::Put { temp: absolute(&temp_for(path)), to: absolute(path) },
+                Act::Copy { from, to } => {
+                    files::open_regular(from, from)?;
+                    Step::Put { temp: absolute(&temp_for(to)), to: absolute(to) }
+                }
+                Act::Move { from, to } => {
+                    let f = fs::symlink_metadata(from).map_err(|e| format!("{from}: {e}"))?;
+                    if let Ok(t) = fs::symlink_metadata(to) {
+                        if t.dev() == f.dev() && t.ino() == f.ino() { return Err(format!("{from} and {to} are the same file")); }
+                    }
+                    let dir = std::path::Path::new(to).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+                    if fs::metadata(dir).map_err(|e| format!("{to}: {e}"))?.dev() == f.dev() {
+                        Step::Move { from: absolute(from), to: absolute(to) }
+                    } else if f.is_file() {
+                        Step::PutMove { temp: absolute(&temp_for(to)), from: absolute(from), to: absolute(to) }
+                    } else {
+                        return Err(format!("{from}: only a regular file can be moved to another file system"));
+                    }
+                }
+                Act::Conf { .. } => Step::Conf,
+            });
+        }
+        self.count += 1;
+        let w = Work { id: new_id(self.count), steps, changes: Vec::new() };
+        let items = w.steps.iter().map(|s| match s {
+            Step::Put { temp, to } => json::obj(vec![("temp", json::s(temp)), ("to", json::s(to))]),
+            Step::PutMove { temp, from, to } => json::obj(vec![("temp", json::s(temp)), ("from", json::s(from)), ("to", json::s(to))]),
+            Step::Move { from, to } => json::obj(vec![("from", json::s(from)), ("to", json::s(to))]),
+            Step::Conf => json::obj(vec![("conf", json::s("1"))]),
         }).collect();
-        let line = format!("{}\n", encode(&command, &changes));
+        self.note(&json::obj(vec![("id", json::s(&w.id)), ("steps", Json::Arr(items))]).text())?;
+        Ok(w)
+    }
+
+    fn note(&self, text: &str) -> Result<(), String> {
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir.as_str());
+        write_synced(&self.pending(), &mut text.as_bytes(), 0o600).map_err(|e| format!("{}: {e}", self.pending()))
+    }
+
+    /// The next act's backup and temp file. Its target stays as it is.
+    pub fn prepare(&mut self, w: &mut Work, act: &Act) -> Result<(), String> {
+        let to = match act {
+            Act::Write { path, .. } => path,
+            Act::Copy { to, .. } | Act::Move { to, .. } => to,
+            Act::Conf { path, keys } => {
+                let map = crate::conf::parse(&fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?);
+                let mut old = Vec::new();
+                for (k, _) in keys.iter() {
+                    if !CONF_KEYS.contains(k) { return Err(format!("{k} is not a key undo can put back")); }
+                    old.push((k.to_string(), map.get(*k).cloned()));
+                }
+                w.changes.push(vec![Change::ConfKeys { path: absolute(path), old }]);
+                return Ok(());
+            }
+        };
+        let path = absolute(to);
+        let old = there(to);
+        let mut made = Vec::new();
+        if old { made.push(Change::Replaced { path: path.clone(), backup: self.back_up(to)? }); }
+        let moved = matches!(act, Act::Move { .. });
+        if let Act::Move { from, .. } = act {
+            made.push(Change::Moved { from: absolute(from), to: path });
+        } else if !old {
+            made.push(Change::MadeFile(path));
+        }
+        w.changes.push(made);
+        let temp = match w.steps.get(w.changes.len() - 1) {
+            Some(Step::Put { temp, .. }) | Some(Step::PutMove { temp, .. }) => temp.clone(),
+            _ => return Ok(()),
+        };
+        // A replaced file keeps its mode; a move brings its own.
+        let kept = if moved { None } else { fs::metadata(to).ok().map(|m| m.permissions().mode() & 0o7777) };
+        let wrote = match act {
+            Act::Write { bytes, .. } => { let mut b: &[u8] = bytes; write_temp(&temp, &mut b, kept.unwrap_or(0o644)) }
+            Act::Copy { from, .. } | Act::Move { from, .. } => {
+                let mut src = files::open_regular(from, from)?;
+                let mode = src.metadata().map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
+                write_temp(&temp, &mut src, kept.unwrap_or(mode))
+            }
+            Act::Conf { .. } => Ok(()),
+        };
+        wrote.map_err(|e| format!("{to}: {e}"))
+    }
+
+    /// Journals the command, before any target changes.
+    pub fn record(&mut self, w: &Work, command: &str, done: Vec<Change>) -> Vec<Change> {
+        let mut all = absolutes(done);
+        for c in &w.changes { all.extend(c.iter().cloned()); }
+        self.push_entry(Entry { command: command.to_string(), changes: all.clone(), id: w.id.clone() });
+        all
+    }
+
+    /// Puts act `i`'s new content in place.
+    pub fn apply(w: &Work, i: usize, act: &Act) -> Result<(), String> {
+        match (w.steps.get(i), act) {
+            (Some(Step::Put { temp, to }), _) => {
+                fs::rename(temp.as_str(), to.as_str()).map_err(|e| format!("{to}: {e}"))?;
+                sync_dir(to);
+            }
+            (Some(Step::PutMove { temp, from, to }), _) => {
+                fs::rename(temp.as_str(), to.as_str()).map_err(|e| format!("{to}: {e}"))?;
+                sync_dir(to);
+                fs::remove_file(from.as_str()).map_err(|e| format!("copied to {to}, but {from} stays: {e}"))?;
+                sync_dir(from);
+            }
+            (Some(Step::Move { from, to }), _) => {
+                fs::rename(from.as_str(), to.as_str()).map_err(|e| format!("{from}: {e}"))?;
+                sync_dir(to);
+                sync_dir(from);
+            }
+            (_, Act::Conf { path, keys }) => {
+                let new: Vec<(String, Option<String>)> = keys.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect();
+                patch_conf(path, &new).map_err(|e| format!("{path}: {e}"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The command is done: nothing is pending.
+    pub fn finish(&self) {
+        let _ = fs::remove_file(self.pending());
+    }
+
+    /// Takes back what `begin` and `prepare` made.
+    fn abandon(&self, w: &Work) {
+        for s in &w.steps {
+            if let Step::Put { temp, .. } | Step::PutMove { temp, .. } = s { let _ = fs::remove_file(temp.as_str()); }
+        }
+        for c in w.changes.iter().flatten() {
+            if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
+        }
+        self.finish();
+    }
+
+    /// Settles a command that stopped part way (its shell died, or `apply` failed), from `pending`:
+    /// its temp files go, and its journal entry keeps only what happened. A stopped `undo` goes back in
+    /// the journal without the changes it had reverted.
+    fn recover(&mut self) {
+        let Ok(text) = fs::read_to_string(self.pending()) else { return };
+        let Ok(v) = json::parse(&text) else { return self.finish() };
+        if let Some(mut e) = v.get("undo").and_then(|x| x.str()).and_then(|l| decode(l, &self.dir)) {
+            if self.entries.iter().any(|x| x.id == e.id && (!e.id.is_empty() || *x == e)) { return self.finish(); }
+            // The newest go first, so a used backup means all from there on are reverted. A missing file or
+            // folder does not: someone may have removed it.
+            let used = |c: &Change| matches!(c, Change::Replaced { .. }) && reverted(c);
+            if let Some(n) = e.changes.iter().position(used) { e.changes.truncate(n); }
+            while e.changes.last().map(reverted).unwrap_or(false) { e.changes.pop(); }
+            if !e.changes.is_empty() {
+                self.entries.push(e);
+                if self.rewrite().is_err() { return; } // still pending
+            }
+            return self.finish();
+        }
+        let Some(Json::Arr(steps)) = v.get("steps") else { return self.finish() };
+        let ours = self.entries.last().map(|e| !e.id.is_empty() && e.id == v.s("id")).unwrap_or(false);
+        let mut entry = if ours { self.entries.pop() } else { None };
+        let mut tail: Vec<Change> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        for s in steps.iter().rev() {
+            let (temp, from, to) = (s.s("temp"), s.s("from"), s.s("to"));
+            let applied = if !temp.is_empty() { !there(temp) } else if !from.is_empty() { !there(from) } else { true };
+            if temp.ends_with(TEMP_END) { let _ = fs::remove_file(temp); }
+            let Some(e) = entry.as_mut() else { continue };
+            // This act's changes are the entry's last ones: a Moved, and the Replaced or MadeFile.
+            let moved = if from.is_empty() { None } else { e.changes.pop() };
+            let first = match e.changes.last() {
+                Some(Change::Replaced { path, .. }) if path == to => e.changes.pop(),
+                Some(Change::MadeFile(path)) if path == to && from.is_empty() => e.changes.pop(),
+                Some(Change::ConfKeys { .. }) if to.is_empty() => e.changes.pop(),
+                _ => None,
+            };
+            if !applied {
+                if let Some(Change::Replaced { backup, .. }) = first { gone.push(backup); }
+                continue;
+            }
+            // Copied to the other file system but not removed here: that much is a copy.
+            let copied = !temp.is_empty() && !from.is_empty() && there(from);
+            if copied {
+                tail.push(first.unwrap_or(Change::MadeFile(to.to_string())));
+            } else {
+                tail.extend(moved);
+                tail.extend(first);
+            }
+        }
+        if let Some(mut e) = entry {
+            tail.reverse();
+            e.changes.extend(tail);
+            if !e.changes.is_empty() { self.entries.push(e); }
+            if self.rewrite().is_err() { return; } // still pending
+        }
+        for b in &gone { self.remove_backup(b); }
+        self.finish();
+    }
+
+    /// Journals changes that are done, with absolute paths.
+    pub fn push(&mut self, command: String, changes: Vec<Change>) {
+        self.count += 1;
+        self.push_entry(Entry { command, changes: absolutes(changes), id: new_id(self.count) });
+    }
+
+    /// The store is synced (so the backups' names are on disk), then the line is appended to
+    /// journal.jsonl and synced before this returns. Past KEEP entries the oldest are dropped, with
+    /// their backups.
+    fn push_entry(&mut self, entry: Entry) {
+        let line = format!("{}\n", encode(&entry));
         let file = self.file();
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir.as_str());
         sync_dir(&file);
@@ -499,14 +792,14 @@ impl Journal {
             Ok(()) => sync_dir(&file),
             Err(e) => {
                 eprintln!("rsh: {file}: {e}; this change is undoable until power off only, and in this shell only");
-                self.unsaved.push((command.clone(), changes.clone()));
+                self.unsaved.push(entry.clone());
             }
         }
         if self.agent {
-            self.made.push((command.clone(), changes.clone()));
+            self.made.push(entry.id.clone());
             if self.made.len() > KEEP { self.made.remove(0); }
         }
-        self.entries.push((command, changes));
+        self.entries.push(entry);
         if self.entries.len() > KEEP {
             let gone = trim(&mut self.entries, KEEP);
             // The journal stops naming the backups before they are deleted.
@@ -518,7 +811,7 @@ impl Journal {
 
     /// Writes journal.jsonl afresh from `entries`, atomically.
     fn rewrite(&mut self) -> Result<(), String> {
-        let text: String = self.entries.iter().map(|(cmd, cs)| format!("{}\n", encode(cmd, cs))).collect();
+        let text: String = self.entries.iter().map(|e| format!("{}\n", encode(e))).collect();
         if let Err(e) = write_synced(&self.file(), &mut text.as_bytes(), 0o600) {
             eprintln!("rsh: {}: {e}", self.file());
             return Err(format!("{}: {e}", self.file()));
@@ -527,27 +820,43 @@ impl Journal {
         Ok(())
     }
 
-    /// Reverts the newest entry, newest change first. The journal is rewritten without it first, so a
-    /// power cut never leaves it to be reverted twice; if that fails nothing is reverted. A file or
-    /// directory to remove that is already gone counts as reverted. A change that can't be reverted is
-    /// reported and dropped (so it never blocks older undos); the changes older than it stay on top for
-    /// the next `undo`. Backups of reverted changes are deleted.
+    /// Reverts the newest entry, newest change first. It is taken out of the journal first and kept in
+    /// `pending` until done, so a power cut neither loses it nor has it reverted twice; if that fails
+    /// nothing is reverted. A file or directory to remove that is already gone counts as reverted. A
+    /// change that can't be reverted is reported and dropped (so it never blocks older undos); the
+    /// changes older than it stay on top for the next `undo`. Backups of reverted changes are deleted.
     /// While the Agent acts, only an entry it made itself: the newest may be the Controller's, from
     /// another window, since the Agent looked.
     pub fn undo(&mut self) -> Result<Entry, String> {
-        if self.agent && !self.entries.last().map(|e| self.made.contains(e)).unwrap_or(true) {
+        let Some(last) = self.entries.last() else { return Err("nothing to undo".to_string()) };
+        if self.agent && !self.made.contains(&last.id) {
             return Err("nothing undone: the newest change is not one the Agent made since this shell started; the Controller can undo it".to_string());
         }
-        let Some((cmd, changes)) = self.entries.pop() else {
-            return Err("nothing to undo".to_string());
-        };
+        for c in &last.changes {
+            if let Change::Moved { from, to } = c {
+                if there(from) && there(to) { return Err(format!("nothing undone: {from} exists again and would be lost; move it away, then undo")); }
+            }
+        }
+        let line = json::obj(vec![("undo", json::s(&encode(last)))]).text();
+        if let Err(e) = self.note(&line) { return Err(format!("nothing undone: {e}")); }
+        let Some(Entry { command: cmd, changes, id }) = self.entries.pop() else { return Err("nothing to undo".to_string()) };
         if let Err(e) = self.rewrite() {
-            self.entries.push((cmd, changes));
+            self.entries.push(Entry { command: cmd, changes, id });
+            self.finish();
             return Err(format!("nothing undone: can't update the journal: {e}"));
         }
+        let r = self.revert_all(cmd, changes, id);
+        self.finish();
+        r
+    }
+
+    fn revert_all(&mut self, cmd: String, changes: Vec<Change>, id: String) -> Result<Entry, String> {
         for i in (0..changes.len()).rev() {
             let e = match revert(&changes[i]) {
-                Ok(()) => continue,
+                Ok(()) => {
+                    if let Change::Replaced { backup, .. } = &changes[i] { self.remove_backup(backup); }
+                    continue;
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound
                     && matches!(changes[i], Change::MadeDir(_) | Change::MadeFile(_)) => continue,
                 Err(e) => e,
@@ -556,12 +865,8 @@ impl Journal {
             if let Change::Replaced { backup, .. } = &changes[i] {
                 why.push_str(&format!(" (its old content is at {backup} until AIS restarts)"));
             }
-            for c in &changes[i + 1..] {
-                if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
-            }
             if i > 0 {
-                self.entries.push((cmd.clone(), changes[..i].to_vec()));
-                if self.agent { self.made.push((cmd.clone(), changes[..i].to_vec())); }
+                self.entries.push(Entry { command: cmd.clone(), changes: changes[..i].to_vec(), id });
                 why.push_str(&format!("; the rest of '{cmd}' is next for undo"));
                 if let Err(e) = self.rewrite() {
                     why.push_str(&format!("; but the journal couldn't be saved ({e}), so after a restart it is lost"));
@@ -569,9 +874,6 @@ impl Journal {
             }
             return Err(why);
         }
-        for c in &changes {
-            if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
-        }
-        Ok((cmd, changes))
+        Ok(Entry { command: cmd, changes, id })
     }
 }

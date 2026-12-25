@@ -30,6 +30,25 @@ fn non_ext4_has_no_label() {
 }
 
 #[test]
+fn ais_conf_is_private_and_others_keep_their_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = std::env::temp_dir().join(format!("ais-modes-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let mode = |n: &str| std::fs::metadata(p(n)).unwrap().permissions().mode() & 0o777;
+    std::fs::write(p("ais.conf"), "a=1\n").unwrap(); // 0644, as older versions left it
+    std::fs::write(p("private"), "x").unwrap();
+    std::fs::set_permissions(p("private"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    for n in ["ais.conf", "private", "new"] { vault::write_atomic(&p(n), "a=2\n").unwrap(); }
+    assert_eq!((mode("ais.conf"), mode("private"), mode("new")), (0o600, 0o600, 0o644));
+    for n in ["ais.conf.7.tmp", "ais.conf.7.rsh-tmp", "ais.conf.bak", "notes.7.tmp"] { std::fs::write(p(n), "").unwrap(); }
+    vault::clean_temps(d.to_str().unwrap());
+    let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, ["ais.conf", "ais.conf.bak", "new", "notes.7.tmp", "private"]);
+}
+
+#[test]
 fn atomic_write_replaces() {
     let p = std::env::temp_dir().join(format!("ais-conf-{}", std::process::id()));
     let ps = p.to_str().unwrap();

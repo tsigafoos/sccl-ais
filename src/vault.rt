@@ -238,8 +238,17 @@ pub fn rekey(dev: &str, old: &str, new: &str) -> Result<(), String> {
 /// afterwards keeps the new file.
 pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = format!("{path}.{}.tmp", std::process::id());
-    let wrote = fs::File::create(&tmp).and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() })
+    // ais.conf holds the access-code seal: only root's, also while it is a temp file.
+    let mode = if path.ends_with("/ais.conf") { 0o600 } else { fs::metadata(path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644) };
+    let _ = fs::remove_file(&tmp); // a leftover from a crash would keep its own mode
+    let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)
+        .and_then(|mut f| {
+            f.set_permissions(fs::Permissions::from_mode(mode))?; // whatever the umask
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })
         .and_then(|_| fs::rename(&tmp, path));
     if let Err(e) = wrote {
         let _ = fs::remove_file(&tmp);
@@ -253,6 +262,15 @@ pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
 /// The saved config, or None if there is none.
 pub fn read_conf() -> Option<BTreeMap<String, String>> {
     fs::read_to_string(CONF).ok().map(|t| conf::parse(&t))
+}
+
+/// Removes ais.conf's temp files a crash left in `root`. Only for PID 1 at boot, before any other shell runs.
+pub fn clean_temps(root: &str) {
+    let Ok(list) = fs::read_dir(root) else { return };
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("ais.conf.") && (name.ends_with(".tmp") || name.ends_with(".rsh-tmp")) { let _ = fs::remove_file(e.path()); }
+    }
 }
 
 /// Writes a whole new config (the wizard's). To change keys in the one there is, use `update_conf`.

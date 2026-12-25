@@ -637,10 +637,11 @@ fn orders_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> 
             c.extend(answers.clone());
             // Only these keys are journaled, so undo never puts back the rest of ais.conf (a standdown, a role).
             let set: Vec<(&str, &str)> = answers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let _held = journal.lock()?;
-            let a = journal.set_conf(vault::CONF, &set)?;
-            let b = journal.save_file(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&c))?;
-            journal.push("ais orders edit".to_string(), vec![a, b]);
+            {
+                let _held = journal.lock()?;
+                journal.run("ais orders edit", Vec::new(), &[undo::Act::Conf { path: vault::CONF, keys: &set },
+                    undo::Act::Write { path: &format!("{}/orders.md", vault::ROOT), bytes: wizard::orders_md(&c).as_bytes() }])?;
+            }
             print!("{}", wizard::orders_summary(&c));
             println!("Standing orders issued (undo reverts them).");
         }
@@ -1325,8 +1326,7 @@ fn deliver(o: &transform::Outcome, r: &transform::Recipe, recipe: (&str, &str), 
     // Like `write`: atomic, durable, and journaled, so `undo` brings back a replaced file (or removes a new one).
     {
         let _held = journal.lock()?;
-        let change = journal.save_file(out, &text)?;
-        journal.push(format!("ais {} ({} bytes)", args.join(" "), text.len()), vec![change]);
+        journal.save(&format!("ais {} ({} bytes)", args.join(" "), text.len()), out, text.as_bytes())?;
     }
     let sum = seal::hex(&seal::sha256(text.as_bytes()));
     // From a pipe, `src` hashes the CSV the previous stage sent, not FILE's bytes: say so.
@@ -1431,9 +1431,10 @@ fn theme_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
             // Journaled like ais orders edit: undo puts the old theme back.
             vault::read_conf().ok_or("AIS is not configured")?;
             // Only the theme key is journaled: undo puts back the old theme and nothing else.
-            let _held = journal.lock()?;
-            let change = journal.set_conf(vault::CONF, &[("theme", n)])?;
-            journal.push(format!("ais theme {n}"), vec![change]);
+            {
+                let _held = journal.lock()?;
+                journal.run(&format!("ais theme {n}"), Vec::new(), &[undo::Act::Conf { path: vault::CONF, keys: &[("theme", n)] }])?;
+            }
             println!("Theme: {n} (undo reverts it){}", if fs::metadata(THEME_FILE).is_ok() { format!("; {THEME_FILE} still overrides it") } else { String::new() });
         }
         _ => return Err("usage: ais theme [NAME]".to_string()),
@@ -2079,9 +2080,10 @@ fn mail_save(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
     if bytes.len() > mailnet::MAX_MESSAGE as usize {
         return Err("the attachment is over 16 MiB".to_string());
     }
-    let _held = journal.lock()?;
-    let change = journal.save_bytes(path, &bytes)?;
-    journal.push(format!("ais mail save {n} {k} {path} ({} bytes)", bytes.len()), vec![change]);
+    {
+        let _held = journal.lock()?;
+        journal.save(&format!("ais mail save {n} {k} {path} ({} bytes)", bytes.len()), path, &bytes)?;
+    }
     println!("saved {} ({}) to {path} (undo reverts)", mime::shown(&p.name), mime::size_text(bytes.len()));
     Ok(())
 }
