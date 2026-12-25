@@ -1,0 +1,115 @@
+#[path = "../src/policy.rt"]
+mod policy;
+#[path = "../src/instrument.rt"]
+mod instrument;
+use instrument::*;
+use policy::{auto_ok, Class};
+
+const INBOX: &str = "name: inbox\nversion: 1\ntitle: Mail\nabout: Newest mail in INBOX\nrun: ais mail\nrefresh: 60\nkey r: ais mail\nkey o: ais mail read {line:1}\n";
+
+fn err(text: &str) -> String {
+    parse(text).expect_err(text)
+}
+
+#[test]
+fn parses_the_ruling_example() {
+    let m = parse(INBOX).unwrap();
+    assert_eq!(m.name, "inbox");
+    assert_eq!(m.version, 1);
+    assert_eq!(m.title, "Mail");
+    assert_eq!(m.about, "Newest mail in INBOX");
+    assert_eq!(m.run, vec!["ais mail".to_string()]);
+    assert_eq!(m.refresh, 60);
+    assert_eq!(m.keys, vec![('r', "ais mail".to_string()), ('o', "ais mail read {line:1}".to_string())]);
+}
+
+#[test]
+fn defaults_comments_and_several_runs() {
+    let m = parse("# a comment\n\nname: a-1\nversion: 1\ntitle: A\nrun: mem\nrun: uptime\n").unwrap();
+    assert_eq!(m.refresh, 30); // the default
+    assert_eq!(m.about, "");
+    assert_eq!(m.run, vec!["mem".to_string(), "uptime".to_string()]);
+    assert!(m.keys.is_empty());
+    assert_eq!(parse("name: a\nversion: 1\ntitle: A\nrun: mem\nrefresh: 0\n").unwrap().refresh, 0);
+    assert_eq!(parse("name: a\nversion: 1\ntitle: A\nrun: mem\nrefresh: 2\n").unwrap().refresh, 2);
+}
+
+#[test]
+fn refuses_what_is_not_strict() {
+    let base = "version: 1\ntitle: A\nrun: mem\n";
+    // Size, control characters.
+    let big = format!("name: a\n{base}about: {}\n", "x".repeat(MAX_TEXT));
+    assert!(err(&big).contains("16 KiB"));
+    assert!(err(&format!("name: a\n{base}about: a\tb\n")).contains("line 5"));
+    assert!(err(&format!("name: a\r\n{base}")).contains("line 1"));
+    assert!(err(&format!("name: a\n{base}about: \x1b[2J\n")).contains("control"));
+    // Names.
+    for bad in ["", "A", "a_b", "a b", "ä", &"a".repeat(33)] {
+        assert!(err(&format!("name: {bad}\n{base}")).contains("line 1"), "{bad}");
+    }
+    assert!(parse(&format!("name: {}\n{base}", "a".repeat(32))).is_ok());
+    // Unknown keys and lines name the line.
+    assert_eq!(err(&format!("name: a\n{base}colour: red\n")), "line 5: unknown key `colour`");
+    assert!(err(&format!("name: a\n{base}just words\n")).starts_with("line 5:"));
+    assert!(err(&format!("name: a\n{base}key: mem\n")).starts_with("line 5:"));
+    assert!(err(&format!("name: a\n{base}key ab: mem\n")).starts_with("line 5:"));
+    assert!(err(&format!("name: a\n{base}key  : mem\n")).starts_with("line 5:"));
+    // Twice, missing, bad numbers.
+    assert!(err(&format!("name: a\nname: b\n{base}")).starts_with("line 2:"));
+    assert!(err(&format!("name: a\n{base}key o: mem\nkey o: mem\n")).starts_with("line 6:"));
+    assert!(err("version: 1\ntitle: A\nrun: mem\n").contains("name"));
+    assert!(err("name: a\ntitle: A\nrun: mem\n").contains("version"));
+    assert!(err("name: a\nversion: 1\nrun: mem\n").contains("title"));
+    assert!(err("name: a\nversion: 1\ntitle: A\n").contains("run"));
+    assert!(err("name: a\nversion: 2\ntitle: A\nrun: mem\n").starts_with("line 2:"));
+    assert!(err(&format!("name: a\n{base}refresh: 1\n")).starts_with("line 5:"));
+    assert!(err(&format!("name: a\n{base}refresh: soon\n")).starts_with("line 5:"));
+    assert!(err(&format!("name: a\n{base}refresh: 86401\n")).starts_with("line 5:"));
+    // Commands: at most 8; no shell syntax; {line:N} only in keys.
+    let mut nine = format!("name: a\n{base}");
+    for c in "abcdefgh".chars() { nine.push_str(&format!("key {c}: mem\n")); }
+    assert!(err(&nine).contains("8 commands"));
+    for bad in ["mem; reboot", "mem | x", "mem & x", "echo $HOME", "echo `id`", "", "echo {lines:1}", "echo {line:0}", "echo {line:x}", "echo {line:1"] {
+        assert!(err(&format!("name: a\n{base}key o: {bad}\n")).starts_with("line 5:"), "{bad}");
+    }
+    assert!(err(&format!("name: a\n{base}run: echo {{line:1}}\n")).starts_with("line 5:"));
+}
+
+#[test]
+fn fill_puts_in_a_word_and_refuses_injection() {
+    assert_eq!(fill("ais mail read {line:1}", "  12  Dec 24  Tim  Hello").as_deref(), Some("ais mail read 12"));
+    assert_eq!(fill("echo {line:2} {line:1}", "a b").as_deref(), Some("echo b a"));
+    assert_eq!(fill("ais mail", "anything").as_deref(), Some("ais mail"));
+    assert_eq!(fill("ais mail read {line:3}", "1 2"), None);
+    assert_eq!(fill("ais mail read {line:1}", ""), None);
+    for bad in ["a;b", "a|b", "a&b", "$x", "`id`"] {
+        assert_eq!(fill("echo {line:1}", bad), None, "{bad}");
+    }
+    assert_eq!(fill("echo {line:1", "a"), None);
+}
+
+#[test]
+fn auto_refresh_is_for_observe_only() {
+    assert!(auto_ok(Class::Observe));
+    for c in [Class::Reversible, Class::Overwrite, Class::Irreversible, Class::Unissued, Class::Unknown] {
+        assert!(!auto_ok(c));
+    }
+}
+
+#[test]
+fn every_builtin_parses_and_refreshes_only_what_reads() {
+    let no = |_: &str| false;
+    for (name, text) in BUILTIN {
+        let m = parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&m.name, name);
+        for r in &m.run {
+            let w: Vec<&str> = r.split_whitespace().collect();
+            assert_eq!(policy::classify(&w, no, no), Class::Observe, "{name}: {r}");
+        }
+        for (_, k) in &m.keys {
+            let f = fill(k, "1 x").unwrap();
+            let w: Vec<&str> = f.split_whitespace().collect();
+            assert_eq!(policy::classify(&w, no, no), Class::Observe, "{name}: {k}");
+        }
+    }
+}
