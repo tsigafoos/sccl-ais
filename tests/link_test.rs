@@ -17,8 +17,13 @@ mod net {
     }
     pub fn fetch(m: &str, u: &str, h: &str, _: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
         SEEN.with(|s| s.borrow_mut().push((m.to_string(), u.to_string(), h.to_string())));
+        if u.starts_with("http://good") { return Ok((200, br#"{"data":[{"id":"m1"}]}"#.to_vec())); }
+        if u.starts_with("http://page") { return Ok((200, b"{}".to_vec())); }
         Ok((401, br#"{"error":"x"}"#.to_vec()))
     }
+}
+mod ais {
+    pub fn local_now() -> String { "now".into() }
 }
 mod tls {
     pub const TIME_FLOOR: i64 = 1_797_897_600;
@@ -26,6 +31,27 @@ mod tls {
 mod vault {
     pub const ROOT: &str = "/nonexistent-vault";
     pub enum Found { Plain(String), Sealed(String), Missing }
+    pub const CONF: &str = "/nonexistent-vault/ais.conf";
+    thread_local! {
+        /// ais.conf, for the tests to set and check.
+        pub static MAP: std::cell::RefCell<std::collections::BTreeMap<String, String>> = std::cell::RefCell::new(Default::default());
+    }
+    thread_local! { pub static BROKEN: std::cell::Cell<bool> = std::cell::Cell::new(false); }
+    pub fn unverified_then(p: &str, id: &str, then: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+        update_conf_if(p, &|c| c.get("provider").map(|x| x == id).unwrap_or(false), &[("link_verified", None)])?;
+        then()
+    }
+    pub fn read_conf() -> Option<std::collections::BTreeMap<String, String>> { Some(MAP.with(|m| m.borrow().clone())) }
+    pub fn update_conf_if(_: &str, ok: &dyn Fn(&std::collections::BTreeMap<String, String>) -> bool, keys: &[(&str, Option<&str>)]) -> Result<(), String> {
+        if BROKEN.with(|b| b.get()) { return Err("read-only".into()); }
+        MAP.with(|m| {
+            if !ok(&m.borrow()) { return; }
+            for (k, v) in keys {
+                match v { Some(v) => { m.borrow_mut().insert(k.to_string(), v.to_string()); } None => { m.borrow_mut().remove(*k); } }
+            }
+        });
+        Ok(())
+    }
     pub fn find() -> Found { Found::Missing }
     pub fn partitions() -> Vec<String> { Vec::new() }
 }
@@ -127,4 +153,80 @@ fn from_conf_ignores_link_transport() {
     conf.insert("model".to_string(), "m".to_string());
     conf.insert("link_transport".to_string(), "curl".to_string());
     assert!(link::from_conf(&conf).is_ok(), "an old link_transport is ignored");
+}
+
+/// A listing or a chat that works marks the link verified, but only the link ais.conf still has.
+#[test]
+fn a_working_call_verifies_the_link() {
+    let set = |provider: &str, endpoint: &str, verified: &str| vault::MAP.with(|m| {
+        *m.borrow_mut() = [("provider", provider), ("endpoint", endpoint), ("link_verified", verified), ("model", "m1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    });
+    let verified = || vault::MAP.with(|m| m.borrow().get("link_verified").cloned().unwrap_or_default());
+    let to = |endpoint: &str| link::Link { p: provider::get("ollama").unwrap(), endpoint: endpoint.into(), model: "m1".into(), key: None };
+    set("ollama", "http://good", "");
+    link::models(&to("http://good")).unwrap();
+    assert_eq!(verified(), "now");
+    set("ollama", "http://good", "");
+    link::chat(&to("http://good"), "{}").unwrap();
+    assert_eq!(verified(), "now");
+    set("ollama", "http://good", "earlier");
+    link::models(&to("http://good")).unwrap();
+    assert_eq!(verified(), "earlier");
+    // Refused, no model list, or the settings changed while the call ran.
+    for (provider, endpoint, call) in [("ollama", "http://bad", "http://bad"), ("ollama", "http://page", "http://page"),
+        ("ollama", "http://other", "http://good"), ("custom", "http://good", "http://good")] {
+        set(provider, endpoint, "");
+        let _ = link::models(&to(call));
+        assert_eq!(verified(), "", "{provider} {endpoint} {call}");
+    }
+    let c = vault::read_conf().unwrap();
+    assert!(!link::current(&c, &to("http://good"), Some("new key".into())));
+}
+
+/// `ais link verify` succeeds, and marks the link, only on a list that has the model; any failure clears
+/// the mark, but not that of a link set up meanwhile.
+#[test]
+fn a_failed_verify_clears_the_mark() {
+    let set = |endpoint: &str, verified: &str, model: &str| vault::MAP.with(|m| {
+        *m.borrow_mut() = [("provider", "ollama"), ("endpoint", endpoint), ("link_verified", verified), ("model", model)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    });
+    let verified = || vault::MAP.with(|m| m.borrow().get("link_verified").cloned().unwrap_or_default());
+    let to = |endpoint: &str, model: &str| link::Link { p: provider::get("ollama").unwrap(), endpoint: endpoint.into(), model: model.into(), key: None };
+    set("http://good", "", "m1");
+    assert!(link::verify(&to("http://good", "m1")).is_ok());
+    assert_eq!(verified(), "now");
+    // 401, no model list, a model it does not offer (`ais link model` with a typed name).
+    for (endpoint, model) in [("http://bad", "m1"), ("http://page", "m1"), ("http://good", "typed")] {
+        for before in ["earlier", ""] {
+            set(endpoint, before, model);
+            assert!(link::verify(&to(endpoint, model)).is_err());
+            assert_eq!(verified(), "", "{endpoint} {model}");
+        }
+    }
+    set("http://new", "earlier", "m1");
+    assert!(link::verify(&to("http://bad", "m1")).is_err());
+    assert_eq!(verified(), "earlier");
+    // An answer for the old model does not verify the new one.
+    set("http://good", "", "typed");
+    link::chat(&to("http://good", "m1"), "{}").unwrap();
+    assert_eq!(verified(), "");
+    set("http://bad", "earlier", "m1");
+    vault::BROKEN.with(|b| b.set(true));
+    assert!(link::verify(&to("http://bad", "m1")).unwrap_err().contains("may still show"));
+}
+
+#[test]
+fn a_key_is_not_saved_when_the_mark_cannot_be_cleared() {
+    let d = dir("mark");
+    let path = format!("{d}/ollama.key");
+    std::fs::write(&path, "old").unwrap();
+    vault::MAP.with(|m| *m.borrow_mut() = [("provider", "ollama"), ("link_verified", "x")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    vault::BROKEN.with(|b| b.set(true));
+    assert!(link::save_key_at("conf", &path, "ollama", "new").unwrap_err().contains("not saved"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    assert!(!std::path::Path::new(&format!("{path}.tmp")).exists());
+    vault::BROKEN.with(|b| b.set(false));
+    link::save_key_at("conf", &path, "ollama", "new").unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().starts_with("new"));
+    assert!(vault::MAP.with(|m| !m.borrow().contains_key("link_verified")));
 }

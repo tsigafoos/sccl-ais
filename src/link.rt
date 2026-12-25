@@ -39,14 +39,45 @@ pub fn save_key(id: &str, key: &str) -> Result<(), String> {
         return Err("no vault to keep the key in".to_string());
     }
     fs::create_dir_all(KEY_DIR).map_err(|e| format!("{KEY_DIR}: {e}"))?;
-    let path = key_path(id);
-    let tmp = format!("{path}.tmp");
-    write_private(&tmp, key)?;
-    fs::rename(&tmp, &path).map_err(|e| format!("{path}: {e}"))
+    save_key_at(vault::CONF, &key_path(id), id, key)
 }
 
-pub fn forget_key(id: &str) -> bool {
-    fs::remove_file(key_path(id)).is_ok()
+/// `save_key` to `path`, with the config at `conf`. A link that uses `id` loses its verified mark; if
+/// that fails the key is not saved, so the mark never stands for a key that was not tried.
+pub fn save_key_at(conf: &str, path: &str, id: &str, key: &str) -> Result<(), String> {
+    let tmp = format!("{path}.tmp");
+    write_private(&tmp, key)?;
+    vault::unverified_then(conf, id, &|| fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}")))
+        .map_err(|e| { let _ = fs::remove_file(&tmp); format!("the key was not saved: {e}") })
+}
+
+/// Whether the provider, endpoint and key in ais.conf and the vault are still `link`'s.
+pub fn current(conf: &BTreeMap<String, String>, link: &Link, key: Option<String>) -> bool {
+    let endpoint = conf.get("endpoint").map(|e| e.as_str()).filter(|e| !e.is_empty()).unwrap_or(link.p.endpoint);
+    conf.get("provider").map(|p| p == link.p.id).unwrap_or(false) && endpoint == link.endpoint && key == link.key
+}
+
+fn marked(conf: &BTreeMap<String, String>) -> bool {
+    conf.get("link_verified").map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+/// The provider answered on `link` with its model: marks it verified, unless it is already or was
+/// changed meanwhile (the model too).
+fn mark_verified(link: &Link) {
+    if vault::read_conf().map(|c| marked(&c)).unwrap_or(true) { return; }
+    let now = crate::ais::local_now();
+    let model = |c: &BTreeMap<String, String>| c.get("model").cloned().filter(|m| !m.is_empty()).unwrap_or_else(|| link.p.model.to_string());
+    let _ = vault::update_conf_if(vault::CONF, &|c| !marked(c) && model(c) == link.model && current(c, link, key(link.p.id)),
+        &[("link_verified", Some(&now))]);
+}
+
+/// Removes provider `id`'s key and, if the link uses it, the verified mark. False if there was none.
+pub fn forget_key(id: &str) -> Result<bool, String> {
+    let path = key_path(id);
+    if fs::symlink_metadata(&path).is_err() { return Ok(false); }
+    vault::unverified_then(vault::CONF, id, &|| fs::remove_file(&path).map_err(|e| format!("{path}: {e}")))
+        .map_err(|e| format!("the key was not removed: {e}"))?;
+    Ok(true)
 }
 
 /// The link as configured: provider, endpoint, model and key.
@@ -186,7 +217,9 @@ pub fn models(link: &Link) -> Result<Vec<String>, String> {
     if code != 200 {
         return Err(agent::http_error(code, &body));
     }
-    Ok(model_ids(&body))
+    let ids = model_ids(&body);
+    if ids.contains(&link.model) { mark_verified(link); }
+    Ok(ids)
 }
 
 /// The ids in a model list reply: {"data": [{"id": ..}, ..]} (Anthropic, OpenAI, xAI, Ollama).
@@ -196,13 +229,19 @@ pub fn model_ids(body: &str) -> Vec<String> {
         .map(|m| m.s("id").to_string()).filter(|id| !id.is_empty()).collect()
 }
 
-/// Checks the key, endpoint and model with the model list (no tokens spent).
+/// Checks the key, endpoint and model with the model list (no tokens spent), which marks the link
+/// verified. If that fails the mark goes, unless the link was changed meanwhile.
 pub fn verify(link: &Link) -> Result<String, String> {
-    let ids = models(link)?;
-    if !ids.is_empty() && !ids.iter().any(|i| *i == link.model) {
-        return Err(format!("{} does not offer {}; run: ais link setup to pick from its list", link.p.name, link.model));
+    let why = match models(link) {
+        Ok(ids) if ids.contains(&link.model) => return Ok(format!("{} at {}", link.model, link.p.name)),
+        Ok(ids) if ids.is_empty() => format!("{} gave no list of models", link.p.name),
+        Ok(_) => format!("{} does not offer {}; run: ais link model to pick from its list", link.p.name, link.model),
+        Err(e) => e,
+    };
+    match vault::update_conf_if(vault::CONF, &|c| marked(c) && current(c, link, key(link.p.id)), &[("link_verified", None)]) {
+        Ok(()) => Err(why),
+        Err(e) => Err(format!("{why}; and ais status may still show the link as verified ({e})")),
     }
-    Ok(format!("{} at {}", link.model, link.p.name))
 }
 
 /// One chat round: the reply as JSON, or the error in the Controller's words.
@@ -211,5 +250,7 @@ pub fn chat(link: &Link, body: &str) -> Result<Json, String> {
     if code != 200 {
         return Err(agent::http_error(code, &text));
     }
-    json::parse(&text).map_err(|e| format!("unreadable reply from {} ({e})", link.p.name))
+    let reply = json::parse(&text).map_err(|e| format!("unreadable reply from {} ({e})", link.p.name))?;
+    mark_verified(link);
+    Ok(reply)
 }

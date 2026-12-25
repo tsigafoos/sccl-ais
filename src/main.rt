@@ -707,10 +707,14 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+const CAT_MAX: usize = 65536;
+const CAT_USAGE: &str = "usage: cat FILE (one file, no options; the first 64 KB)";
+
 /// `cat FILE`: shows a text file (first 64 KB). The vault's secrets (API key, configuration with the
 /// access-code seal, key files in /tmp) are refused, whatever path names them.
 fn cat(args: &[&str]) -> Result<(), String> {
-    let Some(path) = args.first() else { return Err("usage: cat FILE".to_string()) };
+    let [path] = args else { return Err(CAT_USAGE.to_string()) };
+    if path.starts_with('-') { return Err(CAT_USAGE.to_string()); }
     let real = fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
     let r = real.to_string_lossy().to_string();
     if secret_path(&r) {
@@ -720,10 +724,11 @@ fn cat(args: &[&str]) -> Result<(), String> {
     let f = files::open_regular(&r, path)?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut shown = Vec::new();
-    io::Read::read_to_end(&mut io::Read::take(f, 65536), &mut shown).map_err(|e| format!("{path}: {e}"))?;
+    io::Read::read_to_end(&mut io::Read::take(f, CAT_MAX as u64), &mut shown).map_err(|e| format!("{path}: {e}"))?;
     print!("{}", String::from_utf8_lossy(&shown));
     if !shown.ends_with(b"\n") { println!(); }
-    if len > shown.len() as u64 { println!("[... {} more bytes]", len - shown.len() as u64); }
+    // /sys files say 4096 whatever they hold: more is left only when the read was cut.
+    if shown.len() == CAT_MAX && len > CAT_MAX as u64 { println!("[... {} more bytes]", len - shown.len() as u64); }
     Ok(())
 }
 
@@ -2515,7 +2520,12 @@ fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
     let undone = sh.journal.undo();
+    let kept = std::mem::take(&mut sh.journal.kept);
     drop(held);
+    for (path, name) in &kept {
+        println!("{path} exists again; that newer one is kept as {name}");
+        log_event(sh, name, &format!("moved here from {path}"), "undo");
+    }
     let undo::Entry { command: cmd, changes, .. } = undone?;
     let undo_cmd = format!("undo of '{cmd}'");
     for change in &changes {
@@ -2525,7 +2535,8 @@ fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
             Change::Moved { from, to } => {
                 log_event(sh, to, "moved back", &undo_cmd);
                 log_event(sh, from, "restored", &undo_cmd);
-            }            Change::ConfKeys { path, .. } => log_event(sh, path, "keys restored", &undo_cmd),
+            }
+            Change::ConfKeys { path, .. } => log_event(sh, path, "keys restored", &undo_cmd),
         }
     }
     println!("undid: {cmd}");
@@ -3067,7 +3078,7 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
 /// The shell's commands, for the Agent's briefing.
 const AGENT_COMMANDS: &str = "\
 files:    echo TEXT | ls [-1] [--json] PATH | find [DIR] [-name PATTERN] [-type f|d] | pwd | cd PATH
-          cat FILE  (text, first 64 KB; secrets in the vault are never shown)
+          cat FILE  (one text file, no options, first 64 KB; secrets in the vault are never shown)
 changes:  mkdir PATH | touch PATH | cp FROM TO | mv FROM TO   (journaled: undo reverts the last one)
           write PATH TEXT  (TEXT may be one item holding newlines; replaces the file, journaled)
           edit FILE is the Controller's full-screen editor, station its workspace: refused to you, as you cannot type; use write

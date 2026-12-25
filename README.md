@@ -29,7 +29,7 @@ partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the p
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 59 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 60 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -71,7 +71,7 @@ rsh:/# exit
 | Group | Commands |
 |---|---|
 | Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
-| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it (as it does anything but a regular file: a terminal, FIFO or device) and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. The Agent undoes only changes it made itself since its shell started (each entry has its own id, so the same command typed later by the Controller is not the Agent's). A file is never replaced in place: the old one is kept for `undo`, the new one is written whole to a temp file beside it (`NAME.PID.rsh-tmp`) and synced, the entry is journaled, and only then is it renamed over the target. So a change stopped at any step (a closed window, a power cut) leaves the old file or the new one, whole, and the next change, or the next boot, removes the temp file and corrects the journal. Host tests stop `cp`, `write` and `mv` (also between file systems) between those steps; a real power cut was not tested. `cp` over an existing file keeps that file's mode, `mv` between file systems takes regular files only, and `undo` of a `mv` is refused while the old name exists again. All shells (PID 1, aisui, Terminal windows) share the journal: one takes a lock for a whole change or undo, and another that can't get it in 2 s says so and changes nothing (a long `cp` holds it). Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
+| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it (as it does anything but a regular file: a terminal, FIFO or device) and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. The Agent undoes only changes it made itself since its shell started (each entry has its own id, so the same command typed later by the Controller is not the Agent's). A file is never replaced in place: the old one is kept for `undo`, the new one is written whole to a temp file beside it (`NAME.PID.rsh-tmp`) and synced, the entry is journaled, and only then is it renamed over the target. So a change stopped at any step (a closed window, a power cut) leaves the old file or the new one, whole, and the next change, or the next boot, removes the temp file and corrects the journal. Host tests stop `cp`, `write` and `mv` (also between file systems) between those steps; a real power cut was not tested. `cp` over an existing file keeps that file's mode, `mv` between file systems takes regular files only, and `undo` of a `mv` whose old name is in use again keeps that newer file beside it (`NAME.kept`, `NAME.kept-2`, ..), says so, and goes on. `cat` takes one file and no options. All shells (PID 1, aisui, Terminal windows) share the journal: one takes a lock for a whole change or undo, and another that can't get it in 2 s says so and changes nothing (a long `cp` holds it). Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
 | System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) `kill [-9] PID` |
 | Screen | `ui [off]` starts aisui, the station in pixels (below); `ais theme [NAME]` |
 | For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
@@ -130,7 +130,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 59 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 60 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -148,7 +148,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 59 C imports, as axioms
+src/sys.rt              the 60 C imports, as axioms
 src/vt.rt               aisui's Terminal emulator (proven)
 src/files.rt            lock between shells, regular-file reads
 src/notes.rt            remember's notes
@@ -302,6 +302,9 @@ Any small `.txt` holding a bare key with a known prefix (sk-ant-, sk-, xai-) wor
 Keys live only in the vault, one file per provider (`/vault/intel/PROVIDER.key`, 0600), never in `ais.conf` or the
 image. `ais link` (status), `ais link setup` (at the keyboard), `ais link model` (pick again from the live list),
 `ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`.
+The link counts as verified once the provider answers on it: a model list that has the chosen model (`ais link model`,
+`ais link verify`) or an Agent's turn. A new provider, endpoint, key or model clears that, and so does a failed `ais link
+verify`; `ais status` then says "(not verified)".
 
 A claude.ai, ChatGPT or Grok chat subscription is not an API key, and those providers don't allow other apps to use
 one. Anthropic's Max, Ultra and Team plans include monthly API credits you can claim in a Console account.
