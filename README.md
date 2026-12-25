@@ -22,14 +22,14 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 38 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 39 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, aisui's Terminal emulator, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's Terminal emulator, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 59 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 61 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 38 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 39 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -109,6 +109,7 @@ rsh:/# exit
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
 | `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows; Terminal windows' cells in colour | **Proven never to panic**: all 24 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf, theme and vt). |
+| `src/login.rt`: the login page: the access-code field, PID 1's messages to the drawing process, the picture | **Proven never to panic**: all 16 functions are `#[never_panics]`. Check it: `boot/prove.sh login` (it brings ui and what ui uses). |
 | `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 50 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -130,7 +131,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 59 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 61 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -148,7 +149,9 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 59 C imports, as axioms
+src/sys.rt              the 61 C imports, as axioms
+src/login.rt            the login page: the code field, the messages, the picture (proven)
+src/login_io.rt         PID 1's side of the login page
 src/vt.rt               aisui's Terminal emulator (proven)
 src/files.rt            lock between shells, regular-file reads
 src/notes.rt            remember's notes
@@ -232,7 +235,8 @@ boot/build-initramfs.sh out/rsh-standin out/net.cpio.gz --vault-tools --net-tool
 
 Tailscale: build with `--tailscale` (ships the host's tailscaled/tailscale and CA bundle). `ais net tailscale up`
 prints a login link and QR code; approve it from a signed-in device. The machine key lives in `/vault/tailscale`
-(sealed with the vault), so later boots reconnect on their own. `ais net tailscale` shows status; also `ip`,
+(sealed with the vault), so later boots reconnect on their own (after the login page, in the background: aisui
+does not wait for it). `ais net tailscale` shows status; also `ip`,
 `ping HOST`, `down`, `logout`. AIS keeps its own DNS (`--accept-dns=false`) and has no firewall (`--netfilter-mode=off`).
 
 QEMU gets a virtio NIC on user networking (`QEMU_NIC` overrides). Spec: docs/specs/2026-12-21-ais-network-design.md.
@@ -752,12 +756,39 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
 - **Not yet:** wide (CJK) characters take one cell; no mouse reporting to programs; the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
   does; no `ONLINE` title status.
 
+## Login page
+
+With a sealed vault, a framebuffer, and PID 1's console on tty1, the access code is asked on a full-screen page in the
+teal theme (the theme setting is inside the locked vault): a large AIS, a box with one dot per character (as many as
+fit), and the clock in the corner, in UTC until the vault is open, or nothing while the clock is not set. A wrong code
+says so in the box; the third says `Clearance denied.` and powers off. After the code, the same page shows the vault,
+network, clock and Tailscale steps, each on its own line, until aisui draws over it. First-time setup, an unsealed vault,
+a serial console and `ais reset` keep the text prompt.
+
+- **Who does what:** PID 1 reads the keys, keeps the code and checks it with the same functions as the text prompt. A
+  short-lived process (`aisui --login`) only draws: over a close-on-exec socket pair it is told how many characters are
+  typed, never which, and it answers when the page is on the screen. So a crash in drawing cannot take PID 1 down and
+  the code does not leave PID 1 for it. (To open the vault, PID 1 gives the code to cryptsetup in a RAM key file, as
+  before.)
+- **Fallback:** if that process cannot draw, ends, or does not answer within 3 seconds, PID 1 kills it, puts tty1 back
+  to text and asks at the text prompt. A half-typed code is dropped and does not count as a try.
+- **Keys** are those of the text prompt: Backspace, Ctrl+U or Ctrl+C clear, Ctrl+W a word; every other byte is part of
+  the code. Ctrl+Alt+Fn does nothing while the page is up (the kernel ignores it on a graphics console), and no other
+  console has a shell before login.
+- **Tested** in QEMU (q35, OVMF, bochs-drm at 1280x800, and one login at 2736x1824) with a sealed test vault: right and wrong codes, the third
+  wrong code powering off, long codes, keys typed before the page, Ctrl+Alt+F2 ignored; no console text in screen
+  captures taken from Enter to aisui; the drawing process killed half way through a code, one that never answers, and
+  an image without fonts (all three log in at the text prompt); a serial console with and without a framebuffer; no
+  framebuffer; `ui off`; and Tailscale starting in the background (not signed in). **Not yet tested** on the Surface,
+  on Wi-Fi, or with a signed-in Tailscale.
+
 ## AIS (Agent in Shell)
 
 On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `/vault`.
 - No `/vault/ais.conf`: the 13-screen first-boot wizard runs, then writes `ais.conf`, `orders.md`,
   `armoury.conf` and `skills/`.
-- With `ais.conf`: asks for the access code (3 tries, then power off), greets the Controller.
+- With `ais.conf`: asks for the access code (3 tries, then power off), greets the Controller. A sealed vault
+  asks on the login page (above) when there is a framebuffer.
 - No vault: plain shell, with a warning.
 
 `ais status` prints the readiness report; `ais reset` asks for the code and reruns the wizard.
