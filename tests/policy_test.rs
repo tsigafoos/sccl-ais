@@ -72,6 +72,12 @@ fn classify_commands() {
     assert_eq!(classify(&["cat", "/etc/hostname"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "skills", "--search", "data"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "skills", "install", "--stick"], no, no), Class::Irreversible);
+    // Listing missions only reads (the assignments instrument); starting or ending one is Reversible.
+    for w in [&["ais", "mission"][..], &["ais", "mission", "list"], &["ais", "mission", "status"]] {
+        assert_eq!(classify(w, no, no), Class::Observe, "{w:?}");
+    }
+    assert_eq!(classify(&["ais", "mission", "new", "x"], no, no), Class::Reversible);
+    assert_eq!(classify(&["ais", "mission", "abort"], no, no), Class::Reversible);
     assert_eq!(classify(&["cp", "a", "b"], yes, no), Class::Overwrite);
     assert_eq!(classify(&["touch", "a"], yes, no), Class::Observe);
     assert_eq!(classify(&["forget", "k"], no, no), Class::Irreversible);

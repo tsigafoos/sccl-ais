@@ -99,6 +99,8 @@ fn auto_refresh_is_for_observe_only() {
 #[test]
 fn every_builtin_parses_and_refreshes_only_what_reads() {
     let no = |_: &str| false;
+    let names: Vec<&str> = BUILTIN.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["system", "explorer", "data", "mail", "events", "assignments"]);
     for (name, text) in BUILTIN {
         let m = parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(&m.name, name);
@@ -112,4 +114,6 @@ fn every_builtin_parses_and_refreshes_only_what_reads() {
             assert_eq!(policy::classify(&w, no, no), Class::Observe, "{name}: {k}");
         }
     }
+    let r = |n: &str| parse(BUILTIN.iter().find(|(m, _)| *m == n).unwrap().1).unwrap().refresh;
+    assert_eq!((r("system"), r("explorer"), r("data"), r("mail"), r("events"), r("assignments")), (5, 0, 0, 60, 10, 0));
 }

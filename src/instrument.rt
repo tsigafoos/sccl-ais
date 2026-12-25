@@ -252,4 +252,11 @@ pub fn fill(template: &str, line: &str) -> Option<String> {
 }
 
 /// The built-in instruments, (name, manifest text), over commands AIS already has.
-pub const BUILTIN: &[(&str, &str)] = &[];
+pub const BUILTIN: &[(&str, &str)] = &[
+    ("system", "name: system\nversion: 1\ntitle: System\nabout: Memory, load and network\nrun: mem\nrun: uptime\nrun: ais net status\nrefresh: 5\n"),
+    ("explorer", "name: explorer\nversion: 1\ntitle: Explorer\nabout: A folder: Enter opens a folder or a file in Nano, u goes up\nrun: ls -1\nrefresh: 0\n"),
+    ("data", "name: data\nversion: 1\ntitle: Data\nabout: Source files in the vault\nrun: ais sources\nrefresh: 0\nkey o: ais sources show {line:1}\n"),
+    ("mail", "name: mail\nversion: 1\ntitle: Mail\nabout: Newest mail in INBOX\nrun: ais mail\nrefresh: 60\nkey o: ais mail read {line:1}\n"),
+    ("events", "name: events\nversion: 1\ntitle: Events\nabout: The papertrail and deliveries\nrun: ais papertrail --last 20\nrun: ais receipts --last 5\nrefresh: 10\n"),
+    ("assignments", "name: assignments\nversion: 1\ntitle: Assignments\nabout: Missions\nrun: ais mission list\nrefresh: 0\n"),
+];
