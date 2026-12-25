@@ -13,6 +13,8 @@ const CLI: &str = "/sbin/tailscale";
 /// State (keys) in the vault.
 pub const STATE_DIR: &str = "/vault/tailscale";
 const SOCKET: &str = "/run/tailscale/tailscaled.sock";
+/// The pid of the tailscaled started here: a second one must not start while the first has no socket yet.
+const PID: &str = "/run/tailscale/tailscaled.pid";
 const LOG: &str = "/tmp/tailscaled.log";
 
 /// Words for `sys::run`/`sys::spawn`: each ends in NUL, one more NUL ends the stage.
@@ -50,12 +52,19 @@ fn running() -> bool {
     fs::metadata(SOCKET).is_ok()
 }
 
-/// Starts tailscaled if it isn't running. Gives an error text if it won't.
-pub fn start() -> Result<(), String> {
+/// Whether the tailscaled that `launch` started is alive (its socket may not be there yet).
+fn launched() -> bool {
+    let pid = fs::read_to_string(PID).unwrap_or_default();
+    !pid.is_empty() && fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() == "tailscaled").unwrap_or(false)
+}
+
+/// Starts tailscaled if it isn't running or starting, without waiting for it. Once signed in, it
+/// reconnects by itself. Gives an error text if it won't start.
+pub fn launch() -> Result<(), String> {
     if !available() {
         return Err("this image has no Tailscale (build with --tailscale)".to_string());
     }
-    if running() {
+    if running() || launched() {
         return Ok(());
     }
     let _ = fs::create_dir_all("/run/tailscale");
@@ -66,6 +75,13 @@ pub fn start() -> Result<(), String> {
     if pid <= 0 {
         return Err("tailscaled would not start".to_string());
     }
+    let _ = fs::write(PID, pid.to_string());
+    Ok(())
+}
+
+/// As `launch`, then waits up to 10 s until tailscaled answers.
+pub fn start() -> Result<(), String> {
+    launch()?;
     for _ in 0..40 {
         if running() {
             return Ok(());

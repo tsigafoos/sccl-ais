@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::inspect;
 use crate::skills;
 use crate::link;
+use crate::login::Phase;
+use crate::login_io::Login;
 use crate::mailnet;
 use crate::mime;
 use crate::smtp;
@@ -189,11 +191,16 @@ fn denied(pid1: bool) {
     }
 }
 
-/// A sealed vault: the access code opens it and logs in, in one prompt (3 tries).
-fn unseal_login(dev: &str, pid1: bool) -> Option<(BTreeMap<String, String>, String)> {
+/// A sealed vault: the access code opens it and logs in, in one prompt (3 tries). Asks on the login
+/// page when it can be drawn, else at the text prompt. What is printed here is under the page.
+fn unseal_login(dev: &str, pid1: bool, page: &mut Login) -> Option<(BTreeMap<String, String>, String)> {
+    if pid1 {
+        page.open();
+    }
     for _ in 0..3 {
-        let code = ask_code();
+        let code = page.ask().unwrap_or_else(ask_code);
         println!("Verifying...");
+        page.say(Phase::Verifying);
         if vault::unlock(dev, &code).is_ok() {
             match vault::read_conf() {
                 None => return Some((BTreeMap::new(), code)), // opened, but no configuration yet
@@ -206,7 +213,9 @@ fn unseal_login(dev: &str, pid1: bool) -> Option<(BTreeMap<String, String>, Stri
             }
         }
         println!("Verification failed.");
+        page.say(Phase::Wrong);
     }
+    page.say(Phase::Denied);
     denied(pid1);
     None
 }
@@ -228,8 +237,14 @@ fn greet(conf: &BTreeMap<String, String>) {
     println!("\nGood {part}, {controller}.\nAgent {agent}, standing by.\n");
 }
 
+/// The login page's progress lines (login::LABELS).
+const VAULT: usize = 0;
+const NETWORK: usize = 1;
+const CLOCK: usize = 2;
+const TAILSCALE: usize = 3;
+
 /// The boot sequence. Gives the session, or an unconfigured one with a warning printed.
-pub fn boot(pid1: bool) -> Session {
+pub fn boot(pid1: bool, page: &mut Login) -> Session {
     let none = Session { agent: None, sphere: None };
     let found = vault::find();
     let conf = match &found {
@@ -238,9 +253,10 @@ pub fn boot(pid1: bool) -> Session {
             return none;
         }
         vault::Found::Sealed(dev) => {
-            let Some((c, _code)) = unseal_login(dev, pid1) else { return none };
+            let Some((c, _code)) = unseal_login(dev, pid1, page) else { return none };
             if c.is_empty() {
                 // Sealed but never configured (setup stopped after sealing): run the wizard again.
+                page.end(true);
                 match first_boot(&found, None) {
                     Ok(c) => c,
                     Err(e) => { println!("AIS: could not save ({e}). Running unconfigured."); return none; }
@@ -279,21 +295,23 @@ pub fn boot(pid1: bool) -> Session {
     if let Some(s) = conf.get("sphere") {
         let _ = sys::set_hostname(&hostname(s));
     }
+    page.step(VAULT, "open");
     greet(&conf);
     // A key file dropped on the stick since the last boot is taken in now, with no command.
     report_import(link::import_dropped());
-    net_auto(&hostname(conf.get("sphere").map(|s| s.as_str()).unwrap_or("")));
+    net_auto(&hostname(conf.get("sphere").map(|s| s.as_str()).unwrap_or("")), page);
     Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() }
 }
 
 /// At boot: loopback, then a lease on the first wired link with a cable in, else on Wi-Fi when a
-/// network is saved. Quiet when there is nothing to connect.
-fn net_auto(host: &str) {
+/// network is saved. Quiet when there is nothing to connect. The login page shows each step.
+fn net_auto(host: &str, page: &mut Login) {
     net::loopback();
     let all = net::interfaces();
     if all.is_empty() {
         return;
     }
+    page.step(NETWORK, "connecting...");
     for i in &all {
         let _ = sys::if_up(&i.name, true);
     }
@@ -312,16 +330,36 @@ fn net_auto(host: &str) {
             _ => None,
         },
     };
-    let Some(name) = pick else { return };
+    let Some(name) = pick else {
+        page.step(NETWORK, "not connected");
+        return;
+    };
     match net::lease(&name, host) {
-        Ok(r) => println!("Network: {name} {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default()),
-        Err(e) => { println!("Network: {e}"); return; }
+        Ok(r) => {
+            let got = format!("{name} {}{}", dhcp::show(r.ip), r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default());
+            println!("Network: {got}");
+            page.step(NETWORK, &got);
+        }
+        Err(e) => {
+            println!("Network: {e}");
+            page.step(NETWORK, &e);
+            return;
+        }
     }
-    clock_sync();
+    page.step(CLOCK, "checking...");
+    page.step(CLOCK, clock_sync());
     // Signed in to the tailnet before: reconnect (tailscaled remembers it, state in the vault).
     if tailscale::available() && tailscale::enrolled() {
-        if let Err(e) = tailscale::start() {
+        // The login page does not wait for it: tailscaled reconnects by itself.
+        let shown = page.shown();
+        if let Err(e) = if shown { tailscale::launch() } else { tailscale::start() } {
             println!("Tailscale: {e}");
+            page.step(TAILSCALE, &e);
+            return;
+        }
+        if shown {
+            println!("Tailscale: connecting; check with: ais net tailscale");
+            page.step(TAILSCALE, "connecting in the background");
             return;
         }
         for _ in 0..40 {
@@ -341,13 +379,14 @@ fn read_line() -> String {
     line.trim_end_matches(['\r', '\n']).to_string()
 }
 
-/// Sets the clock from the internet after a lease. Quiet unless it was wrong or can't be set.
-fn clock_sync() {
+/// Sets the clock from the internet after a lease. Quiet unless it was wrong or can't be set. Gives
+/// the login page's words for it.
+fn clock_sync() -> &'static str {
     match net::sync_clock() {
-        Ok((server, moved)) if moved.abs() > 5 => println!("Clock: set from {server}."),
-        Ok(_) => {}
-        Err(e) if net::clock_unset() => println!("Clock: not set ({e}); the Claude link needs the right time."),
-        Err(_) => {}
+        Ok((server, moved)) if moved.abs() > 5 => { println!("Clock: set from {server}."); "set" }
+        Ok(_) => "right",
+        Err(e) if net::clock_unset() => { println!("Clock: not set ({e}); the Claude link needs the right time."); "not set" }
+        Err(_) => "not checked",
     }
 }
 
@@ -385,7 +424,7 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             println!("{name}: {}/{}{}, dns {}", dhcp::show(r.ip), dhcp::prefix(r.mask),
                 r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default(),
                 r.dns.iter().map(|d| dhcp::show(*d)).collect::<Vec<_>>().join(", "));
-            clock_sync();
+            let _ = clock_sync();
         }
         Some("time") => match net::sync_clock() {
             Ok((server, moved)) => println!("Clock set from {server} (moved {moved}s)."),
