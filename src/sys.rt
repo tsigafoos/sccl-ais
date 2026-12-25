@@ -120,6 +120,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_pty_resize(fd: i32, cols: u32, rows: u32) -> i32;
     #[unconfined]
+    safe fn rsh_pty_busy(fd: i32) -> i32;
+    #[unconfined]
     safe fn rsh_pty_write(fd: i32, data: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_waitpid(pid: i32) -> i32;
@@ -504,6 +506,11 @@ pub fn pty_spawn(cols: u16, rows: u16) -> Result<(i32, i32), i32> {
 /// Tells a Terminal window's programs its new size (TIOCSWINSZ). Gives 0, or -errno.
 pub fn pty_resize(fd: i32, cols: u16, rows: u16) -> i32 {
     rsh_pty_resize(fd, cols as u32, rows as u32)
+}
+
+/// Whether a Terminal window's shell is running a command (a built-in too), not at its prompt.
+pub fn pty_busy(fd: i32) -> bool {
+    rsh_pty_busy(fd) == 1
 }
 
 /// One non-blocking write: bytes written, or -errno (-11 when the terminal's input is full).

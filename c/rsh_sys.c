@@ -1447,6 +1447,17 @@ int32_t rsh_pty_resize(int32_t fd, uint32_t cols, uint32_t rows) {
     return (int32_t)sc3(SYS_ioctl, fd, TIOCSWINSZ, &ws);
 }
 
+// Whether something runs in a Terminal window: 1 while its terminal is in line mode. rsh's prompt
+// (and its editor, which is full-screen) reads in raw mode and sets line mode for every command, a
+// built-in one too, so this also sees a long cp, which TIOCGPGRP would not: commands stay in the
+// shell's process group. The master's TCGETS gives the terminal's settings. 0 at the prompt, or -errno.
+int32_t rsh_pty_busy(int32_t fd) {
+    uint32_t t[15] = {0};
+    long r = sc3(SYS_ioctl, fd, TCGETS, t);
+    if (r < 0) return (int32_t)r;
+    return (t[3] & ICANON_FLAG) ? 1 : 0;
+}
+
 // One write to a (non-blocking) fd: bytes written, or -errno (-11 when it is full).
 int32_t rsh_pty_write(int32_t fd, const uint8_t *data, size_t len) {
     long r;

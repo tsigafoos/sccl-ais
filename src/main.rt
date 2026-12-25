@@ -1062,7 +1062,7 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
 
 /// What a question on the station's status bar is for. `SaveAs(true)`: leave once saved. `Open`:
 /// the Ctrl+P menu, with the names it lists.
-/// `CloseTerm`: Terminal window N, whose program is full-screen.
+/// `CloseTerm`: Terminal window N, where something runs.
 enum Ask { Find, SaveAs(bool), Quit, Open(String), Leave, CloseTerm(u8) }
 
 /// The station's panels and what is being typed into them.
@@ -1637,8 +1637,7 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                     if (i as usize) < st.insts.len() { st.insts.remove(i as usize); }
                 }
                 if let (station::Cmd::Close, station::Slot::Term(i)) = (&c, st.layout.focus) {
-                    // A full-screen program (an editor, say) may hold unsaved work.
-                    if st.terms.get(i as usize).map(|t| t.end.is_none() && t.vt.alt()).unwrap_or(false) {
+                    if st.terms.get(i as usize).map(term_busy).unwrap_or(false) {
                         st.ask = Some((Ask::CloseTerm(i), String::new()));
                         continue;
                     }
@@ -1746,8 +1745,12 @@ fn station_draw(st: &mut Station, m: &Mice) {
                 Ask::SaveAs(_) => "Save as: ".to_string(),
                 Ask::Quit => "Save Nano's changes? (y/n/Esc) ".to_string(),
                 Ask::Open(names) => format!("Open {names} (NAME down splits down; Esc): "),
-                Ask::Leave => "Leave the UI? (y/n) ".to_string(),
-                Ask::CloseTerm(_) => "Close this window? Its full-screen program ends, unsaved work is lost (y/n) ".to_string(),
+                Ask::Leave => match st.terms.iter().filter(|t| term_busy(t)).count() {
+                    0 => "Leave the UI? (y/n) ".to_string(),
+                    1 => "Leave the UI? A window is running something: it ends, unsaved work is lost (y/n) ".to_string(),
+                    n => format!("Leave the UI? {n} windows are running something: unsaved work is lost (y/n) "),
+                },
+                Ask::CloseTerm(_) => "Close this window? What runs in it ends, unsaved work is lost (y/n) ".to_string(),
             };
             let s = format!(" {q}{a}");
             cursor = Some(((s.chars().count() + 1).min(cols.saturating_sub(1) as usize) as u16, rows));
@@ -1931,6 +1934,12 @@ fn term_open(st: &mut Station, down: bool) -> Result<station::Slot, String> {
             Err(format!("terminal: no pseudo-terminal (error {e})"))
         }
     }
+}
+
+/// Whether closing this window would end something: a command, or a full-screen program (an editor
+/// may hold unsaved work).
+fn term_busy(t: &Term) -> bool {
+    t.end.is_none() && t.fd >= 0 && (t.vt.alt() || sys::pty_busy(t.fd))
 }
 
 /// Drops Terminal window `i` (not its layout slot): its shell gets SIGHUP and is collected later.

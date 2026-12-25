@@ -29,7 +29,7 @@ partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the p
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 58 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 59 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -71,7 +71,7 @@ rsh:/# exit
 | Group | Commands |
 |---|---|
 | Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
-| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it (as it does anything but a regular file: a terminal, FIFO or device) and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. The Agent undoes only changes it made itself since its shell started. All shells (PID 1, aisui, Terminal windows) share the journal: one takes a lock for a whole change or undo, and another that can't get it in 2 s says so and changes nothing (a long `cp` holds it). Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
+| Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it (as it does anything but a regular file: a terminal, FIFO or device) and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. The Agent undoes only changes it made itself since its shell started (each entry has its own id, so the same command typed later by the Controller is not the Agent's). A file is never replaced in place: the old one is kept for `undo`, the new one is written whole to a temp file beside it (`NAME.PID.rsh-tmp`) and synced, the entry is journaled, and only then is it renamed over the target. So a change stopped at any step (a closed window, a power cut) leaves the old file or the new one, whole, and the next change, or the next boot, removes the temp file and corrects the journal. Host tests stop `cp`, `write` and `mv` (also between file systems) between those steps; a real power cut was not tested. `cp` over an existing file keeps that file's mode, `mv` between file systems takes regular files only, and `undo` of a `mv` is refused while the old name exists again. All shells (PID 1, aisui, Terminal windows) share the journal: one takes a lock for a whole change or undo, and another that can't get it in 2 s says so and changes nothing (a long `cp` holds it). Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
 | System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) `kill [-9] PID` |
 | Screen | `ui [off]` starts aisui, the station in pixels (below); `ais theme [NAME]` |
 | For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
@@ -130,7 +130,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 58 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 59 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -148,7 +148,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 58 C imports, as axioms
+src/sys.rt              the 59 C imports, as axioms
 src/vt.rt               aisui's Terminal emulator (proven)
 src/files.rt            lock between shells, regular-file reads
 src/notes.rt            remember's notes
@@ -654,7 +654,7 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
 (`PR_SET_PDEATHSIG`), so PID 1 never starts a second aisui beside a running one.
 
 - **Keys:** as in the station (Ctrl+P open, Ctrl+O focus, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
-  "Leave the UI? (y/n)"; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
+  "Leave the UI? (y/n)", and says so when windows are running something; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
   (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C
   and Ctrl+\ stop the command a Terminal window runs, never aisui or the window's shell (both ignore them; the
   programs they start get them). `sleep N` (`/bin/sleep`, rsh again run as a program) is there to try it. The mouse does nothing while tty1 is
@@ -699,7 +699,7 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   Keys go to the window as xterm's (arrows, Home/End, PgUp/PgDn, F1-F12, Delete, Ctrl+letters, Alt as an ESC
   prefix). Ctrl+O, W, P, X, Q and Ctrl+arrows stay the station's, except while a full-screen program (the
   alternate screen, as `edit` uses) runs there: then they are the program's, and Ctrl+Shift+O, W, P, X, Q and
-  Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first then, as the program may hold unsaved work. Shift+PgUp and Shift+PgDn scroll back (2,000
+  Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first when anything runs in the window, a full-screen program or a command (rsh's own, such as a long `cp`, too), and Ctrl+Q says so in its question; a program that puts the terminal in raw mode without the alternate screen is not noticed. Shift+PgUp and Shift+PgDn scroll back (2,000
   lines or 1 MiB of memory per window). A paste goes to the window, between `ESC[200~` and `ESC[201~` when its program
   asks; at most 64 KiB waits for a program that doesn't read, and a longer paste is cut between characters.
   The window's size is sent with `TIOCSWINSZ` when it opens and whenever it changes. `exit` ends the
@@ -744,7 +744,7 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   aisui idle at under 1% CPU with a window open; two windows with an `ais query | ais query` pipe over 222,682 rows
   each, started together, each with its own result; `remember` in two windows, `recall` in both and on tty2 giving
   both notes; `cp` of a 7.5 MB file in a window, undone from the other; `cat /dev/tty2` and `cat /dev/pts/0` refused;
-  Ctrl+Shift+W on `edit` asking first; Ctrl+Shift+Q in `edit` on tty2. Host tests replay a recorded GNU `ls --color` and check colours
+  Ctrl+Shift+W on `edit` asking first; Ctrl+W during a `cp` over an existing file asking first, and after `y` the file still whole, the temp file gone with the next journal use; Ctrl+Q during a `cp` saying that a window runs something; Ctrl+Shift+Q in `edit` on tty2. Host tests replay a recorded GNU `ls --color` and check colours
   pixel by pixel. **Not yet tested:** on the Surface; with a vault (Controller log lines, notes and ais.conf from two shells, `ais net tailscale up`, a
   QR page); a program that prints colour on the image (rsh's own `ls` prints none).
 - **Not yet:** wide (CJK) characters take one cell; no mouse reporting to programs; the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
