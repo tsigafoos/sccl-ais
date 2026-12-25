@@ -1,0 +1,10 @@
+total 4
+-rw-r--r-- 1 ais ais  0 X archive.tar.gz
+lrwxrwxrwx 1 ais ais  7 X [0m[01;36mbroken[0m -> missing
+drwxr-xr-x 2 ais ais 40 X [01;34mdir1[0m
+drwxr-xr-x 2 ais ais 40 X [01;34mdir2[0m
+-rw-r--r-- 1 ais ais  0 X file.txt
+-rw-r--r-- 1 ais ais  0 X image.png
+lrwxrwxrwx 1 ais ais  8 X [01;36mlink[0m -> file.txt
+-rwxr-xr-x 1 ais ais 10 X [01;32mrun.sh[0m
+archive.tar.gz  [0m[01;36mbroken[0m  [01;34mdir1[0m  [01;34mdir2[0m  file.txt  image.png  [01;36mlink[0m  [01;32mrun.sh[0m
