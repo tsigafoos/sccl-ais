@@ -88,6 +88,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_console_paste() -> i32;
     #[unconfined]
+    safe fn rsh_paste_end();
+    #[unconfined]
     safe fn rsh_console_keys() -> i32;
 }
 
@@ -369,9 +371,15 @@ pub fn console_sel(xs: u16, ys: u16, xe: u16, ye: u16, mode: u32) -> i32 {
     rsh_console_sel(xs as u32, ys as u32, xe as u32, ye as u32, mode)
 }
 
-/// Pastes the console selection into the console's input, from a child so a big paste can't block rsh. Gives 0, or -errno.
+/// Pastes the console selection into the console's input, from a child so a big paste can't block rsh.
+/// Gives the child's pid, 0 if it could not start, or -errno.
 pub fn console_paste() -> i32 {
     rsh_console_paste()
+}
+
+/// Ends a console paste still being typed (its child is killed) and collects the child.
+pub fn paste_end() {
+    rsh_paste_end()
 }
 
 /// Binds Ctrl+Shift+C and Ctrl+Shift+V on the console to ESC[27;6;99~ and ESC[27;6;118~

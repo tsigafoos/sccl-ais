@@ -427,10 +427,11 @@ impl Scroll {
     }
 
     /// The last `h` rows of the scrollback, each line wrapped every `w` chars (none when `w` is 0),
-    /// so a long line shows whole in a panel instead of clipped at its right edge.
+    /// so a long line shows whole in a panel instead of clipped at its right edge. Only the rows
+    /// that show are built, from their char offset in the line.
     #[never_panics]
     pub fn wrapped(&self, w: usize, h: usize) -> Vec<String> {
-        // Newest row first, so only the lines that show are wrapped.
+        // Newest row first.
         let mut rows: Vec<String> = Vec::new();
         if w == 0 {
             return rows;
@@ -439,20 +440,24 @@ impl Scroll {
             if rows.len() >= h {
                 break;
             }
-            let mut parts: Vec<String> = Vec::new();
+            let n = l.chars().count();
+            let parts = if n == 0 { 1 } else { n.saturating_add(w.saturating_sub(1)).checked_div(w).unwrap_or(1) };
+            let show = parts.min(h.saturating_sub(rows.len()));
+            let start = parts.saturating_sub(show).saturating_mul(w);
+            let mut chunks: Vec<String> = Vec::new();
             let mut cur = String::new();
-            let mut n = 0usize;
-            for c in l.chars() {
-                if n >= w {
-                    parts.push(cur.clone());
+            let mut k = 0usize;
+            for c in l.chars().skip(start) {
+                if k >= w {
+                    chunks.push(cur.clone());
                     cur.clear();
-                    n = 0;
+                    k = 0;
                 }
                 cur.push(c);
-                n = n.saturating_add(1);
+                k = k.saturating_add(1);
             }
-            parts.push(cur);
-            for p in parts.iter().rev() {
+            chunks.push(cur);
+            for p in chunks.iter().rev() {
                 if rows.len() >= h {
                     break;
                 }
@@ -486,6 +491,59 @@ pub fn inner(r: Rect, cols: u16) -> (u16, u16) {
     let sep = (r.x as u32).saturating_add(r.w as u32) < cols as u32;
     let w = if sep { r.w.saturating_sub(1) } else { r.w };
     (w, r.h.saturating_sub(1))
+}
+
+/// `text`'s lines wrapped every `w` chars, each continuation row indented by `indent` spaces (at
+/// most half of `w`): a report's wrapped value can't start a row where its labels are. None when
+/// `w` is 0.
+#[never_panics]
+pub fn hang(text: &str, w: usize, indent: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if w == 0 {
+        return out;
+    }
+    let ind = if indent > w / 2 { w / 2 } else { indent };
+    let mut pad = String::new();
+    for _ in 0..ind {
+        pad.push(' ');
+    }
+    let body = match text.strip_suffix('\n') {
+        Some(b) => b,
+        None => text,
+    };
+    for line in body.split('\n') {
+        let mut cur = String::new();
+        let mut k = 0usize;
+        for c in line.chars() {
+            if k >= w {
+                out.push(cur.clone());
+                cur = pad.clone();
+                k = ind;
+            }
+            cur.push(c);
+            k = k.saturating_add(1);
+        }
+        out.push(cur);
+    }
+    out
+}
+
+/// The head of an approval report (policy::render's `label: value` lines): its first lines while
+/// they are Command, To or Subject, what Control must see while answering `Approve?`.
+#[never_panics]
+pub fn report_head(report: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in report.lines() {
+        let label = match l.get(..22) {
+            Some(x) => x.trim_end(),
+            None => break,
+        };
+        if l.get(22..24) != Some(": ") || !matches!(label, "Command" | "To" | "Subject") {
+            break;
+        }
+        out.push(l.to_string());
+    }
+    out
 }
 
 const SEND_ASKS: &str = "without --body it asks for the subject and opens the editor: give --subject TEXT --body TEXT, or leave the station (Ctrl+Q)";

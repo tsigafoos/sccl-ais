@@ -31,6 +31,7 @@
 #define SYS_execve 59
 #define SYS_exit_group 231
 #define SYS_wait4 61
+#define SYS_kill 62
 #define SYS_setsid 112
 #define SYS_sync 162
 #define SYS_mount 165
@@ -348,10 +349,16 @@ int32_t rsh_disk(const uint8_t *path, size_t path_len, uint64_t *out, size_t out
     return 0;
 }
 
+// The console paste child still running (rsh_console_paste), or 0. Cleared when it is collected,
+// so rsh_paste_end never signals a pid that was reused.
+static long paste_pid = 0;
+
 // Collects orphans that the kernel handed to PID 1.
 void rsh_reap(void) {
     int status;
-    while (sc4(SYS_wait4, -1, &status, WNOHANG, 0) > 0) {
+    long p;
+    while ((p = sc4(SYS_wait4, -1, &status, WNOHANG, 0)) > 0) {
+        if (p == paste_pid) paste_pid = 0;
     }
 }
 
@@ -968,7 +975,8 @@ int32_t rsh_console_sel(uint32_t xs, uint32_t ys, uint32_t xe, uint32_t ye, uint
 // sleeps while the tty input is full (about 4 KiB) and rsh is its only reader, so a child
 // does it and the caller returns at once; PID 1's reap collects the child. The child runs
 // only this C (default signals, one ioctl, exit), never Rattle code. If fork fails the paste
-// is dropped. Gives 0, or -errno if tty0 won't open.
+// is dropped. Gives the child's pid (kept for rsh_paste_end), 0 if fork failed, or -errno if tty0
+// won't open.
 int32_t rsh_console_paste(void) {
     if (open_tty0() < 0) return (int32_t)tty0;
     long pid = sc0(SYS_fork);
@@ -978,7 +986,24 @@ int32_t rsh_console_paste(void) {
         sc3(SYS_ioctl, tty0, TIOCLINUX, &sub);
         die(0);
     }
-    return 0;
+    if (pid <= 0) return 0;
+    paste_pid = pid;
+    return (int32_t)pid;
+}
+
+// Ends a paste the kernel may still be typing: the paste child, if not yet finished, is killed
+// (its ioctl sleeps interruptibly), and collected either way. Before a question, so a paste
+// can't answer it.
+void rsh_paste_end(void) {
+    if (paste_pid <= 0) return;
+    int status;
+    long r;
+    do r = sc4(SYS_wait4, paste_pid, &status, WNOHANG, 0); while (r == -EINTR);
+    if (r == 0) {
+        sc2(SYS_kill, paste_pid, 9);
+        do r = sc4(SYS_wait4, paste_pid, &status, 0, 0); while (r == -EINTR);
+    }
+    paste_pid = 0;
 }
 
 // Ctrl+Shift+C and Ctrl+Shift+V on the console. Linux sends ^C for both Ctrl+C and

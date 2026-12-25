@@ -547,10 +547,12 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     let mut lines = vec![("Command", mime::shown(&shown))];
     if let Some(i) = policy::mail_send_at(words) {
         let rest = words.get(i..).unwrap_or(&[]);
-        lines.push(("To", mime::shown(rest.get(2).copied().unwrap_or(""))));
+        // Control chars as '.', so a recipient or subject can't add a report line of its own.
+        let one = |s: &str| mime::shown(s).chars().map(|c| if c.is_control() { '.' } else { c }).collect::<String>();
+        lines.push(("To", one(rest.get(2).copied().unwrap_or(""))));
         match smtp::send_args(rest) {
             Ok(Some((subject, body))) => {
-                lines.push(("Subject", mime::shown(&subject)));
+                lines.push(("Subject", one(&subject)));
                 // Each body line on its own report line, under the first.
                 let indent = format!("\n{:24}", "");
                 let body: Vec<String> = body.lines().map(mime::shown).collect();
@@ -1304,6 +1306,8 @@ fn choose_model(link: &link::Link) -> Result<String, String> {
         let a = read_line().trim().to_string();
         let m = match a.parse::<usize>() {
             Ok(n) if n >= 1 && n <= ids.len() => ids[n - 1].clone(),
+            // Nothing typed and no default (or the end of input): asking again would loop forever.
+            _ if a.is_empty() && def.is_empty() => return Err("no model chosen; nothing changed".to_string()),
             _ if a.is_empty() => def.clone(),
             _ => a,
         };

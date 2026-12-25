@@ -758,7 +758,7 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         return Err("edit needs the console".to_string());
     }
     let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(2, 0xffff) as u16);
-    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, pointer: mouse::Mouse::new(cols, rows) };
+    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false, pointer: mouse::Mouse::new(cols, rows) };
     mice.rescan();
     out("\x1b[?1049h");
     match cells {
@@ -934,7 +934,7 @@ fn compose() -> Option<String> {
         return None;
     }
     let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(2, 0xffff) as u16);
-    let mut m = Mice { fds: Vec::new(), ns: Vec::new(), off: false, pointer: mouse::Mouse::new(cols, rows) };
+    let mut m = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false, pointer: mouse::Mouse::new(cols, rows) };
     m.rescan();
     out("\x1b[?1049h");
     let mut ed = editor::Editor::new("", rows - 1, cols);
@@ -1011,8 +1011,9 @@ struct Station {
     working: Option<String>,
     /// The Agent panel's conversation, between turns.
     talk: Option<Talk>,
-    /// A question asked in a panel (an `Approve?`): the panel, the question, the answer typed so far.
-    asking: Option<(station::Slot, String, String)>,
+    /// A question asked in a panel (an `Approve?`): the panel, the question, the answer typed so far,
+    /// and the report head (Command, To, Subject) pinned above it.
+    asking: Option<(station::Slot, String, String, String)>,
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
@@ -1055,7 +1056,7 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         return Err("station needs the console".to_string());
     }
     let (cols, rows) = station_size();
-    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, pointer: mouse::Mouse::new(cols, rows) };
+    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false, pointer: mouse::Mouse::new(cols, rows) };
     mice.rescan();
     out("\x1b[?1049h\x1b[2J");
     let mut st = Station {
@@ -1116,12 +1117,13 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     }
 }
 
-/// A Scroll panel's lines: its newest lines wrapped to the panel's width, then the input line (or a
-/// question asked there) at the bottom; and the cursor column.
-fn scroll_lines(sc: &station::Scroll, prompt: &str, input: &str, working: Option<&str>, w: u16, h: u16) -> (Vec<String>, u16) {
-    let above = (h as usize).saturating_sub(1);
+/// A Scroll panel's lines: its newest lines wrapped to the panel's width, the `pinned` rows, then the
+/// input line (or a question asked there) at the bottom; and the cursor column.
+fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &str, working: Option<&str>, w: u16, h: u16) -> (Vec<String>, u16) {
+    let above = (h as usize).saturating_sub(1).saturating_sub(pinned.len());
     let mut lines = sc.wrapped(w as usize, above);
     while lines.len() < above { lines.insert(0, String::new()); }
+    lines.extend(pinned.iter().cloned());
     let (line, col) = match working {
         Some(wk) => (station::input_line("", wk, w).0, 0),
         None => station::input_line(prompt, input, w),
@@ -1140,15 +1142,15 @@ fn station_draw(st: &mut Station) {
         let (title, lines, (cx, cy)) = match slot {
             station::Slot::Agent => {
                 let (l, c) = match &st.asking {
-                    Some((station::Slot::Agent, q, a)) => scroll_lines(&st.agent, q, a, None, w, h),
-                    _ => scroll_lines(&st.agent, "> ", &st.agent_in, st.working.as_deref(), w, h),
+                    Some((station::Slot::Agent, q, a, head)) => scroll_lines(&st.agent, &station::hang(head, w as usize, HANG), q, a, None, w, h),
+                    _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.working.as_deref(), w, h),
                 };
                 ("Agent".to_string(), l, (c.saturating_add(1), h))
             }
             station::Slot::Terminal => {
                 let (l, c) = match &st.asking {
-                    Some((station::Slot::Terminal, q, a)) => scroll_lines(&st.term, q, a, None, w, h),
-                    _ => scroll_lines(&st.term, "> ", &st.term_in, None, w, h),
+                    Some((station::Slot::Terminal, q, a, head)) => scroll_lines(&st.term, &station::hang(head, w as usize, HANG), q, a, None, w, h),
+                    _ => scroll_lines(&st.term, &[], "> ", &st.term_in, None, w, h),
                 };
                 ("Terminal".to_string(), l, (c.saturating_add(1), h))
             }
@@ -1359,7 +1361,9 @@ fn terminal_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, line: &str) {
                 let r = act(sh, rest, &mut Say::Panel(st, m, station::Slot::Terminal));
                 if let Err(e) = r {
                     st.term.push(&format!("rsh: {e}"));
-                    st.term.push("[status 1]");
+                    // The command's own status when it ran; 1 when it did not.
+                    let status = e.strip_prefix("finished with status ").and_then(|n| n.parse::<i32>().ok()).unwrap_or(1);
+                    st.term.push(&format!("[status {status}]"));
                 }
                 return;
             }
@@ -1777,21 +1781,32 @@ fn act(sh: &mut Shell, words: &[&str], say: &mut Say) -> Result<(), String> {
         ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
         return Err(no_edit(words).to_string());
     }
+    // In a station panel stdin is /dev/null: what would wait on the console is refused, as the Terminal refuses it.
+    if say.is_panel() {
+        if let Some(why) = station::refused(words) {
+            ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
+            return Err(why.to_string());
+        }
+    }
     let staged = match agent_stages(words) {
         Ok(s) => s,
         Err(e) => { ais::log("agent", words, "REFUSED-PIPE", "-"); return Err(e); }
     };
     let (d, report) = ais::discretion(words);
-    say.text(&report);
-    let tag = gate(d, words, say)?;
+    say.report(&report);
+    let tag = gate(d, words, &report, say)?;
     let status = match (&staged, say.is_panel()) {
         (Some(st), false) => run_pipe(sh, st),
         (None, false) => run(sh, words),
         // In a panel the output is captured and shown there.
-        (Some(st), true) => match pipeline(sh, st) {
-            Ok((o, n)) => { say.text(&format!("{o}{n}")); 0 }
-            Err((o, e)) => { say.text(&format!("{o}rsh: {e}")); 1 }
-        },
+        (Some(st), true) => {
+            let (o, status) = match pipeline(sh, st) {
+                Ok((o, n)) => (format!("{o}{n}"), 0),
+                Err((o, e)) => (format!("{o}rsh: {e}"), 1),
+            };
+            say.text(&station::shown_output(o.as_bytes(), o.len() as u64));
+            status
+        }
         (None, true) => {
             let (o, status) = terminal_capture(sh, words);
             say.text(&o);
@@ -1808,11 +1823,18 @@ fn act(sh: &mut Shell, words: &[&str], say: &mut Say) -> Result<(), String> {
 /// The discretion gate for one Agent action whose report is already shown: PROCEED passes,
 /// ESCALATE asks Control (y/N at the prompt, yes/no in a station panel), anything else is refused.
 /// Refusals are logged here; the caller logs what it runs under the tag given back.
-fn gate(d: policy::Disposition, words: &[&str], say: &mut Say) -> Result<&'static str, String> {
+fn gate(d: policy::Disposition, words: &[&str], report: &str, say: &mut Say) -> Result<&'static str, String> {
     match d {
         policy::Disposition::Proceed => Ok(d.name()),
         policy::Disposition::Escalate => {
-            if !say.approve() {
+            let yes = match say.approve(&station::report_head(report).join("\n")) {
+                Ok(y) => y,
+                Err(e) => {
+                    ais::log("agent", words, "ESCALATE/unasked", "-");
+                    return Err(e);
+                }
+            };
+            if !yes {
                 ais::log("agent", words, "ESCALATE/denied", "-");
                 return Err("denied by Control".to_string());
             }
@@ -1931,6 +1953,14 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
         let instead = if mail_asks(words) { "" } else { " Use write PATH TEXT instead." };
         return (format!("{why}.{instead}"), true);
     }
+    // In a station panel stdin is /dev/null: what would wait on the console is refused, as the Terminal refuses it.
+    if say.is_panel() {
+        if let Some(why) = station::refused(words) {
+            say.line(&format!("Not carried out in the station: {why}."));
+            ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
+            return (format!("Not run: the Controller is in the station, where this command can't ask its questions ({why}). Do not try another way; tell the Controller to run it at the prompt."), true);
+        }
+    }
     let staged = match agent_stages(words) {
         Ok(s) => s,
         Err(e) => {
@@ -1941,8 +1971,8 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     };
     let (d, report) = ais::discretion(words);
     // A panel shows the report only when it asks or refuses; what proceeds just runs.
-    if !say.is_panel() || d != policy::Disposition::Proceed { say.text(&report); }
-    let tag = match gate(d, words, say) {
+    if !say.is_panel() || d != policy::Disposition::Proceed { say.report(&report); }
+    let tag = match gate(d, words, &report, say) {
         Ok(t) => t,
         Err(e) => {
             say.line("Not carried out.");
@@ -1960,7 +1990,7 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
             Ok((o, n)) => (format!("{o}{n}"), 0),
             Err((o, e)) => (format!("{o}rsh: {e}\n"), 1),
         };
-        say.text(&out);
+        if say.is_panel() { say.text(&station::shown_output(out.as_bytes(), out.len() as u64)); } else { say.text(&out); }
         ais::log("agent", words, tag, &status.to_string());
         return (format!("{out}[status {status}]"), status != 0);
     }
@@ -2069,12 +2099,30 @@ impl Say<'_> {
     }
 
     fn line(&mut self, s: &str) {
+        self.rows(&[s.to_string()]);
+    }
+
+    /// Rows, shown together: a panel draws once for the batch.
+    fn rows(&mut self, rows: &[String]) {
         match self {
-            Say::Out => println!("{s}"),
+            Say::Out => for r in rows { println!("{r}"); },
             Say::Panel(st, _, slot) => {
-                if *slot == station::Slot::Terminal { st.term.push(s); } else { st.agent.push(s); }
+                for r in rows {
+                    if *slot == station::Slot::Terminal { st.term.push(r); } else { st.agent.push(r); }
+                }
                 station_draw(st);
             }
+        }
+    }
+
+    /// An approval report: a panel wraps it with continuation rows indented under the values, so a
+    /// wrapped value can't draw a row that looks like a label.
+    fn report(&mut self, r: &str) {
+        if self.is_panel() {
+            let rows = station::hang(r, self.width(), HANG);
+            self.rows(&rows);
+        } else {
+            print!("{r}");
         }
     }
 
@@ -2094,56 +2142,90 @@ impl Say<'_> {
     fn width(&self) -> usize {
         match self {
             Say::Out => sys::columns().saturating_sub(1).max(40),
-            Say::Panel(st, _, slot) => {
-                let (cols, rows) = station_size();
-                station::rects(&st.layout, cols, rows).iter()
-                    .find(|(s, _)| s == slot)
-                    .map(|(_, r)| station::inner(*r, cols).0 as usize)
-                    .unwrap_or(40)
-                    .max(10)
-            }
+            Say::Panel(st, _, slot) => (panel_size(st, *slot).0 as usize).max(10),
         }
     }
 
     /// Control's answer to the report just shown: `Approve? [y/N]` at the prompt; in a panel,
-    /// `Approve? (yes/no)` typed there, and only `yes` approves.
-    fn approve(&mut self) -> bool {
+    /// `Approve? (yes/no)` typed there with the report's `head` pinned above it, and only `yes`
+    /// approves. Err: not asked (the panel is too small to show the head).
+    fn approve(&mut self, head: &str) -> Result<bool, String> {
         match self {
-            Say::Out => ais::approve(),
-            Say::Panel(st, m, slot) => panel_ask(st, m, *slot, "Approve? (yes/no) ").trim() == "yes",
+            Say::Out => Ok(ais::approve()),
+            Say::Panel(st, m, slot) => panel_ask(st, m, *slot, "Approve? (yes/no) ", head).map(|a| a.trim() == "yes"),
         }
     }
 }
 
-/// Asks `q` on the input line of the panel `slot` and gives the line typed (Enter); Esc, Ctrl+Q
-/// or the end of input give "". Keys typed before the question are dropped, so none answers it.
-fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str) -> String {
+/// Where a report's values start (policy::render's `{label:<22}: `): wrapped rows are indented to it.
+const HANG: usize = 24;
+
+/// The text area (width, height) of the panel `slot` on the screen now; (0, 0) when it doesn't show.
+fn panel_size(st: &Station, slot: station::Slot) -> (u16, u16) {
+    let (cols, rows) = station_size();
+    station::rects(&st.layout, cols, rows).iter()
+        .find(|(s, _)| *s == slot)
+        .map(|(_, r)| station::inner(*r, cols))
+        .unwrap_or((0, 0))
+}
+
+/// Whether `head` (wrapped) and the question line fit in the panel `slot`.
+fn head_fits(st: &Station, slot: station::Slot, head: &str) -> bool {
+    let (w, h) = panel_size(st, slot);
+    w > 0 && station::hang(head, w as usize, HANG).len() < h as usize
+}
+
+/// Asks `q` on the input line of the panel `slot`, `head` pinned above it, and gives the line typed
+/// (Enter); Esc, Ctrl+Q or the end of input give "". Nothing typed or pasted before the question can
+/// answer it. Err: the panel is too small to show `head` and the question (also after a resize).
+fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head: &str) -> Result<String, String> {
+    const SMALL: &str = "Not asked: the panel is too small to show what is approved; make the panel bigger (Ctrl+X) and try again";
+    if !head_fits(st, slot, head) {
+        return Err(SMALL.to_string());
+    }
+    // No paste may answer: the mouse can't start one, one still being typed is ended, queued mouse
+    // events and typed-ahead keys are dropped, then whatever still arrives until 150 ms are quiet.
+    m.no_paste = true;
+    sys::paste_end();
+    m.drain();
     sys::raw_flushed();
+    let mut dropped = 0usize;
+    while dropped < 65_536 {
+        match input(m, 150) {
+            Input::Timeout | Input::End => break,
+            _ => dropped += 1,
+        }
+    }
     let working = st.working.take();
-    st.asking = Some((slot, q.to_string(), String::new()));
+    st.asking = Some((slot, q.to_string(), String::new(), head.to_string()));
     let mut pend: Vec<u8> = Vec::new();
+    let mut small = false;
     loop {
+        if !head_fits(st, slot, head) { small = true; break; }
         station_draw(st);
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
             Ev::Select(..) => continue,
             Ev::End => editor::Key::Quit,
         };
-        let a = match st.asking.as_mut() { Some((_, _, a)) => a, None => break };
+        let a = match st.asking.as_mut() { Some((_, _, a, _)) => a, None => break };
         match k {
             editor::Key::Char(c) => { if a.len() < INPUT_MAX { a.push(c); } }
             editor::Key::Backspace => { a.pop(); }
-            editor::Key::Paste => { let _ = sys::console_paste(); }
             editor::Key::Enter => break,
             editor::Key::Esc | editor::Key::Quit => { a.clear(); break; }
             _ => {}
         }
     }
-    let a = st.asking.take().map(|(_, _, a)| a).unwrap_or_default();
+    m.no_paste = false;
+    let a = st.asking.take().map(|(_, _, a, _)| a).unwrap_or_default();
+    st.working = working;
+    if small {
+        return Err(SMALL.to_string());
+    }
     let shown = format!("{q}{a}");
     if slot == station::Slot::Terminal { st.term.push(&shown); } else { st.agent.push(&shown); }
-    st.working = working;
-    a
+    Ok(a)
 }
 
 /// Starts a conversation on `task` with the configured link, briefed as `ais ask` briefs it.
@@ -2176,9 +2258,8 @@ fn talk_turns(sh: &mut Shell, t: &mut Talk, say: &mut Say) -> Result<bool, Strin
         let turn = t.convo.absorb(&reply);
         if !turn.text.trim().is_empty() {
             let width = say.width();
-            for l in wizard::wrap(&format!("{name}: {}", turn.text.trim()), width) {
-                say.line(&l);
-            }
+            let rows: Vec<String> = wizard::wrap(&format!("{name}: {}", turn.text.trim()), width).into_iter().collect();
+            say.rows(&rows);
         }
         if !turn.model.is_empty() && turn.model != t.model {
             say.line(&format!("(answered by {} after a fallback)", turn.model));
@@ -2198,8 +2279,8 @@ fn talk_turns(sh: &mut Shell, t: &mut Talk, say: &mut Say) -> Result<bool, Strin
                         done.push((a.id, p, true));
                         continue;
                     }
-                    say.text(&format!("\n{name} proposes: {}{}", a.words.join(" "),
-                        if a.reason.is_empty() { String::new() } else { format!("\n  Reason: {}", a.reason) }));
+                    say.text(&format!("\n{name} proposes: {}{}", mime::shown(&a.words.join(" ")),
+                        if a.reason.is_empty() { String::new() } else { format!("\n  Reason: {}", mime::shown(&a.reason)) }));
                     let ws: Vec<&str> = a.words.iter().map(|w| w.as_str()).collect();
                     let (out, err) = agent_act(sh, &ws, say);
                     done.push((a.id, out, err));
@@ -2339,7 +2420,7 @@ fn main() {
     if pid1 {
         let _ = sys::console_keys(); // Ctrl+Shift+C/V; on failure (not a VT) the keys stay as they were
     }
-    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false,
+    let mut mice = Mice { fds: Vec::new(), ns: Vec::new(), off: false, no_paste: false,
         pointer: mouse::Mouse::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16) };
     loop {
         if pid1 {
@@ -2435,7 +2516,8 @@ fn parse_line(line: &str) -> Line {
 }
 
 /// The pointer devices open at the prompt, by fd and N of /dev/input/eventN, and the one pointer they move.
-struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool }
+/// `no_paste`: a question is open in a station panel, and the mouse can't paste into its answer.
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool }
 
 impl Mice {
     /// Opens pointer devices plugged in since the last sweep. At most 8, all rsh_wait2 polls.
@@ -2514,6 +2596,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                             sel = Some((xs, ys, xe, ye));
                             sys::console_sel(xs, ys, xe, ye, sys::SEL_CHAR) >= 0
                         }
+                        mouse::Action::Paste if m.no_paste => true,
                         mouse::Action::Paste => sys::console_paste() >= 0,
                     };
                     if !ok {
