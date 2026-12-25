@@ -40,6 +40,8 @@ mod net;
 mod p256;
 mod pair;
 mod policy;
+mod role;
+mod verdict;
 mod provider;
 mod qr;
 mod join;

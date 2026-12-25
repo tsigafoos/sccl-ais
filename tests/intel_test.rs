@@ -3,6 +3,8 @@
 #[path = "../src/provider.rt"]
 mod provider;
 #[path = "../src/wizard.rt"] mod wizard;
+#[path = "../src/verdict.rt"]
+mod verdict;
 #[path = "../src/policy.rt"] mod policy;
 #[path = "../src/intel.rt"] mod intel;
 use std::collections::BTreeMap;

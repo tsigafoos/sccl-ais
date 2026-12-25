@@ -1,3 +1,5 @@
+#[path = "../src/verdict.rt"]
+mod verdict;
 #[path = "../src/policy.rt"]
 mod policy;
 use policy::*;

@@ -1,0 +1,46 @@
+//! The policy's verdicts, in a module of their own so proven modules (role.rt) can name them
+//! without bringing policy.rt: what an action can do (`Class`) and what the gate decides (`Disposition`).
+
+/// What an action can do to the Sphere.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Class {
+    /// Reads only.
+    Observe,
+    /// Changes that `undo` reverts completely (mkdir, touch of a new file).
+    Reversible,
+    /// Journaled, but replaces existing data (cp/mv onto an existing path).
+    Overwrite,
+    /// Cannot be undone: external programs, forget, power off, ais reset.
+    Irreversible,
+    /// Needs equipment that is NOT YET ISSUED (network, comms, integrations).
+    Unissued,
+    /// Not a builtin and not an installed program.
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Disposition {
+    Proceed,
+    Investigate,
+    /// Reserved for the model (piece 2): it may make a decision stricter, never looser.
+    #[allow(dead_code)]
+    Reconsider,
+    Requisition,
+    Escalate,
+    StandDown,
+}
+
+impl Disposition {
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self {
+            Disposition::Proceed => "PROCEED",
+            Disposition::Investigate => "INVESTIGATE",
+            Disposition::Reconsider => "RECONSIDER",
+            Disposition::Requisition => "REQUISITION",
+            Disposition::Escalate => "ESCALATE",
+            Disposition::StandDown => "STAND DOWN",
+        }
+    }
+}
+
