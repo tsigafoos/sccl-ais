@@ -156,6 +156,7 @@ mod sys {
     thread_local! { pub static SCRIPT: RefCell<Script> = RefCell::new(Script::default()); }
     pub struct IfInfo { pub up: bool, pub mac: [u8; 6], pub ip: [u8; 4], pub mask: [u8; 4] }
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
+    pub fn run_to(_: &[u8], _: &str) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
     pub fn if_up(_: &str, _: bool) -> i32 { -1 }
     pub fn spawn(_: &[u8], _: &str) -> i32 { -1 }

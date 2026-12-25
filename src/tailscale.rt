@@ -96,8 +96,9 @@ pub fn ip() -> Option<String> {
         return None;
     }
     let out = "/tmp/.ais-tsip";
-    let st = sys::run(&words(&[CLI, "--socket", SOCKET, "ip", "-4"]), b"", out.as_bytes(), false);
+    // stderr goes to the file too: boot asks this in a loop, and "NeedsLogin" would fill the screen.
+    let st = sys::run_to(&words(&[CLI, "--socket", SOCKET, "ip", "-4"]), out);
     let text = fs::read_to_string(out).unwrap_or_default();
     let _ = fs::remove_file(out);
-    if st != 0 { None } else { text.lines().next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty()) }
+    if st != 0 { None } else { text.lines().map(|l| l.trim()).find(|l| l.starts_with("100.")).map(|l| l.to_string()) }
 }
