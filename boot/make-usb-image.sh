@@ -58,7 +58,9 @@ fi
 
 # Format and fill the partition in place, at 1 MiB, without root or loop devices.
 part="$out@@1M"
-mformat -i "$part" -F -v RSH ::
+# -T: the partition's own size. Without it mformat takes the rest of the image, vault included.
+# -c 1: enough clusters for FAT32 at the smallest size (64 MiB).
+mformat -i "$part" -F -T $(( need * 2048 )) -c 1 -v RSH ::
 mmd -i "$part" ::/EFI ::/EFI/BOOT
 mcopy -i "$part" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 # A blank key file (same text as src/provider.rt KEY_TEMPLATE): fill in a line on any computer.
