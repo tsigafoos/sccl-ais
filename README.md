@@ -29,7 +29,7 @@ partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the p
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 61 axioms; the Linux kernel; and the outside tools the image
+execve, mount, sockets), which the verdict lists as 62 axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
@@ -131,7 +131,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 61 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 62 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -149,7 +149,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 61 C imports, as axioms
+src/sys.rt              the 62 C imports, as axioms
 src/login.rt            the login page: the code field, the messages, the picture (proven)
 src/login_io.rt         PID 1's side of the login page
 src/vt.rt               aisui's Terminal emulator (proven)
@@ -306,8 +306,9 @@ Any small `.txt` holding a bare key with a known prefix (sk-ant-, sk-, xai-) wor
 Keys live only in the vault, one file per provider (`/vault/intel/PROVIDER.key`, 0600), never in `ais.conf` or the
 image. `ais link` (status), `ais link setup` (at the keyboard), `ais link model` (pick again from the live list),
 `ais link verify` (lists the provider's models, no tokens spent), `ais link import`, `ais link forget [PROVIDER]`.
-The link counts as verified once the provider answers on it: a model list (`ais link model`, `ais link verify`) or an
-Agent's turn. A new provider, endpoint or key clears that, and `ais status` then says "(not verified)".
+The link counts as verified once the provider answers on it: a model list that has the chosen model (`ais link model`,
+`ais link verify`) or an Agent's turn. A new provider, endpoint, key or model clears that, and so does a failed `ais link
+verify`; `ais status` then says "(not verified)".
 
 A claude.ai, ChatGPT or Grok chat subscription is not an API key, and those providers don't allow other apps to use
 one. Anthropic's Max, Ultra and Team plans include monthly API credits you can claim in a Console account.

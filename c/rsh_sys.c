@@ -415,6 +415,18 @@ int32_t rsh_umount(const uint8_t *target, size_t target_len) {
     return (int32_t)sc2(SYS_umount2, t, 0);
 }
 
+#define SYS_renameat2 316
+#define AT_CWD (-100)
+#define RENAME_NOREPLACE 1
+
+// Renames `from` to `to` only if nothing has that name (std's rename replaces it). Gives 0, or
+// -errno (-17 EEXIST; -22 EINVAL if the file system can't do this).
+int32_t rsh_rename_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    char f[PATH_MAX_LEN], t[PATH_MAX_LEN];
+    if (!to_path(f, from, from_len) || !to_path(t, to, to_len)) return -36;
+    return (int32_t)sc6(SYS_renameat2, AT_CWD, (long)f, AT_CWD, (long)t, RENAME_NOREPLACE, 0);
+}
+
 // Asks the kernel to re-read the partition table of the disk `dev` (after growing a
 // partition). Gives 0, or -errno (-16 EBUSY if a partition of it is still in use).
 int32_t rsh_rereadpt(const uint8_t *dev, size_t dev_len) {

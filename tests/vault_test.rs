@@ -86,3 +86,27 @@ fn luks2_label_from_cryptsetup_if_present() {
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(&key);
 }
+
+#[test]
+fn a_key_change_clears_the_mark_first() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = std::env::temp_dir().join(format!("ais-unverify-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let conf = d.join("ais.conf").to_str().unwrap().to_string();
+    let ran = std::cell::Cell::new(0);
+    let then = || { ran.set(ran.get() + 1); Ok(()) };
+    vault::unverified_then(&conf, "ollama", &then).unwrap(); // not set up yet
+    let text = "link_verified=x\nprovider=ollama\nstanddown=1\n";
+    std::fs::write(&conf, text).unwrap();
+    vault::unverified_then(&conf, "openai", &then).unwrap();
+    assert_eq!((ran.get(), std::fs::read_to_string(&conf).unwrap().as_str()), (2, text));
+    // The folder can't be written: the mark stays, so the key must not change.
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = vault::unverified_then(&conf, "ollama", &then);
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_err());
+    assert_eq!(ran.get(), 2);
+    vault::unverified_then(&conf, "ollama", &then).unwrap();
+    let now = std::fs::read_to_string(&conf).unwrap();
+    assert!(ran.get() == 3 && !now.contains("link_verified") && now.contains("standdown=1"), "{now}");
+}

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::thread;
 use std::time::Duration;
 
@@ -302,6 +302,22 @@ pub fn update_conf_if(path: &str, ok: &dyn Fn(&BTreeMap<String, String>) -> bool
         }
     }
     write_atomic(path, &conf::render(&map))
+}
+
+/// Runs `then`, which changes provider `id`'s key, with the config at `path` locked. If the link uses
+/// that provider its verified mark is cleared first; if it can't be, `then` is not run.
+pub fn unverified_then(path: &str, id: &str, then: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+    let _held = files::lock(path)?;
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return then(), // the wizard's first run: no mark yet
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    let mut map = conf::parse(&text);
+    if map.get("provider").map(|p| p == id).unwrap_or(false) && map.remove("link_verified").is_some() {
+        write_atomic(path, &conf::render(&map))?;
+    }
+    then()
 }
 
 /// True if `rel` exists under /vault.

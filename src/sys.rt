@@ -30,6 +30,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_umount(target: &[u8]) -> i32;
     #[unconfined]
+    safe fn rsh_rename_new(from: &[u8], to: &[u8]) -> i32;
+    #[unconfined]
     safe fn rsh_rereadpt(dev: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_sethostname(name: &[u8]) -> i32;
@@ -206,6 +208,11 @@ pub fn raw_flushed() -> bool {
 /// Unmounts `target`. Gives 0, or -errno.
 pub fn umount(target: &str) -> i32 {
     rsh_umount(target.as_bytes())
+}
+
+/// Renames `from` to `to` only if nothing is at `to`. Gives 0, or -errno (-17: something is).
+pub fn rename_new(from: &str, to: &str) -> i32 {
+    rsh_rename_new(from.as_bytes(), to.as_bytes())
 }
 
 /// Makes the kernel re-read `disk`'s partition table. Gives 0, or -errno.

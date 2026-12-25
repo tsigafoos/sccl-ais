@@ -1,5 +1,6 @@
 // `ais trace` against a scratch vault: record at delivery, find a value, source checks, caps.
 mod sys {
+    pub fn rename_new(_: &str, _: &str) -> i32 { -38 }
     pub fn mount(_: &str, _: &str, _: &str) -> i32 { -1 }
     pub fn umount(_: &str) -> i32 { -1 }
     pub fn reread_partitions(_: &str) -> i32 { -1 }

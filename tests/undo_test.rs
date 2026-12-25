@@ -1,3 +1,12 @@
+mod sys {
+    unsafe extern "C" { fn renameat2(a: i32, from: *const i8, b: i32, to: *const i8, flags: u32) -> i32; }
+    /// As c/rsh_sys.c does it: RENAME_NOREPLACE.
+    pub fn rename_new(from: &str, to: &str) -> i32 {
+        let c = |s: &str| std::ffi::CString::new(s).unwrap();
+        let (f, t) = (c(from), c(to));
+        if unsafe { renameat2(-100, f.as_ptr(), -100, t.as_ptr(), 1) } == 0 { 0 } else { -std::io::Error::last_os_error().raw_os_error().unwrap() }
+    }
+}
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/undo.rt"] mod undo;
 #[path = "../src/files.rt"] mod files;
@@ -112,7 +121,9 @@ fn secret_paths_however_spelt() {
     for p in ["/vault/./.undo/x", "/vault//.undo", "/vault/.undo", "/vault/x/../.undo/journal.jsonl",
               "/nonexistent/../vault/.undo/3", "/tmp/.rsh-undo/1", "/vault/secrets/k", "/vault/ais.conf",
               "/vault/ais.conf.12.tmp", "/vault/ais.conf.12.rsh-tmp", "/vault/ais.conf.bak", "a.key",
-              "a.key.12.rsh-tmp", "a.key.kept", "a.key.kept-2.7.rsh-tmp", "/vault/net/wifi.conf.7.rsh-tmp", "/vault/net/wifi.conf.7.tmp", "/vault/net/wifi.conf.kept"] {
+              "a.key.12.rsh-tmp", "a.key.kept", "a.key.kept-2.7.rsh-tmp", "/vault/net/wifi.conf.7.rsh-tmp", "/vault/net/wifi.conf.7.tmp", "/vault/net/wifi.conf.kept",
+              "/vault/net.kept/wifi.conf", "/vault/net.kept-2/wifi.conf.kept", "/vault/oldnet/wifi.conf", "/vault/a/b/wifi.conf", "/vault/secrets.kept/k",
+              "/vault/intel.kept-3/x", "/vault/.undo.kept/1"] {
         assert!(undo::secret_path(p), "{p}");
     }
     for p in ["/vault/.undone", "/vault/notes", "/tmp/x"] {
