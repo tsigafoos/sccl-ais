@@ -94,7 +94,7 @@ pub fn cell_at(w: u32, h: u32, f: &Font, x: i32, y: i32) -> (u16, u16) {
 /// `text` from the 0-based cell (col, row), at most `n` cells, each cell's background `bg`; control
 /// characters show as `?`, and so does a character the font lacks.
 #[never_panics]
-fn text(c: &mut Canvas, f: &Font, col: u16, row: u16, s: &str, n: usize, fg: u32, bg: u32) {
+pub fn text(c: &mut Canvas, f: &Font, col: u16, row: u16, s: &str, n: usize, fg: u32, bg: u32) {
     let (cw, _) = pitch(f);
     let (w, h) = (c.w, c.h);
     let (x, y) = cell_px(w, h, f, col, row);

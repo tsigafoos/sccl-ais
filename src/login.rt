@@ -1,0 +1,330 @@
+//! The login page: what the access-code field holds, what PID 1 tells the drawing process, and how
+//! the page looks. Pure. PID 1 keeps the code (login_io.rt); the drawing process is told only how
+//! many characters it has.
+
+use crate::fb::{Canvas, Rect as Px};
+use crate::psf::Font;
+use crate::theme::Theme;
+use crate::ui::{cell_px, grid, pitch, text};
+
+/// The longest line the kernel's own line input takes; more is dropped, as there.
+pub const MAX: usize = 4_095;
+/// The largest message `encode` makes.
+pub const MAX_MSG: usize = 1_024;
+/// The most characters of one progress line's text in a message.
+const MAX_TEXT: usize = 200;
+/// The progress lines, in order.
+pub const LABELS: [&str; 4] = ["Vault", "Network", "Clock", "Tailscale"];
+/// The box's width in cells, borders included.
+const BOX: u16 = 44;
+
+/// What a key did.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Press {
+    Edit,
+    Submit,
+}
+
+/// The access code being typed. Keys do what the kernel's line input does with them (n_tty), since
+/// that is what reads the code at the text prompt: every byte that is not an editing key is part of it.
+pub struct Field {
+    bytes: Vec<u8>,
+    /// Ctrl+V: the next byte is taken as it is.
+    quote: bool,
+}
+
+#[never_panics]
+fn is_tail(b: u8) -> bool {
+    b & 0xc0 == 0x80
+}
+
+impl Field {
+    #[never_panics]
+    pub fn new() -> Field {
+        // Full size from the start, so typing never leaves a copy of the code behind in freed memory.
+        Field { bytes: Vec::with_capacity(MAX), quote: false }
+    }
+
+    #[never_panics]
+    fn add(&mut self, b: u8) {
+        if self.bytes.len() < MAX {
+            self.bytes.push(b);
+        }
+    }
+
+    /// Takes the last whole character off; gives its first byte.
+    #[never_panics]
+    fn erase(&mut self) -> Option<u8> {
+        while let Some(b) = self.bytes.pop() {
+            if !is_tail(b) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Ctrl+W: the last word and what follows it.
+    #[never_panics]
+    fn erase_word(&mut self) {
+        let mut seen = false;
+        loop {
+            let mut at = self.bytes.len();
+            // The first byte of the last character.
+            let first = loop {
+                at = at.saturating_sub(1);
+                match self.bytes.get(at) {
+                    Some(b) if is_tail(*b) && at > 0 => {}
+                    Some(b) => break *b,
+                    None => return,
+                }
+            };
+            let word = first.is_ascii_alphanumeric() || first == b'_' || first >= 0x80;
+            if seen && !word {
+                return;
+            }
+            seen = seen || word;
+            let _ = self.erase();
+        }
+    }
+
+    #[never_panics]
+    pub fn key(&mut self, b: u8) -> Press {
+        if self.quote {
+            self.quote = false;
+            self.add(b);
+            return Press::Edit;
+        }
+        match b {
+            // Enter; Ctrl+D ends the line too.
+            b'\n' | b'\r' | 0x04 => return Press::Submit,
+            0x7f => { let _ = self.erase(); }
+            // Ctrl+U; Ctrl+C, Ctrl+\ and Ctrl+Z drop the line as well.
+            0x15 | 0x03 | 0x1c | 0x1a => self.clear(),
+            0x17 => self.erase_word(),
+            0x16 => self.quote = true,
+            // Ctrl+S and Ctrl+Q are flow control, never input.
+            0x13 | 0x11 => {}
+            b => self.add(b),
+        }
+        Press::Edit
+    }
+
+    /// How many characters it holds.
+    #[never_panics]
+    pub fn count(&self) -> usize {
+        let mut n = 0usize;
+        for b in self.bytes.iter() {
+            if !is_tail(*b) {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// Overwrites and empties it.
+    #[never_panics]
+    pub fn clear(&mut self) {
+        for b in self.bytes.iter_mut() {
+            *b = 0;
+        }
+        self.bytes.clear();
+        self.quote = false;
+    }
+
+    /// The code as the text prompt gives it: trimmed, and nothing when it is not UTF-8. Clears the field.
+    #[never_panics]
+    pub fn take(&mut self) -> String {
+        let code = match std::str::from_utf8(&self.bytes) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => String::new(),
+        };
+        self.clear();
+        code
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    /// Waiting for the code.
+    Ask,
+    /// The last code was wrong; waiting for the next.
+    Wrong,
+    Verifying,
+    /// The third wrong code: the machine powers off.
+    Denied,
+    /// The vault is open; the progress lines show.
+    Progress,
+}
+
+/// All the drawing process knows.
+#[derive(Clone, PartialEq, Debug)]
+#[derive(Drop)]
+pub struct Page {
+    pub phase: Phase,
+    pub dots: u16,
+    /// LABELS' texts; an empty one is not shown.
+    pub steps: [String; 4],
+}
+
+impl Page {
+    #[never_panics]
+    pub fn new() -> Page {
+        Page { phase: Phase::Ask, dots: 0, steps: [String::new(), String::new(), String::new(), String::new()] }
+    }
+
+    /// Puts `text` on progress line `step`, in place of what it said.
+    #[never_panics]
+    pub fn step(&mut self, step: usize, text: &str) {
+        if let Some(s) = self.steps.get_mut(step) {
+            *s = text.to_string();
+        }
+    }
+}
+
+/// The page as one message: phase, dots (2 bytes), then the four texts, each ended by a newline.
+#[never_panics]
+pub fn encode(p: &Page) -> Vec<u8> {
+    let phase = match p.phase {
+        Phase::Ask => 0u8,
+        Phase::Wrong => 1,
+        Phase::Verifying => 2,
+        Phase::Denied => 3,
+        Phase::Progress => 4,
+    };
+    let mut out = vec![phase, (p.dots & 0xff) as u8, (p.dots >> 8) as u8];
+    for s in p.steps.iter() {
+        let mut n = 0usize;
+        for c in s.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            n = n.saturating_add(c.len_utf8());
+            if n > MAX_TEXT {
+                break;
+            }
+            let mut b = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+#[never_panics]
+pub fn decode(m: &[u8]) -> Option<Page> {
+    let phase = match m.first()? {
+        0 => Phase::Ask,
+        1 => Phase::Wrong,
+        2 => Phase::Verifying,
+        3 => Phase::Denied,
+        4 => Phase::Progress,
+        _ => return None,
+    };
+    let dots = (*m.get(1)? as u16) | ((*m.get(2)? as u16) << 8);
+    let mut p = Page { phase, dots, steps: [String::new(), String::new(), String::new(), String::new()] };
+    let mut at = 3usize;
+    let mut k = 0usize;
+    while k < 4 {
+        let from = at;
+        while *m.get(at)? != b'\n' {
+            at = at.saturating_add(1);
+        }
+        p.step(k, std::str::from_utf8(m.get(from..at)?).ok()?);
+        at = at.saturating_add(1);
+        k = k.saturating_add(1);
+    }
+    if at == m.len() { Some(p) } else { None }
+}
+
+/// The column that centres `n` cells in `cols`.
+#[never_panics]
+fn centre(cols: u16, n: u16) -> u16 {
+    cols.saturating_sub(n) / 2
+}
+
+/// `s` centred on row `row`.
+#[never_panics]
+fn centred(c: &mut Canvas, f: &Font, cols: u16, row: u16, s: &str, fg: u32, bg: u32) {
+    let n = s.chars().count().min(0xffff) as u16;
+    text(c, f, centre(cols, n), row, s, cols as usize, fg, bg);
+}
+
+/// Paints the whole page. `clock` may be empty.
+#[never_panics]
+pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, p: &Page, clock: &str) {
+    let (w, h) = (c.w, c.h);
+    c.fill(Px::new(0, 0, w, h), th.bg);
+    let (cols, rows) = grid(w, h, f);
+    let (cw, ch) = pitch(f);
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    let n = clock.chars().count().min(0xffff) as u16;
+    if n < cols {
+        text(c, f, cols.saturating_sub(n).saturating_sub(1), 0, clock, n as usize, th.dim, th.bg);
+    }
+    // Rows, from the top: the large AIS (as big as leaves room), a gap, "Clearance required", a gap,
+    // then five rows for the box or the progress lines.
+    let mut scale = 6u16;
+    while scale > 0 && (scale.saturating_add(9) > rows || scale.saturating_mul(3) > cols) {
+        scale = scale.saturating_sub(1);
+    }
+    let body = 5u16.min(rows);
+    let head = if scale > 0 { scale.saturating_add(3) } else { 0 };
+    let top = rows.saturating_sub(head.saturating_add(body)) / 2;
+    if scale > 0 {
+        let (_, y) = cell_px(w, h, f, 0, top);
+        let gw = f.w.saturating_mul(scale as u32);
+        let mut x = w.saturating_sub(gw.saturating_mul(3)) / 2;
+        for l in "AIS".chars() {
+            if let Some(g) = f.glyph(l) {
+                c.glyph_scaled(x.min(0x7fff_ffff) as i32, y, g, f.w, f.h, th.accent, th.bg, scale as u32);
+            }
+            x = x.saturating_add(gw);
+        }
+        let under = if matches!(p.phase, Phase::Progress) { "Clearance granted" } else { "Clearance required" };
+        centred(c, f, cols, top.saturating_add(scale).saturating_add(1), under, th.text, th.bg);
+    }
+    let at = top.saturating_add(head);
+    let wide = BOX.min(cols);
+    let left = centre(cols, wide);
+    let room = wide.saturating_sub(4);
+    if matches!(p.phase, Phase::Progress) {
+        let mut row = at;
+        for (label, s) in LABELS.iter().zip(p.steps.iter()) {
+            if !s.is_empty() {
+                text(c, f, left, row, label, wide as usize, th.dim, th.bg);
+                text(c, f, left.saturating_add(11), row, s, cols.saturating_sub(left).saturating_sub(11) as usize, th.text, th.bg);
+                row = row.saturating_add(1);
+            }
+        }
+        return;
+    }
+    let (x, y) = cell_px(w, h, f, left, at);
+    // Half a row more above and below, so the text keeps off the frame.
+    let y = y.saturating_sub((ch.min(0xffff) / 2) as i32);
+    let r = Px::new(x, y, (wide as u32).saturating_mul(cw), (body as u32).saturating_add(1).saturating_mul(ch));
+    c.fill(r, th.panel);
+    c.frame(r, th.accent);
+    let inner = left.saturating_add(2);
+    text(c, f, inner, at, "Access code", room as usize, th.dim, th.panel);
+    // One dot per character; a code longer than the box fills it. The last cell is the cursor's.
+    let shown = p.dots.min(room.saturating_sub(1));
+    let line = at.saturating_add(body / 2);
+    let mut k = 0u16;
+    while k < shown {
+        text(c, f, inner.saturating_add(k), line, "\u{2022}", 1, th.text, th.panel);
+        k = k.saturating_add(1);
+    }
+    if matches!(p.phase, Phase::Ask | Phase::Wrong) && room > 0 {
+        let (x, y) = cell_px(w, h, f, inner.saturating_add(shown), line);
+        c.fill(Px::new(x, y, cw, ch), th.accent);
+    }
+    let (say, fg) = match p.phase {
+        Phase::Wrong => ("Verification failed. Try again.", th.approve),
+        Phase::Verifying => ("Verifying...", th.text),
+        Phase::Denied => ("Clearance denied.", th.approve),
+        _ => ("", th.text),
+    };
+    if body == 5 {
+        text(c, f, inner, at.saturating_add(4), say, room as usize, fg, th.panel);
+    }
+}
