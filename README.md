@@ -670,8 +670,9 @@ in its own session on tty1, so a crash in it cannot take PID 1 down. PID 1's own
   graphics console in its automatic mode, so aisui puts tty1 in `VT_PROCESS` mode and agrees to every switch at once.
   On exit it puts back `KD_TEXT` and automatic switching.
 - **Tested** in QEMU (q35, OVMF, bochs-drm at 1280x800): first-run screen, Terminal panel, Ctrl+Alt+F2 and back,
-  `kill` from tty2 restarts it, the third crash in 60 s leaves it down, Ctrl+Q then y, `ui`. **Not yet tested on the
-  Surface**, nor with a vault (themes from ais.conf, font_size), nor mouse selection and paste.
+  `kill` from tty2 restarts it, the third crash in 60 s leaves it down, Ctrl+Q then y, `ui`, and with a USB mouse
+  drag, Ctrl+Shift+C and Ctrl+Shift+V. **Not yet tested on the Surface** (i915, the touchpad, speed at 2736x1824),
+  nor with a vault (`ais theme NAME`, theme.conf, font_size).
 - **Not yet:** the Terminal window is still the station's line-at-a-time Terminal panel, not a terminal emulator;
   the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
   does; no `ONLINE` title status.
