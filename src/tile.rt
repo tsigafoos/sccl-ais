@@ -1,0 +1,895 @@
+//! The station's tiling: a split tree of rows of columns, columns of rows, and panels, and every
+//! change to it (split, close, grow, swap, drag). Pure: a panel is a number here (station.rt's
+//! Slot::id), the area comes from the caller, and positions are 0-based cells.
+//!
+//! The tree is a flat list in reading order (a node, then its children), each node with its depth,
+//! so it can hold no cycle and needs no recursion. Siblings' shares add up to SHARE exactly; a node
+//! has at least two children, and never a child split in its own direction.
+
+/// The smallest panel: 16 columns of text and the separator, a title and 3 rows of text.
+pub const MIN_W: u16 = 17;
+pub const MIN_H: u16 = 4;
+/// What siblings' shares add up to.
+pub const SHARE: u32 = 1_000_000;
+/// The most panels in a tree, and so the deepest it can get.
+pub const MAX_TILES: usize = 9;
+const MAX_DEPTH: u8 = 8;
+/// The most text `parse` reads.
+const MAX_TEXT: usize = 512;
+/// A resize step in % of the screen.
+const STEP: u32 = 5;
+
+pub const NO_ROOM: &str = "no room to split: make the panel bigger or close one";
+const NOTHING: &str = "nothing on that side to take space from";
+const SMALLEST: &str = "the panels on that side are at their smallest";
+const CROWDED: &str = "the screen is too small for these panels: close one first";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Dir {
+    /// Left and Right move along a row of columns.
+    #[never_panics]
+    fn wide(self) -> bool {
+        matches!(self, Dir::Left | Dir::Right)
+    }
+
+    /// Right and Down come after.
+    #[never_panics]
+    fn after(self) -> bool {
+        matches!(self, Dir::Right | Dir::Down)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// Columns side by side.
+    Row,
+    /// Rows on top of each other.
+    Col,
+    Panel(u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Node {
+    depth: u8,
+    kind: Kind,
+    share: u32,
+}
+
+/// Where a node goes, in cells.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Area {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Tree {
+    nodes: Vec<Node>,
+}
+
+#[never_panics]
+fn sum(v: &[u32]) -> u32 {
+    let mut n = 0u32;
+    for x in v.iter() {
+        n = n.saturating_add(*x);
+    }
+    n
+}
+
+#[never_panics]
+fn at(v: &[u32], i: usize) -> u32 {
+    v.get(i).copied().unwrap_or(0)
+}
+
+/// `a` x `b` / `c`, rounded up if `up`.
+#[never_panics]
+fn scale(a: u32, b: u32, c: u32, up: bool) -> u32 {
+    let extra = if up { (c as u64).saturating_sub(1) } else { 0 };
+    let v = (a as u64).saturating_mul(b as u64).saturating_add(extra).checked_div(c as u64).unwrap_or(0);
+    (v.min(0xffff_ffff) & 0xffff_ffff) as u32
+}
+
+/// Takes `n` out of `rooms` in equal parts (to within one); one with less room gives all it has and
+/// the others give more. What each gives.
+#[never_panics]
+fn give(rooms: &[u32], n: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for _ in rooms.iter() {
+        out.push(0);
+    }
+    let mut left = n;
+    // Every round but the last empties at least one of them.
+    for _ in 0..rooms.len().saturating_add(1) {
+        let mut open = 0u32;
+        for (r, o) in rooms.iter().zip(out.iter()) {
+            if r > o {
+                open = open.saturating_add(1);
+            }
+        }
+        if left == 0 || open == 0 {
+            break;
+        }
+        let each = left.checked_div(open).unwrap_or(0);
+        for (r, o) in rooms.iter().zip(out.iter_mut()) {
+            let part = r.saturating_sub(*o).min(each.max(1)).min(left);
+            *o = o.saturating_add(part);
+            left = left.saturating_sub(part);
+        }
+    }
+    out
+}
+
+/// `total` cut in proportion to `shares`, exact in sum, none under its minimum in `mins` while they
+/// all fit (what is missing comes from the others in equal parts).
+#[never_panics]
+fn spread(shares: &[u32], mins: &[u32], total: u32) -> Vec<u32> {
+    let whole = sum(shares);
+    let mut out: Vec<u32> = Vec::new();
+    let mut seen = 0u32;
+    let mut edge = 0u32;
+    for s in shares.iter() {
+        seen = seen.saturating_add(*s);
+        let e = scale(seen, total, whole, false);
+        out.push(e.saturating_sub(edge));
+        edge = e;
+    }
+    if sum(mins) > total {
+        return out;
+    }
+    let mut missing = 0u32;
+    let mut rooms: Vec<u32> = Vec::new();
+    for (o, m) in out.iter_mut().zip(mins.iter()) {
+        missing = missing.saturating_add(m.saturating_sub(*o));
+        *o = (*o).max(*m);
+        rooms.push(o.saturating_sub(*m));
+    }
+    let gives = give(&rooms, missing);
+    for (o, g) in out.iter_mut().zip(gives.iter()) {
+        *o = o.saturating_sub(*g);
+    }
+    out
+}
+
+/// Shares that give `sizes` back exactly at their total, and stay in proportion at any other.
+#[never_panics]
+fn shares_of(sizes: &[u32]) -> Vec<u32> {
+    let total = sum(sizes);
+    let mut out: Vec<u32> = Vec::new();
+    let mut seen = 0u32;
+    let mut edge = 0u32;
+    for s in sizes.iter() {
+        seen = seen.saturating_add(*s);
+        let e = scale(seen, SHARE, total, true);
+        out.push(e.saturating_sub(edge));
+        edge = e;
+    }
+    out
+}
+
+/// Digits only, as `text` writes them.
+#[never_panics]
+fn number(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 7 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+impl Tree {
+    /// One panel.
+    #[never_panics]
+    pub fn one(id: u16) -> Tree {
+        let mut nodes: Vec<Node> = Vec::new();
+        nodes.push(Node { depth: 0, kind: Kind::Panel(id), share: SHARE });
+        Tree { nodes }
+    }
+
+    /// Columns side by side, each its width in shares and its panels, top first, with their heights
+    /// in shares; None when that is no valid tree.
+    #[never_panics]
+    pub fn columns(cols: &[(u32, Vec<(u16, u32)>)]) -> Option<Tree> {
+        let mut nodes: Vec<Node> = Vec::new();
+        let many = cols.len() > 1;
+        if many {
+            nodes.push(Node { depth: 0, kind: Kind::Row, share: SHARE });
+        }
+        let depth = if many { 1u8 } else { 0u8 };
+        for (w, panels) in cols.iter() {
+            if panels.len() > 1 {
+                nodes.push(Node { depth, kind: Kind::Col, share: *w });
+            }
+            for (id, h) in panels.iter() {
+                if panels.len() > 1 {
+                    nodes.push(Node { depth: depth.saturating_add(1), kind: Kind::Panel(*id), share: *h });
+                } else {
+                    nodes.push(Node { depth, kind: Kind::Panel(*id), share: *w });
+                }
+            }
+        }
+        let t = Tree { nodes };
+        if t.valid() { Some(t) } else { None }
+    }
+
+    #[never_panics]
+    fn depth(&self, i: usize) -> u8 {
+        match self.nodes.get(i) {
+            Some(n) => n.depth,
+            None => 0,
+        }
+    }
+
+    #[never_panics]
+    fn share(&self, i: usize) -> u32 {
+        match self.nodes.get(i) {
+            Some(n) => n.share,
+            None => 0,
+        }
+    }
+
+    /// The first node after `i` and all under it.
+    #[never_panics]
+    fn end(&self, i: usize) -> usize {
+        let d = self.depth(i);
+        let mut j = i.saturating_add(1);
+        while j < self.nodes.len() && self.depth(j) > d {
+            j = j.saturating_add(1);
+        }
+        j
+    }
+
+    #[never_panics]
+    fn kids(&self, i: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let want = self.depth(i).saturating_add(1);
+        let end = self.end(i);
+        let mut j = i.saturating_add(1);
+        while j < end {
+            if self.depth(j) == want {
+                out.push(j);
+            }
+            j = j.saturating_add(1);
+        }
+        out
+    }
+
+    #[never_panics]
+    fn parent(&self, i: usize) -> Option<usize> {
+        let d = self.depth(i);
+        let mut j = i;
+        while j > 0 {
+            j = j.saturating_sub(1);
+            if self.depth(j) < d {
+                return Some(j);
+            }
+        }
+        None
+    }
+
+    /// Whether node `i` is split along a row (`wide`) or a column; None for a panel.
+    #[never_panics]
+    fn wide(&self, i: usize) -> Option<bool> {
+        match self.nodes.get(i) {
+            Some(n) => match n.kind {
+                Kind::Row => Some(true),
+                Kind::Col => Some(false),
+                Kind::Panel(_) => None,
+            },
+            None => None,
+        }
+    }
+
+    #[never_panics]
+    fn find(&self, id: u16) -> Option<usize> {
+        let mut i = 0usize;
+        for n in self.nodes.iter() {
+            if let Kind::Panel(p) = n.kind {
+                if p == id {
+                    return Some(i);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    #[never_panics]
+    pub fn has(&self, id: u16) -> bool {
+        self.find(id).is_some()
+    }
+
+    /// The panels in reading order.
+    #[never_panics]
+    pub fn ids(&self) -> Vec<u16> {
+        let mut out: Vec<u16> = Vec::new();
+        for n in self.nodes.iter() {
+            if let Kind::Panel(p) = n.kind {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Each node's smallest (width, height).
+    #[never_panics]
+    fn mins(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for _ in self.nodes.iter() {
+            out.push((MIN_W as u32, MIN_H as u32));
+        }
+        // Children come after their parent, so from the end each is ready when it is needed.
+        let mut i = self.nodes.len();
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let wide = match self.wide(i) {
+                Some(w) => w,
+                None => continue,
+            };
+            let (mut w, mut h) = (0u32, 0u32);
+            for k in self.kids(i) {
+                let (kw, kh) = out.get(k).copied().unwrap_or((0, 0));
+                if wide {
+                    w = w.saturating_add(kw);
+                    h = h.max(kh);
+                } else {
+                    w = w.max(kw);
+                    h = h.saturating_add(kh);
+                }
+            }
+            if let Some(o) = out.get_mut(i) {
+                *o = (w, h);
+            }
+        }
+        out
+    }
+
+    /// The smallest sizes of `kids` along their split.
+    #[never_panics]
+    fn mins_of(&self, kids: &[usize], wide: bool) -> Vec<u32> {
+        let all = self.mins();
+        let mut out: Vec<u32> = Vec::new();
+        for k in kids.iter() {
+            let (w, h) = all.get(*k).copied().unwrap_or((0, 0));
+            out.push(if wide { w } else { h });
+        }
+        out
+    }
+
+    /// Whether every panel gets its minimum in `w` x `h`.
+    #[never_panics]
+    pub fn fits(&self, w: u16, h: u16) -> bool {
+        let (mw, mh) = self.mins().first().copied().unwrap_or((0, 0));
+        mw <= w as u32 && mh <= h as u32
+    }
+
+    /// Where each node goes in `w` x `h`.
+    #[never_panics]
+    fn areas(&self, w: u16, h: u16) -> Vec<Area> {
+        let mut out: Vec<Area> = Vec::new();
+        for _ in self.nodes.iter() {
+            out.push(Area { x: 0, y: 0, w: w as u32, h: h as u32 });
+        }
+        let mut i = 0usize;
+        while i < self.nodes.len() {
+            let here = i;
+            i = i.saturating_add(1);
+            let (wide, a) = match (self.wide(here), out.get(here).copied()) {
+                (Some(w), Some(a)) => (w, a),
+                _ => continue,
+            };
+            let kids = self.kids(here);
+            let mut shares: Vec<u32> = Vec::new();
+            for k in kids.iter() {
+                shares.push(self.share(*k));
+            }
+            let sizes = spread(&shares, &self.mins_of(&kids, wide), if wide { a.w } else { a.h });
+            let mut pos = if wide { a.x } else { a.y };
+            for (k, s) in kids.iter().zip(sizes.iter()) {
+                if let Some(o) = out.get_mut(*k) {
+                    *o = if wide { Area { x: pos, y: a.y, w: *s, h: a.h } } else { Area { x: a.x, y: pos, w: a.w, h: *s } };
+                }
+                pos = pos.saturating_add(*s);
+            }
+        }
+        out
+    }
+
+    /// Where each panel goes in `w` x `h`: they cover it exactly, each at least the minimum. When it
+    /// is too small for them all, `focus` is shown first and the last ones are left out.
+    #[never_panics]
+    pub fn places(&self, focus: u16, w: u16, h: u16) -> Vec<(u16, Area)> {
+        let mut t = self.clone();
+        while !t.fits(w, h) {
+            let mut last: Option<u16> = None;
+            for id in t.ids() {
+                if id != focus {
+                    last = Some(id);
+                }
+            }
+            match last {
+                Some(id) => {
+                    if !t.remove(id) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let mut out: Vec<(u16, Area)> = Vec::new();
+        for (n, a) in t.nodes.iter().zip(t.areas(w, h).iter()) {
+            if let Kind::Panel(p) = n.kind {
+                out.push((p, *a));
+            }
+        }
+        out
+    }
+
+    /// Splits panel `id`: `new` takes half of it on the `dir` side. Err: it would not fit in `w` x `h`.
+    #[never_panics]
+    pub fn split(&mut self, id: u16, dir: Dir, new: u16, w: u16, h: u16) -> Result<(), &'static str> {
+        let i = match self.find(id) {
+            Some(i) => i,
+            None => return Err(NO_ROOM),
+        };
+        if self.has(new) || self.ids().len() >= MAX_TILES {
+            return Err(NO_ROOM);
+        }
+        let (d, share) = (self.depth(i), self.share(i));
+        let peer = match self.parent(i) {
+            Some(p) => self.wide(p) == Some(dir.wide()),
+            None => false,
+        };
+        let (depth, whole) = if peer { (d, share) } else { (d.saturating_add(1), SHARE) };
+        let half = whole / 2;
+        if half == 0 || depth > MAX_DEPTH {
+            return Err(NO_ROOM);
+        }
+        let old = Node { depth, kind: Kind::Panel(id), share: whole.saturating_sub(half) };
+        let add = Node { depth, kind: Kind::Panel(new), share: half };
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut k = 0usize;
+        for n in self.nodes.iter() {
+            if k == i {
+                if !peer {
+                    nodes.push(Node { depth: d, kind: if dir.wide() { Kind::Row } else { Kind::Col }, share });
+                }
+                if dir.after() {
+                    nodes.push(old);
+                    nodes.push(add);
+                } else {
+                    nodes.push(add);
+                    nodes.push(old);
+                }
+            } else {
+                nodes.push(*n);
+            }
+            k = k.saturating_add(1);
+        }
+        let t = Tree { nodes };
+        if !t.fits(w, h) {
+            return Err(NO_ROOM);
+        }
+        self.nodes = t.nodes;
+        Ok(())
+    }
+
+    /// Gives `kids` these shares.
+    #[never_panics]
+    fn set_shares(&mut self, kids: &[usize], shares: &[u32]) {
+        for (k, s) in kids.iter().zip(shares.iter()) {
+            if let Some(n) = self.nodes.get_mut(*k) {
+                n.share = *s;
+            }
+        }
+    }
+
+    /// Cuts `total` over `kids` in proportion to the shares they have.
+    #[never_panics]
+    fn rescale(&mut self, kids: &[usize], total: u32) {
+        let mut shares: Vec<u32> = Vec::new();
+        let mut ones: Vec<u32> = Vec::new();
+        for k in kids.iter() {
+            shares.push(self.share(*k));
+            ones.push(1);
+        }
+        let new = spread(&shares, &ones, total);
+        self.set_shares(kids, &new);
+    }
+
+    /// Closes panel `id`: its siblings take its space in proportion to their sizes. False when it is
+    /// not there, or the only one.
+    #[never_panics]
+    pub fn remove(&mut self, id: u16) -> bool {
+        let (i, p) = match self.find(id) {
+            Some(i) => match self.parent(i) {
+                Some(p) => (i, p),
+                None => return false,
+            },
+            None => return false,
+        };
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut k = 0usize;
+        for n in self.nodes.iter() {
+            if k != i {
+                nodes.push(*n);
+            }
+            k = k.saturating_add(1);
+        }
+        self.nodes = nodes;
+        let kids = self.kids(p);
+        self.rescale(&kids, SHARE);
+        if kids.len() == 1 {
+            self.collapse(p);
+        }
+        true
+    }
+
+    /// Node `p` has one child: the child takes its place, and joins the parent's children when it is
+    /// split the same way.
+    #[never_panics]
+    fn collapse(&mut self, p: usize) {
+        let child = p.saturating_add(1);
+        let share = self.share(p);
+        let same = match self.parent(p) {
+            Some(g) => self.wide(child).is_some() && self.wide(g) == self.wide(child),
+            None => false,
+        };
+        if same {
+            let kids = self.kids(child);
+            self.rescale(&kids, share);
+        }
+        let end = self.end(p);
+        let up = if same { 2u8 } else { 1u8 };
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut k = 0usize;
+        for n in self.nodes.iter() {
+            let gone = k == p || (same && k == child);
+            if !gone {
+                let mut n = *n;
+                if k > p && k < end {
+                    n.depth = n.depth.saturating_sub(up);
+                }
+                if k == child {
+                    n.share = share;
+                }
+                nodes.push(n);
+            }
+            k = k.saturating_add(1);
+        }
+        self.nodes = nodes;
+    }
+
+    /// Panels `a` and `b` change places.
+    #[never_panics]
+    pub fn swap(&mut self, a: u16, b: u16) {
+        for n in self.nodes.iter_mut() {
+            if let Kind::Panel(p) = n.kind {
+                if p == a {
+                    n.kind = Kind::Panel(b);
+                } else if p == b {
+                    n.kind = Kind::Panel(a);
+                }
+            }
+        }
+    }
+
+    /// The panel next to `id` in that direction: the one that shares the longest border with it.
+    #[never_panics]
+    pub fn neighbour(&self, id: u16, dir: Dir, w: u16, h: u16) -> Option<u16> {
+        let all = self.places(id, w, h);
+        let mut me: Option<Area> = None;
+        for (p, a) in all.iter() {
+            if *p == id {
+                me = Some(*a);
+            }
+        }
+        let m = me?;
+        let mut best: Option<u16> = None;
+        let mut most = 0u32;
+        for (p, a) in all.iter() {
+            let touches = match dir {
+                Dir::Left => a.x.saturating_add(a.w) == m.x,
+                Dir::Right => m.x.saturating_add(m.w) == a.x,
+                Dir::Up => a.y.saturating_add(a.h) == m.y,
+                Dir::Down => m.y.saturating_add(m.h) == a.y,
+            };
+            let shared = if dir.wide() {
+                a.y.saturating_add(a.h).min(m.y.saturating_add(m.h)).saturating_sub(a.y.max(m.y))
+            } else {
+                a.x.saturating_add(a.w).min(m.x.saturating_add(m.w)).saturating_sub(a.x.max(m.x))
+            };
+            if touches && shared > most {
+                most = shared;
+                best = Some(*p);
+            }
+        }
+        best
+    }
+
+    /// The row (or column) panel `id` grows in towards `dir`: the nearest one around it with siblings
+    /// on that side. Gives it, its children, and which of them holds the panel.
+    #[never_panics]
+    fn grows_in(&self, id: u16, dir: Dir) -> Option<(usize, Vec<usize>, usize)> {
+        let mut c = self.find(id)?;
+        for _ in 0..self.nodes.len() {
+            let p = self.parent(c)?;
+            if self.wide(p) == Some(dir.wide()) {
+                let kids = self.kids(p);
+                let mut k = 0usize;
+                for n in kids.iter() {
+                    if *n == c {
+                        break;
+                    }
+                    k = k.saturating_add(1);
+                }
+                let room = if dir.after() { k.saturating_add(1) < kids.len() } else { k > 0 };
+                if room {
+                    return Some((p, kids, k));
+                }
+            }
+            c = p;
+        }
+        None
+    }
+
+    /// The edge nearest to `cur` on its `after` side, less than `reach` away: where a child of a node
+    /// split the same way begins. Not those of node `skip` and under it, which move along.
+    #[never_panics]
+    fn level(&self, areas: &[Area], wide: bool, after: bool, skip: usize, cur: u32, reach: u32) -> Option<u32> {
+        let past = self.end(skip);
+        let mut best: Option<u32> = None;
+        for i in 0..self.nodes.len() {
+            if (i >= skip && i < past) || self.wide(i) != Some(wide) {
+                continue;
+            }
+            let mut first = true;
+            for k in self.kids(i) {
+                let a = match areas.get(k) {
+                    Some(a) => *a,
+                    None => continue,
+                };
+                let e = if wide { a.x } else { a.y };
+                let off = if after { e.saturating_sub(cur) } else { cur.saturating_sub(e) };
+                if !first && off > 0 && off < reach && off < best.unwrap_or(reach) {
+                    best = Some(off);
+                }
+                first = false;
+            }
+        }
+        best
+    }
+
+    /// Panel `id` grows by one step towards `dir` (Ctrl+arrow): the siblings on that side each give an
+    /// equal part, one at its minimum gives nothing and the others more; the other side stays. An
+    /// edge that comes within a step of another one lands on it; the next step leaves it. Err: why
+    /// nothing changed.
+    #[never_panics]
+    pub fn grow(&mut self, id: u16, dir: Dir, w: u16, h: u16) -> Result<(), &'static str> {
+        if !self.fits(w, h) {
+            return Err(CROWDED);
+        }
+        let (p, kids, k) = match self.grows_in(id, dir) {
+            Some(x) => x,
+            None => return Err(NOTHING),
+        };
+        let areas = self.areas(w, h);
+        let mins = self.mins_of(&kids, dir.wide());
+        let mut sizes: Vec<u32> = Vec::new();
+        let mut rooms: Vec<u32> = Vec::new();
+        let mut givers = 0u32;
+        let mut cur = 0u32;
+        let mut j = 0usize;
+        for n in kids.iter() {
+            let a = areas.get(*n).copied().unwrap_or(Area { x: 0, y: 0, w: 0, h: 0 });
+            let (pos, size) = if dir.wide() { (a.x, a.w) } else { (a.y, a.h) };
+            let side = if dir.after() { j > k } else { j < k };
+            let room = if side { size.saturating_sub(at(&mins, j)) } else { 0 };
+            if room > 0 {
+                givers = givers.saturating_add(1);
+            }
+            if j == k {
+                cur = if dir.after() { pos.saturating_add(size) } else { pos };
+            }
+            sizes.push(size);
+            rooms.push(room);
+            j = j.saturating_add(1);
+        }
+        let room = sum(&rooms);
+        if room == 0 {
+            return Err(SMALLEST);
+        }
+        // A whole number of cells from each giver, or many small steps would add up unevenly.
+        let base = (if dir.wide() { w as u32 } else { h as u32 }).saturating_mul(STEP) / 100;
+        let each = base.saturating_add(givers / 2).checked_div(givers).unwrap_or(1).max(1);
+        let step = each.saturating_mul(givers);
+        let mut by = step.min(room);
+        if let Some(off) = self.level(&areas, dir.wide(), dir.after(), p, cur, by.saturating_add(step)) {
+            if off <= room {
+                by = off;
+            }
+        }
+        let gives = give(&rooms, by);
+        let mut j = 0usize;
+        for (s, g) in sizes.iter_mut().zip(gives.iter()) {
+            *s = if j == k { s.saturating_add(by) } else { s.saturating_sub(*g) };
+            j = j.saturating_add(1);
+        }
+        self.set_shares(&kids, &shares_of(&sizes));
+        Ok(())
+    }
+
+    /// The border at the cell (x, y): a separator column, or the title row of a panel with another
+    /// above it. Gives the node and which of its children begins there, for `drag`.
+    #[never_panics]
+    pub fn grab(&self, x: u16, y: u16, w: u16, h: u16) -> Option<(usize, usize)> {
+        if !self.fits(w, h) {
+            return None;
+        }
+        let areas = self.areas(w, h);
+        let (x, y) = (x as u32, y as u32);
+        for i in 0..self.nodes.len() {
+            let (wide, a) = match (self.wide(i), areas.get(i).copied()) {
+                (Some(w), Some(a)) => (w, a),
+                _ => continue,
+            };
+            let mut j = 0usize;
+            for k in self.kids(i) {
+                let c = areas.get(k).copied().unwrap_or(a);
+                let on = if wide {
+                    x.saturating_add(1) == c.x && y >= a.y && y < a.y.saturating_add(a.h)
+                } else {
+                    y == c.y && x >= a.x && x < a.x.saturating_add(a.w)
+                };
+                if j > 0 && on {
+                    return Some((i, j));
+                }
+                j = j.saturating_add(1);
+            }
+        }
+        None
+    }
+
+    /// Moves the border `grab` found to the cell (x, y), as far as the minimum of the two sides that
+    /// meet there allows; nothing else changes.
+    #[never_panics]
+    pub fn drag(&mut self, border: (usize, usize), x: u16, y: u16, w: u16, h: u16) {
+        let (i, j) = border;
+        let wide = match self.wide(i) {
+            Some(d) if j > 0 && self.fits(w, h) => d,
+            _ => return,
+        };
+        let kids = self.kids(i);
+        let mins = self.mins_of(&kids, wide);
+        let areas = self.areas(w, h);
+        let start = areas.get(i).copied().unwrap_or(Area { x: 0, y: 0, w: 0, h: 0 });
+        let mut sizes: Vec<u32> = Vec::new();
+        for k in kids.iter() {
+            let a = areas.get(*k).copied().unwrap_or(start);
+            sizes.push(if wide { a.w } else { a.h });
+        }
+        if j >= sizes.len() {
+            return;
+        }
+        let before = j.saturating_sub(1);
+        let mut from = if wide { start.x } else { start.y };
+        for s in sizes.iter().take(before) {
+            from = from.saturating_add(*s);
+        }
+        let both = at(&sizes, before).saturating_add(at(&sizes, j));
+        let to = if wide { (x as u32).saturating_add(1) } else { y as u32 };
+        let most = both.saturating_sub(at(&mins, j));
+        let first = to.saturating_sub(from).min(most).max(at(&mins, before));
+        if let Some(s) = sizes.get_mut(before) {
+            *s = first;
+        }
+        if let Some(s) = sizes.get_mut(j) {
+            *s = both.saturating_sub(first);
+        }
+        self.set_shares(&kids, &shares_of(&sizes));
+    }
+
+    /// The tree on one line, as `parse` reads it: per node its depth, `r` (columns side by side), `c`
+    /// (rows) or `p` and the panel's number, `:` and its share.
+    #[never_panics]
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        for n in self.nodes.iter() {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            let kind = match n.kind {
+                Kind::Row => "r".to_string(),
+                Kind::Col => "c".to_string(),
+                Kind::Panel(p) => format!("p{p}"),
+            };
+            s.push_str(&format!("{}{kind}:{}", n.depth, n.share));
+        }
+        s
+    }
+
+    /// Strictly what `text` writes: None for anything else.
+    #[never_panics]
+    pub fn parse(s: &str) -> Option<Tree> {
+        if s.len() > MAX_TEXT {
+            return None;
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        for item in s.split(' ') {
+            let (head, share) = item.split_once(':')?;
+            let depth = number(head.get(..1)?)?;
+            let kind = match head.get(1..2)? {
+                "r" if head.len() == 2 => Kind::Row,
+                "c" if head.len() == 2 => Kind::Col,
+                "p" => Kind::Panel((number(head.get(2..)?)?.min(0xffff) & 0xffff) as u16),
+                _ => return None,
+            };
+            nodes.push(Node { depth: (depth & 0xff) as u8, kind, share: number(share)? });
+        }
+        let t = Tree { nodes };
+        if t.valid() { Some(t) } else { None }
+    }
+
+    /// Whether the list is a tree as this module makes them.
+    #[never_panics]
+    fn valid(&self) -> bool {
+        let ids = self.ids();
+        if ids.is_empty() || ids.len() > MAX_TILES || self.depth(0) != 0 || self.share(0) != SHARE {
+            return false;
+        }
+        for i in 0..self.nodes.len() {
+            let d = self.depth(i);
+            // Only the first is at the top, and only a split has anything under it.
+            if i > 0 {
+                let up = i.saturating_sub(1);
+                let most = if self.wide(up).is_some() { self.depth(up).saturating_add(1) } else { self.depth(up) };
+                if d == 0 || d > most || d > MAX_DEPTH {
+                    return false;
+                }
+            }
+            let kids = self.kids(i);
+            let wide = self.wide(i);
+            if wide.is_none() {
+                continue;
+            }
+            let mut total = 0u32;
+            for k in kids.iter() {
+                if self.share(*k) == 0 || self.wide(*k) == wide {
+                    return false;
+                }
+                total = total.saturating_add(self.share(*k));
+            }
+            if kids.len() < 2 || total != SHARE {
+                return false;
+            }
+        }
+        // Each panel once.
+        for (i, a) in ids.iter().enumerate() {
+            for b in ids.iter().skip(i.saturating_add(1)) {
+                if a == b {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Panel `old` is called `new` from now on (which no other may be).
+    #[never_panics]
+    pub fn rename(&mut self, old: u16, new: u16) {
+        for n in self.nodes.iter_mut() {
+            if let Kind::Panel(p) = n.kind {
+                if p == old {
+                    n.kind = Kind::Panel(new);
+                }
+            }
+        }
+    }
+}
