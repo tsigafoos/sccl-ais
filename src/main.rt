@@ -1125,7 +1125,9 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     loop {
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
         station_draw(st);
-        let k = match wait_ev(m, &mut pend, true) {
+        // Ticks only while an instrument waits to refresh on its own.
+        let tick = st.insts.iter().any(|x| x.due != 0);
+        let k = match wait_ev(m, &mut pend, tick) {
             Some(Ev::Key(k)) => k,
             // shortcut: no mouse in the station yet (the console still selects and pastes).
             Some(Ev::Select(..)) => continue,
@@ -1450,20 +1452,26 @@ const TERM_FSIZE: u64 = 2 * 1024 * 1024;
 /// so Ctrl+C stops a program as at the prompt; a program it starts may write at most TERM_FSIZE.
 /// Gives what to show (at most 1 MiB) and the status.
 fn terminal_capture(sh: &mut Shell, words: &[&str]) -> (String, i32) {
+    capture_run(sh, words, false)
+}
+
+/// terminal_capture; with `quiet` (an instrument refreshing a QUIET builtin on its own) the console
+/// stays raw and keys typed meanwhile are kept, so none is lost to a refresh.
+fn capture_run(sh: &mut Shell, words: &[&str], quiet: bool) -> (String, i32) {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     // Cooked first, while fd 0 is still the console (ISIG on: Ctrl+C reaches the program).
-    if !sys::raw(false) {
+    if !quiet && !sys::raw(false) {
         sys::raw(true);
         return ("rsh: cannot give the console back for Ctrl+C; not run".to_string(), 1);
     }
     if sys::stdin_null(true) != 0 {
-        sys::raw(true);
+        if !quiet { sys::raw(true); }
         return ("rsh: cannot point stdin at /dev/null; not run".to_string(), 1);
     }
     if sys::capture(TERM_OUT) != 0 {
         sys::stdin_null(false);
-        sys::raw(true);
+        if !quiet { sys::raw(true); }
         return ("rsh: cannot capture the output; not run".to_string(), 1);
     }
     sys::child_fsize(TERM_FSIZE);
@@ -1473,8 +1481,9 @@ fn terminal_capture(sh: &mut Shell, words: &[&str]) -> (String, i32) {
     let _ = io::stderr().flush();
     sys::uncapture();
     sys::stdin_null(false);
-    // Keys typed while it ran are dropped, so none runs as a station command.
-    sys::raw_flushed();
+    // Keys typed while it ran are dropped, so none runs as a station command (a quiet refresh keeps
+    // them: nothing it runs reads the console, and the station was waiting for keys).
+    if !quiet { sys::raw_flushed(); }
     let total = fs::metadata(TERM_OUT).map(|m| m.len()).unwrap_or(0);
     let mut bytes = Vec::new();
     if let Ok(f) = fs::File::open(TERM_OUT) {
@@ -1528,8 +1537,10 @@ fn inst_title(x: &Inst) -> String {
 /// Puts `text` in instrument panel `i`, each line masked like mail.
 fn inst_show(st: &mut Station, i: usize, text: &str) {
     if let Some(x) = st.insts.get_mut(i) {
+        // One push: Scroll trims in bulk, so a long output costs linear time.
+        let masked: Vec<String> = text.lines().map(mime::shown).collect();
         let mut sc = station::Scroll::new();
-        for l in text.lines() { sc.push(&mime::shown(l)); }
+        sc.push(&masked.join("\n"));
         x.out = sc;
         x.sel = x.sel.min(x.out.len().saturating_sub(1));
     }
@@ -1568,18 +1579,23 @@ fn inst_due(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
 }
 
 /// Runs one instrument command as the Terminal runs one: refused if it would wait on the console,
-/// output captured (1 MiB shown), stdin /dev/null. An Observe command just runs. Any other runs only
-/// with Control's `yes` to its report, asked in the panel through the gate (an instrument asks even
-/// where the policy would proceed), and never when `auto`. Gives what to show.
+/// output captured (1 MiB shown), stdin /dev/null. A quiet command (Observe and in
+/// instrument::QUIET) just runs. Any other runs only with Control's `yes` to its report, asked in the
+/// panel through the gate (an instrument asks even where the policy would proceed), and never when
+/// `auto`; nothing runs on its own while operations are stood down. Gives what to show.
 fn inst_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, slot: station::Slot, words: &[&str], auto: bool) -> String {
     if words.is_empty() { return String::new(); }
     if let Some(why) = station::refused(words) {
         return format!("rsh: {why}");
     }
     let mut tag = "";
-    if !policy::auto_ok(ais::class(words)) {
+    if auto && ais::stood_down() {
+        return "not refreshed: operations are stood down (ais resume-ops)".to_string();
+    }
+    let quiet = policy::auto_ok(ais::class(words)) && instrument::quiet(words);
+    if !quiet {
         if auto {
-            return format!("not run on its own: {} does more than read; r runs it, with Approve?", words.join(" "));
+            return format!("not run on its own: {} is not one of the commands an instrument runs without asking; r runs it, with Approve?", words.join(" "));
         }
         let (d, report) = ais::discretion(words);
         let mut say = Say::Panel(st, m, slot);
@@ -1590,7 +1606,7 @@ fn inst_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, slot: station::Slot,
             Err(e) => return format!("Not carried out: {e}."),
         }
     }
-    let (o, status) = terminal_capture(sh, words);
+    let (o, status) = capture_run(sh, words, auto);
     // What Control asked for is logged as the Terminal logs it; a refresh on its own is not.
     if !auto && sh.ais.agent.is_some() { ais::log("controller", words, tag, &status.to_string()); }
     if status == 0 { o } else { format!("{o}\n[status {status}]") }
@@ -2428,7 +2444,7 @@ impl Say<'_> {
     /// wrapped value can't draw a row that looks like a label.
     fn report(&mut self, r: &str) {
         if self.is_panel() {
-            let rows = station::hang(r, self.width(), HANG);
+            let rows: Vec<String> = station::hang(r, self.width(), HANG).iter().map(|x| mime::shown(x)).collect();
             self.rows(&rows);
         } else {
             print!("{r}");

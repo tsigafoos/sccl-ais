@@ -19,6 +19,8 @@ const STEP: u8 = 5;
 /// A panel's scrollback: at most this many lines and bytes (PID 1 has 457 MiB); the oldest go first.
 pub const MAX_LINES: usize = 2_000;
 pub const MAX_BYTES: usize = 1_048_576;
+/// The first line of a scrollback that has dropped its oldest lines.
+pub const DROPPED: &str = "(older lines dropped)";
 
 const TOO_SMALL: &str = "screen too small";
 
@@ -517,7 +519,8 @@ fn shown_line(s: &str) -> String {
     let mut out = String::new();
     let mut d = 0usize;
     for c in s.chars() {
-        if out.len() >= MAX_BYTES.saturating_sub(4) {
+        // Room for DROPPED above the line too.
+        if out.len() >= MAX_BYTES.saturating_sub(64) {
             break;
         }
         if c == '\r' {
@@ -562,24 +565,31 @@ impl Scroll {
         self.trim();
     }
 
-    /// Drops the oldest lines until both caps hold.
+    /// Drops the oldest lines until both caps hold, with DROPPED first in their place (a DROPPED
+    /// line from an earlier trim goes with them).
     #[never_panics]
     fn trim(&mut self) {
+        if self.lines.len() <= MAX_LINES && self.bytes <= MAX_BYTES {
+            return;
+        }
+        let note = DROPPED.len().saturating_add(1);
+        let max_bytes = MAX_BYTES.saturating_sub(note);
+        let max_lines = MAX_LINES.saturating_sub(1);
         let mut n = 0usize;
         let mut bytes = self.bytes;
         let mut left = self.lines.len();
         for l in self.lines.iter() {
-            if left <= MAX_LINES && bytes <= MAX_BYTES {
+            if left <= max_lines && bytes <= max_bytes {
                 break;
             }
             bytes = bytes.saturating_sub(l.len().saturating_add(1));
             left = left.saturating_sub(1);
             n = n.saturating_add(1);
         }
-        if n > 0 {
-            let kept: Vec<String> = self.lines.iter().skip(n).cloned().collect();
-            self.lines = kept;
-            self.bytes = bytes;
+        if n > 0 && n <= self.lines.len() {
+            self.lines.drain(..n);
+            self.lines.insert(0, DROPPED.to_string());
+            self.bytes = bytes.saturating_add(note);
         }
     }
 

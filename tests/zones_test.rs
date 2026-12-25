@@ -46,6 +46,8 @@ fn choices_end_with_other() {
 #[test]
 fn ymd_dates() {
     assert_eq!(zones::ymd(0), "19700101");
+    assert_eq!(zones::iso_date(0), "1970-01-01");
+    assert_eq!(zones::iso_date(unix(2026, 12, 24, 2)), "2026-12-24");
     assert_eq!(zones::ymd(unix(2026, 12, 20, 15)), "20261220");
     assert_eq!(zones::ymd(unix(2028, 2, 29, 23)), "20280229");
 }

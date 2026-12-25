@@ -2,6 +2,8 @@
 mod policy;
 #[path = "../src/instrument.rt"]
 mod instrument;
+#[path = "../src/mime.rt"]
+mod mime;
 use instrument::*;
 use policy::{auto_ok, Class};
 
@@ -104,16 +106,45 @@ fn every_builtin_parses_and_refreshes_only_what_reads() {
     for (name, text) in BUILTIN {
         let m = parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(&m.name, name);
-        for r in &m.run {
+        // What refreshes on its own, and every key action, runs without asking: Observe and quiet.
+        for r in m.run.iter().filter(|_| m.refresh > 0) {
             let w: Vec<&str> = r.split_whitespace().collect();
-            assert_eq!(policy::classify(&w, no, no), Class::Observe, "{name}: {r}");
+            assert!(auto_ok(policy::classify(&w, no, no)) && quiet(&w), "{name}: {r}");
         }
         for (_, k) in &m.keys {
             let f = fill(k, "1 x").unwrap();
             let w: Vec<&str> = f.split_whitespace().collect();
-            assert_eq!(policy::classify(&w, no, no), Class::Observe, "{name}: {k}");
+            assert!(auto_ok(policy::classify(&w, no, no)) && quiet(&w), "{name}: {k}");
         }
     }
+    // assignments lists missions, which policy classes Reversible: it asks on r, never refreshes alone.
+    let a = parse(BUILTIN.iter().find(|(n, _)| *n == "assignments").unwrap().1).unwrap();
+    assert_eq!((a.refresh, policy::classify(&["ais", "mission", "list"], no, no)), (0, Class::Reversible));
     let r = |n: &str| parse(BUILTIN.iter().find(|(m, _)| *m == n).unwrap().1).unwrap().refresh;
     assert_eq!((r("system"), r("explorer"), r("data"), r("mail"), r("events"), r("assignments")), (5, 0, 0, 60, 10, 0));
+}
+
+#[test]
+fn quiet_is_a_short_list_of_commands_that_change_nothing() {
+    for w in [&["mem"][..], &["ls", "-1", "/vault"], &["ais", "net", "status"], &["ais", "mail", "read", "3"], &["ais", "sources", "show", "x"]] {
+        assert!(quiet(w), "{w:?}");
+    }
+    for w in [&["cd", "/"][..], &["touch", "a"], &["echo", "x"], &["ais", "net"], &["ais", "net", "up"], &["ais"], &[], &["memo"], &["ais", "mailx"]] {
+        assert!(!quiet(w), "{w:?}");
+    }
+}
+
+#[test]
+fn titles_are_short_and_nothing_hidden_is_let_in() {
+    let base = "name: a\nversion: 1\nrun: mem\n";
+    assert!(parse(&format!("{base}title: {}\n", "t".repeat(64))).is_ok());
+    assert!(err(&format!("{base}title: {}\n", "t".repeat(65))).starts_with("line 4:"));
+    assert!(parse(&format!("{base}title: T\nabout: {}\n", "ä".repeat(200))).is_ok());
+    assert!(err(&format!("{base}title: T\nabout: {}\n", "a".repeat(201))).starts_with("line 5:"));
+    // Exactly the characters mime::shown hides are refused.
+    for c in (0u32..0x11_0000).filter_map(char::from_u32) {
+        if c == '\n' || c == '?' { continue; }
+        let hides = mime::shown(&c.to_string()) == "?";
+        assert_eq!(parse(&format!("{base}title: x{c}y\n")).is_err(), hides, "U+{:04X}", c as u32);
+    }
 }

@@ -121,7 +121,7 @@ rsh:/# exit
 | `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 29 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
-| Other `src/*.rt` (29 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| Other `src/*.rt` (30 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 40 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
@@ -497,17 +497,24 @@ manifest, not code: it names commands rsh already has, and their policy class de
 | `data` | `ais sources` | only on `r` | `o`: `ais sources show NAME` of the selected line |
 | `mail` | `ais mail` | 60 s | `o`: `ais mail read N` of the selected line |
 | `events` | `ais papertrail --last 20` and `ais receipts --last 5` | 10 s | |
-| `assignments` | `ais mission list` | only on `r` | |
+| `assignments` | `ais mission list` (Reversible in the policy, so `r` asks `Approve?`) | only on `r` | |
 
 Up, Down, PgUp, PgDn, Home and End select a line (marked `>`); `r` refreshes (unless the manifest gives `r` an
 action). A key's output replaces the panel's until `r`, and the panel stops refreshing on its own until then.
 Each command runs as the Terminal runs one (the same refusals, stdin /dev/null, at most 2 MiB written to a file,
 1 MiB shown). Output is masked like mail (control and invisible characters show as `?`) and wrapped, and each
-panel keeps its last 2,000 lines and 1 MiB. A command above Observe (one that does more than read) never runs without
-Control's yes: its approval report goes into the panel and `Approve? (yes/no)` is asked there, as in the Agent
-panel, even where the autonomy setting would let it proceed. Refreshing on its own runs only Observe commands
-(it never asks). Commands Control runs from an instrument are logged in the papertrail as actor `controller`;
-refreshes on their own are not.
+panel keeps its last 2,000 lines and 1 MiB (when older lines go, the first line says `(older lines dropped)`).
+An instrument runs a command without asking only when it is Observe and starts with one of these, which read
+and change nothing: `mem`, `uptime`, `ps`, `health`, `ls`, `cat`, `find`, `pwd`, `ais net status`, `ais mail`
+(the list, and `read`, which leaves mail unread), `ais papertrail`, `ais receipts`, `ais sources`, `ais status`,
+`ais sitrep`, `ais orient`, `ais instruments` (`instrument::QUIET`). Any other command (`cd`, `touch` and
+`echo` included) never runs without Control's yes: its approval report goes into the panel, masked like mail,
+and `Approve? (yes/no)` is asked there, as in the Agent panel, even where the autonomy setting would let it
+proceed. Refreshing on its own runs only those quiet commands and never asks; it keeps the console as it is, so
+keys typed meanwhile are not lost (other commands drop keys typed while they run, as in the Terminal), and it
+does not run while operations are stood down. The station wakes every 2 s only while an instrument waits to
+refresh. Commands Control runs from an instrument are logged in the papertrail as actor `controller`; refreshes
+on their own are not.
 
 Your own instruments go in `/vault/instruments/NAME.ais-instrument`, one manifest each:
 
@@ -525,10 +532,13 @@ key o: ais mail read {line:1}
 `run` fills the panel (several `run` lines show one after the other); `refresh` is seconds (0: only on `r`;
 2 to 86400; 30 when left out); `key X: COMMAND` runs COMMAND on the key X, with `{line:N}` replaced by the Nth
 word of the selected line (not run if that word is missing or holds `;` `|` `&` `$` or a backquote). Manifests
-are untrusted text and are parsed strictly: at most 16 KiB and 8 commands, no control characters, `name` of
+are untrusted text and are parsed strictly: at most 16 KiB and 8 commands, no control or invisible characters
+(those mail shows as `?`), a title of 1 to 64 and an about of at most 200 characters, `name` of
 `a-z`, `0-9` and `-` (1 to 32) matching the file name and not a built-in's, `version: 1`, no shell syntax
-(`;` `|` `&` `$` backquote) in commands, and an unknown key is an error naming the line. A symlink is not read,
-and at most 64 files are. A manifest that refreshes a command above Observe on its own is refused at load.
+(`;` `|` `&` `$` backquote) in commands, and an unknown key is an error naming the line. A symlink, a FIFO or
+other non-regular file, and a file with more than one link are not read (checked on the opened file), and at
+most 64 files are. A manifest that refreshes on its own a command that is not one of the quiet ones above is
+refused at load.
 `ais instruments` lists every instrument with where it is from (`built-in` or `vault`) and its title, or the
 error that keeps it from loading. `src/instrument.rt` (the parser and `{line:N}`) is proven never to panic:
 `boot/prove.sh instrument`.
@@ -559,7 +569,7 @@ On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `
 
 Agent commands (v2): `ais orient`, `whoami`, `controller`, `sphere`, `standing-orders`, `clearance`,
 `quartermaster`, `skills`, `mission new|status|list|resume|abort`, `debrief`, `papertrail`, `instruments`
-(the station's instruments; see Station). `ais mission`, `mission status` and `mission list` only read (Observe).
+(the station's instruments; see Station).
 `ais discretion CMD..` shows what the gate would decide; `ais act CMD..` runs CMD as the Agent through
 it (PROCEED runs, ESCALATE asks y/N, REQUISITION / INVESTIGATE / STAND DOWN refuse). `ais standdown`
 stops all Agent actions until `ais resume-ops` (access code). `remember`/`recall`/`forget` persist in /vault.

@@ -535,6 +535,12 @@ fn exists(path: &str) -> bool {
     fs::metadata(path).is_ok()
 }
 
+/// Whether operations are stood down (`ais standdown`), as discretion reads it.
+pub fn stood_down() -> bool {
+    let conf = vault::read_conf().unwrap_or_default();
+    policy::Context::from_conf("", "", conf.get("standdown").map(|s| s.as_str()).unwrap_or("")).standdown
+}
+
 /// The policy class of `words` here and now.
 pub fn class(words: &[&str]) -> policy::Class {
     policy::classify(words, exists, installed)
@@ -575,16 +581,24 @@ pub fn instruments() -> Vec<(String, &'static str, Result<instrument::Manifest, 
     out
 }
 
-/// A vault manifest's text: a regular file (not a symlink, which could point at a secret whose
-/// first words a parse error would show) of at most instrument::MAX_TEXT bytes of UTF-8.
+/// A vault manifest's text: a regular file of at most instrument::MAX_TEXT bytes of UTF-8. A
+/// symlink (it could point at a secret whose first words a parse error would show) and a file with
+/// more than one link are not read; the checks are on the opened file, so it can't be swapped after.
 fn instrument_text(path: &str) -> Result<String, String> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => return Err("not a regular file (a symlink is not read)".to_string()),
-        Err(e) => return Err(format!("{e}")),
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // O_NOFOLLOW: a symlink fails to open; O_NONBLOCK: a FIFO can't hang the open.
+    const O_NOFOLLOW: i32 = 0o400000;
+    const O_NONBLOCK: i32 = 0o4000;
+    let f = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path)
+        .map_err(|e| format!("{e} (a symlink is not read)"))?;
+    let meta = f.metadata().map_err(|e| format!("{e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.nlink() > 1 {
+        return Err("a file with more than one link is not read".to_string());
     }
     let mut bytes = Vec::new();
-    let f = fs::File::open(path).map_err(|e| format!("{e}"))?;
     io::Read::read_to_end(&mut io::Read::take(f, instrument::MAX_TEXT as u64 + 1), &mut bytes).map_err(|e| format!("{e}"))?;
     if bytes.len() > instrument::MAX_TEXT {
         return Err("over 16 KiB".to_string());
@@ -592,13 +606,13 @@ fn instrument_text(path: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())
 }
 
-/// `m`, unless it auto-refreshes a command above Observe: refused at load.
+/// `m`, unless it refreshes on its own a command that is not quiet (Observe and instrument::QUIET).
 fn checked(m: instrument::Manifest) -> Result<instrument::Manifest, String> {
     if m.refresh > 0 {
         for r in m.run.iter() {
             let words: Vec<&str> = r.split_whitespace().collect();
-            if !policy::auto_ok(class(&words)) {
-                return Err(format!("refresh: `{r}` does more than read (above Observe); only Observe commands refresh on their own (refresh: 0 runs it on r, with Approve?)"));
+            if !(policy::auto_ok(class(&words)) && instrument::quiet(&words)) {
+                return Err(format!("refresh: `{r}` is not one of the commands an instrument runs without asking (ais instruments; README); refresh: 0 runs it on r, with Approve?"));
             }
         }
     }
@@ -1081,7 +1095,7 @@ fn deliver(o: &transform::Outcome, r: &transform::Recipe, recipe: (&str, &str), 
     // Absolute, so trace finds the files again from any working directory (a source ref stays NAME@N).
     let from = if piped(args) { format!("pipe:{file}") } else if sources::parse_ref(file).is_some() { file.to_string() } else { undo::absolute(file) };
     let abs = undo::absolute(out);
-    let time = format!("{}T{}Z", zones::ymd(now() as i64), trail::hhmm(now()));
+    let time = format!("{}T{}Z", zones::iso_date(now() as i64), trail::hhmm(now()));
     let mut receipt = format!("{time} {abs} {fmt} rows={} held={} sha256={} from={} sha256={}", o.rows.len(), held, sum, from, src);
     println!("DELIVERED {out}  {fmt}  {} rows  held {held}", o.rows.len());
     println!("sha256 {sum}");
@@ -1111,7 +1125,7 @@ fn sources_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String>
         (3, Some("show")) => sources_io::show(vault::ROOT, args.get(2).copied().unwrap_or(""))?,
         (4, Some("add")) => {
             let t = now();
-            let time = format!("{}T{}Z", zones::ymd(t as i64), trail::hhmm(t));
+            let time = format!("{}T{}Z", zones::iso_date(t as i64), trail::hhmm(t));
             sources_io::add(vault::ROOT, args.get(2).copied().unwrap_or(""), args.get(3).copied().unwrap_or(""), &time, journal)?
         }
         _ => return Err("usage: ais sources [add NAME FILE | show NAME]".to_string()),
@@ -1806,7 +1820,7 @@ fn mail_send(args: &[&str], compose: fn() -> Option<String>) -> Result<(), Strin
         let path = format!("{}/receipts.log", vault::ROOT);
         let mut all = fs::read_to_string(&path).unwrap_or_default();
         let sum = seal::hex(&seal::sha256(&msg));
-        all.push_str(&format!("{}T{}Z mail to={to} id={id} bytes={} sha256={sum}\n", zones::ymd(t as i64), trail::hhmm(t), msg.len()));
+        all.push_str(&format!("{}T{}Z mail to={to} id={id} bytes={} sha256={sum}\n", zones::iso_date(t as i64), trail::hhmm(t), msg.len()));
         vault::write_atomic(&path, &all)?;
     }
     Ok(())

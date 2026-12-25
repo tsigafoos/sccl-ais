@@ -332,7 +332,12 @@ fn scroll_caps_lines_and_bytes() {
     for i in 0..2500 { s.push(&format!("line {i}")); }
     assert_eq!(s.len(), MAX_LINES);
     assert_eq!(s.tail(1), vec!["line 2499"]);
-    assert_eq!(s.tail(MAX_LINES).first().map(|x| x.as_str()), Some("line 500"));
+    // The oldest lines make way for a note saying so.
+    assert_eq!(s.tail(MAX_LINES).first().map(|x| x.as_str()), Some(DROPPED));
+    assert_eq!(s.tail(MAX_LINES).get(1).map(|x| x.as_str()), Some("line 501"));
+    assert_eq!(s.line(0), Some(DROPPED));
+    s.push("one more");
+    assert_eq!((s.len(), s.line(0), s.line(1)), (MAX_LINES, Some(DROPPED), Some("line 502"))); // one note only
     // One huge push: linear, still capped.
     let big = "x\n".repeat(1_000_000);
     s.push(&big);
@@ -342,11 +347,14 @@ fn scroll_caps_lines_and_bytes() {
     let long = "y".repeat(2047);
     for _ in 0..1000 { b.push(&long); }
     assert!(b.bytes() <= MAX_BYTES, "{}", b.bytes());
-    assert_eq!(b.len(), MAX_BYTES / 2048);
+    assert_eq!(b.len(), MAX_BYTES / 2048); // the note and 511 lines
+    assert_eq!(b.line(0), Some(DROPPED));
     // A line longer than the cap is cut.
     let mut c = Scroll::new();
     c.push(&"z".repeat(3 * 1024 * 1024));
     assert_eq!(c.len(), 1);
+    c.push(&"w".repeat(3 * 1024 * 1024));
+    assert!(c.len() == 2 && c.line(0) == Some(DROPPED) && c.line(1).unwrap().starts_with('w') && c.bytes() <= MAX_BYTES);
     assert!(c.bytes() <= MAX_BYTES);
 }
 

@@ -153,7 +153,6 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("skills") if matches!(args.get(1).copied(), None | Some("--list") | Some("--search")) => Class::Observe,
             Some("skills") => Class::Irreversible,
             Some(s) if AIS_OBSERVE.contains(&s) => Class::Observe,
-            Some("mission") if matches!(args.get(1).copied(), None | Some("list") | Some("status")) => Class::Observe,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting
             Some(_) => Class::Irreversible, // reset, standdown, resume-ops, forget

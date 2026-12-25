@@ -162,19 +162,28 @@ fn instruments_run_through_the_gate() {
     // gate with Approve? in the panel (even where the policy would proceed), never on auto-refresh;
     // then captured as the Terminal captures.
     let body = between(MAIN, "fn inst_run(", "\n}\n");
-    let order = ["station::refused(words)", "policy::auto_ok(ais::class(words))", "if auto {", "ais::discretion(words)", "gate(d, words, &report, &mut say, \"controller\")", "terminal_capture(sh, words)"];
+    let order = ["station::refused(words)", "if auto && ais::stood_down()", "policy::auto_ok(ais::class(words)) && instrument::quiet(words)", "if auto {", "ais::discretion(words)", "gate(d, words, &report, &mut say, \"controller\")", "capture_run(sh, words, auto)"];
     let at: Vec<usize> = order.iter().map(|o| body.find(o).unwrap_or_else(|| panic!("inst_run lacks {o}"))).collect();
     assert!(at.windows(2).all(|p| p[0] < p[1]), "{order:?} out of order in inst_run");
     assert!(body.contains("policy::Disposition::Proceed { policy::Disposition::Escalate }"));
     // Every command an instrument runs goes through inst_run; nothing else in main.rt runs one.
     let refresh = between(MAIN, "fn inst_refresh(", "\n}\n");
-    assert!(refresh.contains("inst_run(") && !refresh.contains("terminal_capture("));
+    assert!(refresh.contains("inst_run(") && !refresh.contains("capture("));
+    // Only a quiet refresh keeps the console raw and its keys; everything else is as the Terminal runs it.
+    let cap = between(MAIN, "fn capture_run(", "\n}\n");
+    assert!(cap.contains("if !quiet && !sys::raw(false)") && cap.contains("if !quiet { sys::raw_flushed(); }"));
+    assert!(between(MAIN, "fn terminal_capture(", "\n}\n").contains("capture_run(sh, words, false)"));
     let key = between(MAIN, "fn inst_key(", "\n}\n");
-    assert!(key.contains("instrument::fill(") && key.contains("inst_run(") && !key.contains("terminal_capture("));
+    assert!(key.contains("instrument::fill(") && key.contains("inst_run(") && !key.contains("capture("));
+    // Report rows in a panel are masked like mail.
+    assert!(between(MAIN, "fn report(&mut self", "\n    }\n").contains("mime::shown("));
     // Vault manifests: read bounded, checked, and auto-refresh of more than Observe refused at load.
     let load = between(AIS, "pub fn instruments(", "\n}\n");
     assert!(load.contains("instrument::parse(") && load.contains("checked("));
-    assert!(between(AIS, "fn instrument_text(", "\n}\n").contains("instrument::MAX_TEXT as u64 + 1"));
+    let text = between(AIS, "fn instrument_text(", "\n}\n");
+    assert!(text.contains("instrument::MAX_TEXT as u64 + 1") && text.contains("custom_flags(O_NOFOLLOW | O_NONBLOCK)") && text.contains("meta.nlink() > 1"));
+    // Nothing refreshes on its own during a standdown, and the station ticks only for a due refresh.
+    assert!(between(MAIN, "fn station_loop(", "\n}\n").contains("st.insts.iter().any(|x| x.due != 0)"));
     assert!(between(AIS, "fn checked(", "\n}\n").contains("policy::auto_ok(class("));
 }
 

@@ -104,3 +104,9 @@ pub fn ymd(unix: i64) -> String {
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}{m:02}{d:02}")
 }
+
+/// The UTC date of a Unix time as `YYYY-MM-DD` (receipts and source times).
+pub fn iso_date(unix: i64) -> String {
+    let d = ymd(unix);
+    format!("{}-{}-{}", d.get(..4).unwrap_or(""), d.get(4..6).unwrap_or(""), d.get(6..).unwrap_or(""))
+}

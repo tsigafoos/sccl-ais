@@ -22,6 +22,16 @@ pub const DEFAULT_REFRESH: u32 = 30;
 pub const MIN_REFRESH: u32 = 2;
 pub const MAX_REFRESH: u32 = 86_400;
 const MAX_NAME: usize = 32;
+const MAX_TITLE: usize = 64;
+const MAX_ABOUT: usize = 200;
+
+/// The commands an instrument runs without asking (on its own, or on a key), when they are also
+/// Observe (`policy::auto_ok`): ones that only read and change nothing, not even rsh's folder
+/// (`cd`) or a file's time (`touch`). Each is a command's first words.
+pub const QUIET: &[&str] = &[
+    "mem", "uptime", "ps", "health", "ls", "cat", "find", "pwd", "ais net status", "ais mail", "ais papertrail",
+    "ais receipts", "ais sources", "ais status", "ais sitrep", "ais orient", "ais instruments",
+];
 
 #[derive(Debug, PartialEq)]
 pub struct Manifest {
@@ -38,6 +48,35 @@ pub struct Manifest {
 #[never_panics]
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_NAME && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Whether `words` starts with a QUIET command.
+#[never_panics]
+pub fn quiet(words: &[&str]) -> bool {
+    for q in QUIET.iter() {
+        let mut ok = true;
+        let mut i = 0usize;
+        for w in q.split(' ') {
+            match words.get(i) {
+                Some(x) if *x == w => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// The characters `mime::shown` hides: control characters, zero-width and bidi controls, BOM.
+#[never_panics]
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// Whether `s` holds shell syntax that AIS does not run from an instrument: `;` `|` `&` `$` or a backquote.
@@ -95,7 +134,8 @@ fn twice(n: usize, key: &str) -> String {
 }
 
 /// A manifest from its text, checked strictly: at most MAX_TEXT bytes and MAX_COMMANDS commands, no
-/// control characters, a valid name; an unknown key, a bad value or a key given twice is an error
+/// control or invisible characters (those `mime::shown` hides), a valid name, a title of at most 64
+/// and an about of at most 200 characters; an unknown key, a bad value or a key given twice is an error
 /// naming the line. `#` lines and blank lines are skipped.
 #[never_panics]
 pub fn parse(text: &str) -> Result<Manifest, String> {
@@ -112,8 +152,8 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     let mut n = 0usize;
     for raw in text.split('\n') {
         n = n.saturating_add(1);
-        if raw.chars().any(|c| c.is_control()) {
-            return Err(format!("line {n}: a control character"));
+        if raw.chars().any(hidden) {
+            return Err(format!("line {n}: a control or invisible character"));
         }
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -148,14 +188,17 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
                 if title.is_some() {
                     return Err(twice(n, key));
                 }
-                if val.is_empty() {
-                    return Err(format!("line {n}: an empty title"));
+                if val.is_empty() || val.chars().count() > MAX_TITLE {
+                    return Err(format!("line {n}: a title is 1 to 64 characters"));
                 }
                 title = Some(val.to_string());
             }
             "about" => {
                 if about.is_some() {
                     return Err(twice(n, key));
+                }
+                if val.chars().count() > MAX_ABOUT {
+                    return Err(format!("line {n}: about is at most 200 characters"));
                 }
                 about = Some(val.to_string());
             }
