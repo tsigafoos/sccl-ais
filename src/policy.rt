@@ -121,10 +121,16 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("orders") if args.get(1).is_none() => Class::Observe,
             Some("orders") => Class::Unknown,
             Some("mission") if args.contains(&"--role") => Class::Unknown,
+            // aisui's theme: looking is fine; changing it is Control's.
+            Some("theme") if args.get(1).is_none() => Class::Observe,
+            Some("theme") => Class::Unknown,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting
             Some(_) => Class::Irreversible, // reset, standdown, resume-ops, forget
         },
+        // Starting or turning off aisui is Control's, at PID 1's prompt.
+        "ui" => Class::Unknown,
+        "kill" => Class::Unknown,
         c if NETWORK.contains(&c) => Class::Unissued,
         c if installed(c) => Class::Irreversible,
         _ => Class::Unknown,

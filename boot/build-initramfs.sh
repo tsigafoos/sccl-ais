@@ -59,6 +59,10 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,sbin,dev,proc,sys,tmp,root,etc,usr/bin}
 install -m 0755 "$rsh" "$root/init"
 ln -s /init "$root/bin/rsh"
+# aisui, the station in pixels: the same program, which PID 1 starts as `aisui --ui` on tty1.
+ln -s /init "$root/bin/aisui"
+# sleep N: rsh again, run as a program (so Ctrl+C in the Terminal panel ends it, not aisui).
+ln -s /init "$root/bin/sleep"
 echo "Rattle shell PoC" > "$root/etc/motd"
 
 if [[ $busybox == 1 ]]; then
@@ -195,6 +199,9 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 ca=$(ca_bundle)
 mkdir -p "$root/etc/ais"
 bash "$here/boot/roots-der.sh" "$ca" "$root/etc/ais/roots.der"
+# aisui's Terminus fonts (fonts/README: source and checksums).
+mkdir -p "$root/etc/ais/fonts"
+cp "$here"/fonts/*.psf "$here"/fonts/OFL.TXT "$root/etc/ais/fonts/"
 
 # Sample files for `ais inspect` (read-only demo data).
 if [ -d "$here/samples" ]; then

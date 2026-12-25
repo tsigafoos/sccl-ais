@@ -1,5 +1,6 @@
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/undo.rt"] mod undo;
+#[path = "../src/conf.rt"] mod conf;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -318,4 +319,73 @@ fn cross_device_revert_copies() {
     assert_eq!(fs::read_dir(format!("{dir}/store")).unwrap().count(), 1, "backup deleted, journal left");
     fs::remove_dir_all(&shm).unwrap();
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn theme_conf_is_control_only_but_not_a_secret() {
+    for p in ["/vault/theme.conf", "/vault/../vault/theme.conf", "/vault//theme.conf", "/vault/ais.conf", "a.key"] {
+        assert!(undo::control_only(p), "{p}");
+    }
+    // Control still opens it with edit and cat (secret_path refuses everyone).
+    assert!(!undo::secret_path("/vault/theme.conf"));
+    assert!(!undo::control_only("/vault/theme.confX"));
+    let c = vec![undo::Change::MadeFile("/vault/theme.conf".to_string())];
+    assert!(undo::names(&c, undo::control_only));
+    assert!(!undo::names_secret(&c));
+}
+
+/// `ais theme NAME` then a standdown (and a role, a model) set later: undo puts back only the theme.
+#[test]
+fn conf_undo_puts_back_only_its_own_keys() {
+    let dir = scratch("conf_keys");
+    let store = format!("{dir}/store");
+    let path = format!("{dir}/ais.conf");
+    fs::write(&path, "theme=teal\nstanddown=0\nrole=a\nmodel=m1\nautonomy=ask\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut j = Journal::open(&store);
+    let c = j.set_conf(&path, &[("theme", "amber")]).unwrap();
+    j.push("ais theme amber".into(), vec![c]);
+    let now = conf::parse(&fs::read_to_string(&path).unwrap());
+    assert_eq!(now.get("theme").map(|s| s.as_str()), Some("amber"));
+    // Later: stood down, another role and model, a new key.
+    fs::write(&path, "theme=amber\nstanddown=1\nrole=b\nmodel=m2\nautonomy=ask\nlink_verified=x\n").unwrap();
+    let mut j = Journal::open(&store);
+    j.undo().unwrap();
+    let after = conf::parse(&fs::read_to_string(&path).unwrap());
+    let get = |k: &str| after.get(k).map(|s| s.as_str());
+    assert_eq!(get("theme"), Some("teal"));
+    assert_eq!(get("standdown"), Some("1"), "undo must not lift a standdown");
+    assert_eq!((get("role"), get("model"), get("link_verified")), (Some("b"), Some("m2"), Some("x")));
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    // A key that was not set before is removed again.
+    let mut j = Journal::open(&store);
+    let c = j.set_conf(&path, &[("tone", "brief")]).unwrap();
+    j.push("ais orders edit".into(), vec![c]);
+    j.undo().unwrap();
+    assert!(!conf::parse(&fs::read_to_string(&path).unwrap()).contains_key("tone"));
+    // Only CONF_KEYS can be journaled, and a journal line naming another key is unreadable.
+    assert!(j.set_conf(&path, &[("standdown", "0")]).is_err());
+    let ok = undo::encode("t", &[Change::ConfKeys { path: "/vault/ais.conf".into(), old: vec![("theme".into(), None), ("tone".into(), Some("x".into()))] }]);
+    assert!(undo::decode(&ok, DIR).is_some(), "{ok}");
+    let bad = ok.replace("\"theme\"", "\"standdown\"");
+    assert!(undo::decode(&bad, DIR).is_none(), "{bad}");
+}
+
+/// A cp or mv into a folder names its target only by the folder: the landing path is found.
+#[test]
+fn cp_and_mv_into_a_folder_land_on_the_source_name() {
+    let dir = |p: &str| p == "/vault" || p == "/vault/";
+    for (line, hit) in [
+        ("cp /tmp/w/theme.conf /vault", true),
+        ("mv /tmp/w/theme.conf /vault/", true),
+        ("mv /tmp/w/theme.conf /vault", true),
+        ("cp /tmp/theme.conf /etc/", false),
+        ("ls | cp /tmp/x/theme.conf /vault/", true),
+        ("cp /tmp/w/theme.conf /tmp/other", false),
+    ] {
+        let w: Vec<&str> = line.split(' ').collect();
+        let t = undo::implied_targets(&w, dir);
+        assert_eq!(t.iter().any(|p| undo::control_only(p)), hit, "{line}: {t:?}");
+    }
+    assert_eq!(undo::implied_targets(&["cp", "a/b", "/vault/"], dir), vec!["/vault/b".to_string()]);
 }

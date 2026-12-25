@@ -37,6 +37,8 @@
 #define SYS_mount 165
 #define SYS_reboot 169
 #define SYS_getpid 39
+#define SYS_getppid 110
+#define SYS_prctl 157
 #define SYS_openat 257
 #define SYS_mkdirat 258
 #define SYS_pipe2 293
@@ -349,6 +351,10 @@ int32_t rsh_disk(const uint8_t *path, size_t path_len, uint64_t *out, size_t out
     return 0;
 }
 
+// The running aisui (rsh_ui_spawn, further down; 0 when none) and how it ended (-1 until read).
+static long ui_pid = 0;
+static int32_t ui_end = -1;
+
 // The console paste child still running (rsh_console_paste), or 0. Cleared when it is collected,
 // so rsh_paste_end never signals a pid that was reused.
 static long paste_pid = 0;
@@ -359,6 +365,10 @@ void rsh_reap(void) {
     long p;
     while ((p = sc4(SYS_wait4, -1, &status, WNOHANG, 0)) > 0) {
         if (p == paste_pid) paste_pid = 0;
+        if (p == ui_pid) {
+            ui_pid = 0;
+            ui_end = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f);
+        }
     }
 }
 
@@ -467,6 +477,26 @@ int32_t rsh_sethostname(const uint8_t *name, size_t name_len) {
 // travel as 4 bytes in network order (a.b.c.d as [a, b, c, d]).
 
 #define SYS_poll 7
+#define SYS_clock_gettime 228
+
+// Milliseconds on the monotonic clock.
+static long mono_ms(void) {
+    struct { long sec, nsec; } t = {0, 0};
+    sc2(SYS_clock_gettime, 1 /* CLOCK_MONOTONIC */, &t);
+    return t.sec * 1000 + t.nsec / 1000000;
+}
+
+// poll(2) for up to `ms`, going on after a signal (EINTR) with the time that is left.
+static long poll_ms(void *p, long n, uint32_t ms) {
+    long end = mono_ms() + (long)ms;
+    long left = (long)ms;
+    for (;;) {
+        long r = sc3(SYS_poll, p, n, left);
+        if (r != -EINTR) return r;
+        left = end - mono_ms();
+        if (left < 0) left = 0;
+    }
+}
 #define SYS_socket 41
 #define SYS_connect 42
 #define SYS_sendto 44
@@ -660,7 +690,7 @@ int32_t rsh_udp_send(int32_t fd, const uint8_t *ip, size_t ip_len, uint32_t port
 int32_t rsh_udp_recv(int32_t fd, uint8_t *buf, size_t buf_len, uint8_t *from, size_t from_len,
                      uint32_t ms) {
     struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
-    long n = sc3(SYS_poll, &p, 1, (long)ms);
+    long n = poll_ms(&p, 1, ms);
     if (n <= 0) return (int32_t)n;
     struct in4 a;
     zero(&a, sizeof a);
@@ -802,7 +832,7 @@ int32_t rsh_tcp_listen(uint32_t port) {
 // Gives the new connection, 0 on timeout, or -errno.
 int32_t rsh_tcp_accept(int32_t fd, uint8_t *from, size_t from_len, uint32_t ms) {
     struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
-    long n = sc3(SYS_poll, &p, 1, (long)ms);
+    long n = poll_ms(&p, 1, ms);
     if (n <= 0) return (int32_t)n;
     struct in4 a;
     zero(&a, sizeof a);
@@ -817,7 +847,7 @@ int32_t rsh_tcp_accept(int32_t fd, uint8_t *from, size_t from_len, uint32_t ms) 
 // stream, -110 on timeout, or -errno.
 int32_t rsh_tcp_read(int32_t fd, uint8_t *buf, size_t buf_len, uint32_t ms) {
     struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
-    long n = sc3(SYS_poll, &p, 1, (long)ms);
+    long n = poll_ms(&p, 1, ms);
     if (n == 0) return -110; // ETIMEDOUT: nothing within ms
     if (n < 0) return (int32_t)n;
     return (int32_t)sc3(SYS_read, fd, buf, buf_len);
@@ -865,7 +895,7 @@ int32_t rsh_tcp_connect(const uint8_t *ip, size_t ip_len, uint32_t port, uint32_
     long r = sc3(SYS_connect, s, &a, sizeof a);
     if (r == -115 /* EINPROGRESS */) {
         struct { int32_t fd; int16_t events, revents; } p = {(int32_t)s, 4 /* POLLOUT */, 0};
-        long n = sc3(SYS_poll, &p, 1, (long)ms);
+        long n = poll_ms(&p, 1, ms);
         if (n == 0) r = -110;
         else if (n < 0) r = n;
         else {
@@ -942,7 +972,7 @@ int32_t rsh_wait2(int32_t fd_a, const int32_t *fds, size_t n, uint32_t ms) {
     p[0].fd = fd_a; p[0].events = 1; p[0].revents = 0;
     for (size_t i = 0; i < n; i++) { p[i + 1].fd = fds[i]; p[i + 1].events = 1; p[i + 1].revents = 0; }
     long r;
-    do r = sc3(SYS_poll, p, n + 1, (long)ms); while (r == -EINTR);
+    r = poll_ms(p, (long)n + 1, ms);
     if (r < 0) return -1;
     if (r == 0) return 0;
     return p[0].revents ? 1 : 2;
@@ -1044,4 +1074,275 @@ int32_t rsh_rows(void) {
     struct { unsigned short rows, cols, xpixel, ypixel; } size = {0, 0, 0, 0};
     if (sc3(SYS_ioctl, 1, 0x5413 /* TIOCGWINSZ */, &size) < 0) return -1;
     return size.rows;
+}
+
+// ---- aisui: the framebuffer, the virtual terminals, and PID 1's supervision ----------------
+
+#define SYS_mmap 9
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
+#define KDSETMODE 0x4B3A
+#define VT_GETSTATE 0x5603
+#define VT_ACTIVATE 0x5606
+#define TIOCNOTTY 0x5422
+
+#define VT_SETMODE 0x5602
+#define VT_RELDISP 0x5605
+// aisui's own copy of tty1 for the VT handlers, and the flush in progress (rsh_vt_graphics below).
+static long vt_fd = -1;
+static volatile int vt_flushing = 0, vt_release_due = 0, vt_released = 0;
+
+// The mapped /dev/fb0 (rsh_fb_open): its size, bytes per row, and whether red is the low byte.
+static uint8_t *fb_mem = 0;
+static uint32_t fb_w = 0, fb_h = 0, fb_line = 0, fb_bgr = 0;
+
+// struct fb_fix_screeninfo (linux/fb.h), x86-64 layout.
+struct fb_fix {
+    char id[16];
+    unsigned long smem_start;
+    uint32_t smem_len, type, type_aux, visual;
+    uint16_t xpanstep, ypanstep, ywrapstep;
+    uint32_t line_length;
+    unsigned long mmio_start;
+    uint32_t mmio_len, accel;
+    uint16_t capabilities, reserved[2];
+};
+
+// Opens and maps /dev/fb0. out = [w, h, bytes per row, bits per pixel]. Gives 0, -95 (EOPNOTSUPP)
+// for anything but 32 bits per pixel in XRGB or XBGR order, or -errno.
+int32_t rsh_fb_open(uint32_t *out, size_t out_len) {
+    if (out_len < 4) return -22;
+    if (fb_mem) return -16;  // EBUSY: once per process
+    long fd = sc4(SYS_openat, AT_FDCWD, "/dev/fb0", O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) return (int32_t)fd;
+    uint32_t var[40];
+    zero(var, sizeof var);
+    struct fb_fix fix;
+    zero(&fix, sizeof fix);
+    long r = sc3(SYS_ioctl, fd, FBIOGET_VSCREENINFO, var);
+    if (r >= 0) r = sc3(SYS_ioctl, fd, FBIOGET_FSCREENINFO, &fix);
+    if (r < 0) { sc1(SYS_close, fd); return (int32_t)r; }
+    // var: xres 0, yres 1, xres_virtual 2, yres_virtual 3, xoffset 4, yoffset 5, bits_per_pixel 6,
+    // grayscale 7, red {offset 8, length 9, msb_right 10}.
+    out[0] = var[0]; out[1] = var[1]; out[2] = fix.line_length; out[3] = var[6];
+    if (var[6] != 32 || (var[8] != 16 && var[8] != 0) || var[0] == 0 || var[1] == 0
+        || fix.line_length < var[0] * 4) {
+        sc1(SYS_close, fd);
+        return -95;
+    }
+    unsigned long len = (unsigned long)fix.line_length * (var[1] + var[5]);
+    if (fix.smem_len && len > fix.smem_len) { sc1(SYS_close, fd); return -22; }  // the screen does not fit
+    long p = sc6(SYS_mmap, 0, (long)len, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
+    sc1(SYS_close, fd);
+    if (p < 0 && p > -4096) return (int32_t)p;
+    fb_mem = (uint8_t *)p + (unsigned long)fix.line_length * var[5];
+    fb_w = var[0]; fb_h = var[1]; fb_line = fix.line_length; fb_bgr = var[8] == 0;
+    return 0;
+}
+
+// Copies rectangles (x, y, w, h quads, already clipped by the caller and clipped again here) of the
+// w x h back buffer `px` (0x00RRGGBB, w per row) to the mapped screen. Gives 0, or -9 when not open.
+int32_t rsh_fb_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len) {
+    if (!fb_mem) return -9;
+    if ((size_t)w * h > px_len) return -22;
+    vt_flushing = 1;  // before the check, so a release from here on waits for the end
+    if (vt_released) {  // another console is in front: draw nothing
+        vt_flushing = 0;
+        if (vt_release_due) { vt_release_due = 0; sc3(SYS_ioctl, vt_fd, VT_RELDISP, 1); }
+        return 0;
+    }
+    uint32_t cw = w < fb_w ? w : fb_w, ch = h < fb_h ? h : fb_h;
+    for (size_t i = 0; i + 3 < rects_len; i += 4) {
+        long x0 = rects[i], y0 = rects[i + 1];
+        long x1 = x0 + (uint32_t)rects[i + 2], y1 = y0 + (uint32_t)rects[i + 3];
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > cw) x1 = cw;
+        if (y1 > ch) y1 = ch;
+        for (long y = y0; y < y1; y++) {
+            const uint32_t *src = px + (size_t)y * w;
+            uint32_t *dst = (uint32_t *)(fb_mem + (size_t)y * fb_line);
+            if (fb_bgr) {
+                for (long x = x0; x < x1; x++) {
+                    uint32_t v = src[x];
+                    dst[x] = (v & 0xff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
+                }
+            } else {
+                for (long x = x0; x < x1; x++) dst[x] = src[x];
+            }
+        }
+    }
+    vt_flushing = 0;
+    if (vt_release_due) {
+        vt_release_due = 0;
+        sc3(SYS_ioctl, vt_fd, VT_RELDISP, 1);
+    }
+    return 0;
+}
+
+#define SA_RESTORER 0x04000000
+#define SA_RESTART 0x10000000
+
+// The kernel ignores Ctrl+Alt+Fn on a KD_GRAPHICS console in VT_AUTO mode (vt_ioctl.c,
+// change_console), so aisui's console is in VT_PROCESS mode: the kernel asks with SIGUSR1 before
+// switching away and says with SIGUSR2 that it is back. The handlers answer on vt_fd, aisui's own
+// copy of tty1 (fd 0 may be /dev/null while a command runs). A release that comes during a flush
+// is answered when the flush ends, so aisui never draws over the other console; any other at once.
+// aisui notices the switch itself (rsh_vt_active).
+static void vt_release(int sig) {
+    (void)sig;
+    vt_released = 1;  // no flush starts until the console is back
+    if (vt_flushing) { vt_release_due = 1; return; }
+    sc3(SYS_ioctl, vt_fd, VT_RELDISP, 1);
+}
+static void vt_acquire(int sig) {
+    (void)sig;
+    vt_released = 0;
+    sc3(SYS_ioctl, vt_fd, VT_RELDISP, 2 /* VT_ACKACQ */);
+}
+// A handler returns through rt_sigreturn (no libc here to provide the restorer).
+void rsh_sigreturn(void);
+__asm__(".text\n.globl rsh_sigreturn\nrsh_sigreturn:\n\tmov $15, %rax\n\tsyscall\n");
+
+// KD_GRAPHICS (1) or KD_TEXT (0) on stdin's virtual terminal: fbcon stops or starts drawing there.
+// With 1 the terminal also goes to VT_PROCESS mode (above) so Ctrl+Alt+Fn still switches; with 0
+// back to VT_AUTO. Gives 0, or -errno.
+int32_t rsh_vt_graphics(uint32_t on) {
+    struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } sa = {
+        (void *)vt_release, SA_RESTORER | SA_RESTART, (void *)rsh_sigreturn, 0};
+    struct { char mode, waitv; short relsig, acqsig, frsig; } vm = {on ? 1 : 0, 0, 10, 12, 0};
+    if (on) {
+        if (vt_fd < 0) vt_fd = sc3(SYS_fcntl, 0, F_DUPFD_CLOEXEC, 3);
+        if (vt_fd < 0) return (int32_t)vt_fd;
+        sc4(SYS_rt_sigaction, 10 /* SIGUSR1 */, &sa, 0, 8);
+        sa.handler = (void *)vt_acquire;
+        sc4(SYS_rt_sigaction, 12 /* SIGUSR2 */, &sa, 0, 8);
+    }
+    long fd = vt_fd >= 0 ? vt_fd : 0;
+    long r = sc3(SYS_ioctl, fd, VT_SETMODE, &vm);
+    long k = sc3(SYS_ioctl, fd, KDSETMODE, on ? 1 : 0);
+    return (int32_t)(r < 0 ? r : k);
+}
+
+// The number of the foreground virtual terminal (1 = tty1), or -errno.
+int32_t rsh_vt_active(void) {
+    struct { uint16_t active, signal, state; } s = {0, 0, 0};
+    if (open_tty0() < 0) return (int32_t)tty0;
+    long r = sc3(SYS_ioctl, tty0, VT_GETSTATE, &s);
+    return r < 0 ? (int32_t)r : (int32_t)s.active;
+}
+
+// Switches to virtual terminal n (as Ctrl+Alt+Fn does). Gives 0, or -errno.
+int32_t rsh_vt_activate(uint32_t n) {
+    if (open_tty0() < 0) return (int32_t)tty0;
+    return (int32_t)sc3(SYS_ioctl, tty0, VT_ACTIVATE, n);
+}
+
+// /dev/ttyN as stdin, stdout and stderr, and as the controlling terminal (the old one is given up
+// first). PID 1 moves its prompt to tty2 this way while aisui has tty1. Gives 0, or -errno.
+int32_t rsh_console_to(uint32_t n) {
+    char path[] = "/dev/ttyN";
+    if (n < 1 || n > 9) return -22;
+    path[8] = (char)('0' + n);
+    long fd = sc4(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOCTTY, 0);
+    if (fd < 0) return (int32_t)fd;
+    sc3(SYS_ioctl, 0, TIOCNOTTY, 0);
+    sc2(SYS_dup2, fd, 0);
+    sc2(SYS_dup2, fd, 1);
+    sc2(SYS_dup2, fd, 2);
+    if (fd > 2) sc1(SYS_close, fd);
+    return (int32_t)sc3(SYS_ioctl, 0, TIOCSCTTY, 1);
+}
+
+// Starts this program again (/bin/aisui) as `aisui --ui` in its own session with /dev/tty1 as its terminal.
+// Gives the pid, or -errno. PID 1's rsh_reap notes when it ends (rsh_ui_ended).
+int32_t rsh_ui_spawn(uint32_t tty2) {
+    if (ui_pid > 0) return -16;  // EBUSY
+    long pid = sc0(SYS_fork);
+    if (pid < 0) return (int32_t)pid;
+    if (pid > 0) {
+        ui_pid = pid;
+        ui_end = -1;
+        return (int32_t)pid;
+    }
+    // The middle process: it waits for aisui and ends with aisui's status, so aisui is collected
+    // the moment it ends even while PID 1 is busy. Until then the kernel would see a zombie still
+    // owning tty1 (VT_PROCESS) and wait forever for it to allow a switch.
+    reset_signals();
+    sc0(SYS_setsid);  // out of PID 1's session: Ctrl+C on tty2 does not reach it
+    // Nor a stray SIGTERM, SIGINT or SIGHUP: if the middle ended while aisui ran, PID 1 would start a
+    // second aisui. Only SIGKILL can end it, and then aisui ends too (PR_SET_PDEATHSIG below).
+    struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } ign = {(void *)1, 0, 0, 0};
+    sc4(SYS_rt_sigaction, 1, &ign, 0, 8);
+    sc4(SYS_rt_sigaction, 2, &ign, 0, 8);
+    sc4(SYS_rt_sigaction, 15, &ign, 0, 8);
+    long middle = sc0(SYS_getpid);
+    long ui = sc0(SYS_fork);
+    if (ui < 0) die(126);
+    if (ui > 0) {
+        int status = 0;
+        long r;
+        do r = sc4(SYS_wait4, ui, &status, 0, 0); while (r == -EINTR);
+        if (r < 0) die(126);
+        // An aisui that did not end cleanly left tty1 in graphics and VT_PROCESS mode: the kernel
+        // would then switch consoles but keep the screen blanked (it unblanks only on a change of
+        // mode at the switch). Put tty1 back to text and automatic switching (no-ops after a clean end).
+        long t = sc4(SYS_openat, AT_FDCWD, "/dev/tty1", O_RDWR | 0400 /* O_NOCTTY */ | O_CLOEXEC, 0);
+        if (t >= 0) {
+            struct { char mode, waitv; short relsig, acqsig, frsig; } vm = {0, 0, 0, 0, 0};
+            sc3(SYS_ioctl, t, VT_SETMODE, &vm);
+            sc3(SYS_ioctl, t, KDSETMODE, 0 /* KD_TEXT */);
+            sc1(SYS_close, t);
+        }
+        die((status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f));
+    }
+    reset_signals();  // the middle's ignored signals are not aisui's
+    // aisui ends with the middle (SIGKILL), so a killed middle never leaves an aisui PID 1 can't see.
+    sc2(SYS_prctl, 1 /* PR_SET_PDEATHSIG */, 9);
+    if (sc0(SYS_getppid) != middle) die(126);  // the middle ended before prctl
+    sc0(SYS_setsid);
+    long fd = sc4(SYS_openat, AT_FDCWD, "/dev/tty1", O_RDWR, 0);
+    if (fd < 0) die(126);
+    sc3(SYS_ioctl, fd, TIOCSCTTY, 1);
+    sc2(SYS_dup2, fd, 0);
+    sc2(SYS_dup2, fd, 1);
+    sc2(SYS_dup2, fd, 2);
+    if (fd > 2) sc1(SYS_close, fd);
+    // --tty2: PID 1's prompt is on tty2, so aisui shows it when it is left (not on a serial console).
+    char *argv[] = {"aisui", "--ui", tty2 ? "--tty2" : 0, 0};
+    sc3(SYS_execve, "/bin/aisui", argv, ENVP);     // the initramfs's link to /init
+    sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
+    die(126);
+}
+
+// aisui itself ignores Ctrl+C and Ctrl+\ (SIGINT, SIGQUIT): it leads tty1's foreground group, so
+// they would end it along with the command it runs; that command gets them (its signals are reset
+// before exec).
+void rsh_ui_signals(void) {
+    struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } ign = {(void *)1, 0, 0, 0};
+    sc4(SYS_rt_sigaction, 2, &ign, 0, 8);
+    sc4(SYS_rt_sigaction, 3, &ign, 0, 8);
+}
+
+// 1 if fd 0 is a virtual terminal (not a serial line): the PID 1 prompt may move to tty2.
+int32_t rsh_stdin_vt(void) {
+    struct { uint16_t active, signal, state; } st = {0, 0, 0};
+    return sc3(SYS_ioctl, 0, VT_GETSTATE, &st) >= 0;
+}
+
+// 1 while aisui runs.
+int32_t rsh_ui_running(void) { return ui_pid > 0; }
+
+// How aisui ended, once: its exit status, 128 + the signal that killed it, or -1 (still running, or
+// already read).
+int32_t rsh_ui_ended(void) {
+    int32_t e = ui_end;
+    ui_end = -1;
+    return e;
+}
+
+// kill(2): signal `sig` to process `pid` (pid > 1 only: never PID 1 itself, nor a group). Gives 0, or -errno.
+int32_t rsh_kill(int32_t pid, int32_t sig) {
+    if (pid <= 1) return -1;  // EPERM
+    return (int32_t)sc2(SYS_kill, pid, sig);
 }

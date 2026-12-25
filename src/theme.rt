@@ -1,0 +1,154 @@
+//! aisui's colours: the built-in themes and /vault/theme.conf. Pure: the caller reads the file.
+//! The file is `key=#rrggbb` lines (blank lines and `#` comments allowed), every key once:
+//! bg panel title title_text text dim accent warn approve. Parsing is strict: an unknown key, a
+//! bad colour, a repeat or a missing key is an error naming the line or the key. So that no theme
+//! can hide text, `text`, `approve` and `title_text` must each differ in brightness from `bg`,
+//! `panel` and `title` by at least MIN_CONTRAST (of 255), and so must `bg` from `accent` (the focused
+//! title); the built-in themes pass the same rule.
+
+/// The largest theme file read.
+pub const MAX_BYTES: usize = 4_096;
+
+/// The built-in themes; the first is the default.
+pub const NAMES: [&str; 3] = ["teal", "amber", "mono"];
+
+/// The least brightness difference (luma, 0 to 255) between a text colour and a background.
+pub const MIN_CONTRAST: u32 = 64;
+
+const KEYS: [&str; 9] = ["bg", "panel", "title", "title_text", "text", "dim", "accent", "warn", "approve"];
+
+/// Colours as 0x00RRGGBB.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Theme {
+    pub bg: u32,
+    pub panel: u32,
+    pub title: u32,
+    pub title_text: u32,
+    pub text: u32,
+    pub dim: u32,
+    pub accent: u32,
+    pub warn: u32,
+    pub approve: u32,
+}
+
+#[never_panics]
+fn from(c: [u32; 9]) -> Theme {
+    let [bg, panel, title, title_text, text, dim, accent, warn, approve] = c;
+    Theme { bg, panel, title, title_text, text, dim, accent, warn, approve }
+}
+
+/// The default: the PDF look.
+#[never_panics]
+pub fn teal() -> Theme {
+    from([0x0f1a1c, 0x142326, 0x2c4a45, 0xcfe9e1, 0xd6e2df, 0x6f8783, 0x7fd1b9, 0xe0a458, 0xe06c6c])
+}
+
+/// A built-in theme by name.
+#[never_panics]
+pub fn builtin(name: &str) -> Option<Theme> {
+    match name {
+        "teal" => Some(teal()),
+        // Amber on black, like an old terminal.
+        "amber" => Some(from([0x0d0a04, 0x161107, 0x3d2c0a, 0xffd27a, 0xf2b84b, 0x8a6a2e, 0xffb000, 0xff7f2a, 0xff5050])),
+        // Grey shades only; Approve? is white over grey text.
+        "mono" => Some(from([0x101010, 0x1a1a1a, 0x3a3a3a, 0xf0f0f0, 0xbcbcbc, 0x707070, 0x9c9c9c, 0xe0e0e0, 0xffffff])),
+        _ => None,
+    }
+}
+
+/// A colour's brightness, 0 to 255 (Rec. 601 luma).
+#[never_panics]
+pub fn luma(c: u32) -> u32 {
+    let r = (c >> 16) & 0xff;
+    let g = (c >> 8) & 0xff;
+    let b = c & 0xff;
+    r.saturating_mul(299).saturating_add(g.saturating_mul(587)).saturating_add(b.saturating_mul(114)) / 1000
+}
+
+/// The first text colour too close to a background, as "text on panel", or None if all are readable.
+#[never_panics]
+pub fn unreadable(t: &Theme) -> Option<String> {
+    let fg = [("text", t.text), ("approve", t.approve), ("title_text", t.title_text)];
+    let bg = [("bg", t.bg), ("panel", t.panel), ("title", t.title)];
+    for (f, fc) in fg.iter() {
+        for (b, bc) in bg.iter() {
+            let (x, y) = (luma(*fc), luma(*bc));
+            let d = if x > y { x.saturating_sub(y) } else { y.saturating_sub(x) };
+            if d < MIN_CONTRAST {
+                return Some(format!("{f} on {b}"));
+            }
+        }
+    }
+    // The focused panel's title is drawn in `bg` on `accent`.
+    let (x, y) = (luma(t.bg), luma(t.accent));
+    let d = if x > y { x.saturating_sub(y) } else { y.saturating_sub(x) };
+    if d < MIN_CONTRAST {
+        return Some("bg on accent".to_string());
+    }
+    None
+}
+
+/// `#rrggbb` as 0x00RRGGBB.
+#[never_panics]
+pub fn color(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.len() != 7 || b.first() != Some(&b'#') {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in b.get(1..)?.iter() {
+        let d = match c {
+            b'0'..=b'9' => c.wrapping_sub(b'0'),
+            b'a'..=b'f' => c.wrapping_sub(b'a').wrapping_add(10),
+            b'A'..=b'F' => c.wrapping_sub(b'A').wrapping_add(10),
+            _ => return None,
+        };
+        v = (v << 4) | (d as u32 & 0xf);
+    }
+    Some(v & 0x00ff_ffff)
+}
+
+/// A theme file's text. Every key exactly once; anything else is an error.
+#[never_panics]
+pub fn parse(text: &str) -> Result<Theme, String> {
+    if text.len() > MAX_BYTES {
+        return Err(format!("theme.conf is over {MAX_BYTES} bytes"));
+    }
+    let mut got: [Option<u32>; 9] = [None; 9];
+    let mut n = 0usize;
+    for line in text.lines() {
+        n = n.saturating_add(1);
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else {
+            return Err(format!("theme.conf line {n}: expected key=#rrggbb"));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        let Some(i) = KEYS.iter().position(|x| *x == k) else {
+            return Err(format!("theme.conf line {n}: unknown key {k}"));
+        };
+        let Some(c) = color(v) else {
+            return Err(format!("theme.conf line {n}: {k} is not a #rrggbb colour"));
+        };
+        match got.get_mut(i) {
+            Some(slot) if slot.is_none() => *slot = Some(c),
+            _ => return Err(format!("theme.conf line {n}: {k} is set twice")),
+        }
+    }
+    let mut out = [0u32; 9];
+    let mut i = 0usize;
+    while i < 9 {
+        match (got.get(i), out.get_mut(i)) {
+            (Some(Some(c)), Some(o)) => *o = *c,
+            _ => return Err(format!("theme.conf: {} is missing", KEYS.get(i).copied().unwrap_or("?"))),
+        }
+        i = i.saturating_add(1);
+    }
+    let t = from(out);
+    if let Some(pair) = unreadable(&t) {
+        return Err(format!("theme.conf: {pair} is too hard to read (brightness must differ by {MIN_CONTRAST} of 255)"));
+    }
+    Ok(t)
+}

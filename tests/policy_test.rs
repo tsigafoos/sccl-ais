@@ -73,6 +73,12 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "orders"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "orders", "edit"], no, no), Class::Unknown);
     assert_eq!(classify(&["ais", "orders", "x"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "theme"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "theme", "amber"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ui"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ui", "off"], no, no), Class::Unknown);
+    assert_eq!(classify(&["kill", "42"], no, no), Class::Unknown);
+    assert_eq!(classify(&["kill", "-9", "42"], no, no), Class::Unknown);
     for a in [Disposition::Proceed, Disposition::Escalate, Disposition::Investigate, Disposition::StandDown] {
         assert_eq!(stricter(a, Disposition::Proceed), a);
         assert_eq!(stricter(Disposition::StandDown, a), Disposition::StandDown);
