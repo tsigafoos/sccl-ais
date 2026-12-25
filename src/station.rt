@@ -567,6 +567,37 @@ pub enum TermKey {
     Back(bool),
 }
 
+/// A paste for a Terminal window in at most `room` bytes: line breaks as Enter, control characters
+/// dropped (so it can't end the bracket early), between ESC[200~ and ESC[201~ if `bracket`. Too long:
+/// cut between characters, and the end marker still comes. Empty when not even the markers fit.
+#[never_panics]
+pub fn paste_bytes(text: &str, bracket: bool, room: usize) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::new();
+    let mut room = room;
+    if bracket {
+        if room < 12 {
+            return b;
+        }
+        room = room.saturating_sub(6); // the end marker's
+        b.extend_from_slice(b"\x1b[200~");
+    }
+    for c in text.chars() {
+        let c = if c == '\n' { '\r' } else { c };
+        if c.is_control() && c != '\r' && c != '\t' {
+            continue;
+        }
+        if b.len().saturating_add(c.len_utf8()) > room {
+            break;
+        }
+        let mut u = [0u8; 4];
+        b.extend_from_slice(c.encode_utf8(&mut u).as_bytes());
+    }
+    if bracket {
+        b.extend_from_slice(b"\x1b[201~");
+    }
+    b
+}
+
 /// The longest key sequence `term_key` waits for; past it the bytes are dropped.
 const MAX_KEY_SEQ: usize = 32;
 

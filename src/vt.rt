@@ -12,12 +12,16 @@
 pub const DEFAULT: u32 = 0x0100_0000;
 pub const RGB: u32 = 0x0200_0000;
 
-/// The scrollback: at most this many lines and bytes per window (cells counted at CELL_BYTES).
+/// The scrollback: at most this many lines and bytes per window, as `line_bytes` counts them.
 pub const MAX_LINES: usize = 2_000;
 pub const MAX_BYTES: usize = 1_048_576;
 const CELL_BYTES: usize = 16;
-/// A full scrollback drops this many of its oldest lines at once, so dropping is not a copy per line.
+/// What a kept line costs beside its cells: its 24-byte Vec header, twice as `back` may have grown to
+/// double what it holds, and the allocator's own.
+const LINE_BYTES: usize = 64;
+/// A full scrollback makes this much room at once, so dropping is not a copy per line.
 const DROP_LINES: usize = 256;
+const DROP_BYTES: usize = MAX_BYTES / 8;
 pub const MAX_PARAMS: usize = 32;
 pub const MAX_PARAM: u16 = 9999;
 /// The longest OSC, DCS, APC, PM or SOS string swallowed.
@@ -76,7 +80,11 @@ pub struct Screen {
     /// The last column was written: the next character wraps first (xterm's deferred wrap).
     wrap: bool,
     pen: Cell,
+    /// ESC 7's cursor and pen for the shown screen; the other screen has its own in `other_saved`.
     saved: (u16, u16, Cell),
+    other_saved: (u16, u16, Cell),
+    /// The main screen's cursor row while the alternate screen is shown.
+    main_y: u16,
     top: u16,
     bottom: u16,
     show_cursor: bool,
@@ -94,6 +102,12 @@ pub struct Screen {
     need: u8,
     min: u32,
     reply: Vec<u8>,
+}
+
+/// The memory a scrollback line of `cells` cells takes.
+#[never_panics]
+fn line_bytes(cells: usize) -> usize {
+    cells.saturating_mul(CELL_BYTES).saturating_add(LINE_BYTES)
 }
 
 #[never_panics]
@@ -166,6 +180,8 @@ impl Screen {
             wrap: false,
             pen: BLANK,
             saved: (0, 0, BLANK),
+            other_saved: (0, 0, BLANK),
+            main_y: 0,
             top: 0,
             bottom: rows.saturating_sub(1),
             show_cursor: true,
@@ -549,10 +565,14 @@ impl Screen {
             std::mem::swap(&mut self.lines, &mut self.main);
             self.lines = blank_lines(self.cols, self.rows);
             self.alt = true;
+            self.main_y = self.y;
+            self.other_saved = self.saved;
+            self.saved = (0, 0, BLANK);
         } else {
             std::mem::swap(&mut self.lines, &mut self.main);
             self.main = Vec::new();
             self.alt = false;
+            self.saved = self.other_saved;
             if cursor {
                 self.restore();
             }
@@ -727,25 +747,27 @@ impl Screen {
     }
 
     #[never_panics]
-    fn push_back(&mut self, mut line: Vec<Cell>) {
-        loop {
-            let plain = match line.last() {
-                Some(c) => c.ch == ' ' && c.fg == DEFAULT && c.bg == DEFAULT && !c.bold && !c.reverse,
-                None => false,
-            };
-            if !plain {
-                break;
+    fn push_back(&mut self, line: Vec<Cell>) {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        for c in line.iter() {
+            i = i.saturating_add(1);
+            if !(c.ch == ' ' && c.fg == DEFAULT && c.bg == DEFAULT && !c.bold && !c.reverse) {
+                n = i;
             }
-            line.pop();
         }
-        self.back_bytes = self.back_bytes.saturating_add(line.len().saturating_add(2).saturating_mul(CELL_BYTES));
-        self.back.push(line);
+        // A copy of just these cells: cutting `line` would keep the memory of the full width.
+        let kept = line.get(..n).unwrap_or(&[]).to_vec();
+        self.back_bytes = self.back_bytes.saturating_add(line_bytes(kept.len()));
+        self.back.push(kept);
         if self.back.len() > MAX_LINES || self.back_bytes > MAX_BYTES {
             let mut k = 0usize;
             let mut freed = 0usize;
-            while k < self.back.len() && (k < DROP_LINES || self.back_bytes.saturating_sub(freed) > MAX_BYTES) {
+            while k < self.back.len()
+                && (self.back.len().saturating_sub(k) > MAX_LINES - DROP_LINES || self.back_bytes.saturating_sub(freed) > MAX_BYTES - DROP_BYTES)
+            {
                 if let Some(l) = self.back.get(k) {
-                    freed = freed.saturating_add(l.len().saturating_add(2).saturating_mul(CELL_BYTES));
+                    freed = freed.saturating_add(line_bytes(l.len()));
                 }
                 k = k.saturating_add(1);
             }
@@ -891,7 +913,7 @@ impl Screen {
 
     /// A new size, keeping the content: lines are cut or padded on the right; when rows go, the top
     /// ones go first while the cursor would fall off (to the scrollback on the main screen), then the
-    /// bottom ones. The scroll region becomes the whole screen.
+    /// bottom ones. The main screen under an alternate one is cut the same way, by its own cursor. The scroll region becomes the whole screen.
     #[never_panics]
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.clamp(1, MAX_COLS);
@@ -920,7 +942,17 @@ impl Screen {
             self.lines.push(blank_row(cols, BLANK));
         }
         if self.alt {
-            self.main.truncate(rows as usize);
+            while self.main.len() > rows as usize {
+                if (self.main_y as usize) >= (rows as usize) && !self.main.is_empty() {
+                    let old = self.main.remove(0);
+                    self.push_back(old);
+                    self.main_y = self.main_y.saturating_sub(1);
+                    let (sx, sy, pen) = self.other_saved;
+                    self.other_saved = (sx, sy.saturating_sub(1), pen);
+                } else {
+                    self.main.pop();
+                }
+            }
             while self.main.len() < rows as usize {
                 self.main.push(blank_row(cols, BLANK));
             }
@@ -933,5 +965,7 @@ impl Screen {
         self.goto(x, y);
         let (sx, sy, pen) = self.saved;
         self.saved = (sx.min(cols.saturating_sub(1)), sy.min(rows.saturating_sub(1)), pen);
+        let (sx, sy, pen) = self.other_saved;
+        self.other_saved = (sx.min(cols.saturating_sub(1)), sy.min(rows.saturating_sub(1)), pen);
     }
 }

@@ -638,3 +638,17 @@ fn terminal_keys() {
     assert_eq!(tk(&long, false, false), s("", 32));
     assert_eq!(tk(b"", false, false).0, "incomplete");
 }
+
+#[test]
+fn a_paste_is_cut_whole_with_its_end_marker() {
+    assert_eq!(paste_bytes("a\nb\x1b[201~\tc", true, 100), b"\x1b[200~a\rb[201~\tc\x1b[201~");
+    assert_eq!(paste_bytes("a\nb", false, 100), b"a\rb");
+    for room in 0..40 {
+        let b = paste_bytes("héé漢字😀 and more text than fits", true, room);
+        assert!(b.len() <= room);
+        assert!(b.is_empty() == (room < 12), "{room}");
+        assert!(b.is_empty() || (b.starts_with(b"\x1b[200~") && b.ends_with(b"\x1b[201~")));
+        assert!(std::str::from_utf8(&b).is_ok());
+        assert!(std::str::from_utf8(&paste_bytes("héé漢字😀", false, room)).is_ok());
+    }
+}

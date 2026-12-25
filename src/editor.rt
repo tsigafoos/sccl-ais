@@ -586,8 +586,8 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
                 return Some((Key::Ignore, i));
             }
             let num = ps.first().copied().unwrap_or(0);
-            // Ctrl+arrows (xterm's `1;5` modifier) resize the station; the editors read them as arrows.
-            let ctrl = matches!(ps.as_slice(), [1, 5]);
+            // Ctrl+arrows (xterm's `1;5` modifier; with Shift `1;6`) resize the station; the editors read them as arrows.
+            let ctrl = matches!(ps.as_slice(), [1, 5] | [1, 6]);
             let key = match c {
                 b'A' if ctrl => Key::Ctrl('↑'),
                 b'B' if ctrl => Key::Ctrl('↓'),
@@ -608,6 +608,12 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
                     6 => Key::PgDn,
                     // Ctrl+Shift+V, as rsh's console keymap sends it (xterm modifyOtherKeys form).
                     27 if matches!(ps.as_slice(), [27, 6, 118]) => Key::Paste,
+                    // Ctrl+Shift+Q, O, W, P, X: the station's keys, the same with and without Shift.
+                    27 if matches!(ps.as_slice(), [27, 6, 113]) => Key::Quit,
+                    27 if matches!(ps.as_slice(), [27, 6, 111]) => Key::Ctrl('o'),
+                    27 if matches!(ps.as_slice(), [27, 6, 119]) => Key::Ctrl('w'),
+                    27 if matches!(ps.as_slice(), [27, 6, 112]) => Key::Ctrl('p'),
+                    27 if matches!(ps.as_slice(), [27, 6, 120]) => Key::Ctrl('x'),
                     _ => Key::Ignore,
                 },
                 _ => Key::Ignore,

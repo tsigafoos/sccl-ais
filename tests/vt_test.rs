@@ -172,6 +172,67 @@ fn resize_keeps_content() {
     assert_eq!(s.size(), (MAX_COLS, MAX_ROWS));
 }
 
+/// Each screen has its own ESC 7: a program that saves its cursor doesn't move the shell's.
+#[test]
+fn saved_cursor_is_per_screen() {
+    let mut s = screen(20, 5, b"\x1b[3;5H\x1b[?1049h\x1b[1;1H\x1b7\x1b[5;9H\x1b8");
+    assert_eq!(s.cursor(), (0, 0));
+    s.feed(b"\x1b[?1049l");
+    assert_eq!(s.cursor(), (4, 2));
+    // Without 1049's save, the main screen's own ESC 7 is still there afterwards.
+    s.feed(b"\x1b[2;2H\x1b7\x1b[?1047h\x1b[4;4H\x1b7\x1b[?1047l\x1b8");
+    assert_eq!(s.cursor(), (1, 1));
+}
+
+/// A window made smaller under a full-screen program: the shell's lines go to the scrollback.
+#[test]
+fn shrinking_under_the_alternate_screen_keeps_the_main_rows() {
+    let mut s = screen(20, 5, b"l1\r\nl2\r\nl3\r\nl4\r\nl5");
+    s.feed(b"\x1b[?1049hX");
+    s.resize(20, 2);
+    assert_eq!(s.back_len(), 3);
+    s.feed(b"\x1b[?1049l");
+    assert_eq!(rows(&s), vec!["l4", "l5"]);
+    assert_eq!(s.cursor(), (2, 1));
+    let all: Vec<String> = (0..2).map(|y| text(&s.shown(3)[y]).trim_end().to_string()).collect();
+    assert_eq!(all, vec!["l1", "l2"]);
+    // The cursor near the top: the empty rows at the bottom go, nothing else.
+    let mut s = screen(20, 5, b"l1\x1b[?1049h");
+    s.resize(20, 2);
+    s.feed(b"\x1b[?1049l");
+    assert_eq!((s.back_len(), row(&s, 0)), (0, "l1".to_string()));
+}
+
+// What this thread has allocated and not freed.
+struct Count;
+thread_local! { static LIVE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) }; }
+unsafe impl std::alloc::GlobalAlloc for Count {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let _ = LIVE.try_with(|c| c.set(c.get() + l.size() as isize));
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        let _ = LIVE.try_with(|c| c.set(c.get() - l.size() as isize));
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static COUNT: Count = Count;
+
+/// The scrollback takes no more memory than it counts: short, long and empty lines, on a wide screen.
+#[test]
+fn scrollback_memory_is_what_it_says() {
+    for line in ["ab\r\n".to_string(), "\r\n".to_string(), format!("{}\r\n", "x".repeat(300))] {
+        let mut s = Screen::new(400, 10);
+        let before = LIVE.with(|c| c.get());
+        for _ in 0..5000 { s.feed(line.as_bytes()); }
+        let real = LIVE.with(|c| c.get()) - before;
+        assert!(s.back_len() > 180, "{}", s.back_len()); // a full scrollback makes room, it isn't emptied
+        assert!(real as usize <= s.back_bytes() + 1024, "{real} bytes, {} counted", s.back_bytes());
+        assert!(s.back_bytes() <= vt::MAX_BYTES);
+    }
+}
+
 // ---- cursor movement, erase, insert/delete, regions ----------------------------------------------
 
 #[test]
