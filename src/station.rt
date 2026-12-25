@@ -776,7 +776,8 @@ const ROLE_CONTROL: &str = "the Agent's role is changed at the prompt only: leav
 /// which also runs the setup wizard, and `ais resume-ops`), `ais link setup|pair|model`,
 /// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting),
 /// `ais secret add`, `ais mail setup` and `ais mail send` without `--body` (it asks for the subject
-/// and opens the editor), and `ais role use|clear` (the Agent's role is Control's, at the prompt).
+/// and opens the editor), `ais orders edit` (screen 09 again), and `ais role use|clear` (the Agent's
+/// role is Control's, at the prompt).
 /// `ais act` runs: its `Approve?` is asked in the panel.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
@@ -790,6 +791,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("ais", "mail", "send") if !words.contains(&"--body") => return Some(SEND_ASKS),
         ("ais", "reset", _) | ("ais", "resume-ops", _) => return Some(ASKS),
         ("ais", "role", "use") | ("ais", "role", "clear") => return Some(ROLE_CONTROL),
+        ("ais", "orders", "edit") => return Some(ASKS),
         ("ais", "net", "tailscale") if words.get(3).copied() == Some("up") => return Some(ASKS),
         _ => {}
     }

@@ -92,3 +92,6 @@ pub fn read_fd(fd: i32, max: usize) -> Result<Vec<u8>, i32> { let mut b = vec![0
 pub fn console_sel(_xs: u16, _ys: u16, _xe: u16, _ye: u16, _mode: u32) -> i32 { -1 }
 pub fn console_paste() -> i32 { -1 }
 pub fn console_keys() -> bool { false }
+
+/// Ends a console paste (none in the stand-in).
+pub fn paste_end() {}

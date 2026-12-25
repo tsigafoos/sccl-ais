@@ -190,3 +190,36 @@ fn key_file_skips_the_key_prompt() {
     assert!(!a.contains_key("api_key"));
     assert!(String::from_utf8(out).unwrap().contains("found ais-key.txt"));
 }
+
+#[test]
+fn standing_orders_reruns_screen_09() {
+    let mut input = Cursor::new(b"3\n3\n2\n".to_vec());
+    let mut out = Vec::new();
+    let a = {
+        let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &[], key_file: false };
+        wizard::standing_orders(&mut io).expect("answers")
+    };
+    assert_eq!(a["autonomy"], "discretion");
+    assert_eq!(a["tone"], "terse");
+    assert_eq!(a["escalation"], "irreversible");
+    assert_eq!(a.len(), 3);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("09 / Standing Orders"));
+    assert!(out.contains("Full discretion"));
+    // Input ending early gives nothing.
+    let mut input = Cursor::new(b"1\n".to_vec());
+    let mut out = Vec::new();
+    let mut io = wizard::Io { input: &mut input, out: &mut out, echo: no_echo, type_ms: 0, seed: 3, skip: &[], key_file: false };
+    assert!(wizard::standing_orders(&mut io).is_none());
+}
+
+#[test]
+fn orders_summary_names_the_choices() {
+    let mut c = std::collections::BTreeMap::new();
+    c.insert("autonomy".to_string(), "report".to_string());
+    c.insert("tone".to_string(), "wit".to_string());
+    let s = wizard::orders_summary(&c);
+    assert!(s.contains("Autonomy: Act and report (report)"));
+    assert!(s.contains("Communication style: Dry wit (wit)"));
+    assert!(s.contains("Escalation: (not set)"));
+}

@@ -32,6 +32,8 @@ const MAX_MAIL_TO: usize = 64;
 const MAX_SKILL_NAME: usize = 64;
 /// Where roles live; writing there is Irreversible for the Agent (`protected`).
 pub const DIR: &str = "/vault/roles";
+/// Where missions live: a mission's `role` is taken on at resume, so writing there is protected too.
+pub const MISSIONS: &str = "/vault/missions";
 
 #[derive(Debug, PartialEq)]
 pub struct Role {
@@ -376,15 +378,65 @@ pub fn within(p: &str, paths: &[String]) -> bool {
     false
 }
 
-/// Whether a command (`words`, path arguments already absolute) names a path in /vault/roles.
+/// Whether a command (`words`, path arguments already absolute; every stage of a pipe) names a
+/// path in /vault/roles or /vault/missions.
 #[never_panics]
 pub fn protected(words: &[&str]) -> bool {
     for w in words.iter().skip(1) {
-        if under(w, DIR) {
+        if under(w, DIR) || under(w, MISSIONS) {
             return true;
         }
     }
     false
+}
+
+/// Whether the Agent may not undo a change to `p`: a role, a mission, or (with `paths`) outside them.
+#[never_panics]
+pub fn guarded(p: &str, paths: &[String]) -> bool {
+    under(p, DIR) || under(p, MISSIONS) || (!paths.is_empty() && !within(p, paths))
+}
+
+/// The class that reaches further: for a pipe, the class of its widest stage.
+#[never_panics]
+pub fn higher(a: Class, b: Class) -> Class {
+    if level(b) > level(a) { b } else { a }
+}
+
+#[never_panics]
+fn arg<'a>(words: &[&'a str], i: usize) -> &'a str {
+    match words.get(i) {
+        Some(w) => *w,
+        None => "",
+    }
+}
+
+/// Whether word `i` of one command (one pipe stage) is a path argument, as far as the words tell:
+/// it has a `/` or starts with `.`, follows `--out`, is an argument of mkdir, touch, cp, mv or edit,
+/// write's first, or `ais mail save N K PATH`'s PATH. The caller adds words that name something.
+#[never_panics]
+pub fn path_arg(words: &[&str], i: usize) -> bool {
+    let w = arg(words, i);
+    if i == 0 || w.is_empty() || w.starts_with('-') || w == "|" {
+        return false;
+    }
+    let cmd = arg(words, 0);
+    let save = cmd == "ais" && arg(words, 1) == "mail" && arg(words, 2) == "save";
+    w.contains('/') || w.starts_with('.') || arg(words, i.saturating_sub(1)) == "--out"
+        || matches!(cmd, "mkdir" | "touch" | "cp" | "mv" | "edit") || (cmd == "write" && i == 1) || (save && i == 5)
+}
+
+/// Where one command writes that is not one of its words: `ais sources add NAME` its source, a
+/// mission or debrief /vault/missions, remember and forget /vault/memory.conf, `ais mail save N K`
+/// with no PATH the working folder ("."). "" for none.
+#[never_panics]
+pub fn fixed_target(words: &[&str]) -> String {
+    match (arg(words, 0), arg(words, 1), arg(words, 2)) {
+        ("ais", "sources", "add") => format!("/vault/sources/{}", arg(words, 3)),
+        ("ais", "mission", _) | ("ais", "debrief", _) => MISSIONS.to_string(),
+        ("remember", _, _) | ("forget", _, _) | ("ais", "remember", _) => "/vault/memory.conf".to_string(),
+        ("ais", "mail", "save") if arg(words, 5).is_empty() || arg(words, 5).starts_with("--") => ".".to_string(),
+        _ => String::new(),
+    }
 }
 
 #[never_panics]
@@ -437,7 +489,8 @@ pub fn mail_ok(to: &str, allowed: &[String]) -> bool {
 
 /// The decision with the role's limits applied: never less strict than `d`. Above the role's `max`,
 /// or a path argument outside its `paths`, is at least ESCALATE; `ais mail send` to anyone outside
-/// its `mail-to` is at least INVESTIGATE. `words`' path arguments are absolute and resolved already.
+/// its `mail-to` is at least INVESTIGATE. `words`' path arguments are absolute and resolved already;
+/// for a pipe, `words` holds every stage and `class` is its widest stage's (`higher`).
 #[never_panics]
 pub fn narrow(d: Disposition, class: Class, words: &[&str], role: &Role) -> Disposition {
     let mut want = Disposition::Proceed;
@@ -445,21 +498,29 @@ pub fn narrow(d: Disposition, class: Class, words: &[&str], role: &Role) -> Disp
         want = Disposition::Escalate;
     }
     if !role.paths.is_empty() {
+        let mut any = false;
         for w in words.iter().skip(1) {
-            if w.starts_with('/') && !within(w, &role.paths) {
-                want = Disposition::Escalate;
+            if w.starts_with('/') {
+                any = true;
+                if !within(w, &role.paths) {
+                    want = Disposition::Escalate;
+                }
             }
         }
+        // A change whose target can't be told (no path at all) is outside the paths.
+        if !any && matches!(class, Class::Reversible | Class::Overwrite) {
+            want = Disposition::Escalate;
+        }
     }
-    let send = words.first().copied() == Some("ais") && words.get(1).copied() == Some("mail")
-        && words.get(2).copied() == Some("send");
-    if send && !role.mail_to.is_empty() {
-        let to = match words.get(3) {
-            Some(t) => *t,
-            None => "",
-        };
-        if !mail_ok(to, &role.mail_to) {
-            want = Disposition::Investigate;
+    if !role.mail_to.is_empty() {
+        // Every stage of a pipe that is a send.
+        for i in 0..words.len() {
+            let start = i == 0 || arg(words, i.saturating_sub(1)) == "|";
+            let send = start && arg(words, i) == "ais" && arg(words, i.saturating_add(1)) == "mail"
+                && arg(words, i.saturating_add(2)) == "send";
+            if send && !mail_ok(arg(words, i.saturating_add(3)), &role.mail_to) {
+                want = Disposition::Investigate;
+            }
         }
     }
     if rank(want) > rank(d) { want } else { d }

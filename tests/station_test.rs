@@ -490,7 +490,7 @@ fn terminal_refuses_interactive_commands() {
                  // What a panel's ais act (or the Agent) runs is checked too: these hang without a console.
                  "ais secret add K", "ais link pair", "ais net tailscale up",
                  // Changing the Agent's role is Control's, at the prompt.
-                 "ais role use author", "ais role clear"] {
+                 "ais role use author", "ais role clear", "ais orders edit"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_some(), "{line}");
     }
@@ -498,7 +498,7 @@ fn terminal_refuses_interactive_commands() {
                  "ais net", "ais net scan", "ais net tailscale", "ais net tailscale status", "ais secret", "ais secret forget K", "ais standdown", "ais status",
                  "ais mail", "ais mail read 2", "ais mail save 2 1 f.pdf",
                  // ais act asks Approve? in the panel; a send with its subject and body asks nothing.
-                 "ais role", "ais role list", "ais role show author", "ais act ls", "ais act ais mail send a@b.c --subject s --body b", "ais mail send a@b.c --subject s --body b"] {
+                 "ais role", "ais role list", "ais role show author", "ais orders", "ais act ls", "ais act ais mail send a@b.c --subject s --body b", "ais mail send a@b.c --subject s --body b"] {
         let w: Vec<&str> = line.split(' ').collect();
         assert!(refused(&w).is_none(), "{line}");
     }

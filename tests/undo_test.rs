@@ -128,6 +128,17 @@ fn agent_undo_of_a_secret_is_flagged() {
     let act = &main[main.find("fn agent_act(").unwrap()..];
     let act = &act[..act.find("\n}\n").unwrap()];
     assert!(act.contains("words.first() == Some(&\"undo\")") && act.contains("undo::names_secret"));
+    // And a change to a role, a mission or outside the Agent role's paths (role::guarded).
+    assert!(act.contains("role::guarded"));
+}
+
+#[test]
+fn names_finds_any_path_a_change_touches() {
+    let roles = |p: &str| p.starts_with("/vault/roles");
+    assert!(undo::names(&[Change::Replaced { path: "/vault/roles/a.ais-role".into(), backup: "/vault/.undo/1".into() }], roles));
+    assert!(undo::names(&[Change::Moved { from: "/vault/roles/a".into(), to: "/tmp/a".into() }], roles));
+    assert!(undo::names(&[Change::MadeFile("/vault/roles/b".into())], roles));
+    assert!(!undo::names(&[Change::MadeDir("/vault/work".into())], roles));
 }
 
 /// The journal on disk: survives reopening, undo restores and deletes backups, the 50 cap deletes old

@@ -271,3 +271,81 @@ fn skills_and_orders_for_the_briefing() {
     let free = parse("name: a\nversion: 1\ntitle: A\npurpose: p\n").unwrap();
     assert!(limits(&free).contains("anywhere"));
 }
+
+#[test]
+fn a_pipe_is_narrowed_by_its_widest_stage() {
+    let r = ruling(); // max: reversible, paths /vault/books, /vault/data, mail-to @2gooddogs.com
+    assert_eq!(higher(Class::Observe, Class::Overwrite), Class::Overwrite);
+    assert_eq!(higher(Class::Irreversible, Class::Reversible), Class::Irreversible);
+    assert_eq!(higher(Class::Unknown, Class::Observe), Class::Unknown);
+    // ais query X | ais transform --stdin --out /vault/roles/x.ais-role: the write counts.
+    let pipe: &[&str] = &["ais", "query", "/vault/books/a.csv", "|", "ais", "transform", "--stdin", "--out", "/vault/roles/x.ais-role"];
+    assert!(protected(pipe));
+    let top = higher(Class::Observe, Class::Reversible);
+    assert_eq!(narrow(Disposition::Proceed, top, pipe, &r), Disposition::Escalate);
+    let pipe: &[&str] = &["ais", "query", "/vault/books/a.csv", "|", "ais", "transform", "--stdin", "--out", "/vault/books/b.csv"];
+    assert!(!protected(pipe));
+    assert_eq!(narrow(Disposition::Proceed, top, pipe, &r), Disposition::Proceed);
+    // A widest stage above max escalates however mild the first stage is.
+    assert_eq!(narrow(Disposition::Proceed, higher(Class::Observe, Class::Overwrite), pipe, &r), Disposition::Escalate);
+    // Mail-to is checked in every stage, not only the first.
+    let send: &[&str] = &["ls", "|", "ais", "mail", "send", "x@evil.com", "--body", "hi"];
+    assert_eq!(narrow(Disposition::Escalate, Class::Irreversible, send, &r), Disposition::Investigate);
+    let send: &[&str] = &["ls", "|", "ais", "mail", "send", "a@2gooddogs.com", "--body", "hi"];
+    assert_eq!(narrow(Disposition::Escalate, Class::Irreversible, send, &r), Disposition::Escalate);
+    // Words that only look like a send (an argument) are not a stage.
+    let echo: &[&str] = &["echo", "ais", "mail", "send", "x@evil.com"];
+    assert_eq!(narrow(Disposition::Proceed, Class::Observe, echo, &r), Disposition::Proceed);
+}
+
+#[test]
+fn path_arguments_and_fixed_targets() {
+    let save: &[&str] = &["ais", "mail", "save", "3", "1", "out.pdf"];
+    assert!(!path_arg(save, 4)); // K, the attachment number
+    assert!(path_arg(save, 5)); // PATH
+    assert!(!path_arg(save, 3));
+    assert_eq!(fixed_target(save), "");
+    assert_eq!(fixed_target(&["ais", "mail", "save", "3", "1"]), "."); // into the working folder
+    assert_eq!(fixed_target(&["ais", "mail", "save", "3", "1", "--replace"]), ".");
+    assert!(path_arg(&["write", "notes.txt", "a/b"], 1));
+    assert!(path_arg(&["write", "notes.txt", "a/b"], 2)); // has a slash: treated as a path (stricter)
+    assert!(!path_arg(&["write", "notes.txt", "hello"], 2));
+    assert!(path_arg(&["mkdir", "x"], 1));
+    assert!(path_arg(&["ais", "transform", "a.csv", "--out", "b.csv"], 4));
+    assert!(!path_arg(&["ais", "transform", "a.csv", "--out", "b.csv"], 1));
+    assert!(!path_arg(&["mkdir", "-p"], 1));
+    assert!(!path_arg(&["mkdir"], 0));
+    assert_eq!(fixed_target(&["ais", "sources", "add", "ledger", "/vault/books/l.csv"]), "/vault/sources/ledger");
+    assert_eq!(fixed_target(&["ais", "mission", "new", "x"]), "/vault/missions");
+    assert_eq!(fixed_target(&["ais", "debrief", "--outcome", "ok"]), "/vault/missions");
+    assert_eq!(fixed_target(&["remember", "k", "v"]), "/vault/memory.conf");
+    assert_eq!(fixed_target(&["ais", "remember", "k", "v"]), "/vault/memory.conf");
+    assert_eq!(fixed_target(&["ls"]), "");
+}
+
+#[test]
+fn a_write_with_no_path_is_outside_paths() {
+    let r = ruling();
+    // A write whose target can't be told (undo, say) is outside a role's paths.
+    assert_eq!(narrow(Disposition::Proceed, Class::Reversible, &["undo"], &r), Disposition::Escalate);
+    assert_eq!(narrow(Disposition::Proceed, Class::Reversible, &["ais", "sources", "add", "x", "/vault/sources/x"], &r), Disposition::Escalate);
+    // Reading with no path is not a write.
+    assert_eq!(narrow(Disposition::Proceed, Class::Observe, &["uptime"], &r), Disposition::Proceed);
+    // No paths line: no path limit.
+    let free = parse("name: a\nversion: 1\ntitle: A\npurpose: p\nmax: reversible\n").unwrap();
+    assert_eq!(narrow(Disposition::Proceed, Class::Reversible, &["undo"], &free), Disposition::Proceed);
+}
+
+#[test]
+fn missions_are_protected_and_guarded() {
+    assert!(protected(&["write", "/vault/missions/20261225-01/mission.conf", "role=x"]));
+    assert!(protected(&["mv", "/vault/work/m", "/vault/missions/20261225-01"]));
+    assert!(!protected(&["write", "/vault/missionsX/a", "x"]));
+    let paths = ruling().paths;
+    assert!(guarded("/vault/roles/a.ais-role", &[]));
+    assert!(guarded("/vault/missions/1/mission.conf", &[]));
+    assert!(!guarded("/vault/work/a", &[]));
+    assert!(guarded("/vault/work/a", &paths));
+    assert!(!guarded("/vault/books/a", &paths));
+    assert!(guarded("/vault/roles/a", &paths));
+}

@@ -96,7 +96,7 @@ rsh:/# exit
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
 | `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 44 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
 | `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
-| `src/role.rt`: Agent roles | **Proven never to panic**: all 22 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
+| `src/role.rt`: Agent roles | **Proven never to panic**: all 27 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
 | `src/verdict.rt`: The gate's verdicts (`Class`, `Disposition`) | **Proven never to panic**: its one function is `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh verdict`. |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
@@ -584,21 +584,29 @@ What a role does:
 - `max` (`observe` when left out, `reversible` or `overwrite`): anything above it is ESCALATE, whatever the
   autonomy in ais.conf. `irreversible` is refused in a manifest: an irreversible action is always asked.
 - `paths`: a path argument outside these (resolved like `secret_path` resolves one: `..` and symlinks) is
-  ESCALATE. `/vault/booksX` is not inside `/vault/books`.
+  ESCALATE. `/vault/booksX` is not inside `/vault/books`. Commands that write somewhere their words don't
+  name are checked at that place: `ais sources add NAME` at `/vault/sources/NAME`, `ais mission` and `ais
+  debrief` at `/vault/missions`, `remember` and `forget` at `/vault/memory.conf`, `ais mail save N K` with no
+  PATH at the working folder. A change whose target can't be told (`undo`, say) counts as outside.
 - `mail-to`: `ais mail send` to an address that is not listed, and not at a listed `@domain`, is INVESTIGATE
   (refused).
+- A pipe counts as its widest stage for `max`, and every stage's paths and sends are checked.
 
 What a role cannot do: widen anything. The decision is the stricter of ais.conf (autonomy, escalation,
 standdown) and the role; `role::narrow` only turns PROCEED into ESCALATE and ESCALATE into INVESTIGATE, and a
 test checks every class, decision and role. A role cannot unlock a secret, lift standdown or make an
 irreversible action run unasked. The Agent cannot change its role: `ais role use` and `ais role clear`, `ais
 mission new .. --role` and resuming a mission that names a role are Unknown to it (INVESTIGATE), and writing
-in `/vault/roles` is Irreversible for it, so always asked. A role set in ais.conf that no longer loads still
-limits: nothing above Observe runs unasked.
+in `/vault/roles` or `/vault/missions` (a mission's `role` is taken on at resume) is Irreversible for it, so
+always asked. Nor may it `undo` a change to a role, a mission or a path outside its role's paths. A role set in
+ais.conf that no longer loads still limits: nothing above Observe runs unasked. The role limits the Agent only:
+Control's own instrument actions are not narrowed by it.
 
 Commands: `ais role` (the active role and its limits), `ais role list` (built-in and vault roles, with any
 parse error), `ais role show NAME`, and, at the prompt only (the station's Terminal refuses them), `ais role use
-NAME` and `ais role clear`. `ais mission new NAME --role NAME` names a role that `ais mission resume` takes on.
+NAME` and `ais role clear`. `ais mission new NAME --role NAME` names a role that `ais mission resume` offers:
+it shows `role: OLD -> NEW` and asks `Switch role? (yes/no)`; only yes switches (in the station's Terminal the
+answer is no).
 The role shows on the station's status bar (`AGENT ROLE: NAME`), before the console prompt (`(accountant)
 agent@sphere:/#`), in `ais status`, on the report of every action the gate weighs, and as `role=NAME` on every
 papertrail entry the Agent writes.
@@ -608,6 +616,21 @@ the file name and is not a built-in's, no control, format (Cf) or bidi character
 paths, and an unknown key, a bad value or a key given twice (but `procedure`) is an error naming the line. Files
 are read as instruments are: a symlink, a file with more than one link and anything but a regular file are
 not. `src/role.rt` is proven never to panic: `boot/prove.sh role`.
+
+### Standing orders (`ais orders`)
+
+The main settings are the most the Agent may ever do; a role only narrows below them. `ais orders` shows them:
+
+```text
+Autonomy: Act and report (report)
+Communication style: Dry wit (wit)
+Escalation: Always confirm destructive actions (destructive)
+```
+
+`ais orders edit` asks screen 09 of the first-boot wizard (Standing Orders) again at the console, then rewrites
+`autonomy`, `tone` and `escalation` in ais.conf and regenerates `/vault/orders.md`. Both writes are journaled:
+`undo` puts them back. Only the Controller changes them: the Agent's `ais orders edit` is Unknown (INVESTIGATE),
+and the station's Terminal refuses it (it asks at the console).
 
 ## AIS (Agent in Shell)
 

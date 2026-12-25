@@ -69,6 +69,10 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "role", "other"], no, no), Class::Unknown);
     assert_eq!(classify(&["ais", "mission", "new", "x", "--role", "author"], no, no), Class::Unknown);
     assert_eq!(classify(&["ais", "mission", "new", "x"], no, no), Class::Reversible);
+    // ais orders: looking is fine; changing Tim's main settings is the Controller's alone.
+    assert_eq!(classify(&["ais", "orders"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "orders", "edit"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "orders", "x"], no, no), Class::Unknown);
     for a in [Disposition::Proceed, Disposition::Escalate, Disposition::Investigate, Disposition::StandDown] {
         assert_eq!(stricter(a, Disposition::Proceed), a);
         assert_eq!(stricter(Disposition::StandDown, a), Disposition::StandDown);

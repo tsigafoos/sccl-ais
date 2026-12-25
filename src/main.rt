@@ -491,7 +491,7 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("help", "help", "text", "none"),
@@ -1346,6 +1346,8 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             editor::Key::Enter => {
                 let line = std::mem::take(&mut st.term_in);
                 terminal_run(sh, st, m, line.trim());
+                // A command may have changed the Agent's role (ais mission resume, say).
+                st.agent_role = ais::role_name();
             }
             _ => {}
         },
@@ -1380,6 +1382,7 @@ fn agent_send(sh: &mut Shell, st: &mut Station, m: &mut Mice, text: &str) {
     station_draw(st);
     let r = talk_turns(sh, &mut t, &mut Say::Panel(st, m, station::Slot::Agent));
     st.working = None;
+    st.agent_role = ais::role_name();
     agent_log(sh, text, if r.is_ok() { 0 } else { 1 });
     match r {
         Ok(true) => st.talk = Some(t),
@@ -1602,7 +1605,8 @@ fn inst_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, slot: station::Slot,
         if auto {
             return format!("not run on its own: {} is not one of the commands an instrument runs without asking; r runs it, with Approve?", words.join(" "));
         }
-        let (d, report) = ais::discretion(words);
+        // Control's own action: the Agent's role does not limit it.
+        let (d, report) = ais::discretion_for(words, false);
         let mut say = Say::Panel(st, m, slot);
         say.report(&report);
         let d = if d == policy::Disposition::Proceed { policy::Disposition::Escalate } else { d };
@@ -2169,7 +2173,7 @@ fn gate(d: policy::Disposition, words: &[&str], report: &str, say: &mut Say, act
                 return Err("denied by Control".to_string());
             }
             // Conditions may have changed while Control was deciding (standdown, a new file): ask again.
-            match ais::discretion(words).0 {
+            match ais::discretion_for(words, actor != "controller").0 {
                 policy::Disposition::Proceed | policy::Disposition::Escalate => Ok("ESCALATE/approved"),
                 again => {
                     ais::log(actor, words, &format!("ESCALATE/approved/{}", again.name()), "-");
@@ -2274,6 +2278,13 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
             say.line("Not carried out: the journal names a secret.");
             ais::log("agent", words, "REFUSED-SECRET", "-");
             return ("That undo touches the Controller's secrets, which are never yours. Do not try another way; report back.".to_string(), true);
+        }
+        // Nor undo a change to a role or a mission (Control's), or outside its role's paths.
+        let paths = ais::active_role().map(|r| r.paths).unwrap_or_default();
+        if words.get(1) != Some(&"--list") && shown.iter().any(|(_, c)| undo::names(c, |p| role::guarded(&undo::resolve(p), &paths))) {
+            say.line("Not carried out: that undo changes a role, a mission or a path outside your role.");
+            ais::log("agent", words, "REFUSED-ROLE", "-");
+            return ("That undo changes a role, a mission or a path outside your role's paths, which are Control's. Do not try another way; report back.".to_string(), true);
         }
     }
     if interactive(words) {
@@ -2662,6 +2673,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key; --left keeps unmatched A rows; read-only)");
             println!("          ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates ..] [--locale ..] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (added, removed, changed per field; exact difference and %, 2 places half-even; read-only)");
             println!("          ais sources | show NAME | add NAME FILE  (versioned source files in /vault/sources; NAME@N or NAME@latest is a FILE for inspect, transform, query, join, diff)");
+            println!("          ais orders [edit]  (autonomy, communication style, escalation: the most the Agent may do; edit asks screen 09 again, journaled)");
             println!("          ais role | list | show NAME | use NAME | clear  (the Agent's role: skills, orders and limits that only narrow; use and clear are the Controller's)");
             println!("          ais instruments  (the station's instruments: built-in and /vault/instruments/NAME.ais-instrument, with any error)");
             println!("          ais trace VALUE  (where VALUE in a delivered output came from: source row and cells, recipe, steps; read-only)");

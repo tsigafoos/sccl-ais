@@ -611,6 +611,38 @@ pub fn active_role() -> Option<role::Role> {
     }))
 }
 
+/// `ais orders [edit]`: the main settings (autonomy, communication style, escalation), the most the
+/// Agent may ever do; a role only narrows below them. `edit` asks screen 09 of the first-boot wizard
+/// again, then rewrites those keys in ais.conf and orders.md, journaled (undo reverts both). The
+/// Controller's alone: Unknown to the Agent, refused in the station.
+fn orders_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
+    let conf = vault::read_conf().ok_or("AIS is not configured")?;
+    match args.get(1).copied() {
+        None => {
+            print!("{}", wizard::orders_summary(&conf));
+            println!("(the most the Agent may do; a role only narrows it. Change it: ais orders edit)");
+        }
+        Some("edit") if args.len() == 2 => {
+            let answers = {
+                let stdin = io::stdin();
+                let mut input = stdin.lock();
+                let mut out = io::stdout();
+                let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now(), skip: &[], key_file: false };
+                wizard::standing_orders(&mut w).ok_or("standing orders not changed")?
+            };
+            let mut c = conf.clone();
+            c.extend(answers);
+            let a = journal.save_file(vault::CONF, &crate::conf::render(&c))?;
+            let b = journal.save_file(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&c))?;
+            journal.push("ais orders edit".to_string(), vec![a, b]);
+            print!("{}", wizard::orders_summary(&c));
+            println!("Standing orders issued (undo reverts them).");
+        }
+        _ => return Err("usage: ais orders [edit]".to_string()),
+    }
+    Ok(())
+}
+
 /// `ais role [list | show NAME | use NAME | clear]`. `use` and `clear` are the Controller's: the
 /// policy classes them Unknown for the Agent, and the station's Terminal refuses them.
 fn role_cmd(args: &[&str]) -> Result<(), String> {
@@ -659,21 +691,58 @@ fn role_cmd(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// `words` with each path argument made absolute and resolved (undo::resolve), for role::narrow and
-/// role::protected: a word with a `/` or starting with `.`, one naming something that exists, the
-/// value after `--out`, the arguments of mkdir, touch, cp, mv and edit, write's first and mail save's PATH.
-// shortcut: another command's new bare file name is not seen as a path; add it here when a role needs it.
-fn role_words(words: &[&str]) -> Vec<String> {
-    let cmd = words.first().copied().unwrap_or("");
-    let save = words.get(1..3) == Some(&["mail", "save"][..]);
+/// One command (one pipe stage) with each path argument made absolute and resolved (undo::resolve):
+/// role::path_arg's, and any word naming something that exists. Second, where it writes that is not a
+/// word (role::fixed_target), resolved, if anywhere.
+fn role_words(words: &[&str]) -> (Vec<String>, Option<String>) {
     let mut out = Vec::new();
     for (i, w) in words.iter().enumerate() {
-        let path = i > 0 && !w.starts_with('-') && (w.contains('/') || w.starts_with('.') || fs::symlink_metadata(w).is_ok()
-            || words.get(i - 1) == Some(&"--out") || matches!(cmd, "mkdir" | "touch" | "cp" | "mv" | "edit")
-            || (cmd == "write" && i == 1) || (save && i == 4));
+        let path = role::path_arg(words, i) || (i > 0 && !w.starts_with('-') && fs::symlink_metadata(w).is_ok());
         out.push(if path { undo::resolve(w) } else { w.to_string() });
     }
-    out
+    let fixed = role::fixed_target(words);
+    (out, if fixed.is_empty() { None } else { Some(undo::resolve(&fixed)) })
+}
+
+/// The Agent's limits on top of the policy's (class, d) for `words`: switching its role is not its
+/// own (Unknown), writing a role or a mission is always asked (Irreversible), and its role narrows.
+/// A pipe counts as its widest stage, and every stage's paths and sends are checked.
+fn agent_limits(words: &[&str], c: policy::Class, d: Disposition, ctx: policy::Context)
+    -> (policy::Class, Disposition, Option<role::Role>) {
+    let mut top = c;
+    let mut resolved: Vec<String> = Vec::new();
+    let mut fixed: Vec<String> = Vec::new();
+    let mut switch = false;
+    for stage in words.split(|w| *w == "|") {
+        top = role::higher(top, class(stage));
+        if !resolved.is_empty() {
+            resolved.push("|".to_string());
+        }
+        let (rs, f) = role_words(stage);
+        resolved.extend(rs);
+        fixed.extend(f);
+        switch = switch || switches_role(stage);
+    }
+    let rw: Vec<&str> = resolved.iter().map(|s| s.as_str()).collect();
+    let c = if switch {
+        policy::Class::Unknown
+    } else if matches!(top, policy::Class::Reversible | policy::Class::Overwrite) && role::protected(&rw) {
+        policy::Class::Irreversible
+    } else {
+        top
+    };
+    let d = policy::stricter(d, policy::decide(c, ctx));
+    // The Agent's role only narrows: never less strict than ais.conf alone.
+    let agent_role = active_role();
+    let d = match &agent_role {
+        Some(r) => {
+            let mut all = rw.clone();
+            all.extend(fixed.iter().map(|s| s.as_str()));
+            role::narrow(d, c, &all, r)
+        }
+        None => d,
+    };
+    (c, d, agent_role)
 }
 
 /// Whether `words` would switch the Agent's role: resuming a mission that names one.
@@ -760,27 +829,17 @@ fn instruments_cmd() {
 
 /// The disposition for the Agent running `words`, and the report to show.
 pub fn discretion(words: &[&str]) -> (Disposition, String) {
+    discretion_for(words, true)
+}
+
+/// As `discretion`; `agent` false for the Controller's own actions (an instrument's Approve?), which
+/// the Agent's role does not limit.
+pub fn discretion_for(words: &[&str], agent: bool) -> (Disposition, String) {
     let conf = vault::read_conf().unwrap_or_default();
     let get = |k: &str| conf.get(k).map(|s| s.as_str()).unwrap_or("");
     let ctx = policy::Context::from_conf(get("autonomy"), get("escalation"), get("standdown"));
     let (class, d) = policy::decide_pipe(words, ctx, exists, installed);
-    // A role is Control's: switching it is not the Agent's, and writing one is always asked.
-    let resolved = role_words(words);
-    let rw: Vec<&str> = resolved.iter().map(|s| s.as_str()).collect();
-    let class = if switches_role(words) {
-        policy::Class::Unknown
-    } else if matches!(class, policy::Class::Reversible | policy::Class::Overwrite) && role::protected(&rw) {
-        policy::Class::Irreversible
-    } else {
-        class
-    };
-    let d = policy::stricter(d, policy::decide(class, ctx));
-    // The Agent's role only narrows: never less strict than ais.conf alone.
-    let agent_role = active_role();
-    let d = match &agent_role {
-        Some(r) => role::narrow(d, class, &rw, r),
-        None => d,
-    };
+    let (class, d, agent_role) = if agent { agent_limits(words, class, d, ctx) } else { (class, d, None) };
     let mission = missions::active(vault::ROOT).map(|m| m.get("name").to_string());
     // The full command (URL included) heads the report Control approves; control bytes shown as '.'.
     // A mail send shows its recipient, subject and body on lines of their own instead.
@@ -808,6 +867,16 @@ pub fn discretion(words: &[&str]) -> (Disposition, String) {
     }
     lines.extend(policy::report(class, d, mission.as_deref()));
     (d, policy::render(&lines))
+}
+
+/// Asks `question` at the console; only y or yes is yes. Where stdin is /dev/null (a station
+/// panel) the answer is no.
+fn ask_yes(question: &str) -> bool {
+    print!("{question}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 /// Asks the Controller `Approve? [y/N]`. Only y or yes approves.
@@ -1312,9 +1381,17 @@ fn mission_cmd(args: &[&str]) -> Result<(), String> {
         Some("resume") => {
             let m = missions::resume(vault::ROOT, args.get(2).ok_or("usage: ais mission resume ID")?)?;
             println!("Resuming mission {}: {}", m.id, m.get("name"));
-            if !m.get("role").is_empty() {
-                set_conf("role", m.get("role"))?;
-                println!("Agent role: {}", m.get("role"));
+            // The mission's role is taken on only with Control's yes (a mission file could be edited).
+            let (old, new) = (role_name(), m.get("role").to_string());
+            if !new.is_empty() && new != old {
+                println!("role: {} -> {new}", if old.is_empty() { "none" } else { &old });
+                if ask_yes("Switch role? (yes/no) ") {
+                    load_role(&new)?;
+                    set_conf("role", &new)?;
+                    println!("Agent role: {new}");
+                } else {
+                    println!("Role kept: {}", if old.is_empty() { "none" } else { &old });
+                }
             }
         }
         Some("abort") => {
@@ -2020,7 +2097,7 @@ fn mail_setup(args: &[&str]) -> Result<(), String> {
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "trace", "papertrail",
-    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role"];
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role", "orders"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
@@ -2046,6 +2123,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "skills" => skills_cmd(args)?,
         "mission" => mission_cmd(args)?,
         "role" => role_cmd(args)?,
+        "orders" => orders_cmd(args, journal)?,
         "net" => net_cmd(args)?,
         "link" => link_cmd(args)?,
         "secret" => secret_cmd(args)?,
