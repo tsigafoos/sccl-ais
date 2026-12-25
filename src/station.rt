@@ -880,10 +880,11 @@ pub fn input_line(prompt: &str, text: &str, w: u16) -> (String, u16) {
     (cell_text(&s, w), (col & 0xffff) as u16)
 }
 
-/// The status bar: `ROLE: <role>` left, the focused panel and the key hints right, in `cols`.
+/// The status bar: `ROLE: <role>` (and `AGENT ROLE: <agent>` when the Agent has one) left, the
+/// focused panel and the key hints right, in `cols`.
 #[never_panics]
-pub fn status_bar(role: &str, focus: Slot, cols: u16) -> String {
-    let left = format!(" ROLE: {role}");
+pub fn status_bar(role: &str, agent: &str, focus: Slot, cols: u16) -> String {
+    let left = if agent.is_empty() { format!(" ROLE: {role}") } else { format!(" ROLE: {role}  AGENT ROLE: {agent}") };
     let right = format!("{}  {HINTS} ", focus.title());
     let n = cols as usize;
     let used = left.chars().count().saturating_add(right.chars().count());

@@ -1030,6 +1030,8 @@ struct Station {
     asking: Option<(station::Slot, String, String, String)>,
     /// The instrument panels, in the order of `layout.insts`.
     insts: Vec<Inst>,
+    /// The Agent's role for the status bar ("" for none): it changes only at the prompt.
+    agent_role: String,
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
@@ -1100,6 +1102,7 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         talk: None,
         asking: None,
         insts,
+        agent_role: ais::role_name(),
     };
     // Restored instruments fill now; on their own, so only Observe commands run.
     for i in 0..st.insts.len() {
@@ -1243,7 +1246,7 @@ fn station_draw(st: &mut Station) {
         }
         None => match &st.msg {
             Some(m) => format!(" {m}"),
-            None => station::status_bar("Controller", st.layout.focus, cols),
+            None => station::status_bar("Controller", &st.agent_role, st.layout.focus, cols),
         },
     };
     let mut frame = station::compose(&panels, &status, cols, rows);
@@ -2780,6 +2783,9 @@ fn main() {
             (Some(a), Some(s)) => format!("{a}@{s}"),
             _ => "rsh".to_string(),
         };
+        // The Agent's role heads the prompt, so Control always sees it.
+        let r = if sh.ais.agent.is_some() { ais::role_name() } else { String::new() };
+        let who = if r.is_empty() { who } else { format!("({r}) {who}") };
         let prompt = if status == 0 { format!("{who}:{dir}# ") } else { format!("[{status}] {who}:{dir}# ") };
 
         let mut line = String::new();

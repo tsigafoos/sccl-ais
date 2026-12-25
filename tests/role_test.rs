@@ -161,21 +161,26 @@ fn narrow_never_widens() {
 
 #[test]
 fn narrow_over_every_class_and_autonomy() {
-    // The stricter of (ais.conf) and (role): against policy::decide for every context.
-    let r = ruling();
-    for a in [policy::Autonomy::Ask, policy::Autonomy::Report, policy::Autonomy::Discretion] {
-        for e in [policy::Escalation::Destructive, policy::Escalation::Irreversible] {
-            for s in [false, true] {
-                let ctx = policy::Context { autonomy: a, escalation: e, standdown: s };
-                for c in CLASSES {
-                    let d = policy::decide(c, ctx);
-                    let n = narrow(d, c, &["touch", "/vault/books/x"], &r);
-                    assert!(rank(n) >= rank(d));
-                    if s {
-                        assert_eq!(n, Disposition::StandDown);
-                    }
-                    if c == Class::Overwrite && !s {
-                        assert_ne!(n, Disposition::Proceed);
+    // The stricter of (ais.conf) and (role): against policy::decide for every context and role.
+    let mut roles = vec![ruling()];
+    for (_, t) in BUILTIN {
+        roles.push(parse(t).unwrap());
+    }
+    for r in roles.iter() {
+        for a in [policy::Autonomy::Ask, policy::Autonomy::Report, policy::Autonomy::Discretion] {
+            for e in [policy::Escalation::Destructive, policy::Escalation::Irreversible] {
+                for s in [false, true] {
+                    let ctx = policy::Context { autonomy: a, escalation: e, standdown: s };
+                    for c in CLASSES {
+                        let d = policy::decide(c, ctx);
+                        let n = narrow(d, c, &["touch", "/vault/books/x"], r);
+                        assert!(rank(n) >= rank(d));
+                        if s {
+                            assert_eq!(n, Disposition::StandDown);
+                        }
+                        if c == Class::Overwrite && !s {
+                            assert_ne!(n, Disposition::Proceed);
+                        }
                     }
                 }
             }

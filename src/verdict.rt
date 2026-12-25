@@ -1,5 +1,5 @@
-//! The policy's verdicts, in a module of their own so proven modules (role.rt) can name them
-//! without bringing policy.rt: what an action can do (`Class`) and what the gate decides (`Disposition`).
+//! The gate's verdicts: what an action can do (`Class`) and what the gate decides (`Disposition`), in a
+//! module of their own so proven modules (role.rt) can name them without bringing policy.rt.
 
 /// What an action can do to the Sphere.
 #[derive(Clone, Copy, PartialEq, Debug)]

@@ -422,14 +422,18 @@ fn input_line_scrolls_to_the_end() {
 
 #[test]
 fn status_bar_layout() {
-    let s = status_bar("Controller", Slot::Nano, 100);
+    let s = status_bar("Controller", "", Slot::Nano, 100);
     assert_eq!(s.chars().count(), 100);
     assert!(s.starts_with(" ROLE: Controller"));
     assert!(s.trim_end().ends_with("^Q quit"));
     assert!(s.contains("Nano  ^O focus"));
-    let s = status_bar("Controller", Slot::Agent, 30);
+    let s = status_bar("Controller", "", Slot::Agent, 30);
     assert_eq!(s.chars().count(), 30);
     assert!(s.starts_with(" ROLE: Controller  Agent"));
+    let s = status_bar("Controller", "accountant", Slot::Nano, 140);
+    assert_eq!(s.chars().count(), 140);
+    assert!(s.starts_with(" ROLE: Controller  AGENT ROLE: accountant"));
+    assert!(s.trim_end().ends_with("^Q quit"));
 }
 
 #[test]
