@@ -37,6 +37,8 @@
 #define SYS_mount 165
 #define SYS_reboot 169
 #define SYS_getpid 39
+#define SYS_getppid 110
+#define SYS_prctl 157
 #define SYS_openat 257
 #define SYS_mkdirat 258
 #define SYS_pipe2 293
@@ -1088,7 +1090,7 @@ int32_t rsh_rows(void) {
 #define VT_RELDISP 0x5605
 // aisui's own copy of tty1 for the VT handlers, and the flush in progress (rsh_vt_graphics below).
 static long vt_fd = -1;
-static volatile int vt_flushing = 0, vt_release_due = 0;
+static volatile int vt_flushing = 0, vt_release_due = 0, vt_released = 0;
 
 // The mapped /dev/fb0 (rsh_fb_open): its size, bytes per row, and whether red is the low byte.
 static uint8_t *fb_mem = 0;
@@ -1143,7 +1145,12 @@ int32_t rsh_fb_open(uint32_t *out, size_t out_len) {
 int32_t rsh_fb_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len) {
     if (!fb_mem) return -9;
     if ((size_t)w * h > px_len) return -22;
-    vt_flushing = 1;
+    vt_flushing = 1;  // before the check, so a release from here on waits for the end
+    if (vt_released) {  // another console is in front: draw nothing
+        vt_flushing = 0;
+        if (vt_release_due) { vt_release_due = 0; sc3(SYS_ioctl, vt_fd, VT_RELDISP, 1); }
+        return 0;
+    }
     uint32_t cw = w < fb_w ? w : fb_w, ch = h < fb_h ? h : fb_h;
     for (size_t i = 0; i + 3 < rects_len; i += 4) {
         long x0 = rects[i], y0 = rects[i + 1];
@@ -1184,10 +1191,15 @@ int32_t rsh_fb_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, 
 // aisui notices the switch itself (rsh_vt_active).
 static void vt_release(int sig) {
     (void)sig;
+    vt_released = 1;  // no flush starts until the console is back
     if (vt_flushing) { vt_release_due = 1; return; }
     sc3(SYS_ioctl, vt_fd, VT_RELDISP, 1);
 }
-static void vt_acquire(int sig) { (void)sig; sc3(SYS_ioctl, vt_fd, VT_RELDISP, 2 /* VT_ACKACQ */); }
+static void vt_acquire(int sig) {
+    (void)sig;
+    vt_released = 0;
+    sc3(SYS_ioctl, vt_fd, VT_RELDISP, 2 /* VT_ACKACQ */);
+}
 // A handler returns through rt_sigreturn (no libc here to provide the restorer).
 void rsh_sigreturn(void);
 __asm__(".text\n.globl rsh_sigreturn\nrsh_sigreturn:\n\tmov $15, %rax\n\tsyscall\n");
@@ -1244,7 +1256,7 @@ int32_t rsh_console_to(uint32_t n) {
 
 // Starts this program again (/bin/aisui) as `aisui --ui` in its own session with /dev/tty1 as its terminal.
 // Gives the pid, or -errno. PID 1's rsh_reap notes when it ends (rsh_ui_ended).
-int32_t rsh_ui_spawn(void) {
+int32_t rsh_ui_spawn(uint32_t tty2) {
     if (ui_pid > 0) return -16;  // EBUSY
     long pid = sc0(SYS_fork);
     if (pid < 0) return (int32_t)pid;
@@ -1258,6 +1270,13 @@ int32_t rsh_ui_spawn(void) {
     // owning tty1 (VT_PROCESS) and wait forever for it to allow a switch.
     reset_signals();
     sc0(SYS_setsid);  // out of PID 1's session: Ctrl+C on tty2 does not reach it
+    // Nor a stray SIGTERM, SIGINT or SIGHUP: if the middle ended while aisui ran, PID 1 would start a
+    // second aisui. Only SIGKILL can end it, and then aisui ends too (PR_SET_PDEATHSIG below).
+    struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } ign = {(void *)1, 0, 0, 0};
+    sc4(SYS_rt_sigaction, 1, &ign, 0, 8);
+    sc4(SYS_rt_sigaction, 2, &ign, 0, 8);
+    sc4(SYS_rt_sigaction, 15, &ign, 0, 8);
+    long middle = sc0(SYS_getpid);
     long ui = sc0(SYS_fork);
     if (ui < 0) die(126);
     if (ui > 0) {
@@ -1277,6 +1296,10 @@ int32_t rsh_ui_spawn(void) {
         }
         die((status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f));
     }
+    reset_signals();  // the middle's ignored signals are not aisui's
+    // aisui ends with the middle (SIGKILL), so a killed middle never leaves an aisui PID 1 can't see.
+    sc2(SYS_prctl, 1 /* PR_SET_PDEATHSIG */, 9);
+    if (sc0(SYS_getppid) != middle) die(126);  // the middle ended before prctl
     sc0(SYS_setsid);
     long fd = sc4(SYS_openat, AT_FDCWD, "/dev/tty1", O_RDWR, 0);
     if (fd < 0) die(126);
@@ -1285,7 +1308,8 @@ int32_t rsh_ui_spawn(void) {
     sc2(SYS_dup2, fd, 1);
     sc2(SYS_dup2, fd, 2);
     if (fd > 2) sc1(SYS_close, fd);
-    char *argv[] = {"aisui", "--ui", 0};
+    // --tty2: PID 1's prompt is on tty2, so aisui shows it when it is left (not on a serial console).
+    char *argv[] = {"aisui", "--ui", tty2 ? "--tty2" : 0, 0};
     sc3(SYS_execve, "/bin/aisui", argv, ENVP);     // the initramfs's link to /init
     sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
     die(126);

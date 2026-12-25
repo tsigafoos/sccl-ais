@@ -183,6 +183,11 @@ fn repaint_matches_a_full_paint() {
     assert!(repaint(&mut c, &f, &th, &sel, &asking).is_none());
     let first = Scene { panels: &b, first_run: true, ..asking };
     assert!(repaint(&mut c, &f, &th, &first, &asking).is_none());
+    // A cursor in the separator column (after a full line) needs a full paint.
+    let (_, r0, _, _, _) = b[0];
+    let sep = Some((r0.x + r0.w, r0.y + 2));
+    let on_sep = Scene { panels: &b, cursor: sep, status: " Find: x", ..asking };
+    assert!(repaint(&mut c, &f, &th, &on_sep, &on_sep).is_none());
 }
 
 /// The asking row is painted in `approve`, chosen by where the question is, not by its words.

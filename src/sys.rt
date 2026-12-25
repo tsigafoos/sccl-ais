@@ -104,7 +104,7 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_console_to(n: u32) -> i32;
     #[unconfined]
-    safe fn rsh_ui_spawn() -> i32;
+    safe fn rsh_ui_spawn(tty2: u32) -> i32;
     #[unconfined]
     safe fn rsh_ui_running() -> i32;
     #[unconfined]
@@ -451,8 +451,8 @@ pub fn console_to(n: u32) -> i32 {
 }
 
 /// Starts `aisui --ui` on tty1 in its own session: its pid, or -errno.
-pub fn ui_spawn() -> i32 {
-    rsh_ui_spawn()
+pub fn ui_spawn(tty2: bool) -> i32 {
+    rsh_ui_spawn(tty2 as u32)
 }
 
 /// True while the aisui started by ui_spawn runs (PID 1 reaps it in `reap`).

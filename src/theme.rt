@@ -3,7 +3,8 @@
 //! bg panel title title_text text dim accent warn approve. Parsing is strict: an unknown key, a
 //! bad colour, a repeat or a missing key is an error naming the line or the key. So that no theme
 //! can hide text, `text`, `approve` and `title_text` must each differ in brightness from `bg`,
-//! `panel` and `title` by at least MIN_CONTRAST (of 255); the built-in themes pass the same rule.
+//! `panel` and `title` by at least MIN_CONTRAST (of 255), and so must `bg` from `accent` (the focused
+//! title); the built-in themes pass the same rule.
 
 /// The largest theme file read.
 pub const MAX_BYTES: usize = 4_096;
@@ -77,6 +78,12 @@ pub fn unreadable(t: &Theme) -> Option<String> {
                 return Some(format!("{f} on {b}"));
             }
         }
+    }
+    // The focused panel's title is drawn in `bg` on `accent`.
+    let (x, y) = (luma(t.bg), luma(t.accent));
+    let d = if x > y { x.saturating_sub(y) } else { y.saturating_sub(x) };
+    if d < MIN_CONTRAST {
+        return Some("bg on accent".to_string());
     }
     None
 }

@@ -78,4 +78,7 @@ fn a_theme_that_hides_text_is_refused() {
     // A title bar the colour of its text.
     let e = parse(&FULL.replace("title=#2c4a45", "title=#cfe9e0")).unwrap_err();
     assert!(e.contains("on title"), "{e}");
+    // The focused title, bg on accent.
+    let e = parse(&FULL.replace("accent=#7fd1b9", "accent=#1f2a2c")).unwrap_err();
+    assert!(e.contains("bg on accent"), "{e}");
 }

@@ -365,6 +365,13 @@ pub fn repaint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene, old: &Scene) -> 
     if cols < MIN_COLS || rows < MIN_ROWS || !same_layout(s, old) {
         return None;
     }
+    // A cursor off every text row and the status bar (the separator column after a full line):
+    // the frame drawn again over it would differ from a full paint, so paint it all.
+    if let Some((cx, cy)) = s.cursor {
+        if cy != rows && row_at(s.panels, cols, rows, (cx, cy)).is_none() {
+            return None;
+        }
+    }
     let (cw, ch) = pitch(f);
     let body = rows.saturating_sub(1);
     // Rows the cursors force: a cursor off every text row and off the status bar needs a full paint.
