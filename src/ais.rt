@@ -1637,21 +1637,27 @@ fn mail_fetch_in(im: &mut mailnet::Imap, n: u32) -> Result<Vec<u8>, String> {
     im.fetch(uid)
 }
 
-/// `ais mail save N K PATH [--replace]`: attachment K of message N, written like `write`
-/// (journaled: undo reverts it). Never onto a secret path; an existing PATH needs --replace.
+/// `ais mail save N K [PATH] [--replace]`: attachment K of message N, written like `write`
+/// (journaled: undo reverts it). PATH left out or a folder: the attachment's own name there.
+/// Never onto a secret path; an existing file needs --replace.
 fn mail_save(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
-    let usage = "usage: ais mail save N K PATH [--replace]  (K from the attachments: ais mail read N)";
+    let usage = "usage: ais mail save N K [PATH] [--replace]  (K from the attachments: ais mail read N)";
     let k: usize = args.get(3).and_then(|s| s.parse().ok()).filter(|k| *k > 0).ok_or(usage)?;
-    let path = args.get(4).copied().filter(|p| !p.starts_with("--")).ok_or(usage)?;
+    let given = args.get(4).copied().filter(|p| !p.starts_with("--"));
+    let (n, raw) = mail_fetch(args.get(2).copied())?;
+    let atts = mime::attachments(&raw);
+    let p = atts.get(k - 1).ok_or(format!("message {n} has {} attachment(s)", atts.len()))?;
+    let path = match given {
+        Some(g) if !fs::metadata(g).map(|m| m.is_dir()).unwrap_or(false) => g.to_string(),
+        g => format!("{}/{}", g.unwrap_or(".").trim_end_matches('/'), mime::file_name(&p.name, k)),
+    };
+    let path = path.as_str();
     if undo::secret_path(path) {
         return Err(format!("{path} is a secret path; not saved there"));
     }
     if fs::symlink_metadata(path).is_ok() && !args.contains(&"--replace") {
         return Err(format!("{path} exists; add --replace to overwrite it"));
     }
-    let (n, raw) = mail_fetch(args.get(2).copied())?;
-    let atts = mime::attachments(&raw);
-    let p = atts.get(k - 1).ok_or(format!("message {n} has {} attachment(s)", atts.len()))?;
     let bytes = mime::decoded(&raw, p);
     if bytes.len() > mailnet::MAX_MESSAGE as usize {
         return Err("the attachment is over 16 MiB".to_string());

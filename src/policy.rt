@@ -137,7 +137,13 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             // journaled like `write`; sending cannot be called back; setup is the Controller's.
             Some("mail") => match args.get(1).copied() {
                 None | Some("read") => Class::Observe,
-                Some("save") => match args.get(4) { Some(p) if exists(p) => Class::Overwrite, Some(_) => Class::Reversible, None => Class::Unknown },
+                // PATH left out or a folder: the name comes from the mail, so only --replace can overwrite.
+                Some("save") if args.len() < 4 => Class::Unknown,
+                Some("save") => match args.get(4).filter(|p| !p.starts_with("--")) {
+                    Some(p) if exists(p) => Class::Overwrite,
+                    _ if args.contains(&"--replace") => Class::Overwrite,
+                    _ => Class::Reversible,
+                },
                 Some("send") => Class::Irreversible,
                 Some(_) => Class::Unknown,
             },
