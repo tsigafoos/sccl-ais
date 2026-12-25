@@ -78,6 +78,7 @@ fn classify_commands() {
     }
     assert_eq!(classify(&["ais", "mission", "new", "x"], no, no), Class::Reversible);
     assert_eq!(classify(&["ais", "mission", "abort"], no, no), Class::Reversible);
+    assert_eq!(classify(&["ais", "instruments"], no, no), Class::Observe);
     assert_eq!(classify(&["cp", "a", "b"], yes, no), Class::Overwrite);
     assert_eq!(classify(&["touch", "a"], yes, no), Class::Observe);
     assert_eq!(classify(&["forget", "k"], no, no), Class::Irreversible);

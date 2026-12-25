@@ -157,6 +157,28 @@ fn station_panels_act_through_the_gate() {
 }
 
 #[test]
+fn instruments_run_through_the_gate() {
+    // Every instrument command: refused if it needs the console, then above Observe only through the
+    // gate with Approve? in the panel (even where the policy would proceed), never on auto-refresh;
+    // then captured as the Terminal captures.
+    let body = between(MAIN, "fn inst_run(", "\n}\n");
+    let order = ["station::refused(words)", "policy::auto_ok(ais::class(words))", "if auto {", "ais::discretion(words)", "gate(d, words, &report, &mut say, \"controller\")", "terminal_capture(sh, words)"];
+    let at: Vec<usize> = order.iter().map(|o| body.find(o).unwrap_or_else(|| panic!("inst_run lacks {o}"))).collect();
+    assert!(at.windows(2).all(|p| p[0] < p[1]), "{order:?} out of order in inst_run");
+    assert!(body.contains("policy::Disposition::Proceed { policy::Disposition::Escalate }"));
+    // Every command an instrument runs goes through inst_run; nothing else in main.rt runs one.
+    let refresh = between(MAIN, "fn inst_refresh(", "\n}\n");
+    assert!(refresh.contains("inst_run(") && !refresh.contains("terminal_capture("));
+    let key = between(MAIN, "fn inst_key(", "\n}\n");
+    assert!(key.contains("instrument::fill(") && key.contains("inst_run(") && !key.contains("terminal_capture("));
+    // Vault manifests: read bounded, checked, and auto-refresh of more than Observe refused at load.
+    let load = between(AIS, "pub fn instruments(", "\n}\n");
+    assert!(load.contains("instrument::parse(") && load.contains("checked("));
+    assert!(between(AIS, "fn instrument_text(", "\n}\n").contains("instrument::MAX_TEXT as u64 + 1"));
+    assert!(between(AIS, "fn checked(", "\n}\n").contains("policy::auto_ok(class("));
+}
+
+#[test]
 fn panel_question_is_answered_only_by_keys_typed_for_it() {
     // A paste still being typed, a queued middle-click or keys typed ahead must not answer Approve?:
     // the paste child is ended, the mice drained, input flushed, then dropped until 150 ms are quiet;

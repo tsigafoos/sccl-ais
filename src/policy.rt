@@ -82,6 +82,7 @@ const OBSERVE: &[&str] = &[
 const AIS_OBSERVE: &[&str] = &[
     "status", "orient", "whoami", "controller", "sphere", "standing-orders", "clearance", "quartermaster",
     "skills", "papertrail", "discretion", "sitrep", "inspect", "transform", "query", "join", "diff", "trace",
+    "instruments",
 ];
 
 /// The class of `words`. `exists(path)` answers whether a path exists; `installed(name)`

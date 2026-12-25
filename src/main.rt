@@ -25,6 +25,7 @@ mod grid;
 mod format;
 mod http;
 mod inspect;
+mod instrument;
 mod imap;
 mod intel;
 mod json;
@@ -470,7 +471,7 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("mv", "mv FROM TO", "none", "renames FROM to TO, keeping a replaced TO for undo"),
     ("write", "write PATH TEXT..", "none", "replaces PATH with TEXT; undoable"),
     ("edit", "edit [--text] FILE", "text", "full-screen editor (a .csv opens as a table unless --text); ^S save (undo reverts), ^Q quit"),
-    ("station", "station [FILE]", "text", "full-screen workspace: Agent, Nano (FILE) and Terminal panels; the layout is kept in /vault/station.conf"),
+    ("station", "station [FILE]", "text", "full-screen workspace: Agent, Nano (FILE), Terminal and instrument panels (Ctrl+P opens one, at most 6); the layout and open instruments are kept in /vault/station.conf"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
     ("undo", "undo [--list]", "text", "reverts the last journaled change (the last 50 survive a reboot with the vault)"),
@@ -488,7 +489,7 @@ const SCHEMA: [(&str, &str, &str, &str); 31] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("help", "help", "text", "none"),
@@ -830,22 +831,32 @@ enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End }
 /// The next editor event. A lone ESC waits 50 ms for the rest of a sequence, then is Esc.
 fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
     loop {
+        if let Some(e) = wait_ev(m, pend, false) { return e; }
+    }
+}
+
+/// As next_ev; with `tick`, None when no input came for 2 s (the station refreshes instruments then).
+fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
+    loop {
         if let Some((k, n)) = editor::decode(pend) {
             pend.drain(..n.min(pend.len()));
-            return Ev::Key(k);
+            return Some(Ev::Key(k));
         }
         match input(m, if pend.is_empty() { 2000 } else { 50 }) {
             Input::Byte(b) => pend.push(b),
-            Input::Select(xs, ys, xe, ye) => return Ev::Select(xs, ys, xe, ye),
+            Input::Select(xs, ys, xe, ye) => return Some(Ev::Select(xs, ys, xe, ye)),
             Input::Mouse => {}
-            Input::Timeout if pend.is_empty() => m.rescan(),
+            Input::Timeout if pend.is_empty() => {
+                m.rescan();
+                if tick { return None; }
+            }
             Input::Timeout => {
                 // A lone ESC is the Esc key; a sequence cut short is dropped.
                 let esc = pend.as_slice() == [0x1b];
                 pend.clear();
-                if esc { return Ev::Key(editor::Key::Esc); }
+                if esc { return Some(Ev::Key(editor::Key::Esc)); }
             }
-            Input::End => return Ev::End,
+            Input::End => return Some(Ev::End),
         }
     }
 }
@@ -989,8 +1000,9 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
     Ok(format!("saved {} bytes to {path} (undo reverts)", text.len()))
 }
 
-/// What a question on the station's status bar is for. `SaveAs(true)`: leave once saved.
-enum Ask { Find, SaveAs(bool), Quit }
+/// What a question on the station's status bar is for. `SaveAs(true)`: leave once saved. `Open`:
+/// the Ctrl+P menu, with the names it lists.
+enum Ask { Find, SaveAs(bool), Quit, Open(String) }
 
 /// The station's panels and what is being typed into them.
 struct Station {
@@ -1014,6 +1026,8 @@ struct Station {
     /// A question asked in a panel (an `Approve?`): the panel, the question, the answer typed so far,
     /// and the report head (Command, To, Subject) pinned above it.
     asking: Option<(station::Slot, String, String, String)>,
+    /// The instrument panels, in the order of `layout.insts`.
+    insts: Vec<Inst>,
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
@@ -1022,7 +1036,7 @@ const TERM_OUT: &str = "/tmp/.ais-station.out";
 /// The most an input line holds (a paste included).
 const INPUT_MAX: usize = 64 * 1024;
 
-/// `station [FILE]`: the Controller's full-screen workspace: Agent, Nano and Terminal panels.
+/// `station [FILE]`: the Controller's full-screen workspace: Agent, Nano, Terminal and instrument panels.
 fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     if args.len() > 1 {
         return Err("usage: station [FILE]".to_string());
@@ -1052,6 +1066,16 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         layout.max = None;
     }
     layout.file = path.clone();
+    // The saved instruments; one that is gone or broken now is not opened.
+    let mut insts: Vec<Inst> = Vec::new();
+    let mut i = 0;
+    while i < layout.insts.len() {
+        let name = layout.insts[i].0.clone();
+        match inst_load(&name) {
+            Ok(x) => { insts.push(x); i += 1; }
+            Err(e) => { layout.remove_inst(i); msg = Some(format!("{e}; not opened")); }
+        }
+    }
     if !sys::raw(true) {
         return Err("station needs the console".to_string());
     }
@@ -1073,7 +1097,13 @@ fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         working: None,
         talk: None,
         asking: None,
+        insts,
     };
+    // Restored instruments fill now; on their own, so only Observe commands run.
+    for i in 0..st.insts.len() {
+        station_draw(&mut st);
+        inst_refresh(sh, &mut st, &mut mice, i, true);
+    }
     station_loop(sh, &mut st, &mut mice);
     out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l");
     sys::raw(false);
@@ -1095,15 +1125,19 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     loop {
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
         station_draw(st);
-        let k = match next_ev(m, &mut pend) {
-            Ev::Key(k) => k,
+        let k = match wait_ev(m, &mut pend, true) {
+            Some(Ev::Key(k)) => k,
             // shortcut: no mouse in the station yet (the console still selects and pastes).
-            Ev::Select(..) => continue,
-            Ev::End => return,
+            Some(Ev::Select(..)) => continue,
+            Some(Ev::End) => return,
+            None => {
+                inst_due(sh, st, m);
+                continue;
+            }
         };
         st.msg = None;
         if st.ask.is_some() {
-            if station_answer(sh, st, k) { return; }
+            if station_answer(sh, st, m, k) { return; }
             continue;
         }
         match station::command(k) {
@@ -1112,7 +1146,20 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                 st.ask = Some((Ask::Quit, String::new()));
             }
             station::Cmd::Pass(k) => station_key(sh, st, m, k),
-            c => station::apply(&mut st.layout, &c),
+            station::Cmd::Open => {
+                // The menu: the fixed panels, then every instrument that loads.
+                let mut names = vec!["agent".to_string(), "nano".to_string(), "terminal".to_string()];
+                for (n, _, r) in ais::instruments() {
+                    if r.is_ok() { names.push(n); }
+                }
+                st.ask = Some((Ask::Open(names.join(" ")), String::new()));
+            }
+            c => {
+                if let (station::Cmd::Close, station::Slot::Inst(i)) = (&c, st.layout.focus) {
+                    if (i as usize) < st.insts.len() { st.insts.remove(i as usize); }
+                }
+                station::apply(&mut st.layout, &c);
+            }
         }
     }
 }
@@ -1160,8 +1207,20 @@ fn station_draw(st: &mut Station) {
                 let modified = if st.ed.dirty() { "  [modified]" } else { "" };
                 (format!("Nano: {name}{modified}  ^S save  ^F find"), l, c)
             }
+            station::Slot::Inst(i) => match st.insts.get(i as usize) {
+                Some(x) => {
+                    let (l, c) = match &st.asking {
+                        Some((s, q, a, head)) if *s == slot => scroll_lines(&x.out, &station::hang(head, w as usize, HANG), q, a, None, w, h),
+                        _ => (station::picked(&x.out, x.sel, w as usize, h as usize), 0),
+                    };
+                    (inst_title(x), l, (c.saturating_add(1), h))
+                }
+                None => (String::new(), Vec::new(), (1, 1)),
+            },
         };
-        if focused {
+        // An instrument panel shows its selection, not a cursor, unless it asks.
+        let asks_here = matches!(&st.asking, Some((s, ..)) if *s == slot);
+        if focused && (asks_here || !matches!(slot, station::Slot::Inst(_))) {
             cursor = Some((r.x.saturating_add(cx), r.y.saturating_add(1).saturating_add(cy)));
         }
         panels.push((slot, r, title, lines, focused));
@@ -1169,9 +1228,10 @@ fn station_draw(st: &mut Station) {
     let status = match &st.ask {
         Some((ask, a)) => {
             let q = match ask {
-                Ask::Find => "Find: ",
-                Ask::SaveAs(_) => "Save as: ",
-                Ask::Quit => "Save Nano's changes? (y/n/Esc) ",
+                Ask::Find => "Find: ".to_string(),
+                Ask::SaveAs(_) => "Save as: ".to_string(),
+                Ask::Quit => "Save Nano's changes? (y/n/Esc) ".to_string(),
+                Ask::Open(names) => format!("Open {names} (NAME down splits down; Esc): "),
             };
             let s = format!(" {q}{a}");
             cursor = Some(((s.chars().count() + 1).min(cols.saturating_sub(1) as usize) as u16, rows));
@@ -1191,7 +1251,7 @@ fn station_draw(st: &mut Station) {
 }
 
 /// A key while a question is on the status bar. True: leave the station.
-fn station_answer(sh: &mut Shell, st: &mut Station, k: editor::Key) -> bool {
+fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) -> bool {
     let (ask, mut a) = match st.ask.take() { Some(x) => x, None => return false };
     match k {
         editor::Key::Esc | editor::Key::Quit => {}
@@ -1234,6 +1294,7 @@ fn station_answer(sh: &mut Shell, st: &mut Station, k: editor::Key) -> bool {
                 }
             }
             Ask::Quit => st.ask = Some((ask, a)),
+            Ask::Open(_) => station_open(sh, st, m, &a),
         },
         _ => st.ask = Some((ask, a)),
     }
@@ -1281,6 +1342,7 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             }
             _ => {}
         },
+        station::Slot::Inst(i) => inst_key(sh, st, m, i as usize, k),
     }
 }
 
@@ -1420,6 +1482,253 @@ fn terminal_capture(sh: &mut Shell, words: &[&str]) -> (String, i32) {
     }
     let _ = fs::remove_file(TERM_OUT);
     (station::shown_output(&bytes, total), status)
+}
+
+/// An open instrument panel: its manifest, its output (masked like mail; at most MAX_LINES and
+/// MAX_BYTES, as the Terminal's), the selected line, the explorer's folder, and when it refreshes
+/// on its own next (Unix seconds; 0: not until `r`).
+struct Inst {
+    m: instrument::Manifest,
+    out: station::Scroll,
+    sel: usize,
+    dir: String,
+    due: u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The instrument `name` (built-in or the vault's), ready for a panel; or why it can't be opened.
+fn inst_load(name: &str) -> Result<Inst, String> {
+    for (n, _, r) in ais::instruments() {
+        if n == name {
+            let m = r.map_err(|e| format!("instrument {n}: {}", mime::shown(&e)))?;
+            return Ok(Inst { m, out: station::Scroll::new(), sel: 0, dir: absolute("."), due: 0 });
+        }
+    }
+    Err(format!("no instrument {}; ais instruments lists them", mime::shown(name)))
+}
+
+/// The panel title: the instrument's title, the explorer's folder, its keys.
+fn inst_title(x: &Inst) -> String {
+    let mut t = mime::shown(&x.m.title);
+    if x.m.name == "explorer" {
+        t.push_str(&format!(": {}  Enter open  u up", mime::shown(&x.dir)));
+    }
+    for (c, a) in x.m.keys.iter() {
+        t.push_str(&format!("  {} {}", mime::shown(&c.to_string()), mime::shown(a)));
+    }
+    if !x.m.keys.iter().any(|(c, _)| *c == 'r') {
+        t.push_str("  r refresh");
+    }
+    t
+}
+
+/// Puts `text` in instrument panel `i`, each line masked like mail.
+fn inst_show(st: &mut Station, i: usize, text: &str) {
+    if let Some(x) = st.insts.get_mut(i) {
+        let mut sc = station::Scroll::new();
+        for l in text.lines() { sc.push(&mime::shown(l)); }
+        x.out = sc;
+        x.sel = x.sel.min(x.out.len().saturating_sub(1));
+    }
+}
+
+/// Refills instrument panel `i` from its `run` commands (the explorer's given its folder), each
+/// through inst_run; `auto` (a refresh on its own) runs only Observe commands.
+fn inst_refresh(sh: &mut Shell, st: &mut Station, m: &mut Mice, i: usize, auto: bool) {
+    let (runs, dir) = match st.insts.get(i) {
+        Some(x) => (x.m.run.clone(), if x.m.name == "explorer" { Some(x.dir.clone()) } else { None }),
+        None => return,
+    };
+    let slot = station::Slot::Inst((i & 0xff) as u8);
+    let mut text = String::new();
+    for r in runs.iter() {
+        let mut words: Vec<&str> = r.split_whitespace().collect();
+        if let Some(d) = &dir { words.push(d); }
+        text.push_str(&inst_run(sh, st, m, slot, &words, auto));
+        if !text.ends_with('\n') { text.push('\n'); }
+    }
+    inst_show(st, i, &text);
+    if let Some(x) = st.insts.get_mut(i) {
+        x.due = if x.m.refresh > 0 { unix_now().saturating_add(x.m.refresh as u64) } else { 0 };
+    }
+}
+
+/// Refreshes each instrument whose time has come (the station calls this when no key came for 2 s).
+fn inst_due(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
+    let now = unix_now();
+    for i in 0..st.insts.len() {
+        let due = st.insts.get(i).map(|x| x.due).unwrap_or(0);
+        if due != 0 && now >= due {
+            inst_refresh(sh, st, m, i, true);
+        }
+    }
+}
+
+/// Runs one instrument command as the Terminal runs one: refused if it would wait on the console,
+/// output captured (1 MiB shown), stdin /dev/null. An Observe command just runs. Any other runs only
+/// with Control's `yes` to its report, asked in the panel through the gate (an instrument asks even
+/// where the policy would proceed), and never when `auto`. Gives what to show.
+fn inst_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, slot: station::Slot, words: &[&str], auto: bool) -> String {
+    if words.is_empty() { return String::new(); }
+    if let Some(why) = station::refused(words) {
+        return format!("rsh: {why}");
+    }
+    let mut tag = "";
+    if !policy::auto_ok(ais::class(words)) {
+        if auto {
+            return format!("not run on its own: {} does more than read; r runs it, with Approve?", words.join(" "));
+        }
+        let (d, report) = ais::discretion(words);
+        let mut say = Say::Panel(st, m, slot);
+        say.report(&report);
+        let d = if d == policy::Disposition::Proceed { policy::Disposition::Escalate } else { d };
+        match gate(d, words, &report, &mut say, "controller") {
+            Ok(t) => tag = t,
+            Err(e) => return format!("Not carried out: {e}."),
+        }
+    }
+    let (o, status) = terminal_capture(sh, words);
+    // What Control asked for is logged as the Terminal logs it; a refresh on its own is not.
+    if !auto && sh.ais.agent.is_some() { ais::log("controller", words, tag, &status.to_string()); }
+    if status == 0 { o } else { format!("{o}\n[status {status}]") }
+}
+
+/// A key in instrument panel `i`: Up, Down, PgUp, PgDn, Home and End select a line; a manifest key
+/// runs its action with `{line:N}` from the selected line and shows its output (no refresh on its
+/// own until `r`); `r` refreshes, unless the manifest gives it an action. In the explorer Enter
+/// opens a folder, or a file in Nano, and `u` goes up.
+fn inst_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, i: usize, k: editor::Key) {
+    let slot = station::Slot::Inst((i & 0xff) as u8);
+    let page = (panel_size(st, slot).1 as usize).saturating_sub(1).max(1);
+    let (explorer, action, line, len, sel) = match st.insts.get(i) {
+        Some(x) => {
+            let action = match k {
+                editor::Key::Char(c) => x.m.keys.iter().find(|(d, _)| *d == c).map(|(_, a)| a.clone()),
+                _ => None,
+            };
+            (x.m.name == "explorer", action, x.out.line(x.sel).unwrap_or("").to_string(), x.out.len(), x.sel)
+        }
+        None => return,
+    };
+    let last = len.saturating_sub(1);
+    let moved = match k {
+        editor::Key::Up => Some(sel.saturating_sub(1)),
+        editor::Key::Down => Some(sel.saturating_add(1).min(last)),
+        editor::Key::PgUp => Some(sel.saturating_sub(page)),
+        editor::Key::PgDn => Some(sel.saturating_add(page).min(last)),
+        editor::Key::Home => Some(0),
+        editor::Key::End => Some(last),
+        _ => None,
+    };
+    if let Some(n) = moved {
+        if let Some(x) = st.insts.get_mut(i) { x.sel = n; }
+        return;
+    }
+    if let Some(a) = action {
+        match instrument::fill(&a, &line) {
+            Some(cmd) => {
+                let words: Vec<&str> = cmd.split_whitespace().collect();
+                let o = inst_run(sh, st, m, slot, &words, false);
+                inst_show(st, i, &format!("> {cmd}\n{o}"));
+                if let Some(x) = st.insts.get_mut(i) {
+                    x.sel = 0;
+                    x.due = 0;
+                }
+            }
+            None => st.msg = Some(format!("{}: the selected line lacks that word, or it holds ; | & $ or a backquote", mime::shown(&a))),
+        }
+        return;
+    }
+    match k {
+        editor::Key::Char('r') => inst_refresh(sh, st, m, i, false),
+        editor::Key::Char('u') if explorer => {
+            if let Some(x) = st.insts.get_mut(i) {
+                x.dir = absolute(&join(&x.dir, ".."));
+                x.sel = 0;
+            }
+            inst_refresh(sh, st, m, i, false);
+        }
+        editor::Key::Enter if explorer => explorer_open(sh, st, m, i, &line),
+        _ => {}
+    }
+}
+
+/// Enter in the explorer on `line` of `ls -1`: a folder (`NAME/`) becomes the panel's folder; a file
+/// opens in Nano, unless Nano has unsaved changes.
+fn explorer_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, i: usize, line: &str) {
+    let dir = match st.insts.get(i) { Some(x) => x.dir.clone(), None => return };
+    if line.is_empty() { return; }
+    if let Some(sub) = line.strip_suffix('/') {
+        if let Some(x) = st.insts.get_mut(i) {
+            x.dir = absolute(&join(&dir, sub));
+            x.sel = 0;
+        }
+        inst_refresh(sh, st, m, i, false);
+        return;
+    }
+    let path = absolute(&join(&dir, line));
+    if fs::symlink_metadata(&path).is_err() {
+        st.msg = Some(format!("{} is not a file here", mime::shown(&path)));
+        return;
+    }
+    if st.ed.dirty() {
+        st.msg = Some("Nano has unsaved changes: save them first (Ctrl+S)".to_string());
+        return;
+    }
+    match open_text(&path, "") {
+        Ok((real, text)) => {
+            if let Err(e) = st.layout.open(station::Slot::Nano) {
+                st.msg = Some(e.to_string());
+                return;
+            }
+            st.path = path.clone();
+            st.real = real;
+            st.ed = editor::Editor::new(&text, 1, 1);
+            st.layout.file = path;
+        }
+        Err(e) => st.msg = Some(e),
+    }
+}
+
+/// The Ctrl+P menu's answer: `agent`, `nano`, `terminal` or an instrument's name; an instrument
+/// opens in a new panel to the right, or with `down` under the last column, and fills at once.
+fn station_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, answer: &str) {
+    let mut ws = answer.split_whitespace();
+    let name = match ws.next() { Some(n) => n, None => return };
+    let down = match ws.next() {
+        None | Some("right") => false,
+        Some("down") => true,
+        Some(_) => {
+            st.msg = Some("Open NAME, or NAME down".to_string());
+            return;
+        }
+    };
+    let r = match name {
+        "agent" => {
+            st.layout.focus = station::Slot::Agent;
+            st.layout.max = None;
+            Ok(())
+        }
+        "nano" => st.layout.open(station::Slot::Nano).map_err(|e| e.to_string()),
+        "terminal" => st.layout.open(station::Slot::Terminal).map_err(|e| e.to_string()),
+        _ => match inst_load(name) {
+            Ok(x) => match st.layout.open_inst(name, down) {
+                Ok(_) => {
+                    st.insts.push(x);
+                    let i = st.insts.len().saturating_sub(1);
+                    station_draw(st);
+                    inst_refresh(sh, st, m, i, false);
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) => Err(e),
+        },
+    };
+    if let Err(e) = r { st.msg = Some(e); }
 }
 
 /// The table editor's loop: keys as in `edit_loop`; the console's size is checked before each frame.
@@ -1794,7 +2103,7 @@ fn act(sh: &mut Shell, words: &[&str], say: &mut Say) -> Result<(), String> {
     };
     let (d, report) = ais::discretion(words);
     say.report(&report);
-    let tag = gate(d, words, &report, say)?;
+    let tag = gate(d, words, &report, say, "agent")?;
     let status = match (&staged, say.is_panel()) {
         (Some(st), false) => run_pipe(sh, st),
         (None, false) => run(sh, words),
@@ -1822,33 +2131,33 @@ fn act(sh: &mut Shell, words: &[&str], say: &mut Say) -> Result<(), String> {
 
 /// The discretion gate for one Agent action whose report is already shown: PROCEED passes,
 /// ESCALATE asks Control (y/N at the prompt, yes/no in a station panel), anything else is refused.
-/// Refusals are logged here; the caller logs what it runs under the tag given back.
-fn gate(d: policy::Disposition, words: &[&str], report: &str, say: &mut Say) -> Result<&'static str, String> {
+/// Refusals are logged here, as `actor`'s; the caller logs what it runs under the tag given back.
+fn gate(d: policy::Disposition, words: &[&str], report: &str, say: &mut Say, actor: &str) -> Result<&'static str, String> {
     match d {
         policy::Disposition::Proceed => Ok(d.name()),
         policy::Disposition::Escalate => {
             let yes = match say.approve(&station::report_head(report).join("\n")) {
                 Ok(y) => y,
                 Err(e) => {
-                    ais::log("agent", words, "ESCALATE/unasked", "-");
+                    ais::log(actor, words, "ESCALATE/unasked", "-");
                     return Err(e);
                 }
             };
             if !yes {
-                ais::log("agent", words, "ESCALATE/denied", "-");
+                ais::log(actor, words, "ESCALATE/denied", "-");
                 return Err("denied by Control".to_string());
             }
             // Conditions may have changed while Control was deciding (standdown, a new file): ask again.
             match ais::discretion(words).0 {
                 policy::Disposition::Proceed | policy::Disposition::Escalate => Ok("ESCALATE/approved"),
                 again => {
-                    ais::log("agent", words, &format!("ESCALATE/approved/{}", again.name()), "-");
+                    ais::log(actor, words, &format!("ESCALATE/approved/{}", again.name()), "-");
                     Err(format!("approved, but now {}: not carried out", again.name()))
                 }
             }
         }
         _ => {
-            ais::log("agent", words, d.name(), "-");
+            ais::log(actor, words, d.name(), "-");
             Err(format!("{}: not carried out", d.name()))
         }
     }
@@ -1972,7 +2281,7 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     let (d, report) = ais::discretion(words);
     // A panel shows the report only when it asks or refuses; what proceeds just runs.
     if !say.is_panel() || d != policy::Disposition::Proceed { say.report(&report); }
-    let tag = match gate(d, words, &report, say) {
+    let tag = match gate(d, words, &report, say, "agent") {
         Ok(t) => t,
         Err(e) => {
             say.line("Not carried out.");
@@ -2089,8 +2398,8 @@ impl Talk {
     }
 }
 
-/// Where the Agent's words, reports and questions go: the prompt, or a station panel (the Agent's
-/// or the Terminal's), where `Approve?` is answered by typing in the panel.
+/// Where the Agent's words, reports and questions go: the prompt, or a station panel (the Agent's,
+/// the Terminal's or an instrument's), where `Approve?` is answered by typing in the panel.
 enum Say<'a> { Out, Panel(&'a mut Station, &'a mut Mice, station::Slot) }
 
 impl Say<'_> {
@@ -2108,7 +2417,7 @@ impl Say<'_> {
             Say::Out => for r in rows { println!("{r}"); },
             Say::Panel(st, _, slot) => {
                 for r in rows {
-                    if *slot == station::Slot::Terminal { st.term.push(r); } else { st.agent.push(r); }
+                    scroll_of(st, *slot).push(r);
                 }
                 station_draw(st);
             }
@@ -2154,6 +2463,15 @@ impl Say<'_> {
             Say::Out => Ok(ais::approve()),
             Say::Panel(st, m, slot) => panel_ask(st, m, *slot, "Approve? (yes/no) ", head).map(|a| a.trim() == "yes"),
         }
+    }
+}
+
+/// The scrollback of the panel `slot`: the Terminal's, an instrument's, else the Agent's.
+fn scroll_of<'a>(st: &'a mut Station, slot: station::Slot) -> &'a mut station::Scroll {
+    match slot {
+        station::Slot::Terminal => &mut st.term,
+        station::Slot::Inst(i) if (i as usize) < st.insts.len() => &mut st.insts[i as usize].out,
+        _ => &mut st.agent,
     }
 }
 
@@ -2224,7 +2542,7 @@ fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head:
         return Err(SMALL.to_string());
     }
     let shown = format!("{q}{a}");
-    if slot == station::Slot::Terminal { st.term.push(&shown); } else { st.agent.push(&shown); }
+    scroll_of(st, slot).push(&shown);
     Ok(a)
 }
 
@@ -2300,7 +2618,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("rsh, a shell written in Rattle");
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
             println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
-            println!("station:  station [FILE]  (Agent, Nano and Terminal panels: ^P opens all, ^O focus, ^Q leaves)");
+            println!("station:  station [FILE]  (Agent, Nano, Terminal and instrument panels: ^P opens one, ^O focus, ^W closes, ^Q leaves)");
             println!("system:   uptime mem ps [-a] [--json] health [--json]");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
@@ -2315,6 +2633,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais join A B --on KEY [--left] [--dates dmy|mdy] [--locale dot|comma] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (match two files on one key; --left keeps unmatched A rows; read-only)");
             println!("          ais diff OLD NEW --key KEY [--threshold COL:N%].. [--dates ..] [--locale ..] [--input csv|json|jsonl] [--format table|csv|json|jsonl|md] [--json]  (added, removed, changed per field; exact difference and %, 2 places half-even; read-only)");
             println!("          ais sources | show NAME | add NAME FILE  (versioned source files in /vault/sources; NAME@N or NAME@latest is a FILE for inspect, transform, query, join, diff)");
+            println!("          ais instruments  (the station's instruments: built-in and /vault/instruments/NAME.ais-instrument, with any error)");
             println!("          ais trace VALUE  (where VALUE in a delivered output came from: source row and cells, recipe, steps; read-only)");
             println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");

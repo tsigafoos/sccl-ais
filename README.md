@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 27 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 31 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, station instrument manifests, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 30 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 31 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -94,7 +94,8 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 40 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
-| `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 36 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type). |
+| `src/station.rt`: The station's layout, keys, scrollback and frame | **Proven never to panic**: all 44 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
+| `src/instrument.rt`: Instruments | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
 | `src/join.rt`: `ais join` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh join`. |
 | `src/sources.rt`: `ais sources` names, `NAME@rev` and index lines | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh sources`. |
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
@@ -438,15 +439,15 @@ with `edit --text`. The Agent cannot use it, as with `edit`.
 ## Station
 
 `station [FILE]` opens the Controller's full-screen workspace: the Agent panel on the left, Nano (an editor on
-FILE, else a scratch buffer) top right, and a Terminal bottom right, with a status bar (`ROLE: Controller`, the
-focused panel and the keys). The first run shows only the Agent panel; Ctrl+P opens the others. Screens under
-40x12 show `screen too small`.
+FILE, else a scratch buffer) top right, a Terminal bottom right, and instrument panels (below), with a status bar
+(`ROLE: Controller`, the focused panel and the keys). The first run shows only the Agent panel; Ctrl+P opens the
+others. At most 6 panels are open at once. Screens under 40x12 show `screen too small`.
 
 | Key | Does |
 |---|---|
-| Ctrl+O | focus the next open panel (Agent, Nano, Terminal) |
+| Ctrl+O | focus the next open panel (Agent, Nano, Terminal, the instruments) |
 | Ctrl+W | close the focused panel (the Agent panel stays) |
-| Ctrl+P | open all panels |
+| Ctrl+P | the open menu: it lists `agent nano terminal` and every instrument that loads; type a name and Enter (`NAME down` splits an instrument down instead of right; Esc cancels) |
 | Ctrl+X | maximize the focused panel, or restore |
 | Ctrl+Left / Ctrl+Right | the Agent panel 5% narrower / wider (20% to 80% of the screen) |
 | Ctrl+Up / Ctrl+Down | the border between Nano and the Terminal 5% up / down (20% to 80%) |
@@ -484,9 +485,62 @@ and `ais mail setup` stay refused to the Agent, and so does what the Terminal re
 The question works as in the Terminal (pinned head, no paste can answer it). Errors (AIS not configured, the link down) go into the panel.
 Each line sent is logged in the papertrail as `ais ask` is.
 
-On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one and Nano's file) is written
+### Instruments
+
+Any panel other than Agent, Nano and Terminal is an instrument. AIS has no interpreter, so an instrument is a
+manifest, not code: it names commands rsh already has, and their policy class decides what they may do.
+
+| Instrument | Shows | Refresh | Keys |
+|---|---|---|---|
+| `system` | `mem`, `uptime` (load) and `ais net status` | 5 s | |
+| `explorer` | `ls -1` of the panel's folder (rsh's working folder when opened) | only on `r` | Enter opens a folder, or a file in Nano (not while Nano has unsaved changes); `u` goes up |
+| `data` | `ais sources` | only on `r` | `o`: `ais sources show NAME` of the selected line |
+| `mail` | `ais mail` | 60 s | `o`: `ais mail read N` of the selected line |
+| `events` | `ais papertrail --last 20` and `ais receipts --last 5` | 10 s | |
+| `assignments` | `ais mission list` | only on `r` | |
+
+Up, Down, PgUp, PgDn, Home and End select a line (marked `>`); `r` refreshes (unless the manifest gives `r` an
+action). A key's output replaces the panel's until `r`, and the panel stops refreshing on its own until then.
+Each command runs as the Terminal runs one (the same refusals, stdin /dev/null, at most 2 MiB written to a file,
+1 MiB shown). Output is masked like mail (control and invisible characters show as `?`) and wrapped, and each
+panel keeps its last 2,000 lines and 1 MiB. A command above Observe (one that does more than read) never runs without
+Control's yes: its approval report goes into the panel and `Approve? (yes/no)` is asked there, as in the Agent
+panel, even where the autonomy setting would let it proceed. Refreshing on its own runs only Observe commands
+(it never asks). Commands Control runs from an instrument are logged in the papertrail as actor `controller`;
+refreshes on their own are not.
+
+Your own instruments go in `/vault/instruments/NAME.ais-instrument`, one manifest each:
+
+```
+name: inbox
+version: 1
+title: Mail
+about: Newest mail in INBOX
+run: ais mail
+refresh: 60
+key r: ais mail
+key o: ais mail read {line:1}
+```
+
+`run` fills the panel (several `run` lines show one after the other); `refresh` is seconds (0: only on `r`;
+2 to 86400; 30 when left out); `key X: COMMAND` runs COMMAND on the key X, with `{line:N}` replaced by the Nth
+word of the selected line (not run if that word is missing or holds `;` `|` `&` `$` or a backquote). Manifests
+are untrusted text and are parsed strictly: at most 16 KiB and 8 commands, no control characters, `name` of
+`a-z`, `0-9` and `-` (1 to 32) matching the file name and not a built-in's, `version: 1`, no shell syntax
+(`;` `|` `&` `$` backquote) in commands, and an unknown key is an error naming the line. A symlink is not read,
+and at most 64 files are. A manifest that refreshes a command above Observe on its own is refused at load.
+`ais instruments` lists every instrument with where it is from (`built-in` or `vault`) and its title, or the
+error that keeps it from loading. `src/instrument.rt` (the parser and `{line:N}`) is proven never to panic:
+`boot/prove.sh instrument`.
+
+### The saved layout
+
+On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one, Nano's file and the open
+instruments, in order, each split right or down) is written
 to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens the layout
-with an empty scratch buffer in Nano; `station FILE` opens FILE in Nano. Bad values in the file fall back to the defaults.
+with an empty scratch buffer in Nano; `station FILE` opens FILE in Nano. Bad values in the file fall back to the
+defaults. Instruments reopen and fill at once, running only their Observe commands; one that is gone or no
+longer loads is not opened (the status bar says why). The explorer reopens in rsh's working folder.
 
 On the console, rsh binds Ctrl+arrows to xterm's `ESC[1;5A..D` (with Ctrl+Shift+C/V); elsewhere in rsh they
 move like plain arrows. The Agent cannot open the station (`ais act station` is refused: it cannot type).
@@ -504,7 +558,8 @@ On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `
 `ais status` prints the readiness report; `ais reset` asks for the code and reruns the wizard.
 
 Agent commands (v2): `ais orient`, `whoami`, `controller`, `sphere`, `standing-orders`, `clearance`,
-`quartermaster`, `skills`, `mission new|status|list|resume|abort`, `debrief`, `papertrail`.
+`quartermaster`, `skills`, `mission new|status|list|resume|abort`, `debrief`, `papertrail`, `instruments`
+(the station's instruments; see Station). `ais mission`, `mission status` and `mission list` only read (Observe).
 `ais discretion CMD..` shows what the gate would decide; `ais act CMD..` runs CMD as the Agent through
 it (PROCEED runs, ESCALATE asks y/N, REQUISITION / INVESTIGATE / STAND DOWN refuse). `ais standdown`
 stops all Agent actions until `ais resume-ops` (access code). `remember`/`recall`/`forget` persist in /vault.

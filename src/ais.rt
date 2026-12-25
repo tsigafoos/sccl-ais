@@ -31,6 +31,7 @@ use crate::dhcp;
 use crate::wifi;
 use crate::tailscale;
 use crate::policy::{self, Disposition};
+use crate::instrument;
 use crate::report::{self, VaultFacts};
 use crate::trail::{self, Entry};
 use crate::zones;
@@ -532,6 +533,88 @@ fn installed(name: &str) -> bool {
 
 fn exists(path: &str) -> bool {
     fs::metadata(path).is_ok()
+}
+
+/// The policy class of `words` here and now.
+pub fn class(words: &[&str]) -> policy::Class {
+    policy::classify(words, exists, installed)
+}
+
+/// The most files `instruments` reads from /vault/instruments.
+const MAX_INSTRUMENT_FILES: usize = 64;
+
+/// Every instrument: the built-ins, then the vault's `/vault/instruments/NAME.ais-instrument` (by
+/// name, at most MAX_INSTRUMENT_FILES), each with where it is from (`built-in` or `vault`) and its
+/// manifest, or why it can't be used: unreadable, a parse error, a name unlike its file's or a
+/// built-in's, or auto-refresh of a command above Observe.
+pub fn instruments() -> Vec<(String, &'static str, Result<instrument::Manifest, String>)> {
+    let mut out = Vec::new();
+    for (name, text) in instrument::BUILTIN {
+        out.push((name.to_string(), "built-in", instrument::parse(text).and_then(checked)));
+    }
+    let dir = format!("{}/instruments", vault::ROOT);
+    let mut files: Vec<String> = match fs::read_dir(&dir) {
+        Ok(rd) => rd.filter_map(|d| d.ok()).map(|d| d.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".ais-instrument")).collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    files.truncate(MAX_INSTRUMENT_FILES);
+    for file in files {
+        let stem = file.strip_suffix(".ais-instrument").unwrap_or("").to_string();
+        let r = instrument_text(&format!("{dir}/{file}")).and_then(|t| instrument::parse(&t)).and_then(|m| {
+            if m.name != stem {
+                Err(format!("its name is {}, but the file is {stem}.ais-instrument", m.name))
+            } else if instrument::BUILTIN.iter().any(|(b, _)| *b == m.name) {
+                Err(format!("{stem} is a built-in instrument's name"))
+            } else {
+                checked(m)
+            }
+        });
+        out.push((mime::shown(&stem), "vault", r));
+    }
+    out
+}
+
+/// A vault manifest's text: a regular file (not a symlink, which could point at a secret whose
+/// first words a parse error would show) of at most instrument::MAX_TEXT bytes of UTF-8.
+fn instrument_text(path: &str) -> Result<String, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err("not a regular file (a symlink is not read)".to_string()),
+        Err(e) => return Err(format!("{e}")),
+    }
+    let mut bytes = Vec::new();
+    let f = fs::File::open(path).map_err(|e| format!("{e}"))?;
+    io::Read::read_to_end(&mut io::Read::take(f, instrument::MAX_TEXT as u64 + 1), &mut bytes).map_err(|e| format!("{e}"))?;
+    if bytes.len() > instrument::MAX_TEXT {
+        return Err("over 16 KiB".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())
+}
+
+/// `m`, unless it auto-refreshes a command above Observe: refused at load.
+fn checked(m: instrument::Manifest) -> Result<instrument::Manifest, String> {
+    if m.refresh > 0 {
+        for r in m.run.iter() {
+            let words: Vec<&str> = r.split_whitespace().collect();
+            if !policy::auto_ok(class(&words)) {
+                return Err(format!("refresh: `{r}` does more than read (above Observe); only Observe commands refresh on their own (refresh: 0 runs it on r, with Approve?)"));
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// `ais instruments`: every instrument, where it is from, and its title or why it can't be used.
+fn instruments_cmd() {
+    for (name, from, r) in instruments() {
+        match r {
+            Ok(m) if m.about.is_empty() => println!("{name:<16} {from:<9} {}", mime::shown(&m.title)),
+            Ok(m) => println!("{name:<16} {from:<9} {}: {}", mime::shown(&m.title), mime::shown(&m.about)),
+            Err(e) => println!("{name:<16} {from:<9} error: {}", mime::shown(&e)),
+        }
+    }
+    println!("(open one in the station with Ctrl+P; yours go in /vault/instruments/NAME.ais-instrument)");
 }
 
 /// The disposition for the Agent running `words`, and the report to show.
@@ -1762,7 +1845,7 @@ fn mail_setup(args: &[&str]) -> Result<(), String> {
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "trace", "papertrail",
-    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset"];
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");
@@ -1798,6 +1881,7 @@ pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal
         "join" => eprint!("{}", join_cmd(args, None)?),
         "diff" => eprint!("{}", diff_cmd(args, None)?),
         "sources" => sources_cmd(args, journal)?,
+        "instruments" => instruments_cmd(),
         "trace" => match (args.len(), args.get(1).copied()) {
             (2, Some(v)) => print!("{}", lineage_io::trace(vault::ROOT, v)?),
             _ => return Err("usage: ais trace VALUE".to_string()),
