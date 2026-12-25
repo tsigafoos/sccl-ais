@@ -634,7 +634,8 @@ Escalation: Always confirm destructive actions (destructive)
 
 `ais orders edit` asks screen 09 of the first-boot wizard (Standing Orders) again at the console, then rewrites
 `autonomy`, `tone` and `escalation` in ais.conf and regenerates `/vault/orders.md`. Both writes are journaled:
-`undo` puts them back. Only the Controller changes them: the Agent's `ais orders edit` is Unknown (INVESTIGATE),
+`undo` puts them back. For ais.conf only those three keys are journaled: undo puts back their old values in
+ais.conf as it is then, so a standdown, role, model or link setting made since stays as it is. Only the Controller changes them: the Agent's `ais orders edit` is Unknown (INVESTIGATE),
 and the station's Terminal refuses it (it asks at the console).
 
 ## TUI (aisui)
@@ -644,10 +645,12 @@ station drawn in pixels instead of text. It is the same program (`/bin/aisui` li
 in its own session on tty1, so a crash in it cannot take PID 1 down. PID 1's own prompt moves to tty2 (on a serial
 console it stays where it is). A small middle process waits for aisui and ends with its status, so aisui is
 collected the moment it ends even while PID 1 is busy (a dead aisui left uncollected would keep the kernel waiting
-for it to allow a console switch).
+for it to allow a console switch); it then puts tty1 back to text mode, so the screen is never left frozen on
+aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is killed if the middle is
+(`PR_SET_PDEATHSIG`), so PID 1 never starts a second aisui beside a running one.
 
 - **Keys:** as in the station (Ctrl+P open, Ctrl+O focus, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
-  "Leave the UI? (y/n)"; y ends aisui and shows tty2. Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
+  "Leave the UI? (y/n)"; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
   (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C
   and Ctrl+\ stop the command the Terminal panel runs, never aisui (it ignores both; programs it starts get them).
   `sleep N` (`/bin/sleep`, rsh again run as a program) is there to try it. The mouse does nothing while tty1 is
@@ -668,14 +671,16 @@ for it to allow a console switch).
   clock, its own mouse pointer, and on first run (the Agent has said nothing yet) a large AIS with "Your station is
   ready." and "What would you like to accomplish?".
 - **Themes:** `teal` (default), `amber`, `mono`. `ais theme` shows the theme in use; `ais theme NAME` sets `theme=NAME`
-  in ais.conf, journaled (`undo` puts the old one back). It is Control's: the Agent may only look, and a station
+  in ais.conf, journaled (`undo` puts back the old theme, and only the theme key). It is Control's: the Agent may only look, and a station
   panel refuses it. `/vault/theme.conf` (`key=#rrggbb` lines for `bg panel title title_text text dim accent warn
   approve`, every key once, at most 4 KiB, a regular file) overrides the built-ins when it parses; otherwise the
   built-in is used and `ais theme` shows the error. theme.conf is Control's: as with ais.conf, any Agent action
-  naming it (however spelt) is refused, `write`, `cp`, `mv` and `--out` included, and so is an Agent `undo` that
-  would touch it; Control still writes it with `edit`. So no theme can hide text,
+  naming it (however spelt) is refused, `write`, `cp`, `mv` and `--out` included (also a `cp` or `mv` into
+  `/vault`, by where it lands), and so is an Agent `undo` that would touch it; Control still writes it with `edit`. So no theme can hide text,
   `text`, `approve` and `title_text` must each differ in brightness (Rec. 601 luma, 0 to 255) from `bg`, `panel`
-  and `title` by at least 64; the built-ins pass the same rule. aisui picks up a change within a quarter second.
+  and `title` by at least 64, and so must `bg` from `accent` (the focused title); the built-ins pass the same rule.
+  theme.conf is checked as a regular file before it is opened (no-follow, non-blocking, so a FIFO cannot hang
+  aisui) and again on the opened file. aisui picks up a change within a quarter second.
 - **Mouse:** a drag selects text in one panel, Ctrl+Shift+C copies it to aisui's own clipboard, Ctrl+Shift+V or a
   two-finger click pastes it into the focused input (Nano, the Agent's or the Terminal's line). A click focuses the
   panel under it. Paste is blocked while a question is open, so it never answers `Approve?`.
@@ -690,7 +695,8 @@ for it to allow a console switch).
 - **VT:** tty1 is in `KD_GRAPHICS` so the kernel console stops drawing there. The kernel ignores Ctrl+Alt+Fn on a
   graphics console in its automatic mode, so aisui puts tty1 in `VT_PROCESS` mode and agrees to every switch: at
   once, or, if the kernel asks during a copy to the screen, as soon as that copy ends (on its own copy of tty1, not
-  fd 0, which is /dev/null while the Terminal runs a command).
+  fd 0, which is /dev/null while the Terminal runs a command). Once it has agreed, no copy to the screen starts
+  until tty1 is back in front.
   On exit it puts back `KD_TEXT` and automatic switching.
 - **Tested** in QEMU (q35, OVMF, bochs-drm at 1280x800): first-run screen, Terminal panel, Ctrl+Alt+F2 and back,
   `kill` from tty2 restarts it, the third crash in 60 s leaves it down, Ctrl+Q then y (tty2 comes to the front),
