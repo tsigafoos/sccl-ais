@@ -777,7 +777,7 @@ const ROLE_CONTROL: &str = "the Agent's role is changed at the prompt only: leav
 /// `ais net join`, `ais net tailscale up` (a sign-in link, then up to 10 minutes of waiting),
 /// `ais secret add`, `ais mail setup` and `ais mail send` without `--body` (it asks for the subject
 /// and opens the editor), `ais orders edit` (screen 09 again), and `ais role use|clear` (the Agent's
-/// role is Control's, at the prompt).
+/// role is Control's, at the prompt), and `ui` (PID 1 starts aisui, at its own prompt).
 /// `ais act` runs: its `Approve?` is asked in the panel.
 #[never_panics]
 pub fn refused(words: &[&str]) -> Option<&'static str> {
@@ -800,6 +800,7 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
         ("station", _) => Some("this is the station"),
         ("ais", "ask") => Some("ais ask runs in the Agent panel (Ctrl+O to focus it)"),
         ("exit", _) => Some("leave the station with Ctrl+Q first"),
+        ("ui", _) => Some("ui starts aisui from the plain prompt (PID 1's console, Ctrl+Alt+F2)"),
         _ => None,
     }
 }

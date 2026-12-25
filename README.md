@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 33 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 37 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 33 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 37 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -72,7 +72,8 @@ rsh:/# exit
 |---|---|
 | Files | `hello` `echo` `ls [-1 \| -c N \| --json] [dir]` (columns fit the screen) `find [dir] [-name GLOB] [-type f\|d\|l] [--json]` `cd [dir]` `pwd` `mkdir` `touch` `cp` `mv` |
 | Changes | `mkdir` `touch` `cp` `mv` `write PATH TEXT` and `edit FILE` (below) are journaled; `plan CMD` dry-runs one, `undo` reverts the last, `undo --list` shows the journal. With the vault set up the journal and backups are in /vault/.undo and survive a reboot (else /tmp/.rsh-undo, until power off); only the last 50 commands are kept, older backups are deleted. The undo store counts as a secret however its path is spelt (`.`, `..`, relative, symlinks): `cat` refuses it and no Agent action may name it. The Agent's `undo` is refused when the newest entry touches a secret, and its `undo --list` when any entry does. Journaled paths must be absolute with no `..`, and backups must be numbered files in the store, or the line is skipped |
-| System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) |
+| System | `uptime` `mem` `ps [-a] [--json]` `health [--json]` (read from /proc and statfs) `kill [-9] PID` |
+| Screen | `ui [off]` starts aisui, the station in pixels (below); `ais theme [NAME]` |
 | For agents | `schema [CMD]`: each builtin's usage, output shape and effects as JSON |
 | Memory | `remember KEY VALUE..`, `recall [KEY] [--json]`, `forget KEY` (until power off) |
 | History | `why [PATH] [--json]`: which rsh command created or changed a path, and when (UTC) |
@@ -103,7 +104,11 @@ rsh:/# exit
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
+| `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
+| `src/theme.rt`: aisui's colours: built-in themes and theme.conf | **Proven never to panic**: all 5 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
+| `src/ui.rt`: aisui's compositor: the station's panels as pixels | **Proven never to panic**: all 13 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf and theme). |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -124,8 +129,8 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (30 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 40 C imports | **Axioms.** The verdict prints them as assumptions. |
-| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| `src/sys.rt`: 51 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
@@ -631,6 +636,45 @@ Escalation: Always confirm destructive actions (destructive)
 `autonomy`, `tone` and `escalation` in ais.conf and regenerates `/vault/orders.md`. Both writes are journaled:
 `undo` puts them back. Only the Controller changes them: the Agent's `ais orders edit` is Unknown (INVESTIGATE),
 and the station's Terminal refuses it (it asks at the console).
+
+## TUI (aisui)
+
+With a framebuffer (`/dev/fb0`; the AIS kernel has `CONFIG_FB_DEVICE`), PID 1 starts **aisui** after boot: the
+station drawn in pixels instead of text. It is the same program (`/bin/aisui` links to it), started as `aisui --ui`
+in its own session on tty1, so a crash in it cannot take PID 1 down. PID 1's own prompt moves to tty2.
+
+- **Keys:** as in the station (Ctrl+P open, Ctrl+O focus, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
+  "Leave the UI? (y/n)"; y ends aisui and shows tty2. Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
+  (aisui repaints within a quarter second).
+- **Supervision:** PID 1 restarts aisui after a crash (a signal or a non-zero status) unless that is the third in
+  60 s; after Ctrl+Q, or the third crash, it prints `aisui stopped (status N); type ui to start it` on tty2.
+  `ui` starts it again; `ui off` stops it starting at boot (`ui` turns that back on). `ui` is the Controller's: the
+  Agent's `ui` is Unknown to the gate, and a station panel refuses it.
+- **Look:** Terminus 4.49.1 bitmap fonts (`fonts/`, OFL, checksums in `fonts/README`) at 16, 24 or 32 px
+  (`font_size` in ais.conf, default 24; a smaller one when the screen would have under 80 columns). Panels with a
+  one-pixel border and a title bar (the focused one in `accent`), approval rows in `approve`, a status bar with the
+  clock, its own mouse pointer, and on first run (the Agent has said nothing yet) a large AIS with "Your station is
+  ready." and "What would you like to accomplish?".
+- **Themes:** `teal` (default), `amber`, `mono`. `ais theme` shows the theme in use; `ais theme NAME` sets `theme=NAME`
+  in ais.conf (Control's; the Agent may only look). `/vault/theme.conf` (`key=#rrggbb` lines for `bg panel title
+  title_text text dim accent warn approve`, every key once, at most 4 KiB) overrides the built-ins when it parses;
+  otherwise the built-in is used and `ais theme` shows the error. aisui picks up a change within a quarter second.
+- **Mouse:** a drag selects text in one panel, Ctrl+Shift+C copies it to aisui's own clipboard, Ctrl+Shift+V or a
+  two-finger click pastes it into the focused input (Nano, the Agent's or the Terminal's line). A click focuses the
+  panel under it. Paste is blocked while a question is open, so it never answers `Approve?`.
+- **Drawing:** one back buffer in RAM (screen width x height x 4 bytes, about 20 MB on the Surface); a change of
+  the station repaints it and copies the whole screen; a pointer move copies only the pointer's two rectangles.
+  `src/psf.rt`, `src/fb.rt`, `src/theme.rt` and `src/ui.rt` are proven never to panic; mapping the framebuffer and
+  the VT ioctls are trusted C.
+- **VT:** tty1 is in `KD_GRAPHICS` so the kernel console stops drawing there. The kernel ignores Ctrl+Alt+Fn on a
+  graphics console in its automatic mode, so aisui puts tty1 in `VT_PROCESS` mode and agrees to every switch at once.
+  On exit it puts back `KD_TEXT` and automatic switching.
+- **Tested** in QEMU (q35, OVMF, bochs-drm at 1280x800): first-run screen, Terminal panel, Ctrl+Alt+F2 and back,
+  `kill` from tty2 restarts it, the third crash in 60 s leaves it down, Ctrl+Q then y, `ui`. **Not yet tested on the
+  Surface**, nor with a vault (themes from ais.conf, font_size), nor mouse selection and paste.
+- **Not yet:** the Terminal window is still the station's line-at-a-time Terminal panel, not a terminal emulator;
+  the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
+  does; no `ONLINE` title status.
 
 ## AIS (Agent in Shell)
 
