@@ -145,6 +145,8 @@ fn mail_classes() {
     assert_eq!(classify(&["ais", "mail", "save", "3", "1", "x.pdf"], no, no), Class::Reversible);
     assert_eq!(classify(&["ais", "mail", "save", "3", "1", "x.pdf", "--replace"], yes, no), Class::Overwrite);
     assert_eq!(classify(&["ais", "mail", "save", "3"], no, no), Class::Unknown);
+    assert_eq!(classify(&["ais", "mail", "save", "3", "1"], no, no), Class::Reversible);
+    assert_eq!(classify(&["ais", "mail", "save", "3", "1", "--replace"], no, no), Class::Overwrite);
     assert_eq!(classify(&["ais", "mail", "setup"], no, no), Class::Unknown);
 }
 

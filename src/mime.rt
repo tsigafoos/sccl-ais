@@ -525,6 +525,19 @@ pub fn shown(s: &str) -> String {
     s.chars().map(|c| if hidden(c) { '?' } else { c }).collect()
 }
 
+/// A safe file name for attachment `k` from the sender's `name`: the last path part only, no
+/// hidden characters, at most 200 characters; `attachment-K` when nothing usable is left.
+#[never_panics]
+pub fn file_name(name: &str, k: usize) -> String {
+    let last = name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or_default();
+    let clean: String = last.chars().filter(|c| !hidden(*c)).take(200).collect();
+    let clean = clean.trim().to_string();
+    if clean.is_empty() || clean.starts_with('.') {
+        return format!("attachment-{k}");
+    }
+    clean
+}
+
 /// At most `n` characters of `s`.
 #[never_panics]
 fn cut(s: &str, n: usize) -> String {

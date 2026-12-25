@@ -292,3 +292,16 @@ fn hidden_characters_are_masked() {
     assert_eq!(wrap("x\u{202E}y", 80), "x?y");
     assert_eq!(shown("café — ok"), "café — ok");
 }
+
+#[test]
+fn file_name_is_safe() {
+    assert_eq!(file_name("AIS_TUI.pdf", 1), "AIS_TUI.pdf");
+    assert_eq!(file_name("../../vault/ais.conf", 2), "ais.conf");
+    assert_eq!(file_name("C:\\x\\evil.exe", 1), "evil.exe");
+    assert_eq!(file_name("a\u{1b}[2Jb\u{202E}.txt", 1), "a[2Jb.txt");
+    assert_eq!(file_name("", 3), "attachment-3");
+    assert_eq!(file_name("..", 1), "attachment-1");
+    assert_eq!(file_name(".bashrc", 1), "attachment-1");
+    assert_eq!(file_name("dir/", 4), "attachment-4");
+    assert_eq!(file_name(&"x".repeat(300), 1).len(), 200);
+}

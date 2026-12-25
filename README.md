@@ -117,7 +117,7 @@ rsh:/# exit
 | `src/tls12.rt`: TLS 1.2 client (RFC 5246, ECDHE with AES-GCM or ChaCha20-Poly1305, extended master secret required) | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Tested against PRF vectors, a synthetic server (every refusal with its alert), live OpenSSL (all six suites) and a recorded trace. |
 | `src/tls.rt`: TLS session adapter between `net.rt` and `tls13.rt`/`tls12.rt` | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tls tls12 tls13 x509 p256 rsa bignum sha2 aesgcm chacha x25519`. Recorded TLS 1.3 session replayed through it; picks TLS 1.3 or 1.2 from the ServerHello; clock floor, host and randomness checks; a streaming mode for mail (several writes on one session). |
 | `src/x509.rt`: X.509 certificate parsing and TLS chain verification (RFC 5280) | **Proven never to panic**: all 35 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh x509 p256 rsa bignum sha2`. Tested against Python `cryptography`'s verifier on a generated PKI and on the real chains of the four providers. No revocation checking. |
-| `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
+| `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 29 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (29 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
@@ -242,7 +242,7 @@ one that sends anything between its STARTTLS answer and the TLS handshake. Certi
 - `ais mail read N` shows From, To, Date and Subject, the text (the text/plain part, else the HTML with its tags
   removed), wrapped to the screen, then `attachments:` lines `K  NAME  SIZE  TYPE`. A message over 16 MiB is refused.
   Only the first 256 KiB of the text is shown, with a line saying how much more there is.
-- `ais mail save N K PATH [--replace]` writes attachment K like `write` (journaled: `undo` reverts it), never onto
+- `ais mail save N K [PATH] [--replace]` writes attachment K like `write` (journaled: `undo` reverts it), never onto
   a secret path.
 - `ais mail send TO` asks `Subject:`, opens the editor for the body (^S done, ^Q cancels, asking first once something is typed; an empty body is not
   sent), shows the message and asks `Send? (yes/no)`. It goes out as plain UTF-8 text (quoted-printable), and a
