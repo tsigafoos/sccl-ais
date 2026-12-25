@@ -844,9 +844,15 @@ enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy }
 const COPY_KEY: &[u8] = b"\x1b[27;6;99~";
 
 /// The next editor event. A lone ESC waits 50 ms for the rest of a sequence, then is Esc.
+/// In aisui a quiet 250 ms gives Pointer, which every caller answers by drawing again: so a
+/// question asked in a panel is painted again after Ctrl+Alt+F1, and the clock moves.
 fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
     loop {
-        if let Some(e) = wait_ev(m, pend, false) { return e; }
+        match wait_ev(m, pend, false) {
+            Some(e) => return e,
+            None if m.ui => return Ev::Pointer,
+            None => {}
+        }
     }
 }
 
@@ -1066,7 +1072,10 @@ struct Station {
 }
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
-const TERM_OUT: &str = "/tmp/.ais-station.out";
+/// The Terminal's capture file: one per process (aisui and a plain station may both run).
+fn term_out() -> String {
+    format!("/tmp/.ais-station.{}.out", std::process::id())
+}
 
 /// The most an input line holds (a paste included).
 const INPUT_MAX: usize = 64 * 1024;
@@ -1187,12 +1196,14 @@ struct Ui {
     font: psf::Font,
     theme: theme::Theme,
     stamp: (Option<SystemTime>, Option<SystemTime>),
-    last: Option<(Panels, String, String, Option<(u16, u16)>, Option<(u16, u16, u16, u16)>, bool)>,
+    last: Option<(Panels, String, String, Option<(u16, u16)>, Option<(u16, u16, u16, u16)>, bool, Option<(u16, u16)>)>,
     ptr: Option<(i32, i32, Vec<u32>)>,
     sel: Option<(u16, u16, u16, u16)>,
     clip: String,
     /// The user answered y to "Leave the UI?".
     left: bool,
+    /// ais.conf's timezone, read again when ais.conf changes (with the theme).
+    tz: String,
 }
 
 /// When ais.conf and theme.conf last changed (a change reloads the theme).
@@ -1201,15 +1212,22 @@ fn theme_stamp() -> (Option<SystemTime>, Option<SystemTime>) {
     (t(vault::CONF), t(ais::THEME_FILE))
 }
 
-/// Maps the framebuffer and loads the font (ais.conf font_size 16, 24 or 32, default 24; the next
-/// smaller one while the screen would have under 80 columns) and the theme.
+/// Maps the framebuffer and loads the font (ais.conf font_size 16, 24 or 32; by default 32 on a
+/// screen over 2000 pixels wide, else 24; the next smaller one while the screen would have under
+/// 80 columns) and the theme.
 fn ui_open() -> Result<Ui, String> {
     let (w, h) = sys::fb_open().map_err(|e| match e {
         -95 => "aisui: /dev/fb0 is not 32 bits per pixel".to_string(),
         e => format!("aisui: /dev/fb0: error {e}"),
     })?;
     let want = vault::read_conf().and_then(|c| c.get("font_size").cloned()).unwrap_or_default();
-    let sizes: &[u32] = match want.as_str() { "16" => &[16], "32" => &[32, 24, 16], _ => &[24, 16] };
+    let sizes: &[u32] = match want.as_str() {
+        "16" => &[16],
+        "24" => &[24, 16],
+        "32" => &[32, 24, 16],
+        _ if w > 2000 => &[32, 24, 16],
+        _ => &[24, 16],
+    };
     let mut font = None;
     let mut why = String::from("no font");
     for &px in sizes {
@@ -1225,21 +1243,25 @@ fn ui_open() -> Result<Ui, String> {
     }
     let font = font.ok_or(why)?;
     let (theme, _, _) = ais::ui_theme();
-    Ok(Ui { canvas: fb::Canvas::new(w, h, theme.bg), font, theme, stamp: theme_stamp(), last: None, ptr: None, sel: None, clip: String::new(), left: false })
+    Ok(Ui { canvas: fb::Canvas::new(w, h, theme.bg), font, theme, stamp: theme_stamp(), last: None, ptr: None, sel: None, clip: String::new(), left: false, tz: ui_tz() })
 }
 
-/// The local time as HH:MM (ais.conf's timezone).
-fn ui_clock() -> String {
-    let tz = vault::read_conf().and_then(|c| c.get("timezone").cloned()).unwrap_or_default();
+/// ais.conf's timezone ("" without one).
+fn ui_tz() -> String {
+    vault::read_conf().and_then(|c| c.get("timezone").cloned()).unwrap_or_default()
+}
+
+/// The local time as HH:MM in `tz`.
+fn ui_clock(tz: &str) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-    let local = now + zones::offset_minutes(&tz, now) * 60;
+    let local = now + zones::offset_minutes(tz, now) * 60;
     let mins = local.rem_euclid(86_400) / 60;
     format!("{:02}:{:02}", mins / 60, mins % 60)
 }
 
 /// Paints the station when it changed, moves the pointer, and copies the damage to the screen; only
 /// while tty1 is in front (after Ctrl+Alt+F1 everything is painted again).
-fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool) {
+fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool, ask: Option<(u16, u16)>) {
     let Some(u) = st.ui.as_mut() else { return };
     if sys::vt_active() != 1 {
         u.last = None;
@@ -1249,15 +1271,35 @@ fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: O
     if theme_stamp() != u.stamp {
         u.stamp = theme_stamp();
         u.theme = ais::ui_theme().0;
+        u.tz = ui_tz();
         u.last = None;
     }
     let (w, h) = (u.canvas.w, u.canvas.h);
     let mut dmg = fb::Damage::new(w, h);
-    let scene = (panels, status, ui_clock(), cursor, u.sel, first);
+    let scene = (panels, status, ui_clock(&u.tz), cursor, u.sel, first, ask);
     if u.last.as_ref() != Some(&scene) {
-        ui::paint(&mut u.canvas, &u.font, &u.theme, &ui::Scene { panels: &scene.0, status: &scene.1, clock: &scene.2, cursor, sel: u.sel, first_run: first });
-        u.ptr = None;
-        dmg.all();
+        // Take the pointer off first: rows painted under it would leave its saved pixels stale.
+        if let Some((px, py, under)) = u.ptr.take() {
+            let r = fb::Canvas::pointer_rect(px, py);
+            u.canvas.restore(r, &under);
+            dmg.add(r);
+        }
+        let new = ui::Scene { panels: &scene.0, status: &scene.1, clock: &scene.2, cursor, sel: u.sel, first_run: first, ask };
+        // Only the changed rows when the layout is the same (ui::repaint); otherwise all of it.
+        let rows = match &u.last {
+            Some(o) => {
+                let old = ui::Scene { panels: &o.0, status: &o.1, clock: &o.2, cursor: o.3, sel: o.4, first_run: o.5, ask: o.6 };
+                ui::repaint(&mut u.canvas, &u.font, &u.theme, &new, &old)
+            }
+            None => None,
+        };
+        match rows {
+            Some(rows) => for r in rows { dmg.add(r); },
+            None => {
+                ui::paint(&mut u.canvas, &u.font, &u.theme, &new);
+                dmg.all();
+            }
+        }
         u.last = Some(scene);
     }
     if !m.fds.is_empty() {
@@ -1334,12 +1376,19 @@ fn ui_paste(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     }
 }
 
+/// aisui's status when it cannot start on this machine (no 32-bit framebuffer, no font): PID 1
+/// does not try again, and brings its own prompt (tty2) to the front.
+const UI_CANNOT: i32 = 3;
+
 /// `rsh --ui`: aisui. The station on the framebuffer of tty1 (KD_GRAPHICS), until Ctrl+Q and y
-/// (status 0: PID 1 leaves it stopped). Any other end is a non-zero status, which PID 1 restarts.
+/// (status 0: PID 1 leaves it stopped, tty2 comes to the front). UI_CANNOT when it cannot start;
+/// any other end is another non-zero status, which PID 1 restarts.
 fn aisui() -> i32 {
+    // Ctrl+C and Ctrl+\ are for the command the Terminal runs (it leads tty1's foreground group).
+    sys::ui_signals();
     let mut u = match ui_open() {
         Ok(u) => u,
-        Err(e) => { eprintln!("{e}"); return 2; }
+        Err(e) => { eprintln!("{e}"); return UI_CANNOT; }
     };
     let conf = vault::read_conf().unwrap_or_default();
     let mut sh = Shell {
@@ -1350,21 +1399,25 @@ fn aisui() -> i32 {
         notes: BTreeMap::new(),
         watches: Vec::new(),
         next_watch: 0,
-        sup: Sup { crashes: Vec::new(), on_tty2: false },
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
     };
     u.sel = None;
     sys::vt_graphics(true);
     let r = station_run(&mut sh, &[], Some(u));
     sys::vt_graphics(false);
     match r {
-        Ok(()) => 0,
+        Ok(()) => {
+            // Left on purpose: show PID 1's prompt now, not the empty text console of tty1.
+            sys::vt_activate(2);
+            0
+        }
         Err(e) => { eprintln!("{e}"); 1 }
     }
 }
 
-/// PID 1's watch over aisui: crash times (unix seconds) in the last minute, and whether PID 1's prompt
-/// has moved to tty2.
-struct Sup { crashes: Vec<u64>, on_tty2: bool }
+/// PID 1's watch over aisui: crash times (unix seconds) in the last minute, whether PID 1's prompt
+/// has moved to tty2, and whether it stays where it is (a serial console: not a VT).
+struct Sup { crashes: Vec<u64>, on_tty2: bool, serial: bool }
 
 /// Whether PID 1 starts aisui at boot: a framebuffer, and ais.conf `ui` not `off`.
 fn ui_wanted() -> bool {
@@ -1380,11 +1433,17 @@ fn ui_start(sup: &mut Sup) -> Result<(), String> {
         sys::vt_activate(1);
         return Ok(());
     }
-    if !sup.on_tty2 {
-        let r = sys::console_to(2);
-        if r < 0 { return Err(format!("could not move to tty2 (error {r})")); }
-        sup.on_tty2 = true;
-        println!("rsh: PID 1's console on tty2. aisui is on tty1 (Ctrl+Alt+F1).");
+    if !sup.on_tty2 && !sup.serial {
+        if sys::stdin_vt() {
+            let r = sys::console_to(2);
+            if r < 0 { return Err(format!("could not move to tty2 (error {r})")); }
+            sup.on_tty2 = true;
+            println!("rsh: PID 1's console on tty2. aisui is on tty1 (Ctrl+Alt+F1).");
+        } else {
+            // A serial console: PID 1's prompt stays on it; aisui still takes tty1.
+            sup.serial = true;
+            println!("rsh: PID 1's console stays here (not a VT). aisui is on tty1.");
+        }
     }
     let pid = sys::ui_spawn();
     if pid < 0 { return Err(format!("aisui did not start (error {pid})")); }
@@ -1392,23 +1451,30 @@ fn ui_start(sup: &mut Sup) -> Result<(), String> {
     Ok(())
 }
 
-/// Collects aisui's end: restarts it after a crash unless that is the third in 60 s; otherwise says
-/// so on tty2 and brings tty2 to the front.
-fn ui_watch(sup: &mut Sup) {
+/// Collects aisui's end: restarts it after a crash unless that is the third in 60 s (or it cannot
+/// start here, UI_CANNOT); otherwise says so on tty2 and brings tty2 to the front. A restart leaves
+/// the screen as it is: aisui paints once tty1 is in front. True when it printed a message.
+fn ui_watch(sup: &mut Sup) -> bool {
     sys::reap();
-    let Some(code) = sys::ui_ended() else { return };
-    if code != 0 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        sup.crashes.retain(|t| now.saturating_sub(*t) < 60);
-        sup.crashes.push(now);
-        if sup.crashes.len() < 3 && sys::ui_spawn() > 0 {
-            println!("\r\naisui stopped (status {code}); restarted");
-            sys::vt_activate(1);
-            return;
+    let Some(code) = sys::ui_ended() else { return false };
+    if code == UI_CANNOT {
+        print!("\r\naisui cannot start on this screen (Ctrl+Alt+F1 shows why); type ui to try again\r\n");
+    } else {
+        if code != 0 {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            sup.crashes.retain(|t| now.saturating_sub(*t) < 60);
+            sup.crashes.push(now);
+            if sup.crashes.len() < 3 && sys::ui_spawn() > 0 {
+                print!("\r\naisui stopped (status {code}); restarted\r\n");
+                let _ = io::stdout().flush();
+                return true;
+            }
         }
+        print!("\r\naisui stopped (status {code}); type ui to start it\r\n");
     }
-    println!("\r\naisui stopped (status {code}); type ui to start it");
-    sys::vt_activate(2);
+    let _ = io::stdout().flush();
+    if sup.on_tty2 { sys::vt_activate(2); }
+    true
 }
 
 /// `ui [off]`: starts aisui (PID 1 only); `ui off` keeps it from starting at boot.
@@ -1508,6 +1574,8 @@ fn station_draw(st: &mut Station, m: &Mice) {
     let (cols, rows) = station_size(st);
     let mut panels: Vec<(station::Slot, station::Rect, String, Vec<String>, bool)> = Vec::new();
     let mut cursor: Option<(u16, u16)> = None;
+    // aisui paints the row where an Approve? is being answered in `approve`.
+    let mut ask_cell: Option<(u16, u16)> = None;
     for (slot, r) in station::rects(&st.layout, cols, rows) {
         let (w, h) = station::inner(r, cols);
         let focused = slot == st.layout.focus;
@@ -1545,6 +1613,9 @@ fn station_draw(st: &mut Station, m: &Mice) {
         };
         // An instrument panel shows its selection, not a cursor, unless it asks.
         let asks_here = matches!(&st.asking, Some((s, ..)) if *s == slot);
+        if asks_here {
+            ask_cell = Some((r.x.saturating_add(cx), r.y.saturating_add(1).saturating_add(cy)));
+        }
         if focused && (asks_here || !matches!(slot, station::Slot::Inst(_))) {
             cursor = Some((r.x.saturating_add(cx), r.y.saturating_add(1).saturating_add(cy)));
         }
@@ -1572,7 +1643,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
     if st.ui.is_some() {
         if panels.is_empty() { cursor = None; }
         let first = st.agent.len() == 0 && st.talk.is_none();
-        ui_show(st, m, panels, status, cursor, first);
+        ui_show(st, m, panels, status, cursor, first, ask_cell);
         return;
     }
     let mut frame = station::compose(&panels, &status, cols, rows);
@@ -1795,7 +1866,7 @@ fn terminal_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, line: &str) {
 /// The most a program the Terminal runs may write to its capture file (on /tmp, in RAM); 1 MiB is shown.
 const TERM_FSIZE: u64 = 2 * 1024 * 1024;
 
-/// Runs `words` with stdout and stderr captured to TERM_OUT and stdin from /dev/null, in cooked mode
+/// Runs `words` with stdout and stderr captured to term_out() and stdin from /dev/null, in cooked mode
 /// so Ctrl+C stops a program as at the prompt; a program it starts may write at most TERM_FSIZE.
 /// Gives what to show (at most 1 MiB) and the status.
 fn terminal_capture(sh: &mut Shell, words: &[&str]) -> (String, i32) {
@@ -1816,7 +1887,8 @@ fn capture_run(sh: &mut Shell, words: &[&str], quiet: bool) -> (String, i32) {
         if !quiet { sys::raw(true); }
         return ("rsh: cannot point stdin at /dev/null; not run".to_string(), 1);
     }
-    if sys::capture(TERM_OUT) != 0 {
+    let term_out = term_out();
+    if sys::capture(&term_out) != 0 {
         sys::stdin_null(false);
         if !quiet { sys::raw(true); }
         return ("rsh: cannot capture the output; not run".to_string(), 1);
@@ -1831,12 +1903,12 @@ fn capture_run(sh: &mut Shell, words: &[&str], quiet: bool) -> (String, i32) {
     // Keys typed while it ran are dropped, so none runs as a station command (a quiet refresh keeps
     // them: nothing it runs reads the console, and the station was waiting for keys).
     if !quiet { sys::raw_flushed(); }
-    let total = fs::metadata(TERM_OUT).map(|m| m.len()).unwrap_or(0);
+    let total = fs::metadata(&term_out).map(|m| m.len()).unwrap_or(0);
     let mut bytes = Vec::new();
-    if let Ok(f) = fs::File::open(TERM_OUT) {
+    if let Ok(f) = fs::File::open(&term_out) {
         let _ = io::Read::read_to_end(&mut io::Read::take(f, station::MAX_SHOWN as u64 + 1), &mut bytes);
     }
-    let _ = fs::remove_file(TERM_OUT);
+    let _ = fs::remove_file(&term_out);
     (station::shown_output(&bytes, total), status)
 }
 
@@ -2609,11 +2681,17 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
         ais::log("agent", words, "REFUSED-SECRET", "-");
         return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
     }
+    // aisui's theme is Control's too: a theme could hide text (it stays open to Control's edit).
+    if let Some(w) = words.iter().skip(1).find(|w| undo::control_only(w)) {
+        say.line(&format!("Not carried out: {w} is the Controller's."));
+        ais::log("agent", words, "REFUSED-CONTROL", "-");
+        return (format!("{w} is the Controller's alone, never yours to read, write, copy or move. Do not try another way; report back."), true);
+    }
     // Nor may it undo a change that touched one (moving a key back out, say), or list a journal naming one.
     if words.first() == Some(&"undo") {
         let entries = &sh.journal.entries;
         let shown = if words.get(1) == Some(&"--list") { &entries[..] } else { &entries[entries.len().saturating_sub(1)..] };
-        if shown.iter().any(|(_, c)| undo::names_secret(c)) {
+        if shown.iter().any(|(_, c)| undo::names_secret(c) || undo::names(c, undo::control_only)) {
             say.line("Not carried out: the journal names a secret.");
             ais::log("agent", words, "REFUSED-SECRET", "-");
             return ("That undo touches the Controller's secrets, which are never yours. Do not try another way; report back.".to_string(), true);
@@ -3057,6 +3135,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "kill" => {
             let (sig, pid) = if args.first() == Some(&"-9") { (9, args.get(1)) } else { (15, args.first()) };
             match pid.and_then(|p| p.parse::<i32>().ok()) {
+                Some(1) => Err("kill: refusing PID 1".to_string()),
                 Some(p) if args.len() == if sig == 9 { 2 } else { 1 } => match sys::kill(p, sig) {
                     0 => Ok(()),
                     e => Err(format!("kill: {p}: error {e}")),
@@ -3109,10 +3188,30 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
     }
 }
 
+/// `sleep N`: waits N seconds (at most a day).
+fn sleep_main() -> i32 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().and_then(|a| a.parse::<u64>().ok()) {
+        Some(n) if args.len() == 1 && n <= 86_400 => {
+            thread::sleep(Duration::from_secs(n));
+            0
+        }
+        _ => {
+            eprintln!("usage: sleep SECONDS (0 to 86400)");
+            1
+        }
+    }
+}
+
 fn main() {
-    // aisui is this program started again by PID 1 as `aisui --ui` (/proc/self/cmdline).
-    if fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--ui")).unwrap_or(false) {
+    // aisui is this program started again by PID 1 as `aisui --ui` (/proc/self/cmdline); never
+    // as PID 1 itself (a kernel command line with --ui must not lose the shell).
+    if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--ui")).unwrap_or(false) {
         std::process::exit(aisui());
+    }
+    // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.
+    if std::process::id() != 1 && env::args().next().map(|a| a.rsplit('/').next() == Some("sleep")).unwrap_or(false) {
+        std::process::exit(sleep_main());
     }
     let pid1 = sys::init();
     if pid1 {
@@ -3129,7 +3228,7 @@ fn main() {
         notes: if pid1 { ais::load_notes() } else { BTreeMap::new() },
         watches: Vec::new(),
         next_watch: 0,
-        sup: Sup { crashes: Vec::new(), on_tty2: false },
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
     };
     if pid1 && ui_wanted() {
         if let Err(e) = ui_start(&mut sh.sup) { println!("rsh: {e}"); }
@@ -3143,7 +3242,7 @@ fn main() {
     let mut mice = Mice::new(sys::columns().min(0xffff) as u16, sys::rows().min(0xffff) as u16);
     loop {
         if pid1 {
-            ui_watch(&mut sh.sup);
+            let _ = ui_watch(&mut sh.sup);
             // The mice are aisui's while it runs.
             if sys::ui_running() { while !mice.fds.is_empty() { mice.close(0); } }
         }
@@ -3296,7 +3395,10 @@ fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
             Input::End => return None,
             Input::Timeout => {
                 // PID 1 watches aisui while its prompt waits.
-                if let Some(s) = sup.as_deref_mut() { ui_watch(s); }
+                // A message from it ends the row being typed: Ctrl-L draws the prompt and line again.
+                if let Some(s) = sup.as_deref_mut() {
+                    if ui_watch(s) { return Some(0x0c); }
+                }
                 m.rescan();
             }
             Input::Mouse | Input::Select(..) => {}
@@ -3318,6 +3420,8 @@ fn input(m: &mut Mice, ms: u32) -> Input {
         return match sys::read_fd(0, 1) { Ok(b) if b.len() == 1 => Input::Byte(b[0]), _ => Input::End };
     }
     let mut sel = None;
+    // aisui is not on screen (Ctrl+Alt+F2): its mouse events are read and dropped.
+    let away = m.ui && sys::vt_active() != 1;
     let mut i = 0;
     while i < m.fds.len() {
         match sys::read_fd(m.fds[i], 384) {
@@ -3326,6 +3430,10 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                 let mut at = 0;
                 while at + 24 <= b.len() {
                     let e = mouse::Event { kind: le(&b, at + 16, 2) as u16, code: le(&b, at + 18, 2) as u16, value: le(&b, at + 20, 4) as i32 };
+                    if away {
+                        at += 24;
+                        continue;
+                    }
                     let before = m.pointer.at16();
                     let act = m.pointer.feed(e);
                     if m.ui {

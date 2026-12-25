@@ -29,6 +29,9 @@ pub struct Scene<'a> {
     pub sel: Option<(u16, u16, u16, u16)>,
     /// The Agent has said nothing yet: the large AIS and the greeting in its panel.
     pub first_run: bool,
+    /// Where an `Approve?` is being answered (station's asking panel, its cursor cell): that row
+    /// is painted in the theme's `approve` colour.
+    pub ask: Option<(u16, u16)>,
 }
 
 /// A cell's size in pixels.
@@ -231,10 +234,7 @@ pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene) {
         c.frame(Px::new(x, y, bw, bh), th.dim);
         let mut i = 1u16;
         while i < ph {
-            if let Some(l) = lines.get(i.saturating_sub(1) as usize) {
-                let fg = if l.starts_with("Approve?") { th.approve } else { th.text };
-                text(c, f, r.x, r.y.saturating_add(i), l, tw as usize, fg, th.panel);
-            }
+            panel_row(c, f, th, *r, tw, lines, i, s.ask);
             i = i.saturating_add(1);
         }
         if s.first_run && matches!(slot, Slot::Agent) {
@@ -253,16 +253,48 @@ pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene) {
             }
         }
     }
-    if let Some((cx, cy)) = s.cursor {
+    // The status bar before the cursor, which may be on it (a question typed there).
+    status_row(c, f, th, s, cols, rows);
+    cursor_at(c, f, s.cursor, cols, rows);
+}
+
+/// Line `i` (1-based under the title) of the panel at `r`, over cells already in `panel`.
+#[never_panics]
+fn panel_row(c: &mut Canvas, f: &Font, th: &Theme, r: Rect, tw: u16, lines: &[String], i: u16, ask: Option<(u16, u16)>) {
+    let row = r.y.saturating_add(i);
+    if let Some(l) = lines.get(i.saturating_sub(1) as usize) {
+        let asks = match ask {
+            Some((ax, ay)) => ay == row.saturating_add(1) && ax > r.x && ax <= r.x.saturating_add(tw).saturating_add(1),
+            None => false,
+        };
+        let fg = if asks { th.approve } else { th.text };
+        text(c, f, r.x, row, l, tw as usize, fg, th.panel);
+    }
+}
+
+/// The cursor: the 1-based cell inverted, when it is on the screen.
+#[never_panics]
+fn cursor_at(c: &mut Canvas, f: &Font, cursor: Option<(u16, u16)>, cols: u16, rows: u16) {
+    let (w, h) = (c.w, c.h);
+    let (cw, ch) = pitch(f);
+    if let Some((cx, cy)) = cursor {
         if cx >= 1 && cy >= 1 && cx <= cols && cy <= rows {
             let (x, y) = cell_px(w, h, f, cx.saturating_sub(1), cy.saturating_sub(1));
             c.cursor(Px::new(x, y, cw, ch));
         }
     }
-    // The status bar: the last row, `title` fill.
+}
+
+/// The status bar: the last row in `title`, the status at the left and the clock at the right.
+/// Gives the row's pixels.
+#[never_panics]
+fn status_row(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene, cols: u16, rows: u16) -> Px {
+    let (w, h) = (c.w, c.h);
+    let (cw, ch) = pitch(f);
     let last = rows.saturating_sub(1);
     let (x, y) = cell_px(w, h, f, 0, last);
-    c.fill(Px::new(x, y, (cols as u32).saturating_mul(cw), ch), th.title);
+    let bar = Px::new(x, y, (cols as u32).saturating_mul(cw), ch);
+    c.fill(bar, th.title);
     let clock = s.clock.chars().count().min(cols as usize);
     let room = (cols as usize).saturating_sub(clock).saturating_sub(if clock > 0 { 1 } else { 0 });
     text(c, f, 0, last, s.status, room, th.title_text, th.title);
@@ -270,6 +302,140 @@ pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene) {
         let at = (cols as usize).saturating_sub(clock).saturating_sub(1).min(0xffff) as u16;
         text(c, f, at, last, s.clock, clock, th.title_text, th.title);
     }
+    bar
+}
+
+/// True when two scenes have the same layout: panels in the same places with the same titles and
+/// focus, the same selection, ask and first-run greeting. Only then can rows be painted alone.
+#[never_panics]
+fn same_layout(a: &Scene, b: &Scene) -> bool {
+    if a.panels.len() != b.panels.len() || a.sel.is_some() || b.sel.is_some() || a.first_run || b.first_run {
+        return false;
+    }
+    let ask = match (a.ask, b.ask) {
+        (None, None) => true,
+        (Some((x, y)), Some((u, v))) => x == u && y == v,
+        _ => false,
+    };
+    if !ask {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.panels.len() {
+        match (a.panels.get(i), b.panels.get(i)) {
+            (Some((sa, ra, ta, _, fa)), Some((sb, rb, tb, _, fb))) => {
+                let slot = match (sa, sb) {
+                    (Slot::Agent, Slot::Agent) | (Slot::Nano, Slot::Nano) | (Slot::Terminal, Slot::Terminal) => true,
+                    (Slot::Inst(x), Slot::Inst(y)) => x == y,
+                    _ => false,
+                };
+                if !slot || ra.x != rb.x || ra.y != rb.y || ra.w != rb.w || ra.h != rb.h || ta != tb || fa != fb {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// The text row (panel index, row under its title) holding the 1-based cell, or None when the
+/// cell is not on a panel's text row.
+#[never_panics]
+fn row_at(panels: &[(Slot, Rect, String, Vec<String>, bool)], cols: u16, rows: u16, cell: (u16, u16)) -> Option<(usize, u16)> {
+    let k = panel_at(panels, cols, rows, cell.0, cell.1)?;
+    let (_, r, _, _, _) = panels.get(k)?;
+    let i = cell.1.saturating_sub(1).checked_sub(r.y)?;
+    if i == 0 {
+        return None;
+    }
+    Some((k, i))
+}
+
+/// Paints only what changed from `old` (painted last on this canvas, with the same font and theme)
+/// to `s`: each panel's changed text rows, the rows the old and new cursor are on (when it moved;
+/// a row painted again gets the cursor again), and the status
+/// bar when it, the clock or the cursor on it changed. Gives one rect per row painted, or None when
+/// the layout changed (or a cursor is somewhere rows cannot cover) and `paint` must do it all.
+#[never_panics]
+pub fn repaint(c: &mut Canvas, f: &Font, th: &Theme, s: &Scene, old: &Scene) -> Option<Vec<Px>> {
+    let (w, h) = (c.w, c.h);
+    let (cols, rows) = grid(w, h, f);
+    if cols < MIN_COLS || rows < MIN_ROWS || !same_layout(s, old) {
+        return None;
+    }
+    let (cw, ch) = pitch(f);
+    let body = rows.saturating_sub(1);
+    // Rows the cursors force: a cursor off every text row and off the status bar needs a full paint.
+    let mut status = s.status != old.status || s.clock != old.clock;
+    let mut forced: Vec<(usize, u16)> = Vec::new();
+    let moved = match (s.cursor, old.cursor) {
+        (None, None) => false,
+        (Some((a, b)), Some((x, y))) => a != x || b != y,
+        _ => true,
+    };
+    for cur in [s.cursor, old.cursor] {
+        if !moved {
+            break;
+        }
+        if let Some((cx, cy)) = cur {
+            if cy == rows {
+                status = true;
+            } else {
+                forced.push(row_at(s.panels, cols, rows, (cx, cy))?);
+            }
+        }
+    }
+    // The cursor is an inversion: draw it again only where its cell was painted again.
+    let here = match s.cursor {
+        Some((cx, cy)) if cy != rows => row_at(s.panels, cols, rows, (cx, cy)),
+        _ => None,
+    };
+    let on_status = matches!(s.cursor, Some((_, cy)) if cy == rows);
+    let mut redo = false;
+    let mut out: Vec<Px> = Vec::new();
+    let mut k = 0usize;
+    while k < s.panels.len() {
+        if let (Some((_, r, _, lines, _)), Some((_, _, _, was, _))) = (s.panels.get(k), old.panels.get(k)) {
+            if let Some((_, ph, tw)) = shown(*r, cols, body) {
+                let mut any = false;
+                let mut i = 1u16;
+                while i < ph {
+                    let n = i.saturating_sub(1) as usize;
+                    let force = forced.iter().any(|(fk, fi)| *fk == k && *fi == i);
+                    if force || lines.get(n) != was.get(n) {
+                        let (x, y) = cell_px(w, h, f, r.x, r.y.saturating_add(i));
+                        let px = Px::new(x, y, (tw as u32).saturating_mul(cw), ch);
+                        c.fill(px, th.panel);
+                        panel_row(c, f, th, *r, tw, lines, i, s.ask);
+                        out.push(px);
+                        any = true;
+                        if matches!(here, Some((hk, hi)) if hk == k && hi == i) {
+                            redo = true;
+                        }
+                    }
+                    i = i.saturating_add(1);
+                }
+                if any {
+                    // The bottom row's cells hold the frame's last line: put the frame back.
+                    let (x, y) = cell_px(w, h, f, r.x, r.y);
+                    let x = x.saturating_sub(EDGE as i32);
+                    let bw = (tw as u32).saturating_mul(cw).saturating_add(EDGE.saturating_mul(2));
+                    c.frame(Px::new(x, y, bw, (ph as u32).saturating_mul(ch)), th.dim);
+                }
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    if status {
+        out.push(status_row(c, f, th, s, cols, rows));
+        redo = redo || on_status;
+    }
+    if redo {
+        cursor_at(c, f, s.cursor, cols, rows);
+    }
+    Some(out)
 }
 
 /// The large AIS (the font at triple or double size) over the two greeting lines, centred in the Agent panel's

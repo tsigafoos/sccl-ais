@@ -1,5 +1,5 @@
 //! A small line editor for the rsh prompt: history on up/down, cursor on left/right/Home/End,
-//! Backspace/Delete, Ctrl-A/E/U/C/D, Ctrl+Shift+V (paste). Pure: bytes come from `next`, screen output goes to `out`,
+//! Backspace/Delete, Ctrl-A/E/U/C/D, Ctrl-L (the prompt and line again, on the row the cursor is on), Ctrl+Shift+V (paste). Pure: bytes come from `next`, screen output goes to `out`,
 //! so it is tested without a terminal. The caller puts the terminal in raw mode around it.
 
 pub const MAX_HISTORY: usize = 500;
@@ -64,6 +64,7 @@ pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &m
             0x01 => cur = 0,                                              // Ctrl-A
             0x05 => cur = buf.len(),                                      // Ctrl-E
             0x15 => { buf.drain(..cur); cur = 0; }                        // Ctrl-U
+            0x0c => sc = Screen::new(width),                               // Ctrl-L: redrawn below, from this row
             0x7f | 0x08 => { if cur > 0 { cur -= 1; buf.remove(cur); } }  // Backspace
             0x1b => {
                 // ESC [ X  or  ESC O X  or  ESC [ n ~  or  ESC [ n;m;k ~

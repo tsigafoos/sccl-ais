@@ -156,40 +156,31 @@ impl Canvas {
     /// in `bg`. Rows are `(gw + 7) / 8` bytes, most significant bit leftmost; missing bytes are clear.
     #[never_panics]
     pub fn glyph_scaled(&mut self, x: i32, y: i32, bits: &[u8], gw: u32, gh: u32, fg: u32, bg: u32, scale: u32) {
-        let s = scale.clamp(1, 16) as i64;
+        let s = scale.clamp(1, 16);
         let row = (gw as usize).saturating_add(7) / 8;
-        let mut gy = 0u32;
-        while gy < gh {
-            let py = (y as i64).saturating_add((gy as i64).saturating_mul(s));
-            if py >= self.h as i64 {
-                break;
-            }
-            if py.saturating_add(s) > 0 {
-                let mut gx = 0u32;
-                while gx < gw {
-                    let byte = (gy as usize).saturating_mul(row).saturating_add((gx / 8) as usize);
-                    let on = match bits.get(byte) {
-                        Some(b) => (b >> 7u32.saturating_sub(gx % 8)) & 1 == 1,
-                        None => false,
-                    };
-                    let color = if on { fg } else { bg };
-                    let px = (x as i64).saturating_add((gx as i64).saturating_mul(s));
-                    if px >= self.w as i64 {
-                        break;
+        let r = Rect::new(x, y, gw.saturating_mul(s), gh.saturating_mul(s));
+        let Some((x0, y0, x1, y1)) = self.clip(r) else { return };
+        let (ox, oy, s) = (x as i64, y as i64, s as i64);
+        // One screen row at a time: the glyph row it shows, expanded straight into the row's pixels.
+        let mut py = y0;
+        while py < y1 {
+            let gy = ((py.min(0x7fff_ffff) as i64).saturating_sub(oy) / s).clamp(0, 0x7fff_ffff) as usize;
+            let line = gy.saturating_mul(row);
+            if let (Some(a), Some(b)) = (self.at(x0, py), self.at(x1, py)) {
+                if let Some(out) = self.px.get_mut(a..b) {
+                    let mut px = x0.min(0x7fff_ffff) as i64;
+                    for p in out.iter_mut() {
+                        let gx = (px.saturating_sub(ox) / s).clamp(0, 0x7fff_ffff) as usize;
+                        let on = match bits.get(line.saturating_add(gx / 8)) {
+                            Some(b) => (b >> 7u32.saturating_sub((gx % 8) as u32)) & 1 == 1,
+                            None => false,
+                        };
+                        *p = if on { fg } else { bg };
+                        px = px.saturating_add(1);
                     }
-                    let mut dy = 0i64;
-                    while dy < s {
-                        let mut dx = 0i64;
-                        while dx < s {
-                            self.put(px.saturating_add(dx), py.saturating_add(dy), color);
-                            dx = dx.saturating_add(1);
-                        }
-                        dy = dy.saturating_add(1);
-                    }
-                    gx = gx.saturating_add(1);
                 }
             }
-            gy = gy.saturating_add(1);
+            py = py.saturating_add(1);
         }
     }
 

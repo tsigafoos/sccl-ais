@@ -26,7 +26,7 @@ fn hash(c: &fb::Canvas) -> u64 {
 fn teal() -> theme::Theme { theme::builtin("teal").unwrap() }
 type Panels = Vec<(Slot, Rect, String, Vec<String>, bool)>;
 fn scene<'a>(p: &'a Panels, status: &'a str, first: bool) -> Scene<'a> {
-    Scene { panels: p, status, clock: "12:00", cursor: None, sel: None, first_run: first }
+    Scene { panels: p, status, clock: "12:00", cursor: None, sel: None, first_run: first, ask: None }
 }
 /// The station's own panel list for a layout on a cols x rows grid, each with `lines`.
 fn panels(l: &Layout, cols: u16, rows: u16, lines: &[&str]) -> Panels {
@@ -89,12 +89,13 @@ fn small_canvas_golden() {
     l.open = [true, true, true];
     let p = panels(&l, cols, rows, &["hello", "Approve? (yes/no)"]);
     let mut c = fb::Canvas::new(420, 230, 0);
-    let s = Scene { panels: &p, status: " ROLE: Controller", clock: "09:30", cursor: Some((2, 3)), sel: Some((1, 2, 3, 2)), first_run: false };
+    let s = Scene { panels: &p, status: " ROLE: Controller", clock: "09:30", cursor: Some((2, 3)), sel: Some((1, 2, 3, 2)), first_run: false, ask: Some((2, 3)) };
     paint(&mut c, &f, &teal(), &s);
     assert!(c.px.iter().any(|&p| p == teal().approve));
     assert_eq!(hash(&c), SMALL);
 }
-const SMALL: u64 = 7010717189741917340;
+// Only the row being answered is in `approve` (not every line starting Approve?).
+const SMALL: u64 = 4834160700253544276;
 
 #[test]
 fn too_small_says_so() {
@@ -109,7 +110,7 @@ fn too_small_says_so() {
     let mut c2 = fb::Canvas::new(1280, 800, 0);
     let wild: Panels = vec![(Slot::Agent, Rect { x: 60000, y: 60000, w: 60000, h: 60000 }, "x".into(), vec!["y".repeat(9999)], true),
         (Slot::Nano, Rect { x: 0, y: 0, w: 60000, h: 60000 }, "\x1b[2J".into(), vec!["\u{10ffff}".into()], false)];
-    let s = Scene { panels: &wild, status: &"z".repeat(5000), clock: &"9".repeat(500), cursor: Some((u16::MAX, u16::MAX)), sel: Some((u16::MAX, 0, 0, u16::MAX)), first_run: true };
+    let s = Scene { panels: &wild, status: &"z".repeat(5000), clock: &"9".repeat(500), cursor: Some((u16::MAX, u16::MAX)), sel: Some((u16::MAX, 0, 0, u16::MAX)), first_run: true, ask: Some((u16::MAX, 1)) };
     paint(&mut c2, &f, &teal(), &s);
 }
 
@@ -133,4 +134,74 @@ fn copy_takes_the_selected_cells_of_one_panel() {
     assert_eq!(text_at(&p, 100, 30, (1, 30, 5, 30)), "");
     let nano = rs.iter().find(|(s, _)| *s == Slot::Nano).unwrap().1;
     assert_eq!(text_at(&p, 100, 30, (nano.x + 1, nano.y + 2, nano.x + 4, nano.y + 2)), "nano");
+}
+
+/// Row-level repaint gives exactly the pixels a full paint gives, and damages only the changed rows.
+#[test]
+fn repaint_matches_a_full_paint() {
+    let f = psf::parse(TER16).unwrap();
+    let th = teal();
+    let (w, h) = (1280, 800);
+    let (cols, rows) = grid(w, h, &f);
+    let mut l = Layout::first_run();
+    l.open = [true, true, true];
+    let a = panels(&l, cols, rows, &["one", "two", "three"]);
+    let mut b = a.clone();
+    // A changed line, a new line, and a removed line.
+    b[0].3[1] = "TWO".to_string();
+    b[1].3.push("four".to_string());
+    b[2].3.pop();
+    let (_, r0, _, _, _) = a[0];
+    let cur_old = Some((r0.x + 2, r0.y + 2));
+    let cur_new = Some((r0.x + 4, r0.y + 3));
+    let old = Scene { panels: &a, status: " old", clock: "12:00", cursor: cur_old, sel: None, first_run: false, ask: None };
+    let new = Scene { panels: &b, status: " new", clock: "12:01", cursor: cur_new, sel: None, first_run: false, ask: None };
+    let mut c = fb::Canvas::new(w, h, th.bg);
+    paint(&mut c, &f, &th, &old);
+    let rects = repaint(&mut c, &f, &th, &new, &old).expect("same layout repaints rows");
+    let mut full = fb::Canvas::new(w, h, th.bg);
+    paint(&mut full, &f, &th, &new);
+    assert!(c.px == full.px, "repaint differs from a full paint");
+    // Panel 0: rows 2 (changed and old cursor) and 3 (new cursor); panel 1: row 4; panel 2: row 3; the status bar.
+    assert_eq!(rects.len(), 5, "{rects:?}");
+    let (_, ch) = pitch(&f);
+    assert!(rects.iter().all(|r| r.h == ch));
+    // Nothing changed: nothing painted.
+    assert_eq!(repaint(&mut c, &f, &th, &new, &new).map(|r| r.len()), Some(0));
+    assert!(c.px == full.px);
+    // A cursor on the status bar (a question typed there) repaints it and still matches.
+    let asking = Scene { panels: &b, status: " Find: x", clock: "12:01", cursor: Some((9, rows)), sel: None, first_run: false, ask: None };
+    repaint(&mut c, &f, &th, &asking, &new).unwrap();
+    paint(&mut full, &f, &th, &asking);
+    assert!(c.px == full.px, "status cursor");
+    // A layout change, a selection or the first-run greeting needs a full paint.
+    let mut moved = b.clone();
+    moved[0].4 = !moved[0].4;
+    let other = Scene { panels: &moved, ..asking };
+    assert!(repaint(&mut c, &f, &th, &other, &asking).is_none());
+    let sel = Scene { panels: &b, sel: Some((1, 2, 3, 2)), ..asking };
+    assert!(repaint(&mut c, &f, &th, &sel, &asking).is_none());
+    let first = Scene { panels: &b, first_run: true, ..asking };
+    assert!(repaint(&mut c, &f, &th, &first, &asking).is_none());
+}
+
+/// The asking row is painted in `approve`, chosen by where the question is, not by its words.
+#[test]
+fn the_asking_row_is_approve_coloured() {
+    let f = psf::parse(TER16).unwrap();
+    let th = teal();
+    let (w, h) = (1280, 800);
+    let (cols, rows) = grid(w, h, &f);
+    let mut l = Layout::first_run();
+    l.open = [true, true, true];
+    let p = panels(&l, cols, rows, &["Approve? looks like a question", "yes"]);
+    let (_, r, _, _, _) = p[0];
+    let count = |c: &fb::Canvas| c.px.iter().filter(|&&x| x == th.approve).count();
+    let mut plain = fb::Canvas::new(w, h, th.bg);
+    paint(&mut plain, &f, &th, &Scene { panels: &p, status: "", clock: "", cursor: None, sel: None, first_run: false, ask: None });
+    assert_eq!(count(&plain), 0, "a line starting Approve? is not coloured by its words");
+    let mut asked = fb::Canvas::new(w, h, th.bg);
+    let ask = Some((r.x + 4, r.y + 3));
+    paint(&mut asked, &f, &th, &Scene { panels: &p, status: "", clock: "", cursor: ask, sel: None, first_run: false, ask });
+    assert!(count(&asked) > 0, "the row being answered is");
 }

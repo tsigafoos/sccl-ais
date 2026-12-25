@@ -158,3 +158,13 @@ fn ctrl_z_and_ctrl_backslash_are_ignored() {
     // With ISIG off at the prompt these arrive as bytes; they must not enter the line.
     assert_eq!(feed_paste(b"a\x1ab\x1cc\r"), (line("abc"), 0));
 }
+
+#[test]
+fn ctrl_l_redraws_the_prompt_and_keeps_the_line() {
+    let mut h = Vec::new();
+    assert_eq!(feed(b"ab\x0cc\r", &mut h), line("abc"));
+    // After Ctrl-L the prompt and line are drawn again, once, and editing goes on.
+    let (r, rows) = run_screen(b"ab\x0cc\r", 20);
+    assert_eq!(r, line("abc"));
+    assert_eq!(rows, ["$ abc"]);
+}
