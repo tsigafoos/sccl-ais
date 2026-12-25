@@ -706,7 +706,7 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
             Change::Moved { from, to } => {
                 log_event(sh, from, &format!("moved to {}", absolute(to)), &command);
                 log_event(sh, to, &format!("moved here from {}", absolute(from)), &command);
-            }
+            }            Change::ConfKeys { path, .. } => log_event(sh, path, "changed", &command),
         }
     }
     if !changes.is_empty() {
@@ -1407,8 +1407,10 @@ fn aisui() -> i32 {
     sys::vt_graphics(false);
     match r {
         Ok(()) => {
-            // Left on purpose: show PID 1's prompt now, not the empty text console of tty1.
-            sys::vt_activate(2);
+            // Left on purpose: show PID 1's prompt now (tty2; not when it is on a serial console).
+            if fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--tty2")).unwrap_or(false) {
+                sys::vt_activate(2);
+            }
             0
         }
         Err(e) => { eprintln!("{e}"); 1 }
@@ -1445,7 +1447,7 @@ fn ui_start(sup: &mut Sup) -> Result<(), String> {
             println!("rsh: PID 1's console stays here (not a VT). aisui is on tty1.");
         }
     }
-    let pid = sys::ui_spawn();
+    let pid = sys::ui_spawn(sup.on_tty2);
     if pid < 0 { return Err(format!("aisui did not start (error {pid})")); }
     sys::vt_activate(1);
     Ok(())
@@ -1464,7 +1466,7 @@ fn ui_watch(sup: &mut Sup) -> bool {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             sup.crashes.retain(|t| now.saturating_sub(*t) < 60);
             sup.crashes.push(now);
-            if sup.crashes.len() < 3 && sys::ui_spawn() > 0 {
+            if sup.crashes.len() < 3 && sys::ui_spawn(sup.on_tty2) > 0 {
                 print!("\r\naisui stopped (status {code}); restarted\r\n");
                 let _ = io::stdout().flush();
                 return true;
@@ -2253,7 +2255,7 @@ fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
             Change::Moved { from, to } => {
                 log_event(sh, to, "moved back", &undo_cmd);
                 log_event(sh, from, "restored", &undo_cmd);
-            }
+            }            Change::ConfKeys { path, .. } => log_event(sh, path, "keys restored", &undo_cmd),
         }
     }
     println!("undid: {cmd}");
@@ -2682,7 +2684,9 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
         return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
     }
     // aisui's theme is Control's too: a theme could hide text (it stays open to Control's edit).
-    if let Some(w) = words.iter().skip(1).find(|w| undo::control_only(w)) {
+    // Also where a cp or mv into a folder lands (`cp /tmp/w/theme.conf /vault`).
+    let landed = undo::implied_targets(words, |p| fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false));
+    if let Some(w) = words.iter().skip(1).copied().chain(landed.iter().map(|s| s.as_str())).find(|w| undo::control_only(w)) {
         say.line(&format!("Not carried out: {w} is the Controller's."));
         ais::log("agent", words, "REFUSED-CONTROL", "-");
         return (format!("{w} is the Controller's alone, never yours to read, write, copy or move. Do not try another way; report back."), true);

@@ -31,7 +31,15 @@ pub enum Change {
     Replaced { path: String, backup: String },
     /// mv moved `from` to `to`.
     Moved { from: String, to: String },
+    /// A command set these keys of the `key=value` file `path` (ais.conf); `old` is each key's value
+    /// before (None: it was not set). Undo puts back only these keys, as they are in the file then,
+    /// and only keys in CONF_KEYS.
+    ConfKeys { path: String, old: Vec<(String, Option<String>)> },
 }
+
+/// The ais.conf keys a journaled command may set and undo may put back: the theme and the standing
+/// orders. Never standdown, role, model, provider, endpoint or the link and seal keys.
+pub const CONF_KEYS: [&str; 4] = ["theme", "autonomy", "tone", "escalation"];
 
 impl Change {
     pub fn describe(&self) -> String {
@@ -40,6 +48,8 @@ impl Change {
             Change::MadeFile(p) => format!("created file {p}"),
             Change::Replaced { path, .. } => format!("replaced {path} (old content kept)"),
             Change::Moved { from, to } => format!("moved {from} -> {to}"),
+            Change::ConfKeys { path, old } =>
+                format!("set {} in {path}", old.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")),
         }
     }
 }
@@ -114,6 +124,21 @@ pub fn control_only(path: &str) -> bool {
     secret_path(path) || resolve(path) == "/vault/theme.conf"
 }
 
+/// The paths a command (pipe stages split on `|`) writes to that its words don't spell out: a `cp` or
+/// `mv` into a directory (`is_dir`, or a trailing `/`) lands at DIR/NAME, NAME being the source's.
+pub fn implied_targets(words: &[&str], is_dir: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for stage in words.split(|w| *w == "|") {
+        if let [cmd, from, to] = stage {
+            if (*cmd == "cp" || *cmd == "mv") && (to.ends_with('/') || is_dir(to)) {
+                let name = from.trim_end_matches('/').rsplit('/').next().unwrap_or(from);
+                out.push(format!("{}/{name}", to.trim_end_matches('/')));
+            }
+        }
+    }
+    out
+}
+
 /// True when undoing these changes would touch a secret (so the Agent may not, nor see them listed).
 pub fn names_secret(changes: &[Change]) -> bool {
     names(changes, secret_path)
@@ -125,6 +150,7 @@ pub fn names(changes: &[Change], f: impl Fn(&str) -> bool) -> bool {
         Change::MadeDir(p) | Change::MadeFile(p) => f(p),
         Change::Replaced { path, .. } => f(path),
         Change::Moved { from, to } => f(from) || f(to),
+        Change::ConfKeys { path, .. } => f(path),
     })
 }
 
@@ -137,6 +163,13 @@ pub fn encode(command: &str, changes: &[Change]) -> String {
             json::obj(vec![("kind", json::s("replaced")), ("path", json::s(path)), ("backup", json::s(backup))]),
         Change::Moved { from, to } =>
             json::obj(vec![("kind", json::s("moved")), ("from", json::s(from)), ("to", json::s(to))]),
+        Change::ConfKeys { path, old } => {
+            let keys = old.iter().map(|(k, v)| match v {
+                Some(v) => json::obj(vec![("key", json::s(k)), ("old", json::s(v))]),
+                None => json::obj(vec![("key", json::s(k))]),
+            }).collect();
+            json::obj(vec![("kind", json::s("conf_keys")), ("path", json::s(path)), ("keys", Json::Arr(keys))])
+        }
     }).collect();
     json::obj(vec![("command", json::s(command)), ("changes", Json::Arr(items))]).text()
 }
@@ -166,6 +199,16 @@ pub fn decode(line: &str, dir: &str) -> Option<Entry> {
                 Change::Replaced { path: path("path")?, backup }
             }
             "moved" => Change::Moved { from: path("from")?, to: path("to")? },
+            "conf_keys" => {
+                let Some(Json::Arr(keys)) = c.get("keys") else { return None };
+                let mut old = Vec::new();
+                for k in keys {
+                    let key = k.get("key")?.str()?.to_string();
+                    if !CONF_KEYS.contains(&key.as_str()) { return None; }
+                    old.push((key, k.get("old").and_then(|x| x.str()).map(|t| t.to_string())));
+                }
+                Change::ConfKeys { path: path("path")?, old }
+            }
             _ => return None,
         });
     }
@@ -223,8 +266,24 @@ fn sync_dir(path: &str) {
 }
 
 /// Reverts one change. A backup comes back by rename, or across file systems by an atomic copy.
+/// Sets (Some) or removes (None) `keys` in the `key=value` file at `path`, as it is now; keys outside
+/// CONF_KEYS are left alone. Atomic and durable; the file keeps its mode.
+fn patch_conf(path: &str, keys: &[(String, Option<String>)]) -> io::Result<()> {
+    let mode = fs::metadata(path)?.permissions().mode() & 0o7777;
+    let mut map = crate::conf::parse(&fs::read_to_string(path)?);
+    for (k, v) in keys {
+        if !CONF_KEYS.contains(&k.as_str()) { continue; }
+        match v {
+            Some(v) => { map.insert(k.clone(), v.clone()); }
+            None => { map.remove(k); }
+        }
+    }
+    write_synced(path, &mut crate::conf::render(&map).as_bytes(), mode)
+}
+
 fn revert(change: &Change) -> io::Result<()> {
     match change {
+        Change::ConfKeys { path, old } => patch_conf(path, old),
         Change::MadeDir(p) => fs::remove_dir(p.as_str()),
         Change::MadeFile(p) => fs::remove_file(p.as_str()),
         Change::Moved { from, to } => fs::rename(to.as_str(), from.as_str()).map(|_| sync_dir(from)),
@@ -324,6 +383,22 @@ impl Journal {
     /// to PATH.rsh-tmp in the same directory, with PATH's mode (0644 if new), is synced and renamed over
     /// PATH, then the directory is synced. An existing PATH is first copied into the undo folder; it stays
     /// in place until the rename. On any failure PATH is untouched and neither copy is left behind.
+    /// Sets `keys` (each in CONF_KEYS) in the `key=value` file at `path` and gives the change that
+    /// puts back only their old values (not the whole file: a standdown or role set since stays).
+    pub fn set_conf(&mut self, path: &str, keys: &[(&str, &str)]) -> Result<Change, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let map = crate::conf::parse(&text);
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for (k, v) in keys {
+            if !CONF_KEYS.contains(k) { return Err(format!("{k} is not a key undo can put back")); }
+            old.push((k.to_string(), map.get(*k).cloned()));
+            new.push((k.to_string(), Some(v.to_string())));
+        }
+        patch_conf(path, &new).map_err(|e| format!("{path}: {e}"))?;
+        Ok(Change::ConfKeys { path: path.to_string(), old })
+    }
+
     pub fn save_file(&mut self, path: &str, text: &str) -> Result<Change, String> {
         self.save_bytes(path, text.as_bytes())
     }
@@ -364,6 +439,7 @@ impl Journal {
             Change::MadeFile(p) => Change::MadeFile(absolute(&p)),
             Change::Replaced { path, backup } => Change::Replaced { path: absolute(&path), backup },
             Change::Moved { from, to } => Change::Moved { from: absolute(&from), to: absolute(&to) },
+            Change::ConfKeys { path, old } => Change::ConfKeys { path: absolute(&path), old },
         }).collect();
         let line = format!("{}\n", encode(&command, &changes));
         let file = self.file();

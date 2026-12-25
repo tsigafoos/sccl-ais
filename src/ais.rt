@@ -632,8 +632,10 @@ fn orders_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> 
                 wizard::standing_orders(&mut w).ok_or("standing orders not changed")?
             };
             let mut c = conf.clone();
-            c.extend(answers);
-            let a = journal.save_file(vault::CONF, &crate::conf::render(&c))?;
+            c.extend(answers.clone());
+            // Only these keys are journaled, so undo never puts back the rest of ais.conf (a standdown, a role).
+            let set: Vec<(&str, &str)> = answers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let a = journal.set_conf(vault::CONF, &set)?;
             let b = journal.save_file(&format!("{}/orders.md", vault::ROOT), &wizard::orders_md(&c))?;
             journal.push("ais orders edit".to_string(), vec![a, b]);
             print!("{}", wizard::orders_summary(&c));
@@ -1376,9 +1378,17 @@ pub fn ui_theme() -> (theme::Theme, String, Option<String>) {
         Some(t) => (t, name),
         None => (theme::teal(), "teal".to_string()),
     };
-    // Bounded: a regular file only, and no more than MAX_BYTES + 1 read (parse refuses the extra byte).
-    let f = match fs::File::open(THEME_FILE) {
+    // Bounded: a regular file only (not a link, and never a FIFO that would block the open), checked
+    // before opening and again on the opened file; no more than MAX_BYTES + 1 read (parse refuses more).
+    match fs::symlink_metadata(THEME_FILE) {
         Err(_) => return (base, name, None),
+        Ok(m) if !m.is_file() => return (base, name, Some("theme.conf is not a regular file".to_string())),
+        Ok(_) => {}
+    }
+    let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
+        fs::OpenOptions::new().read(true), 0o4000 /* O_NONBLOCK */ | 0o400000 /* O_NOFOLLOW */).open(THEME_FILE);
+    let f = match opened {
+        Err(e) => return (base, name, Some(format!("theme.conf: {e}"))),
         Ok(f) => f,
     };
     if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
@@ -1408,9 +1418,9 @@ fn theme_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
                 return Err(format!("no theme {n}: {}", theme::NAMES.join(", ")));
             }
             // Journaled like ais orders edit: undo puts the old theme back.
-            let mut c = vault::read_conf().ok_or("AIS is not configured")?;
-            c.insert("theme".to_string(), n.to_string());
-            let change = journal.save_file(vault::CONF, &crate::conf::render(&c))?;
+            vault::read_conf().ok_or("AIS is not configured")?;
+            // Only the theme key is journaled: undo puts back the old theme and nothing else.
+            let change = journal.set_conf(vault::CONF, &[("theme", n)])?;
             journal.push(format!("ais theme {n}"), vec![change]);
             println!("Theme: {n} (undo reverts it){}", if fs::metadata(THEME_FILE).is_ok() { format!("; {THEME_FILE} still overrides it") } else { String::new() });
         }
