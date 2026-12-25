@@ -107,8 +107,8 @@ rsh:/# exit
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
-| `src/theme.rt`: aisui's colours: built-in themes and theme.conf | **Proven never to panic**: all 5 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
-| `src/ui.rt`: aisui's compositor: the station's panels as pixels | **Proven never to panic**: all 13 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf and theme). |
+| `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
+| `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf and theme). |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -129,7 +129,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (30 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 51 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 53 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -351,7 +351,7 @@ On the target PC, turn off Secure Boot (the image isn't signed) and pick the USB
 ## Prompt keys
 
 Up/Down walk the command history (kept in `/vault/history`, 500 lines, across boots). Left/Right, Home/End,
-Backspace/Delete, Ctrl-A/E (line start/end), Ctrl-U (clear to start), Ctrl-C (drop the line), Ctrl-D (end).
+Backspace/Delete, Ctrl-A/E (line start/end), Ctrl-U (clear to start), Ctrl-C (drop the line), Ctrl-D (end), Ctrl-L (draw the prompt and line again).
 Access codes are read by their own prompts and never enter the history.
 
 ## Quoting
@@ -641,37 +641,65 @@ and the station's Terminal refuses it (it asks at the console).
 
 With a framebuffer (`/dev/fb0`; the AIS kernel has `CONFIG_FB_DEVICE`), PID 1 starts **aisui** after boot: the
 station drawn in pixels instead of text. It is the same program (`/bin/aisui` links to it), started as `aisui --ui`
-in its own session on tty1, so a crash in it cannot take PID 1 down. PID 1's own prompt moves to tty2.
+in its own session on tty1, so a crash in it cannot take PID 1 down. PID 1's own prompt moves to tty2 (on a serial
+console it stays where it is). A small middle process waits for aisui and ends with its status, so aisui is
+collected the moment it ends even while PID 1 is busy (a dead aisui left uncollected would keep the kernel waiting
+for it to allow a console switch).
 
 - **Keys:** as in the station (Ctrl+P open, Ctrl+O focus, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
   "Leave the UI? (y/n)"; y ends aisui and shows tty2. Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
-  (aisui repaints within a quarter second).
+  (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C
+  and Ctrl+\ stop the command the Terminal panel runs, never aisui (it ignores both; programs it starts get them).
+  `sleep N` (`/bin/sleep`, rsh again run as a program) is there to try it. The mouse does nothing while tty1 is
+  not in front.
 - **Supervision:** PID 1 restarts aisui after a crash (a signal or a non-zero status) unless that is the third in
-  60 s; after Ctrl+Q, or the third crash, it prints `aisui stopped (status N); type ui to start it` on tty2.
+  60 s; a restart does not change which console is in front. After Ctrl+Q, or the third crash, it prints `aisui
+  stopped (status N); type ui to start it` on tty2 and brings tty2 to the front (the line being typed there is
+  drawn again under the message). When aisui cannot start (the framebuffer is not 32 bits per pixel, no font) it
+  ends with status 3, which is not retried: tty2 comes to the front at once.
   `ui` starts it again; `ui off` stops it starting at boot (`ui` turns that back on). `ui` is the Controller's: the
-  Agent's `ui` is Unknown to the gate, and a station panel refuses it.
+  Agent's `ui` is Unknown to the gate, and a station panel refuses it. `kill [-9] PID` (never PID 1: `kill:
+  refusing PID 1`) is the same: Unknown to the gate and refused in a panel.
 - **Look:** Terminus 4.49.1 bitmap fonts (`fonts/`, OFL, checksums in `fonts/README`) at 16, 24 or 32 px
-  (`font_size` in ais.conf, default 24; a smaller one when the screen would have under 80 columns). Panels with a
-  one-pixel border and a title bar (the focused one in `accent`), approval rows in `approve`, a status bar with the
+  (`font_size` in ais.conf; by default 32 on a screen over 2000 pixels wide, else 24; a smaller one when the screen
+  would have under 80 columns). Panels with a
+  one-pixel border and a title bar (the focused one in `accent`), the row where `Approve?` is being answered in
+  `approve` (chosen by where the question is, not by what a line says), a status bar with the
   clock, its own mouse pointer, and on first run (the Agent has said nothing yet) a large AIS with "Your station is
   ready." and "What would you like to accomplish?".
 - **Themes:** `teal` (default), `amber`, `mono`. `ais theme` shows the theme in use; `ais theme NAME` sets `theme=NAME`
-  in ais.conf (Control's; the Agent may only look). `/vault/theme.conf` (`key=#rrggbb` lines for `bg panel title
-  title_text text dim accent warn approve`, every key once, at most 4 KiB) overrides the built-ins when it parses;
-  otherwise the built-in is used and `ais theme` shows the error. aisui picks up a change within a quarter second.
+  in ais.conf, journaled (`undo` puts the old one back). It is Control's: the Agent may only look, and a station
+  panel refuses it. `/vault/theme.conf` (`key=#rrggbb` lines for `bg panel title title_text text dim accent warn
+  approve`, every key once, at most 4 KiB, a regular file) overrides the built-ins when it parses; otherwise the
+  built-in is used and `ais theme` shows the error. theme.conf is Control's: as with ais.conf, any Agent action
+  naming it (however spelt) is refused, `write`, `cp`, `mv` and `--out` included, and so is an Agent `undo` that
+  would touch it; Control still writes it with `edit`. So no theme can hide text,
+  `text`, `approve` and `title_text` must each differ in brightness (Rec. 601 luma, 0 to 255) from `bg`, `panel`
+  and `title` by at least 64; the built-ins pass the same rule. aisui picks up a change within a quarter second.
 - **Mouse:** a drag selects text in one panel, Ctrl+Shift+C copies it to aisui's own clipboard, Ctrl+Shift+V or a
   two-finger click pastes it into the focused input (Nano, the Agent's or the Terminal's line). A click focuses the
   panel under it. Paste is blocked while a question is open, so it never answers `Approve?`.
-- **Drawing:** one back buffer in RAM (screen width x height x 4 bytes, about 20 MB on the Surface); a change of
-  the station repaints it and copies the whole screen; a pointer move copies only the pointer's two rectangles.
+- **Drawing:** one back buffer in RAM (screen width x height x 4 bytes, about 20 MB on the Surface). When only text
+  changed (same panels, titles, focus, theme, no selection, not the first-run screen) aisui paints and copies just
+  the changed rows of each panel, the rows the old and new cursor are on, and the status bar when it or the clock
+  changed, one rectangle per row; any other change repaints and copies the whole screen. A pointer move copies only
+  the pointer's two rectangles. A glyph is drawn a pixel row at a time. A host test checks that painting rows gives
+  exactly the pixels of a full paint.
   `src/psf.rt`, `src/fb.rt`, `src/theme.rt` and `src/ui.rt` are proven never to panic; mapping the framebuffer and
   the VT ioctls are trusted C.
 - **VT:** tty1 is in `KD_GRAPHICS` so the kernel console stops drawing there. The kernel ignores Ctrl+Alt+Fn on a
-  graphics console in its automatic mode, so aisui puts tty1 in `VT_PROCESS` mode and agrees to every switch at once.
+  graphics console in its automatic mode, so aisui puts tty1 in `VT_PROCESS` mode and agrees to every switch: at
+  once, or, if the kernel asks during a copy to the screen, as soon as that copy ends (on its own copy of tty1, not
+  fd 0, which is /dev/null while the Terminal runs a command).
   On exit it puts back `KD_TEXT` and automatic switching.
 - **Tested** in QEMU (q35, OVMF, bochs-drm at 1280x800): first-run screen, Terminal panel, Ctrl+Alt+F2 and back,
-  `kill` from tty2 restarts it, the third crash in 60 s leaves it down, Ctrl+Q then y, `ui`, and with a USB mouse
-  drag, Ctrl+Shift+C and Ctrl+Shift+V. **Not yet tested on the Surface** (i915, the touchpad, speed at 2736x1824),
+  `kill` from tty2 restarts it, the third crash in 60 s leaves it down, Ctrl+Q then y (tty2 comes to the front),
+  `ui`, and with a USB mouse drag, Ctrl+Shift+C and Ctrl+Shift+V. Also: Ctrl+C on `sleep 30` in the Terminal
+  panel ends only `sleep` (status 130); Ctrl+Alt+F2 while the Terminal runs a command; an instrument's
+  `Approve?` (row in `approve`) painted again within 0.6 s of Ctrl+Alt+F1; and aisui killed by the kernel (SysRq
+  OOM kill) while PID 1 is in `edit` on tty2: tty1 goes back to text and Ctrl+Alt+F2 reaches the editor (before
+  this, the screen stayed frozen on aisui's last frame); on leaving `edit`, PID 1 restarts aisui, and its message
+  on tty2 redraws the line being typed. **Not yet tested on the Surface** (i915, the touchpad, speed at 2736x1824),
   nor with a vault (`ais theme NAME`, theme.conf, font_size).
 - **Not yet:** the Terminal window is still the station's line-at-a-time Terminal panel, not a terminal emulator;
   the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
