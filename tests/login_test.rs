@@ -2,6 +2,8 @@
 mod editor;
 #[path = "../src/instrument.rt"]
 mod instrument;
+#[path = "../src/tile.rt"]
+mod tile;
 #[path = "../src/station.rt"]
 mod station;
 #[path = "../src/fb.rt"]

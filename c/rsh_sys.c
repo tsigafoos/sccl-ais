@@ -1096,6 +1096,24 @@ int32_t rsh_console_keys(void) {
     if (r >= 0) r = bind_key(1 | 4, 105, 247, "\x1b[1;6D");
     if (r >= 0) r = bind_key(1, 104, 248, "\x1b[5;2~");
     if (r >= 0) r = bind_key(1, 109, 249, "\x1b[6;2~");
+    // Alt+arrows (the alt keymap, table KG_ALT = 8, has the console's own switching and spawning
+    // there) focus, and Alt+Shift+arrows (table 9) swap: xterm's modifier forms.
+    if (r >= 0) r = bind_key(8, 103, 231, "\x1b[1;3A");
+    if (r >= 0) r = bind_key(8, 108, 232, "\x1b[1;3B");
+    if (r >= 0) r = bind_key(8, 106, 233, "\x1b[1;3C");
+    if (r >= 0) r = bind_key(8, 105, 234, "\x1b[1;3D");
+    // The default keymap has no table 9: it is made here, with holes. The modifier keys go in first,
+    // or letting go of one while both are down would be missed and it would stay down.
+    static const uint8_t mods[][2] = {{42, 0}, {54, 0}, {29, 2}, {97, 2}, {56, 3}, {100, 1}};
+    for (size_t i = 0; r >= 0 && i < sizeof mods / sizeof mods[0]; i++) {
+        // K(KT_SHIFT 7, KG_SHIFT 0, KG_ALTGR 1, KG_CTRL 2 or KG_ALT 3).
+        struct { uint8_t table, index; uint16_t value; } ke = {9, mods[i][0], (uint16_t)((7 << 8) | mods[i][1])};
+        r = (int32_t)sc3(SYS_ioctl, tty0, KDSKBENT, &ke);
+    }
+    if (r >= 0) r = bind_key(9, 103, 235, "\x1b[1;4A");
+    if (r >= 0) r = bind_key(9, 108, 236, "\x1b[1;4B");
+    if (r >= 0) r = bind_key(9, 106, 237, "\x1b[1;4C");
+    if (r >= 0) r = bind_key(9, 105, 238, "\x1b[1;4D");
     return r;
 }
 

@@ -54,6 +54,23 @@ pub fn active(root: &str) -> Option<Mission> {
     list(root).into_iter().find(|m| m.id == id && m.get("status") == "active")
 }
 
+/// The active mission's id, reading only the pointer and that mission's file: the station asks often.
+pub fn current(root: &str) -> Option<String> {
+    let id = fs::read_to_string(format!("{}/active", dir(root))).ok()?;
+    let id = id.trim();
+    // An id is a date and a number; anything else must not become a path.
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return None;
+    }
+    let c = conf::parse(&fs::read_to_string(format!("{}/mission.conf", folder(root, id))).ok()?);
+    if c.get("status").map(|s| s.as_str()) == Some("active") { Some(id.to_string()) } else { None }
+}
+
+/// Mission `id`'s folder.
+pub fn folder(root: &str, id: &str) -> String {
+    format!("{}/{id}", dir(root))
+}
+
 fn save(root: &str, m: &Mission) -> Result<(), String> {
     write(&format!("{}/{}/mission.conf", dir(root), m.id), &conf::render(&m.conf))
 }

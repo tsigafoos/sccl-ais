@@ -48,3 +48,22 @@ fn trail_round_trip() {
     assert_eq!(e[1].actor, "controller");
     assert_eq!(trail::hhmm(e[0].time), "07:05");
 }
+
+/// What the station asks on every key agrees with `active`, and a tampered pointer names no path.
+#[test]
+fn current_reads_only_the_pointer() {
+    let r = tmp("c");
+    assert_eq!(missions::current(&r), None);
+    missions::create(&r, "One", "", "20261220", 1, "").unwrap();
+    assert_eq!(missions::current(&r).as_deref(), Some("20261220-01"));
+    std::fs::create_dir_all(format!("{r}/other")).unwrap();
+    std::fs::write(format!("{r}/other/mission.conf"), "status=active\n").unwrap();
+    for bad in ["", "../other", "/etc", ".", "nope", "20261220-09"] {
+        std::fs::write(format!("{r}/missions/active"), bad).unwrap();
+        assert_eq!(missions::current(&r), None, "{bad}");
+    }
+    missions::resume(&r, "20261220-01").unwrap();
+    assert!(missions::current(&r).is_some());
+    missions::close(&r, "20261220-01", "done", 2).unwrap();
+    assert_eq!(missions::current(&r), None);
+}

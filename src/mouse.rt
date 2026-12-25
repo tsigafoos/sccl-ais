@@ -95,6 +95,12 @@ impl Mouse {
         (self.px, self.py)
     }
 
+    /// Whether the left button is down (a drag goes on).
+    #[never_panics]
+    pub fn held(&self) -> bool {
+        self.left
+    }
+
     /// The touchpad's absolute range for ABS_X (0) or ABS_Y (1). Other axes are ignored.
     #[never_panics]
     pub fn set_abs_range(&mut self, axis: u16, min: i32, max: i32) {

@@ -83,6 +83,7 @@ mod files;
 mod notes;
 mod psf;
 mod theme;
+mod tile;
 mod ui;
 mod vt;
 
@@ -481,8 +482,8 @@ const SCHEMA: [(&str, &str, &str, &str); 33] = [
     ("cp", "cp FROM TO", "none", "writes TO, keeping its old content for undo"),
     ("mv", "mv FROM TO", "none", "renames FROM to TO, keeping a replaced TO for undo"),
     ("write", "write PATH TEXT..", "none", "replaces PATH with TEXT; undoable"),
-    ("edit", "edit [--text] FILE", "text", "full-screen editor (a .csv opens as a table unless --text); ^S save (undo reverts), ^Q quit"),
-    ("station", "station [FILE]", "text", "full-screen workspace: Agent, Nano (FILE), Terminal and instrument panels (Ctrl+P opens one, at most 6); the layout and open instruments are kept in /vault/station.conf"),
+    ("edit", "edit [--text] FILE", "text", "full-screen editor (a .csv opens as a table unless --text); ^S save (undo reverts), ^Q quit, Alt+W word wrap"),
+    ("station", "station [FILE]", "text", "full-screen workspace: Agent, Nano (FILE), Terminal and instrument panels (Ctrl+P opens one on any side, at most 9); the layout and open instruments are kept in /vault/station.conf"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
     ("undo", "undo [--list]", "text", "reverts the last journaled change (the last 50 survive a reboot with the vault)"),
@@ -785,6 +786,7 @@ fn edit(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
         }
         None => {
             let mut ed = editor::Editor::new(&text, rows - 1, cols);
+            ed.set_wrap(station_io::load(vault::ROOT).wrap); // as Nano has it
             edit_loop(sh, path, &real, &mut ed, &mut mice, rows, cols);
         }
     }
@@ -1069,8 +1071,9 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
 
 /// What a question on the station's status bar is for. `SaveAs(true)`: leave once saved. `Open`:
 /// the Ctrl+P menu, with the names it lists.
+/// `Where`: which side of the active panel the panel of that name opens on.
 /// `CloseTerm`: Terminal window N, where something runs.
-enum Ask { Find, SaveAs(bool), Quit, Open(String), Leave, CloseTerm(u8) }
+enum Ask { Find, SaveAs(bool), Quit, Open(String), Where(String), Leave, CloseTerm(u8) }
 
 /// The station's panels and what is being typed into them.
 struct Station {
@@ -1104,6 +1107,15 @@ struct Station {
     terms: Vec<Term>,
     /// Closed Terminal windows' shells not yet collected (waitpid WNOHANG on every frame).
     reap: Vec<i32>,
+    /// The active mission, whose own layout this is (None: the plain station's).
+    mission: Option<String>,
+    /// The layout as last saved, or tried, and whether that failed.
+    saved: String,
+    failed: bool,
+    /// A border held by the mouse (Layout::border) and the cell the drag began at.
+    drag: Option<((usize, usize), (u16, u16))>,
+    /// When the Terminal windows last got a new size.
+    sized: Instant,
 }
 
 /// An aisui Terminal window: its pseudo-terminal's master (-1 once it hung up), the rsh on it, the
@@ -1134,8 +1146,14 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
     if args.len() > 1 {
         return Err("usage: station [FILE]".to_string());
     }
-    // The saved layout, else the minimal first run.
+    // The saved layout (the active mission's own, if it has one), else the minimal first run.
+    let mission = missions::current(vault::ROOT);
     let mut layout = station_io::load(vault::ROOT);
+    if let Some(id) = &mission {
+        let dir = missions::folder(vault::ROOT, id);
+        if station_io::saved(&dir) { layout = station::Layout { wrap: layout.wrap, ..station_io::load(&dir) }; }
+    }
+    layout.fit_to(ui.is_some());
     let mut msg = None;
     // Plain `station` opens an empty scratch buffer (Tim, 2026-12-23); only `station FILE` opens a file.
     let wanted = args.first().map(|p| p.to_string()).unwrap_or_default();
@@ -1154,16 +1172,15 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         }
     };
     if !args.is_empty() {
-        if let Some(o) = layout.open.get_mut(1) { *o = true; }
-        layout.focus = station::Slot::Nano;
-        layout.max = None;
+        let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(1, 0xffff) as u16);
+        layout.open(station::Slot::Nano, tile::Dir::Right, cols, rows)?;
     }
     layout.file = path.clone();
     // The saved instruments; one that is gone or broken now is not opened.
     let mut insts: Vec<Inst> = Vec::new();
     let mut i = 0;
     while i < layout.insts.len() {
-        let name = layout.insts[i].0.clone();
+        let name = layout.insts[i].clone();
         match inst_load(&name) {
             Ok(x) => { insts.push(x); i += 1; }
             Err(e) => { layout.remove_inst(i); msg = Some(format!("{e}; not opened")); }
@@ -1192,19 +1209,15 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         ui,
         terms: Vec::new(),
         reap: Vec::new(),
+        mission,
+        saved: String::new(),
+        failed: false,
+        drag: None,
+        sized: Instant::now(),
     };
-    // In aisui the Terminal is a window with its own shell: a saved open Terminal opens one.
-    if st.ui.is_some() && st.layout.open.get(2).copied().unwrap_or(false) {
-        if let Some(o) = st.layout.open.get_mut(2) { *o = false; }
-        let (max, focus) = (st.layout.max, st.layout.focus);
-        match term_open(&mut st, false) {
-            Ok(t) => {
-                if max == Some(station::Slot::Terminal) { st.layout.max = Some(t); }
-                st.layout.focus = if focus == station::Slot::Terminal { t } else { focus };
-            }
-            Err(e) => st.msg = Some(e),
-        }
-    }
+    st.ed.set_wrap(st.layout.wrap);
+    // A saved Terminal window opens in its place with a new shell.
+    terms_fill(&mut st);
     let (cols, rows) = station_size(&st);
     let mut mice = Mice::new(cols, rows);
     mice.ui = !plain;
@@ -1216,20 +1229,13 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         inst_refresh(sh, &mut st, &mut mice, i, true);
     }
     station_loop(sh, &mut st, &mut mice);
+    let kept = layout_save(&mut st);
     // The Terminal windows' shells get SIGHUP; any still running when aisui ends are PID 1's to collect.
-    let open_terms = !st.terms.is_empty();
-    let max_term = matches!(st.layout.max, Some(station::Slot::Term(_)));
     while !st.terms.is_empty() { term_drop(&mut st, 0); }
     for _ in 0..20 {
         st.reap.retain(|p| sys::waitpid(*p).is_none());
         if st.reap.is_empty() { break; }
         thread::sleep(Duration::from_millis(10));
-    }
-    if st.ui.is_some() {
-        st.layout.terms.clear();
-        if let Some(o) = st.layout.open.get_mut(2) { *o = open_terms; }
-        if max_term { st.layout.max = if open_terms { Some(station::Slot::Terminal) } else { None }; }
-        if matches!(st.layout.focus, station::Slot::Term(_)) { st.layout.focus = station::Slot::Agent; }
     }
     if plain { out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l"); }
     sys::raw(false);
@@ -1237,11 +1243,91 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         if !u.left { return Err("aisui: the keyboard closed".to_string()); }
     }
     while !mice.fds.is_empty() { mice.close(0); }
+    kept
+}
+
+/// Saves the layout, if it changed, where it belongs: the active mission's folder, else the vault.
+fn layout_save(st: &mut Station) -> Result<(), String> {
     st.layout.file = st.path.clone();
-    match station_io::save(vault::ROOT, &st.layout) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("the layout was not saved: {e}")),
+    let conf = st.layout.to_conf();
+    if conf == st.saved && !st.failed { return Ok(()); }
+    st.saved = conf;
+    let dir = match &st.mission {
+        Some(id) => missions::folder(vault::ROOT, id),
+        None => vault::ROOT.to_string(),
+    };
+    let r = station_io::save(&dir, &st.layout);
+    st.failed = r.is_err();
+    r.map(|_| ()).map_err(|e| format!("the layout was not saved: {e}"))
+}
+
+/// A shell for each Terminal window of the layout that has none; one that gets none is closed.
+fn terms_fill(st: &mut Station) {
+    while st.terms.len() < st.layout.terms {
+        if let Err(e) = term_spawn(st) {
+            st.layout.remove_term(st.layout.terms.saturating_sub(1));
+            st.msg = Some(e);
+        }
     }
+}
+
+/// When another mission became the active one (or none is): saves the layout of the one before, and
+/// brings up the other's own. A mission without one starts with the layout as it is.
+/// The Terminal windows open now go on in the new layout's, the focused one first, then the busy ones.
+/// One left over is closed only when idle; else it gets a place of its own.
+fn mission_check(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
+    let now = missions::current(vault::ROOT);
+    if now == st.mission { return; }
+    if let Err(e) = layout_save(st) { st.msg = Some(e); }
+    st.mission = now;
+    let dir = match &st.mission {
+        Some(id) => missions::folder(vault::ROOT, id),
+        None => vault::ROOT.to_string(),
+    };
+    st.saved = String::new();
+    st.failed = false;
+    if !station_io::saved(&dir) { return; }
+    let mut l = station_io::load(&dir);
+    l.fit_to(st.ui.is_some());
+    l.wrap = st.layout.wrap;
+    let (cols, rows) = station_size(st);
+    let here = match st.layout.focus { station::Slot::Term(i) => Some(i as usize), _ => None };
+    let mut order: Vec<usize> = (0..st.terms.len()).collect();
+    order.sort_by_key(|i| if Some(*i) == here { 0 } else if term_busy(&st.terms[*i]) { 1 } else { 2 });
+    let need = order.iter().filter(|i| Some(**i) == here || term_busy(&st.terms[**i])).count();
+    if !l.make_terms(need, cols, rows) {
+        st.msg = Some("the saved layout has no room for the windows still running: this one stays".to_string());
+        st.saved = st.layout.to_conf(); // and is not written over the saved one, unless Control changes it
+        return;
+    }
+    let mut old: Vec<Option<Term>> = std::mem::take(&mut st.terms).into_iter().map(Some).collect();
+    st.terms = order.iter().filter_map(|i| old[*i].take()).collect();
+    while st.terms.len() > l.terms { term_drop(st, st.terms.len() - 1); }
+    // The keys go on to the window they went to.
+    if here.is_some() {
+        let first = station::Slot::Term(0);
+        if l.max != Some(first) { l.max = None; }
+        l.focus = first;
+    }
+    // Its instruments: one already open keeps what it shows.
+    let mut had = std::mem::take(&mut st.insts);
+    let mut fresh = Vec::new();
+    let mut i = 0;
+    while i < l.insts.len() {
+        if let Some(k) = had.iter().position(|x| x.m.name == l.insts[i]) {
+            st.insts.push(had.remove(k));
+            i += 1;
+            continue;
+        }
+        match inst_load(&l.insts[i]) {
+            Ok(x) => { st.insts.push(x); fresh.push(i); i += 1; }
+            Err(e) => { l.remove_inst(i); st.msg = Some(format!("{e}; not opened")); }
+        }
+    }
+    st.layout = l;
+    st.drag = None;
+    terms_fill(st);
+    for i in fresh { inst_refresh(sh, st, m, i, true); }
 }
 
 /// The station's grid: aisui's cells, or the console's.
@@ -1408,14 +1494,27 @@ fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: O
 
 /// A mouse selection in aisui: a click focuses the panel under it and clears the selection; a drag
 /// selects (Ctrl+Shift+C copies it).
-fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16)) {
+/// A drag that begins on a border between two panels moves it; `held`: the button is still down.
+fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16), held: bool) {
     let (cols, rows) = station_size(st);
     let Some(u) = st.ui.as_mut() else { return };
     let (xs, ys, xe, ye) = sel;
+    // The same start as before: the drag goes on.
+    let going = matches!(st.drag, Some((_, from)) if from == (xs, ys));
+    if !going { st.drag = st.layout.border(xs, ys, cols, rows).map(|b| (b, (xs, ys))); }
+    let drag = st.drag;
+    if !held { st.drag = None; }
+    if let Some((border, _)) = drag {
+        if going || (xs, ys) != (xe, ye) {
+            st.layout.drag(border, xe, ye, cols, rows);
+            u.sel = None;
+            return;
+        }
+    }
     if xs == xe && ys == ye {
         u.sel = None;
         for (slot, r) in station::rects(&st.layout, cols, rows) {
-            if xs > r.x && xs <= r.x + r.w && ys > r.y && ys <= r.y + r.h { st.layout.focus = slot; }
+            if xs > r.x && xs - r.x <= r.w && ys > r.y && ys - r.y <= r.h { st.layout.focus = slot; }
         }
     } else {
         u.sel = Some(sel);
@@ -1621,6 +1720,7 @@ fn ui_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
 fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     let mut pend: Vec<u8> = Vec::new();
     loop {
+        mission_check(sh, st, m);
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
         station_draw(st, m);
         // Ticks only while an instrument waits to refresh on its own.
@@ -1643,16 +1743,21 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                 continue;
             }
             // aisui: a drag selects, a click focuses the panel under it; Ctrl+Shift+C copies.
-            Some(Ev::Select(xs, ys, xe, ye)) => { ui_select(st, (xs, ys, xe, ye)); continue; }
+            Some(Ev::Select(xs, ys, xe, ye)) => { ui_select(st, (xs, ys, xe, ye), m.pointer.held()); continue; }
             Some(Ev::Copy) => { ui_copy(st); continue; }
             Some(Ev::Pointer) => continue,
             Some(Ev::End) => return,
             None => {
                 inst_due(sh, st, m);
+                // aisui is killed at power off: the layout is on disk by then.
+                if st.ui.is_some() && st.drag.is_none() && st.layout.to_conf() != st.saved {
+                    if let Err(e) = layout_save(st) { st.msg = Some(e); }
+                }
                 continue;
             }
         };
         st.msg = None;
+        st.drag = None; // a key may change the layout under it
         if st.ask.is_some() {
             if station_answer(sh, st, m, k) { return; }
             continue;
@@ -1683,7 +1788,8 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                     }
                     term_drop(st, i as usize);
                 }
-                station::apply(&mut st.layout, &c);
+                let (cols, rows) = station_size(st);
+                st.msg = station::apply(&mut st.layout, &c, cols, rows).map(|n| n.to_string());
             }
         }
     }
@@ -1712,6 +1818,9 @@ fn station_draw(st: &mut Station, m: &Mice) {
     let mut cursor: Option<(u16, u16)> = None;
     // aisui paints the row where an Approve? is being answered in `approve`.
     let mut ask_cell: Option<(u16, u16)> = None;
+    // While a border is dragged the programs hear of a new size at the frame rate, not at each cell.
+    let resize = st.drag.is_none() || st.sized.elapsed() >= Duration::from_millis(33);
+    let mut resized = false;
     for (slot, r) in station::rects(&st.layout, cols, rows) {
         let (w, h) = station::inner(r, cols);
         let focused = slot == st.layout.focus;
@@ -1736,7 +1845,8 @@ fn station_draw(st: &mut Station, m: &Mice) {
                 let (l, c) = st.ed.lines(w, h);
                 let name = if st.path.is_empty() { "(scratch)" } else { st.path.as_str() };
                 let modified = if st.ed.dirty() { "  [modified]" } else { "" };
-                (format!("Nano: {name}{modified}  ^S save  ^F find"), l, c)
+                let wrap = if st.ed.wraps() { "  [wrap]" } else { "" };
+                (format!("Nano: {name}{modified}{wrap}  ^S save  ^F find  Alt+W wrap"), l, c)
             }
             station::Slot::Inst(i) => match st.insts.get(i as usize) {
                 Some(x) => {
@@ -1750,7 +1860,9 @@ fn station_draw(st: &mut Station, m: &Mice) {
             },
             station::Slot::Term(i) => match st.terms.get_mut(i as usize) {
                 Some(t) => {
-                    if t.vt.size() != (w.max(1), h.max(1)) {
+                    let late = t.vt.size() != (w.max(1), h.max(1));
+                    if late && resize {
+                        resized = true;
                         t.vt.resize(w, h);
                         t.scroll = t.scroll.min(t.vt.back_len());
                         if t.fd >= 0 { sys::pty_resize(t.fd, w.max(1), h.max(1)); }
@@ -1758,7 +1870,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
                     let shown = t.vt.shown(t.scroll);
                     let lines: Vec<String> = shown.iter().map(|r| vt::text(r)).collect();
                     cells.push((panels.len(), shown));
-                    hide = t.scroll > 0 || !t.vt.cursor_shown() || t.end.is_some();
+                    hide = (late && !resize) || t.scroll > 0 || !t.vt.cursor_shown() || t.end.is_some();
                     let (x, y) = t.vt.cursor();
                     let mut title = format!("Terminal {}", (i as usize) + 1);
                     if t.scroll > 0 { title.push_str(&format!("  [{} lines back: Shift+PgDn]", t.scroll)); }
@@ -1778,13 +1890,15 @@ fn station_draw(st: &mut Station, m: &Mice) {
         }
         panels.push((slot, r, title, lines, focused));
     }
+    if resized { st.sized = Instant::now(); }
     let status = match &st.ask {
         Some((ask, a)) => {
             let q = match ask {
                 Ask::Find => "Find: ".to_string(),
                 Ask::SaveAs(_) => "Save as: ".to_string(),
                 Ask::Quit => "Save Nano's changes? (y/n/Esc) ".to_string(),
-                Ask::Open(names) => format!("Open {names} (NAME down splits down; Esc): "),
+                Ask::Open(names) => format!("Open {names} (Esc): "),
+                Ask::Where(name) => format!("Open {name}. Where? arrows, Enter = right (Esc) "),
                 Ask::Leave => match st.terms.iter().filter(|t| term_busy(t)).count() {
                     0 => "Leave the UI? (y/n) ".to_string(),
                     1 => "Leave the UI? A window is running something: it ends, unsaved work is lost (y/n) ".to_string(),
@@ -1806,7 +1920,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
                     station::Slot::Term(i) => st.terms.get(i as usize).map(|t| t.vt.alt() && t.end.is_none()).unwrap_or(false),
                     _ => false,
                 };
-                let keys = if full { station::ALT_HINTS } else { station::HINTS };
+                let keys = if full { station::ALT_HINTS } else { station::hints(room) };
                 station::status_keys("Controller", &st.agent_role, st.layout.focus, room, keys)
             }
         },
@@ -1828,6 +1942,18 @@ fn station_draw(st: &mut Station, m: &Mice) {
 /// A key while a question is on the status bar. True: leave the station.
 fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) -> bool {
     let (ask, mut a) = match st.ask.take() { Some(x) => x, None => return false };
+    if let Ask::Where(name) = &ask {
+        let dir = match k {
+            editor::Key::Left => tile::Dir::Left,
+            editor::Key::Right | editor::Key::Enter => tile::Dir::Right,
+            editor::Key::Up => tile::Dir::Up,
+            editor::Key::Down => tile::Dir::Down,
+            editor::Key::Esc | editor::Key::Quit => return false,
+            _ => { st.ask = Some((ask, a)); return false; }
+        };
+        panel_open(sh, st, m, name, dir);
+        return false;
+    }
     match k {
         editor::Key::Esc | editor::Key::Quit => {}
         editor::Key::Backspace => { a.pop(); st.ask = Some((ask, a)); }
@@ -1844,9 +1970,8 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
             Ask::CloseTerm(i) => match c {
                 'y' | 'Y' => {
                     // A click may have moved the focus since.
-                    st.layout.focus = station::Slot::Term(i);
                     term_drop(st, i as usize);
-                    station::apply(&mut st.layout, &station::Cmd::Close);
+                    st.layout.remove_term(i as usize);
                 }
                 'n' | 'N' => {}
                 _ => st.ask = Some((ask, a)),
@@ -1887,7 +2012,7 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
                     Err(e) => st.msg = Some(e),
                 }
             }
-            Ask::Quit | Ask::Leave | Ask::CloseTerm(_) => st.ask = Some((ask, a)),
+            Ask::Quit | Ask::Leave | Ask::CloseTerm(_) | Ask::Where(_) => st.ask = Some((ask, a)),
             Ask::Open(_) => station_open(sh, st, m, &a),
         },
         _ => st.ask = Some((ask, a)),
@@ -1919,7 +2044,11 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             editor::Effect::Save if st.path.is_empty() => st.ask = Some((Ask::SaveAs(false), String::new())),
             editor::Effect::Save => st.msg = Some(nano_save(sh, st)),
             editor::Effect::FindPrompt => st.ask = Some((Ask::Find, String::new())),
-            _ => {}
+            _ => if st.ed.wraps() != st.layout.wrap {
+                // Alt+W: remembered at once, so `edit` in a Terminal window has it too.
+                st.layout.wrap = st.ed.wraps();
+                if let Err(e) = station_io::save_wrap(vault::ROOT, st.layout.wrap) { st.msg = Some(format!("word wrap is not remembered: {e}")); }
+            },
         },
         station::Slot::Agent => match k {
             editor::Key::Char(c) => { if st.agent_in.len() < INPUT_MAX { st.agent_in.push(c); } }
@@ -1960,20 +2089,20 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
 
 // ---- aisui's Terminal windows: a pseudo-terminal each, running its own rsh -------------------
 
-/// Opens a new Terminal window (split right or `down`) with its own rsh, and focuses it.
-fn term_open(st: &mut Station, down: bool) -> Result<station::Slot, String> {
-    let slot = st.layout.open_term(down).map_err(|e| e.to_string())?;
+/// Opens a new Terminal window on the `dir` side of the focused panel with its own rsh, and focuses it.
+fn term_open(st: &mut Station, dir: tile::Dir) -> Result<(), String> {
+    let (cols, rows) = station_size(st);
+    let was = st.layout.clone();
+    st.layout.open_term(dir, cols, rows)?;
+    term_spawn(st).inspect_err(|_| st.layout = was)
+}
+
+/// The next Terminal window's shell.
+fn term_spawn(st: &mut Station) -> Result<(), String> {
     // 80x24 until the first frame gives the window's size (TIOCSWINSZ).
-    match sys::pty_spawn(80, 24) {
-        Ok((fd, pid)) => {
-            st.terms.push(Term { fd, pid, vt: vt::Screen::new(80, 24), scroll: 0, out: Vec::new(), end: None });
-            Ok(slot)
-        }
-        Err(e) => {
-            if let station::Slot::Term(i) = slot { st.layout.remove_term(i as usize); }
-            Err(format!("terminal: no pseudo-terminal (error {e})"))
-        }
-    }
+    let (fd, pid) = sys::pty_spawn(80, 24).map_err(|e| format!("terminal: no pseudo-terminal (error {e})"))?;
+    st.terms.push(Term { fd, pid, vt: vt::Screen::new(80, 24), scroll: 0, out: Vec::new(), end: None });
+    Ok(())
 }
 
 /// Whether closing this window would end something: a command, or a full-screen program (an editor
@@ -2421,55 +2550,70 @@ fn explorer_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, i: usize, line:
     }
     match open_text(&path, "") {
         Ok((real, text)) => {
-            if let Err(e) = st.layout.open(station::Slot::Nano) {
+            let (cols, rows) = station_size(st);
+            if let Err(e) = st.layout.open(station::Slot::Nano, tile::Dir::Right, cols, rows) {
                 st.msg = Some(e.to_string());
                 return;
             }
             st.path = path.clone();
             st.real = real;
             st.ed = editor::Editor::new(&text, 1, 1);
+            st.ed.set_wrap(st.layout.wrap);
             st.layout.file = path;
         }
         Err(e) => st.msg = Some(e),
     }
 }
 
-/// The Ctrl+P menu's answer: `agent`, `nano`, `terminal` or an instrument's name; an instrument
-/// opens in a new panel to the right, or with `down` under the last column, and fills at once.
+/// The Ctrl+P menu's answer: `agent`, `nano`, `terminal` or an instrument's name, and the side of the
+/// active panel it opens on; without one the station asks. A panel already open is focused.
 fn station_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, answer: &str) {
     let mut ws = answer.split_whitespace();
     let name = match ws.next() { Some(n) => n, None => return };
-    let down = match ws.next() {
-        None | Some("right") => false,
-        Some("down") => true,
-        Some(_) => {
-            st.msg = Some("Open NAME, or NAME down".to_string());
+    let dir = match (ws.next(), ws.next()) {
+        (None, _) => None,
+        (Some("left"), None) => Some(tile::Dir::Left),
+        (Some("right"), None) => Some(tile::Dir::Right),
+        (Some("up"), None) => Some(tile::Dir::Up),
+        (Some("down"), None) => Some(tile::Dir::Down),
+        _ => {
+            st.msg = Some("Open NAME, or NAME left, right, up or down".to_string());
             return;
         }
     };
-    let r = match name {
-        "agent" => {
-            st.layout.focus = station::Slot::Agent;
-            st.layout.max = None;
-            Ok(())
-        }
-        "nano" => st.layout.open(station::Slot::Nano).map_err(|e| e.to_string()),
-        // aisui: a new Terminal window each time; the console's station has its one Terminal panel.
-        "terminal" if st.ui.is_some() => term_open(st, down).map(|_| ()),
-        "terminal" => st.layout.open(station::Slot::Terminal).map_err(|e| e.to_string()),
+    let there = match name {
+        "agent" => true,
+        "nano" => st.layout.is_open(station::Slot::Nano),
+        "terminal" => st.ui.is_none() && st.layout.is_open(station::Slot::Terminal),
         _ => match inst_load(name) {
-            Ok(x) => match st.layout.open_inst(name, down) {
-                Ok(_) => {
-                    st.insts.push(x);
-                    let i = st.insts.len().saturating_sub(1);
-                    station_draw(st, m);
-                    inst_refresh(sh, st, m, i, false);
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            },
-            Err(e) => Err(e),
+            Ok(_) => false,
+            Err(e) => { st.msg = Some(e); return; }
         },
+    };
+    match dir {
+        Some(d) => panel_open(sh, st, m, name, d),
+        None if there => panel_open(sh, st, m, name, tile::Dir::Right),
+        None => st.ask = Some((Ask::Where(name.to_string()), String::new())),
+    }
+}
+
+/// Opens the panel `name` on the `dir` side of the active one; an instrument fills at once.
+fn panel_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, name: &str, dir: tile::Dir) {
+    let (cols, rows) = station_size(st);
+    let r = match name {
+        "agent" => st.layout.open(station::Slot::Agent, dir, cols, rows).map_err(|e| e.to_string()),
+        "nano" => st.layout.open(station::Slot::Nano, dir, cols, rows).map_err(|e| e.to_string()),
+        // aisui: a new Terminal window each time; the console's station has its one Terminal panel.
+        "terminal" if st.ui.is_some() => term_open(st, dir),
+        "terminal" => st.layout.open(station::Slot::Terminal, dir, cols, rows).map_err(|e| e.to_string()),
+        _ => inst_load(name).and_then(|x| {
+            st.layout.open_inst(name, dir, cols, rows)?;
+            st.insts.push(x);
+            let i = st.insts.len().saturating_sub(1);
+            station_draw(st, m);
+            inst_refresh(sh, st, m, i, false);
+            Ok(())
+        }),
     };
     if let Err(e) = r { st.msg = Some(e); }
 }
