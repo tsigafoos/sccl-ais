@@ -1099,6 +1099,7 @@ int32_t rsh_rows(void) {
 #define SYS_mmap 9
 #define FBIOGET_VSCREENINFO 0x4600
 #define FBIOGET_FSCREENINFO 0x4602
+#define FBIOPAN_DISPLAY 0x4606
 #define KDSETMODE 0x4B3A
 #define VT_GETSTATE 0x5603
 #define VT_ACTIVATE 0x5606
@@ -1113,6 +1114,8 @@ static volatile int vt_flushing = 0, vt_release_due = 0, vt_released = 0;
 // The mapped /dev/fb0 (rsh_fb_open): its size, bytes per row, and whether red is the low byte.
 static uint8_t *fb_mem = 0;
 static uint32_t fb_w = 0, fb_h = 0, fb_line = 0, fb_bgr = 0;
+static long fb_fd = -1;          // kept open for FBIOPAN_DISPLAY after each flush
+static uint32_t fb_var[40];      // struct fb_var_screeninfo as the kernel gave it
 
 // struct fb_fix_screeninfo (linux/fb.h), x86-64 layout.
 struct fb_fix {
@@ -1151,8 +1154,9 @@ int32_t rsh_fb_open(uint32_t *out, size_t out_len) {
     unsigned long len = (unsigned long)fix.line_length * (var[1] + var[5]);
     if (fix.smem_len && len > fix.smem_len) { sc1(SYS_close, fd); return -22; }  // the screen does not fit
     long p = sc6(SYS_mmap, 0, (long)len, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
-    sc1(SYS_close, fd);
-    if (p < 0 && p > -4096) return (int32_t)p;
+    if (p < 0 && p > -4096) { sc1(SYS_close, fd); return (int32_t)p; }
+    fb_fd = fd;
+    for (int i = 0; i < 40; i++) fb_var[i] = var[i];
     fb_mem = (uint8_t *)p + (unsigned long)fix.line_length * var[5];
     fb_w = var[0]; fb_h = var[1]; fb_line = fix.line_length; fb_bgr = var[8] == 0;
     return 0;
@@ -1190,6 +1194,10 @@ int32_t rsh_fb_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, 
             }
         }
     }
+    // i915 does not see writes to the mapping: with panel self-refresh or framebuffer compression on,
+    // the panel keeps the old picture. A pan to the same place makes it refresh. Errors do not matter:
+    // drivers without this need no refresh.
+    if (rects_len >= 4) sc3(SYS_ioctl, fb_fd, FBIOPAN_DISPLAY, fb_var);
     vt_flushing = 0;
     if (vt_release_due) {
         vt_release_due = 0;
