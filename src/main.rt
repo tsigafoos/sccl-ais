@@ -77,6 +77,8 @@ mod x25519;
 mod x509;
 mod zones;
 mod fb;
+mod files;
+mod notes;
 mod psf;
 mod theme;
 mod ui;
@@ -89,7 +91,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::undo::{absolute, secret_path, Change};
 
@@ -557,8 +559,6 @@ struct Shell {
     journal: undo::Journal,
     /// Every change to every path, oldest first, for `why`.
     events: Vec<Event>,
-    /// `remember`'s notes.
-    notes: BTreeMap<String, String>,
     watches: Vec<Watch>,
     next_watch: u32,
     /// PID 1's watch over aisui.
@@ -669,9 +669,33 @@ fn plan(args: &[&str]) -> Result<(), String> {
 /// Does mkdir, touch, cp or mv, after checking them with `plan_steps`,
 /// and journals each change so `undo` can revert it.
 fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
+    let _held = sh.journal.lock()?;
     let steps = plan_steps(words)?;
     let mut changes: Vec<Change> = Vec::new();
-    for (op, path, _) in &steps {
+    let done = write_steps(sh, words, &steps, &mut changes);
+    let command = words.join(" ");
+    for change in &changes {
+        match change {
+            Change::MadeDir(p) => log_event(sh, p, "created directory", &command),
+            Change::MadeFile(p) => log_event(sh, p, "created", &command),
+            Change::Replaced { path, .. } => log_event(sh, path, "overwritten", &command),
+            Change::Moved { from, to } => {
+                log_event(sh, from, &format!("moved to {}", absolute(to)), &command);
+                log_event(sh, to, &format!("moved here from {}", absolute(from)), &command);
+            }
+            Change::ConfKeys { path, .. } => log_event(sh, path, "changed", &command),
+        }
+    }
+    // Also after a failure part way: the replaced file is in the undo folder, and undo brings it back.
+    if !changes.is_empty() {
+        sh.journal.push(command, changes);
+    }
+    done
+}
+
+/// Carries out `write_cmd`'s steps; `changes` gets what was done, also when a step fails.
+fn write_steps(sh: &mut Shell, words: &[&str], steps: &[(&'static str, String, String)], changes: &mut Vec<Change>) -> Result<(), String> {
+    for (op, path, _) in steps {
         match *op {
             "create_dir" => {
                 fs::create_dir(path.as_str()).map_err(|e| format!("{path}: {e}"))?;
@@ -682,14 +706,17 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
                 changes.push(Change::MadeFile(path.clone()));
             }
             "replace" => {
+                // A source that can't be copied is found out before PATH is moved aside.
+                if words[0] == "cp" { files::open_regular(words[1], words[1])?; }
                 let backup = sh.journal.back_up(path)?;
                 changes.push(Change::Replaced { path: path.clone(), backup });
             }
             "write" => {
-                fs::copy(words[1], path.as_str()).map_err(|e| format!("{}: {e}", words[1]))?;
-                if !changes.iter().any(|c| matches!(c, Change::Replaced { .. })) {
+                let made = files::copy(words[1], path);
+                if fs::metadata(path.as_str()).is_ok() && !changes.iter().any(|c| matches!(c, Change::Replaced { .. })) {
                     changes.push(Change::MadeFile(path.clone()));
                 }
+                made?;
             }
             "move" => {
                 fs::rename(words[1], path.as_str()).map_err(|e| format!("{}: {e}", words[1]))?;
@@ -697,21 +724,6 @@ fn write_cmd(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
             }
             _ => {}
         }
-    }
-    let command = words.join(" ");
-    for change in &changes {
-        match change {
-            Change::MadeDir(p) => log_event(sh, p, "created directory", &command),
-            Change::MadeFile(p) => log_event(sh, p, "created", &command),
-            Change::Replaced { path, .. } => log_event(sh, path, "overwritten", &command),
-            Change::Moved { from, to } => {
-                log_event(sh, from, &format!("moved to {}", absolute(to)), &command);
-                log_event(sh, to, &format!("moved here from {}", absolute(from)), &command);
-            }            Change::ConfKeys { path, .. } => log_event(sh, path, "changed", &command),
-        }
-    }
-    if !changes.is_empty() {
-        sh.journal.push(command, changes);
     }
     Ok(())
 }
@@ -725,11 +737,14 @@ fn cat(args: &[&str]) -> Result<(), String> {
     if secret_path(&r) {
         return Err(format!("{path}: secrets are not shown"));
     }
-    let bytes = fs::read(&real).map_err(|e| format!("{path}: {e}"))?;
-    let shown = &bytes[..bytes.len().min(65536)];
-    print!("{}", String::from_utf8_lossy(shown));
+    // The checks are on the opened file; the read is bounded (/proc/kcore would fill memory).
+    let f = files::open_regular(&r, path)?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut shown = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(f, 65536), &mut shown).map_err(|e| format!("{path}: {e}"))?;
+    print!("{}", String::from_utf8_lossy(&shown));
     if !shown.ends_with(b"\n") { println!(); }
-    if bytes.len() > shown.len() { println!("[... {} more bytes]", bytes.len() - shown.len()); }
+    if len > shown.len() as u64 { println!("[... {} more bytes]", len - shown.len() as u64); }
     Ok(())
 }
 
@@ -745,6 +760,7 @@ fn write_text(sh: &mut Shell, words: &[&str]) -> Result<(), String> {
     }
     let mut text = words[2..].join(" ");
     if !text.ends_with('\n') { text.push('\n'); }
+    let _held = sh.journal.lock()?;
     let change = sh.journal.save_file(path, &text)?;
     let command = format!("write {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
@@ -815,7 +831,7 @@ fn open_text(path: &str, bigger: &str) -> Result<(String, String), String> {
         Ok(_) => {
             // Bounded, so the cap holds even if the file grows after the check.
             let mut bytes = Vec::new();
-            let f = fs::File::open(&real).map_err(|e| format!("{path}: {e}"))?;
+            let f = files::open_regular(&real, path)?;
             io::Read::read_to_end(&mut io::Read::take(f, 1_048_577), &mut bytes).map_err(|e| format!("{path}: {e}"))?;
             if bytes.len() > 1_048_576 {
                 return Err(format!("{path} is larger than 1 MiB; edit opens text files up to 1 MiB{bigger}"));
@@ -846,7 +862,7 @@ enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy, Send
 const COPY_KEY: &[u8] = b"\x1b[27;6;99~";
 
 /// The next editor event. A lone ESC waits 50 ms for the rest of a sequence, then is Esc.
-/// In aisui a quiet 250 ms gives Pointer, which every caller answers by drawing again: so a
+/// In aisui Pointer comes every 250 ms, which every caller answers by drawing again: so a
 /// question asked in a panel is painted again after Ctrl+Alt+F1, and the clock moves.
 fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
     loop {
@@ -858,7 +874,7 @@ fn next_ev(m: &mut Mice, pend: &mut Vec<u8>) -> Ev {
     }
 }
 
-/// As next_ev; with `tick`, None when no input came for 2 s (the station refreshes instruments then).
+/// As next_ev; with `tick`, None every 2 s, or 250 ms in aisui (the station refreshes instruments then).
 fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
     loop {
         if m.ui && pend.starts_with(COPY_KEY) {
@@ -878,33 +894,47 @@ fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
             pend.drain(..n.min(pend.len()));
             return Some(Ev::Key(k));
         }
-        // aisui wakes 4 times a second: the clock, and a full redraw after Ctrl+Alt+F1.
-        match input(m, if !pend.is_empty() { 50 } else if m.ui { 250 } else { 2000 }) {
-            Input::Byte(b) => pend.push(b),
+        // Each wait ends at a time set before, not after a quiet spell: a Terminal window's steady
+        // output, or a moving mouse, would put off the Esc key, the refreshes and new mice for good.
+        let now = Instant::now();
+        if now >= m.scan {
+            m.scan = now + SCAN;
+            m.rescan();
+        }
+        let until = if pend.is_empty() { m.tick } else { m.esc };
+        let left = until.saturating_duration_since(now);
+        // Rounded up. At 0 a key that is already there still comes first.
+        let got = input(m, if left.is_zero() { 0 } else { left.as_millis() as u32 + 1 });
+        let late = Instant::now() >= until;
+        match got {
+            Input::Byte(b) => {
+                pend.push(b);
+                m.esc = Instant::now() + Duration::from_millis(50);
+            }
             Input::Select(xs, ys, xe, ye) => return Some(Ev::Select(xs, ys, xe, ye)),
             Input::Mouse if m.paste => {
                 m.paste = false;
                 return Some(Ev::Key(editor::Key::Paste));
             }
-            Input::Mouse if m.moved => {
-                m.moved = false;
-                return Some(Ev::Pointer);
-            }
-            Input::Mouse => {}
-            // A Terminal window has output: the caller draws (and so reads it).
-            Input::Pty => return Some(Ev::Pointer),
-            Input::Timeout if pend.is_empty() => {
-                m.idle = m.idle.wrapping_add(1);
-                if !m.ui || m.idle % 8 == 0 { m.rescan(); }
+            Input::End => return Some(Ev::End),
+            _ if late && pend.is_empty() => {
+                // aisui wakes 4 times a second: the clock, and a full redraw after Ctrl+Alt+F1.
+                m.tick = Instant::now() + Duration::from_millis(if m.ui { 250 } else { 2000 });
                 if tick || m.ui { return None; }
             }
-            Input::Timeout => {
+            _ if late => {
                 // A lone ESC is the Esc key; a sequence cut short is dropped.
                 let esc = pend.as_slice() == [0x1b];
                 pend.clear();
                 if esc { return Some(Ev::Key(editor::Key::Esc)); }
             }
-            Input::End => return Some(Ev::End),
+            Input::Mouse if m.moved => {
+                m.moved = false;
+                return Some(Ev::Pointer);
+            }
+            Input::Mouse | Input::Timeout => {}
+            // A Terminal window has output: the caller draws (and so reads it).
+            Input::Pty => return Some(Ev::Pointer),
         }
     }
 }
@@ -1042,6 +1072,7 @@ fn edit_save(sh: &mut Shell, path: &str, ed: &mut editor::Editor) -> String {
 
 /// `save_file` plus the journal entry and the log line; Ok or Err is the status bar's line.
 fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String> {
+    let _held = sh.journal.lock().map_err(|e| format!("not saved: {e}"))?;
     let change = sh.journal.save_file(path, text).map_err(|e| format!("not saved: {e}"))?;
     let command = format!("edit {path} ({} bytes)", text.len());
     let what = if matches!(change, Change::Replaced { .. }) { "overwritten" } else { "created" };
@@ -1052,7 +1083,8 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
 
 /// What a question on the station's status bar is for. `SaveAs(true)`: leave once saved. `Open`:
 /// the Ctrl+P menu, with the names it lists.
-enum Ask { Find, SaveAs(bool), Quit, Open(String), Leave }
+/// `CloseTerm`: Terminal window N, whose program is full-screen.
+enum Ask { Find, SaveAs(bool), Quit, Open(String), Leave, CloseTerm(u8) }
 
 /// The station's panels and what is being typed into them.
 struct Station {
@@ -1095,6 +1127,7 @@ struct Term { fd: i32, pid: i32, vt: vt::Screen, scroll: usize, out: Vec<u8>, en
 
 /// What one frame reads from a Terminal window at most; the rest waits, so a flood never freezes aisui.
 const TERM_FRAME: usize = 256 * 1024;
+const TERM_TIME: Duration = Duration::from_millis(8);
 
 /// Where the Terminal panel captures a command's output (created 0600, a symlink refused).
 /// The Terminal's capture file: one per process (aisui and a plain station may both run).
@@ -1418,23 +1451,11 @@ fn ui_paste(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         return;
     }
     let clip = match &st.ui { Some(u) => u.clip.clone(), None => return };
-    // A Terminal window: the text as it is (line breaks as Enter), between ESC[200~ and ESC[201~
-    // when its program asked (?2004). Control characters are dropped, so a paste cannot end that early.
+    // A Terminal window: the text as it is, bracketed when its program asked (?2004).
     if let station::Slot::Term(i) = st.layout.focus {
         let Some(t) = st.terms.get(i as usize) else { return };
         if t.end.is_some() { return; }
-        let mut b: Vec<u8> = Vec::new();
-        let bracket = t.vt.bracketed_paste();
-        if bracket { b.extend_from_slice(b"\x1b[200~"); }
-        for c in clip.chars().take(INPUT_MAX) {
-            match c {
-                '\n' => b.push(b'\r'),
-                '\t' => b.push(b'\t'),
-                c if c.is_control() => {}
-                c => { let mut u8s = [0u8; 4]; b.extend_from_slice(c.encode_utf8(&mut u8s).as_bytes()); }
-            }
-        }
-        if bracket { b.extend_from_slice(b"\x1b[201~"); }
+        let b = station::paste_bytes(&clip, t.vt.bracketed_paste(), INPUT_MAX.saturating_sub(t.out.len()));
         term_send(st, i as usize, &b);
         return;
     }
@@ -1472,7 +1493,6 @@ fn aisui() -> i32 {
         ais: ais::Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() },
         journal: undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }),
         events: Vec::new(),
-        notes: BTreeMap::new(),
         watches: Vec::new(),
         next_watch: 0,
         sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
@@ -1559,9 +1579,7 @@ fn ui_watch(sup: &mut Sup) -> bool {
 fn ui_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     match args.first().copied() {
         Some("off") if args.len() == 1 => {
-            let mut c = vault::read_conf().ok_or("AIS is not configured (no /vault/ais.conf)")?;
-            c.insert("ui".to_string(), "off".to_string());
-            vault::write_conf(&c)?;
+            vault::update_conf(&[("ui", Some("off"))])?;
             println!("aisui will not start at boot; ui starts it (and turns this back on).");
             Ok(())
         }
@@ -1571,11 +1589,8 @@ fn ui_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
             }
             sh.sup.crashes.clear();
             ui_start(&mut sh.sup)?;
-            if let Some(mut c) = vault::read_conf() {
-                if c.get("ui").map(|v| v == "off").unwrap_or(false) {
-                    c.insert("ui".to_string(), "on".to_string());
-                    vault::write_conf(&c)?;
-                }
+            if vault::read_conf().and_then(|c| c.get("ui").map(|v| v == "off")).unwrap_or(false) {
+                vault::update_conf(&[("ui", Some("on"))])?;
             }
             Ok(())
         }
@@ -1643,6 +1658,11 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                     if (i as usize) < st.insts.len() { st.insts.remove(i as usize); }
                 }
                 if let (station::Cmd::Close, station::Slot::Term(i)) = (&c, st.layout.focus) {
+                    // A full-screen program (an editor, say) may hold unsaved work.
+                    if st.terms.get(i as usize).map(|t| t.end.is_none() && t.vt.alt()).unwrap_or(false) {
+                        st.ask = Some((Ask::CloseTerm(i), String::new()));
+                        continue;
+                    }
                     term_drop(st, i as usize);
                 }
                 station::apply(&mut st.layout, &c);
@@ -1748,6 +1768,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
                 Ask::Quit => "Save Nano's changes? (y/n/Esc) ".to_string(),
                 Ask::Open(names) => format!("Open {names} (NAME down splits down; Esc): "),
                 Ask::Leave => "Leave the UI? (y/n) ".to_string(),
+                Ask::CloseTerm(_) => "Close this window? Its full-screen program ends, unsaved work is lost (y/n) ".to_string(),
             };
             let s = format!(" {q}{a}");
             cursor = Some(((s.chars().count() + 1).min(cols.saturating_sub(1) as usize) as u16, rows));
@@ -1798,6 +1819,16 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
                 'n' | 'N' => {}
                 _ => st.ask = Some((ask, a)),
             },
+            Ask::CloseTerm(i) => match c {
+                'y' | 'Y' => {
+                    // A click may have moved the focus since.
+                    st.layout.focus = station::Slot::Term(i);
+                    term_drop(st, i as usize);
+                    station::apply(&mut st.layout, &station::Cmd::Close);
+                }
+                'n' | 'N' => {}
+                _ => st.ask = Some((ask, a)),
+            },
             Ask::Quit => match c {
                 'y' | 'Y' if st.path.is_empty() => st.ask = Some((Ask::SaveAs(true), String::new())),
                 'y' | 'Y' => {
@@ -1834,7 +1865,7 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
                     Err(e) => st.msg = Some(e),
                 }
             }
-            Ask::Quit | Ask::Leave => st.ask = Some((ask, a)),
+            Ask::Quit | Ask::Leave | Ask::CloseTerm(_) => st.ask = Some((ask, a)),
             Ask::Open(_) => station_open(sh, st, m, &a),
         },
         _ => st.ask = Some((ask, a)),
@@ -1936,13 +1967,13 @@ fn term_drop(st: &mut Station, i: usize) {
 }
 
 /// Keys or a paste for Terminal window `i`: written now as far as its input takes them, the rest on
-/// later frames (at most INPUT_MAX waits). Back to the bottom of the scrollback.
+/// later frames. At most INPUT_MAX waits: what doesn't fit whole is dropped whole, as half a key or
+/// paste would be another one. Back to the bottom of the scrollback.
 fn term_send(st: &mut Station, i: usize, b: &[u8]) {
     let Some(t) = st.terms.get_mut(i) else { return };
     if t.end.is_some() || t.fd < 0 { return; }
     t.scroll = 0;
-    let room = INPUT_MAX.saturating_sub(t.out.len());
-    t.out.extend_from_slice(&b[..b.len().min(room)]);
+    if b.len() <= INPUT_MAX.saturating_sub(t.out.len()) { t.out.extend_from_slice(b); }
     term_flush(t);
 }
 
@@ -1974,12 +2005,14 @@ fn term_keys(st: &Station) -> Option<(bool, bool)> {
     Some((t.vt.alt(), t.vt.app_cursor()))
 }
 
-/// Every Terminal window's output since the last frame (at most TERM_FRAME each) into its screen,
+/// Every Terminal window's output since the last frame (at most TERM_FRAME and TERM_TIME each) into its screen,
 /// the screen's replies and waiting keys written back, and shells that ended collected (WNOHANG).
 fn term_pump(st: &mut Station) {
     for t in st.terms.iter_mut() {
         let mut got = 0usize;
-        while t.fd >= 0 && got < TERM_FRAME {
+        let start = Instant::now();
+        // Each window gets at least one read, so a busy one can't starve the others or the keys.
+        while t.fd >= 0 && got < TERM_FRAME && (got == 0 || start.elapsed() < TERM_TIME) {
             match sys::read_fd(t.fd, 65_536) {
                 Ok(b) if !b.is_empty() => {
                     got += b.len();
@@ -2138,7 +2171,8 @@ fn capture_run(sh: &mut Shell, words: &[&str], quiet: bool) -> (String, i32) {
     }
     sys::child_fsize(TERM_FSIZE);
     let status = run(sh, words);
-    sys::child_fsize(0);
+    // Back to what main() set: a Terminal window's shell keeps the limit.
+    sys::child_fsize(if env::var_os("AIS_PTY").is_some() { TERM_FSIZE } else { 0 });
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     sys::uncapture();
@@ -2479,6 +2513,8 @@ fn grid_save(sh: &mut Shell, path: &str, (delim, bom, crlf): (char, bool, bool),
 
 /// `undo`: reverts the last journaled command. `undo --list` shows the journal.
 fn undo(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+    // What the other shells did since is in it too.
+    let _held = sh.journal.lock()?;
     if args.first() == Some(&"--list") {
         if sh.journal.entries.is_empty() {
             println!("(nothing to undo)");
@@ -2545,51 +2581,47 @@ fn why(sh: &Shell, args: &[&str]) -> Result<(), String> {
 // ---- remember / recall / forget ---------------------------------------------------
 
 /// `remember KEY VALUE..`: keeps a note. The value is the rest of the line.
-fn remember(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+fn remember(args: &[&str]) -> Result<(), String> {
     if args.len() < 2 {
         return Err("usage: remember KEY VALUE..".to_string());
     }
-    let value = args[1..].join(" ");
-    sh.notes.insert(args[0].to_string(), value);
-    ais::save_notes(&sh.notes);
-    Ok(())
+    // The notes are a key=value file: such a key would come back as another one, or not at all.
+    if args[0].contains('=') || args[0].starts_with('#') {
+        return Err("remember: a KEY has no = and doesn't start with #".to_string());
+    }
+    ais::set_note(args[0], Some(&args[1..].join(" "))).map(|_| ())
 }
 
 /// `recall [KEY] [--json]`: one note's value, or every note.
-fn recall(sh: &Shell, args: &[&str]) -> Result<(), String> {
+fn recall(args: &[&str]) -> Result<(), String> {
     let json = args.contains(&"--json") || args.contains(&"-j");
     let key = args.iter().find(|a| !a.starts_with('-')).copied();
+    let notes = ais::notes()?;
     if let Some(k) = key {
-        let Some(v) = sh.notes.get(k) else { return Err(format!("nothing remembered as {k}")) };
+        let Some(v) = notes.get(k) else { return Err(format!("nothing remembered as {k}")) };
         if json { println!("{{{}:{}}}", json_str(k), json_str(v)) } else { println!("{v}") }
         return Ok(());
     }
     if json {
         let pairs: Vec<String> =
-            sh.notes.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect();
+            notes.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect();
         println!("{{{}}}", pairs.join(","));
         return Ok(());
     }
-    if sh.notes.is_empty() {
+    if notes.is_empty() {
         println!("(nothing remembered yet)");
     }
-    let widest = sh.notes.keys().map(|k| k.chars().count()).max().unwrap_or(0);
-    for (k, v) in &sh.notes {
+    let widest = notes.keys().map(|k| k.chars().count()).max().unwrap_or(0);
+    for (k, v) in &notes {
         let pad = " ".repeat(widest - k.chars().count());
         println!("{k}{pad}  {v}");
     }
     Ok(())
 }
 
-fn forget(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+fn forget(args: &[&str]) -> Result<(), String> {
     let Some(k) = args.first() else { return Err("usage: forget KEY".to_string()) };
-    match sh.notes.remove(*k) {
-        Some(_) => {
-            ais::save_notes(&sh.notes);
-            Ok(())
-        }
-        None => Err(format!("nothing remembered as {k}")),
-    }
+    if ais::set_note(k, None)? { Ok(()) } else { Err(format!("nothing remembered as {k}")) }
 }
 
 // ---- watch ---------------------------------------------------------------------
@@ -2864,8 +2896,10 @@ fn no_edit(words: &[&str]) -> &'static str {
     if mail_asks(words) { NO_MAIL } else if words.first() == Some(&"station") { NO_STATION } else { NO_EDIT }
 }
 
-const ACT_OUT: &str = "/tmp/.ais-act.out";
-const PIPE_OUT: &str = "/tmp/.ais-pipe.out";
+/// This process's own capture file (several shells run at once); whoever makes it removes it.
+fn own_tmp(name: &str) -> String {
+    format!("/tmp/.ais-{name}.{}", std::process::id())
+}
 
 /// Agent words with `|` words in them: the pipe stages (Agent words are not lexed, so a bare `|` is a pipe).
 fn agent_stages(words: &[&str]) -> Result<Option<Vec<Vec<String>>>, String> {
@@ -2879,6 +2913,7 @@ fn agent_stages(words: &[&str]) -> Result<Option<Vec<Vec<String>>>, String> {
 /// on failure, what the failing stage printed (its preview) and the error.
 fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), (String, String)> {
     const MAX: u64 = 64 * 1024 * 1024;
+    let pipe_out = own_tmp("pipe");
     let mut input = String::new();
     let mut notes = String::new();
     // Later stages name their source after the pipe's first FILE (`ais query FILE ..`).
@@ -2890,16 +2925,16 @@ fn pipeline(sh: &mut Shell, stages: &[Vec<String>]) -> Result<(String, String), 
         let what = format!("stage {} (ais {})", i + 1, args.first().copied().unwrap_or(""));
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
-        if sys::capture(PIPE_OUT) != 0 { return Err((String::new(), format!("{what}: cannot capture its output"))); }
+        if sys::capture(&pipe_out) != 0 { return Err((String::new(), format!("{what}: cannot capture its output"))); }
         let fed = if i == 0 { None } else { Some((src, std::mem::take(&mut input).into_bytes())) };
         let r = ais::data(&args, fed, &mut sh.journal);
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         sys::uncapture();
-        let len = fs::metadata(PIPE_OUT).map(|m| m.len()).unwrap_or(0);
+        let len = fs::metadata(&pipe_out).map(|m| m.len()).unwrap_or(0);
         let out = if len > MAX { Err(format!("output is {len} bytes; at most 64 MiB")) }
-            else { fs::read_to_string(PIPE_OUT).map_err(|e| format!("output: {e}")) };
-        let _ = fs::remove_file(PIPE_OUT);
+            else { fs::read_to_string(&pipe_out).map_err(|e| format!("output: {e}")) };
+        let _ = fs::remove_file(&pipe_out);
         match r {
             Ok(n) => notes.push_str(&n),
             Err(e) => return Err((out.unwrap_or_default(), format!("{what}: {e}"))),
@@ -2936,6 +2971,11 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     }
     // Nor may it undo a change that touched one (moving a key back out, say), or list a journal naming one.
     if words.first() == Some(&"undo") {
+        // As the other shells left it. What runs below looks again, under its own lock.
+        if let Err(e) = sh.journal.lock() {
+            say.line(&format!("Not carried out: {e}."));
+            return (e, true);
+        }
         let entries = &sh.journal.entries;
         let shown = if words.get(1) == Some(&"--list") { &entries[..] } else { &entries[entries.len().saturating_sub(1)..] };
         if shown.iter().any(|(_, c)| undo::names_secret(c) || undo::names(c, undo::control_only)) {
@@ -2989,12 +3029,15 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
             return (why, true);
         }
     };
+    // Until it is done, what goes in the journal is the Agent's, and it undoes only its own.
+    sh.journal.agent = true;
     // A pipe captures each stage itself (captures do not nest).
     if let Some(st) = staged {
         let (out, status) = match pipeline(sh, &st) {
             Ok((o, n)) => (format!("{o}{n}"), 0),
             Err((o, e)) => (format!("{o}rsh: {e}\n"), 1),
         };
+        sh.journal.agent = false;
         if say.is_panel() { say.text(&station::shown_output(out.as_bytes(), out.len() as u64)); } else { say.text(&out); }
         ais::log("agent", words, tag, &status.to_string());
         return (format!("{out}[status {status}]"), status != 0);
@@ -3005,15 +3048,17 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     } else {
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
-        let captured = sys::capture(ACT_OUT) == 0;
+        let act_out = own_tmp("act");
+        let captured = sys::capture(&act_out) == 0;
         let status = run(sh, words);
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         if captured { sys::uncapture(); }
-        let out = fs::read_to_string(ACT_OUT).unwrap_or_default();
-        let _ = fs::remove_file(ACT_OUT);
+        let out = fs::read_to_string(&act_out).unwrap_or_default();
+        let _ = fs::remove_file(&act_out);
         (out, status)
     };
+    sh.journal.agent = false;
     say.text(&out);
     ais::log("agent", words, tag, &status.to_string());
     // Mail text is from strangers: the model is told so around it, between markers with a fresh
@@ -3402,9 +3447,9 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "query" | "receipts"
         | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais, &mut sh.journal),
         "why" => why(sh, args),
-        "remember" => remember(sh, args),
-        "recall" => recall(sh, args),
-        "forget" => forget(sh, args),
+        "remember" => remember(args),
+        "recall" => recall(args),
+        "forget" => forget(args),
         "watch" => watch(sh, args),
         "exit" => {
             let _ = io::stdout().flush();
@@ -3464,7 +3509,11 @@ fn main() {
     // A Terminal window's rsh (aisui started it on a pseudo-terminal): Ctrl+C and Ctrl+\ are for
     // the command it runs (its own children reset them), and what Tim types is logged as the Controller.
     let pty = !pid1 && env::var_os("AIS_PTY").is_some();
-    if pty { sys::ui_signals(); }
+    if pty {
+        sys::ui_signals();
+        // The programs it runs, not itself (a big cp, the papertrail) and not daemons (sys::spawn).
+        sys::child_fsize(TERM_FSIZE);
+    }
     if pid1 {
         let _ = env::set_current_dir("/");
         println!();
@@ -3483,11 +3532,11 @@ fn main() {
         ais: session,
         journal: undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }),
         events: Vec::new(),
-        notes: if pid1 { ais::load_notes() } else { BTreeMap::new() },
         watches: Vec::new(),
         next_watch: 0,
         sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
     };
+    if pid1 { sh.journal.clean(); }
     if pid1 && ui_wanted() {
         if let Err(e) = ui_start(&mut sh.sup) { println!("rsh: {e}"); }
     }
@@ -3600,17 +3649,21 @@ fn parse_line(line: &str) -> Line {
 /// The pointer devices open at the prompt, by fd and N of /dev/input/eventN, and the one pointer they move.
 /// `no_paste`: a question is open in a station panel, and the mouse can't paste into its answer.
 /// `ui`: aisui draws the pointer and keeps the selection itself (no console selection); `moved` and
-/// `paste` are what the last mouse frames asked of it. `idle`: timeouts counted, to look for new mice
-/// every 2 s.
+/// `paste` are what the last mouse frames asked of it. `scan`, `tick`, `esc`: when to look for new
+/// mice, when `wait_ev` gives its next tick, and when a lone ESC is the Esc key.
 /// `ptys` and `term`: while the station waits, its Terminal windows' masters (they wake it too) and
 /// the focused one's key mode (station::term_key reads the keys then).
-struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, idle: u32, ptys: Vec<i32>, term: Option<(bool, bool)> }
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, scan: Instant, tick: Instant, esc: Instant, ptys: Vec<i32>, term: Option<(bool, bool)> }
+
+/// How often to look for mice plugged in since.
+const SCAN: Duration = Duration::from_secs(2);
 
 impl Mice {
     fn new(cols: u16, rows: u16) -> Mice {
         // A Terminal window's rsh (AIS_PTY) leaves the mice to aisui.
         let off = env::var_os("AIS_PTY").is_some();
-        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off, no_paste: false, ui: false, moved: false, paste: false, idle: 0, ptys: Vec::new(), term: None }
+        let now = Instant::now();
+        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off, no_paste: false, ui: false, moved: false, paste: false, scan: now + SCAN, tick: now, esc: now, ptys: Vec::new(), term: None }
     }
 
     /// Opens pointer devices plugged in since the last sweep. At most 8, all rsh_wait2 polls.
@@ -3652,18 +3705,21 @@ impl Mice {
 /// Keys are read one byte per read, so bytes the line editor doesn't take stay in the kernel, in order.
 fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
     loop {
-        match input(m, 2000) {
+        // By the clock, not after 2 quiet seconds: a moving mouse must not put these off.
+        let now = Instant::now();
+        if now >= m.scan {
+            m.scan = now + SCAN;
+            m.rescan();
+            // PID 1 watches aisui while its prompt waits.
+            // A message from it ends the row being typed: Ctrl-L draws the prompt and line again.
+            if let Some(s) = sup.as_deref_mut() {
+                if ui_watch(s) { return Some(0x0c); }
+            }
+        }
+        match input(m, m.scan.saturating_duration_since(now).as_millis() as u32 + 1) {
             Input::Byte(b) => return Some(b),
             Input::End => return None,
-            Input::Timeout => {
-                // PID 1 watches aisui while its prompt waits.
-                // A message from it ends the row being typed: Ctrl-L draws the prompt and line again.
-                if let Some(s) = sup.as_deref_mut() {
-                    if ui_watch(s) { return Some(0x0c); }
-                }
-                m.rescan();
-            }
-            Input::Mouse | Input::Select(..) | Input::Pty => {}
+            Input::Timeout | Input::Mouse | Input::Select(..) | Input::Pty => {}
         }
     }
 }

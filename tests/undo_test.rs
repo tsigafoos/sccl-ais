@@ -1,5 +1,6 @@
 #[path = "../src/json.rt"] mod json;
 #[path = "../src/undo.rt"] mod undo;
+#[path = "../src/files.rt"] mod files;
 #[path = "../src/conf.rt"] mod conf;
 
 use std::fs;
@@ -169,10 +170,13 @@ fn journal_survives_reopen() {
     assert_eq!(journal(&store), "");
     assert!(Journal::open(&store).undo().is_err());
 
-    // 52 overwrites: only 50 entries and 50 backups remain. A stray backup is an orphan, pruned at open.
+    // 52 overwrites: only 50 entries and 50 backups remain. A stray backup is an orphan, pruned by clean (PID 1 at boot), never at open.
     fs::write(format!("{store}/9"), "stray").unwrap();
     let mut j = Journal::open(&store);
+    assert!(std::path::Path::new(&format!("{store}/9")).exists());
+    j.clean();
     assert!(!std::path::Path::new(&format!("{store}/9")).exists());
+    let mut j = Journal::open(&store);
     for i in 0..52 {
         let c = j.save_file(&file, &format!("v{i}\n")).unwrap();
         j.push(format!("write {i}"), vec![c]);
@@ -187,6 +191,65 @@ fn journal_survives_reopen() {
     let mut j = Journal::open(&store);
     let c = j.save_file(&file, "next\n").unwrap();
     assert_eq!(c, Change::Replaced { path: file.clone(), backup: format!("{store}/53") });
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Two shells on one folder (PID 1, a Terminal window): neither loses the other's entry or backup.
+#[test]
+fn two_journals_share_a_folder() {
+    let dir = scratch("two");
+    let store = format!("{dir}/store");
+    let (f, g) = (format!("{dir}/f"), format!("{dir}/g"));
+    fs::write(&f, "f old\n").unwrap();
+    fs::write(&g, "g old\n").unwrap();
+    let mut a = Journal::open(&store);
+    let mut b = Journal::open(&store);
+
+    // A has backed up f but not pushed yet: B can't get in, and a shell that starts now deletes nothing.
+    let held = a.lock().unwrap();
+    let ca = a.save_file(&f, "f new\n").unwrap();
+    assert!(b.lock().err().unwrap().contains("another shell is using it"));
+    drop(Journal::open(&store));
+    a.push("write f".into(), vec![ca]);
+    drop(held);
+
+    let held = b.lock().unwrap();
+    assert_eq!(b.entries.len(), 1, "B sees what A did");
+    let cb = b.save_file(&g, "g new\n").unwrap();
+    b.push("write g".into(), vec![cb]);
+    drop(held);
+
+    // The Agent in A may not undo what B's Controller did.
+    a.agent = true;
+    let held = a.lock().unwrap();
+    assert_eq!(a.entries.len(), 2);
+    assert!(a.undo().unwrap_err().contains("not one the Agent made"));
+    drop(held);
+    a.agent = false;
+    assert_eq!(fs::read_to_string(&g).unwrap(), "g new\n");
+
+    // Undo in A takes the newest, B's; then B's takes A's.
+    let held = a.lock().unwrap();
+    assert_eq!(a.undo().unwrap().0, "write g");
+    drop(held);
+    let held = b.lock().unwrap();
+    assert_eq!(b.undo().unwrap().0, "write f");
+    drop(held);
+    assert_eq!(fs::read_to_string(&f).unwrap(), "f old\n");
+    assert_eq!(fs::read_to_string(&g).unwrap(), "g old\n");
+
+    // Without the lock too, a backup never lands on another's.
+    let (x, y) = (a.save_file(&f, "1\n").unwrap(), b.save_file(&g, "2\n").unwrap());
+    let (Change::Replaced { backup: x, .. }, Change::Replaced { backup: y, .. }) = (x, y) else { panic!() };
+    assert_ne!(x, y);
+
+    // What the Agent made it may undo.
+    a.agent = true;
+    let held = a.lock().unwrap();
+    let c = a.save_file(&f, "agent\n").unwrap();
+    a.push("write f".into(), vec![c]);
+    assert!(a.undo().is_ok());
+    drop(held);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -315,7 +378,7 @@ fn cross_device_revert_copies() {
     assert!(j.undo().is_ok());
     assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
-    assert!(!std::path::Path::new(&format!("{file}.rsh-tmp")).exists());
+    assert!(!std::path::Path::new(&format!("{file}.{}.rsh-tmp", std::process::id())).exists());
     assert_eq!(fs::read_dir(format!("{dir}/store")).unwrap().count(), 1, "backup deleted, journal left");
     fs::remove_dir_all(&shm).unwrap();
     fs::remove_dir_all(&dir).unwrap();

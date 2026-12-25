@@ -10,6 +10,7 @@ use crate::join::shown_key as shown;
 use crate::records;
 use crate::seal;
 use crate::sources::{self, Entry, Rev};
+use crate::files;
 use crate::undo::{self, Change};
 
 /// The most a source file may hold (as `read_data`).
@@ -30,16 +31,8 @@ fn root(vault: &str) -> Result<String, String> {
 /// open would block) or a device is never opened, then again on the handle in case it was swapped;
 /// the read is bounded, so a file that grows meanwhile cannot pass the cap.
 pub fn read_capped(path: &str, label: &str, max: u64) -> Result<Vec<u8>, String> {
-    if !fs::metadata(path).map_err(|e| format!("{label}: {e}"))?.is_file() {
-        return Err(format!("{label}: not a regular file"));
-    }
-    let f = fs::File::open(path).map_err(|e| format!("{label}: {e}"))?;
-    let md = f.metadata().map_err(|e| format!("{label}: {e}"))?;
-    if !md.is_file() {
-        return Err(format!("{label}: not a regular file"));
-    }
     let mut bytes = Vec::new();
-    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
+    files::open_regular(path, label)?.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
     if bytes.len() as u64 > max {
         return Err(format!("{label}: more than {} MiB; at most {} MiB", max / (1024 * 1024), max / (1024 * 1024)));
     }
@@ -91,6 +84,8 @@ pub fn add(vault: &str, name: &str, file: &str, time: &str, journal: &mut undo::
     }
     let bytes = read_capped(file, file, MAX)?;
     let sha = seal::hex(&seal::sha256(&bytes));
+    // Held from the index read to the journal entry, so two shells never take one revision number.
+    let _held = journal.lock()?;
     let mut text = index_text(&root, name)?;
     let entries = sources::parse_index(&text);
     if let Some(e) = sources::pick(&entries, &Rev::Latest) {

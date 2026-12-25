@@ -6,6 +6,7 @@ mod sys {
     pub fn run(_: &[u8], _: &[u8], _: &[u8], _: bool) -> i32 { -1 }
     pub fn run_quiet(_: &[u8]) -> i32 { -1 }
 }
+#[path = "../src/files.rt"] mod files;
 #[path = "../src/conf.rt"] mod conf;
 #[path = "../src/vault.rt"] mod vault;
 use std::process::Command;
@@ -35,7 +36,7 @@ fn atomic_write_replaces() {
     vault::write_atomic(ps, "a=1\n").unwrap();
     vault::write_atomic(ps, "a=2\n").unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "a=2\n");
-    assert!(std::fs::metadata(format!("{ps}.tmp")).is_err());
+    assert!(std::fs::metadata(format!("{ps}.{}.tmp", std::process::id())).is_err());
     let _ = std::fs::remove_file(&p);
 }
 

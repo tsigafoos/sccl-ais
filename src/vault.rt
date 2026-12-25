@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::conf;
+use crate::files;
 use crate::sys;
 
 pub const LABEL: &str = "AIS-VAULT";
@@ -232,16 +233,18 @@ pub fn rekey(dev: &str, old: &str, new: &str) -> Result<(), String> {
     if st != 0 { Err("could not change the vault key".into()) } else { Ok(()) }
 }
 
-/// Writes `text` to `path` through a temp file and a rename, so a crash leaves the old file.
+/// Writes `text` to `path` through a temp file (this process's own) and a rename, so a crash leaves the old file.
 /// Both the data and the rename are flushed to disk before it returns, so pulling the power
 /// afterwards keeps the new file.
 pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
     use std::io::Write;
-    let tmp = format!("{path}.tmp");
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
-    f.write_all(text.as_bytes()).map_err(|e| format!("{tmp}: {e}"))?;
-    f.sync_all().map_err(|e| format!("{tmp}: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
+    let tmp = format!("{path}.{}.tmp", std::process::id());
+    let wrote = fs::File::create(&tmp).and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() })
+        .and_then(|_| fs::rename(&tmp, path));
+    if let Err(e) = wrote {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{path}: {e}"));
+    }
     let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     if let Ok(d) = fs::File::open(dir) { let _ = d.sync_all(); }
     Ok(())
@@ -252,8 +255,29 @@ pub fn read_conf() -> Option<BTreeMap<String, String>> {
     fs::read_to_string(CONF).ok().map(|t| conf::parse(&t))
 }
 
+/// Writes a whole new config (the wizard's). To change keys in the one there is, use `update_conf`.
 pub fn write_conf(map: &BTreeMap<String, String>) -> Result<(), String> {
+    let _held = files::lock(CONF)?;
     write_atomic(CONF, &conf::render(map))
+}
+
+/// Sets (Some) or removes (None) keys in the config as it is on disk now, under its lock, so what
+/// another shell set meanwhile (a standdown) stays.
+pub fn update_conf(keys: &[(&str, Option<&str>)]) -> Result<(), String> {
+    update_conf_at(CONF, keys)
+}
+
+pub fn update_conf_at(path: &str, keys: &[(&str, Option<&str>)]) -> Result<(), String> {
+    let _held = files::lock(path)?;
+    let text = fs::read_to_string(path).map_err(|e| format!("AIS is not configured ({path}: {e})"))?;
+    let mut map = conf::parse(&text);
+    for (k, v) in keys {
+        match v {
+            Some(v) => { map.insert(k.to_string(), v.to_string()); }
+            None => { map.remove(*k); }
+        }
+    }
+    write_atomic(path, &conf::render(&map))
 }
 
 /// True if `rel` exists under /vault.

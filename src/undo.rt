@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+use crate::files;
 use crate::json::{self, Json};
 
 pub const VAULT_DIR: &str = "/vault/.undo";
@@ -242,11 +243,11 @@ pub fn trim(entries: &mut Vec<Entry>, keep: usize) -> Vec<String> {
     gone
 }
 
-/// Writes what `src` gives (streamed, so a big file needs no big buffer) to `path` through PATH.rsh-tmp with `mode`: synced, renamed over PATH (a symlink at
+/// Writes what `src` gives (streamed, so a big file needs no big buffer) to `path` through PATH.PID.rsh-tmp with `mode`: synced, renamed over PATH (a symlink at
 /// PATH is replaced, not followed), then the directory synced. On failure PATH is untouched and the
 /// temporary file is removed.
 fn write_synced<R: Read>(path: &str, src: &mut R, mode: u32) -> io::Result<()> {
-    let tmp = format!("{path}.rsh-tmp");
+    let tmp = format!("{path}.{}.rsh-tmp", std::process::id()); // no other shell's
     let _ = fs::remove_file(tmp.as_str()); // a leftover from a crash; create_new never follows a planted link
     let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(tmp.as_str())
         .and_then(|mut f| { io::copy(src, &mut f)?; f.sync_all() })
@@ -269,6 +270,8 @@ fn sync_dir(path: &str) {
 /// Sets (Some) or removes (None) `keys` in the `key=value` file at `path`, as it is now; keys outside
 /// CONF_KEYS are left alone. Atomic and durable; the file keeps its mode.
 fn patch_conf(path: &str, keys: &[(String, Option<String>)]) -> io::Result<()> {
+    // The lock vault::update_conf takes for the same file: a standdown set meanwhile stays.
+    let _held = files::lock(path).map_err(io::Error::other)?;
     let mode = fs::metadata(path)?.permissions().mode() & 0o7777;
     let mut map = crate::conf::parse(&fs::read_to_string(path)?);
     for (k, v) in keys {
@@ -295,72 +298,111 @@ fn revert(change: &Change) -> io::Result<()> {
     }
 }
 
-/// The journal and its backup folder.
+/// The journal and its backup folder. Several shells use one folder at once: whoever changes it holds
+/// `lock` from the first backup to the `push` (or across the `undo`).
 pub struct Journal {
-    /// Each command's changes, newest last. `undo` pops one command's worth.
+    /// Each command's changes, newest last, as the folder had them at the last `lock`. `undo` pops one
+    /// command's worth.
     pub entries: Vec<Entry>,
+    /// The Agent is acting: what is pushed is its own, and `undo` reverts only what is its own.
+    pub agent: bool,
     dir: String,
-    /// The highest backup number in use; the next backup is one more.
+    /// The highest backup number in use; the next backup is at least one more.
     last: u64,
+    /// Entries that couldn't be written to the journal file: this shell alone can undo them.
+    unsaved: Vec<Entry>,
+    /// The Agent's entries since this shell started (at most KEEP).
+    made: Vec<Entry>,
 }
 
 impl Journal {
     /// The journal kept in `dir` (empty if there is none yet). At most MAX_BYTES are read; unreadable
     /// lines are skipped with one warning, and then the file is rewritten without them (so a torn last
-    /// line can't swallow the next entry). Backup files no entry names are deleted.
+    /// line can't swallow the next entry). Deletes no backup: another shell may be making it.
     pub fn open(dir: &str) -> Journal {
-        let file = format!("{dir}/journal.jsonl");
+        let mut j = Journal { entries: Vec::new(), agent: false, dir: dir.to_string(), last: 0, unsaved: Vec::new(), made: Vec::new() };
+        let held = files::lock(dir);
+        if let Err(e) = &held { eprintln!("rsh: {e}"); }
+        if let Err(e) = j.read(held.is_ok()) { eprintln!("rsh: {e}; nothing from earlier can be undone"); }
+        j
+    }
+
+    /// Locks the folder against the other shells and reads the journal again, so `entries` is what they
+    /// left. Keep the result until the change is pushed or undone. On an error, change nothing.
+    pub fn lock(&mut self) -> Result<files::Lock, String> {
+        let held = files::lock(&self.dir)?;
+        self.read(true)?;
+        Ok(held)
+    }
+
+    /// Reads the journal file into `entries`; `held`: the lock is, so a damaged file may be rewritten.
+    fn read(&mut self, held: bool) -> Result<(), String> {
+        let file = self.file();
         let mut bytes = Vec::new();
-        let read = fs::File::open(file.as_str()).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes));
-        let usable = match &read {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-            Err(e) => {
-                eprintln!("rsh: {file}: {e}; nothing from earlier can be undone");
-                false
-            }
-        };
+        match fs::File::open(file.as_str()).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{file}: {e}")),
+        }
         let over = bytes.len() as u64 > MAX_BYTES;
         if over {
             bytes.truncate(MAX_BYTES as usize);
             eprintln!("rsh: {file} is over {MAX_BYTES} bytes; only the start was read");
         }
-        let (entries, bad) = parse(&bytes, dir);
+        let (entries, bad) = parse(&bytes, &self.dir);
         if bad > 0 {
             eprintln!("rsh: skipped {bad} unreadable line(s) in {file}; those changes can't be undone");
         }
-        let mut j = Journal { entries, dir: dir.to_string(), last: 0 };
-        if !usable { return j; }
-        let mut named: Vec<u64> = Vec::new();
-        for (_, changes) in &j.entries {
+        self.entries = entries;
+        self.entries.extend(self.unsaved.iter().cloned());
+        self.last = self.last.max(self.named().iter().copied().max().unwrap_or(0));
+        if held && (bad > 0 || over || (!bytes.is_empty() && !bytes.ends_with(b"\n"))) {
+            let _ = self.rewrite();
+        }
+        Ok(())
+    }
+
+    /// The backup numbers the entries name.
+    fn named(&self) -> Vec<u64> {
+        let mut named = Vec::new();
+        for (_, changes) in &self.entries {
             for c in changes {
-                if let Change::Replaced { backup, .. } = c { named.extend(backup_number(dir, backup)); }
+                if let Change::Replaced { backup, .. } = c { named.extend(backup_number(&self.dir, backup)); }
             }
         }
-        j.last = named.iter().copied().max().unwrap_or(0);
-        if let Ok(list) = fs::read_dir(dir) {
-            for e in list.flatten() {
-                let name = format!("{dir}/{}", e.file_name().to_string_lossy());
-                let Some(n) = backup_number(dir, &name) else { continue };
-                // An orphan (its entry was dropped or never written): delete it, else number past it.
-                if named.contains(&n) || fs::remove_file(name.as_str()).is_err() { j.last = j.last.max(n); }
-            }
+        named
+    }
+
+    /// Deletes the backups no entry names (their entry was dropped or never written). Only for PID 1 at
+    /// boot, before any other shell runs: they may hold what one of those can still undo.
+    pub fn clean(&mut self) {
+        let Ok(_held) = self.lock() else { return };
+        let named = self.named();
+        let Ok(list) = fs::read_dir(self.dir.as_str()) else { return };
+        for e in list.flatten() {
+            let name = format!("{}/{}", self.dir, e.file_name().to_string_lossy());
+            let Some(n) = backup_number(&self.dir, &name) else { continue };
+            if !named.contains(&n) { let _ = fs::remove_file(name.as_str()); }
         }
-        if bad > 0 || over || (!bytes.is_empty() && !bytes.ends_with(b"\n")) {
-            let _ = j.rewrite();
-        }
-        j
     }
 
     fn file(&self) -> String {
         format!("{}/journal.jsonl", self.dir)
     }
 
-    /// The path for a new backup file (the folder is made, owner-only, if missing).
-    fn next_backup(&mut self) -> String {
+    /// Makes a new, empty backup file and gives its path (the folder is made, owner-only, if missing).
+    /// Never one that exists: its number is taken, whoever made it.
+    fn next_backup(&mut self) -> Result<String, String> {
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir.as_str());
-        self.last += 1;
-        format!("{}/{}", self.dir, self.last)
+        loop {
+            self.last += 1;
+            let backup = format!("{}/{}", self.dir, self.last);
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(backup.as_str()) {
+                Ok(_) => return Ok(backup),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("can't keep a copy for undo: {backup}: {e}")),
+            }
+        }
     }
 
     /// Deletes a backup file, if it is one of ours.
@@ -370,17 +412,20 @@ impl Journal {
 
     /// Moves `path` aside into the undo folder (copies it, across file systems), and gives where it went.
     pub fn back_up(&mut self, path: &str) -> Result<String, String> {
-        let backup = self.next_backup();
+        let backup = self.next_backup()?;
         // A rename is instant and works within one file system; else copy.
         if fs::rename(path, backup.as_str()).is_err() {
-            fs::copy(path, backup.as_str()).map_err(|e| format!("can't keep {path} for undo: {e}"))?;
+            if let Err(e) = files::copy(path, &backup) {
+                self.remove_backup(&backup);
+                return Err(format!("can't keep {path} for undo: {e}"));
+            }
         }
         if let Ok(f) = fs::File::open(backup.as_str()) { let _ = f.sync_all(); }
         Ok(backup)
     }
 
     /// Writes `text` to `path` atomically and durably, and gives the change for the journal. The text goes
-    /// to PATH.rsh-tmp in the same directory, with PATH's mode (0644 if new), is synced and renamed over
+    /// to PATH.PID.rsh-tmp in the same directory, with PATH's mode (0644 if new), is synced and renamed over
     /// PATH, then the directory is synced. An existing PATH is first copied into the undo folder; it stays
     /// in place until the rename. On any failure PATH is untouched and neither copy is left behind.
     /// Sets `keys` (each in CONF_KEYS) in the `key=value` file at `path` and gives the change that
@@ -412,8 +457,11 @@ impl Journal {
         };
         let mode = old.as_ref().map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
         let backup = if old.is_some() {
-            let b = self.next_backup();
-            fs::copy(path, b.as_str()).map_err(|e| format!("can't keep {path} for undo: {e}"))?;
+            let b = self.next_backup()?;
+            if let Err(e) = files::copy(path, &b) {
+                self.remove_backup(&b);
+                return Err(format!("can't keep {path} for undo: {e}"));
+            }
             if let Ok(f) = fs::File::open(b.as_str()) { let _ = f.sync_all(); }
             Some(b)
         } else {
@@ -449,7 +497,14 @@ impl Journal {
             .and_then(|mut f| { f.write_all(line.as_bytes())?; f.sync_all() });
         match saved {
             Ok(()) => sync_dir(&file),
-            Err(e) => eprintln!("rsh: {file}: {e}; this change is undoable until power off only"),
+            Err(e) => {
+                eprintln!("rsh: {file}: {e}; this change is undoable until power off only, and in this shell only");
+                self.unsaved.push((command.clone(), changes.clone()));
+            }
+        }
+        if self.agent {
+            self.made.push((command.clone(), changes.clone()));
+            if self.made.len() > KEEP { self.made.remove(0); }
         }
         self.entries.push((command, changes));
         if self.entries.len() > KEEP {
@@ -462,12 +517,14 @@ impl Journal {
     }
 
     /// Writes journal.jsonl afresh from `entries`, atomically.
-    fn rewrite(&self) -> Result<(), String> {
+    fn rewrite(&mut self) -> Result<(), String> {
         let text: String = self.entries.iter().map(|(cmd, cs)| format!("{}\n", encode(cmd, cs))).collect();
-        write_synced(&self.file(), &mut text.as_bytes(), 0o600).map_err(|e| {
+        if let Err(e) = write_synced(&self.file(), &mut text.as_bytes(), 0o600) {
             eprintln!("rsh: {}: {e}", self.file());
-            format!("{}: {e}", self.file())
-        })
+            return Err(format!("{}: {e}", self.file()));
+        }
+        self.unsaved.clear(); // `entries` had them
+        Ok(())
     }
 
     /// Reverts the newest entry, newest change first. The journal is rewritten without it first, so a
@@ -475,7 +532,12 @@ impl Journal {
     /// directory to remove that is already gone counts as reverted. A change that can't be reverted is
     /// reported and dropped (so it never blocks older undos); the changes older than it stay on top for
     /// the next `undo`. Backups of reverted changes are deleted.
+    /// While the Agent acts, only an entry it made itself: the newest may be the Controller's, from
+    /// another window, since the Agent looked.
     pub fn undo(&mut self) -> Result<Entry, String> {
+        if self.agent && !self.entries.last().map(|e| self.made.contains(e)).unwrap_or(true) {
+            return Err("nothing undone: the newest change is not one the Agent made since this shell started; the Controller can undo it".to_string());
+        }
         let Some((cmd, changes)) = self.entries.pop() else {
             return Err("nothing to undo".to_string());
         };
@@ -492,13 +554,14 @@ impl Journal {
             };
             let mut why = format!("couldn't undo '{cmd}': {}: {e}; skipped it", changes[i].describe());
             if let Change::Replaced { backup, .. } = &changes[i] {
-                why.push_str(&format!(" (its old content is at {backup} until the shell restarts)"));
+                why.push_str(&format!(" (its old content is at {backup} until AIS restarts)"));
             }
             for c in &changes[i + 1..] {
                 if let Change::Replaced { backup, .. } = c { self.remove_backup(backup); }
             }
             if i > 0 {
                 self.entries.push((cmd.clone(), changes[..i].to_vec()));
+                if self.agent { self.made.push((cmd.clone(), changes[..i].to_vec())); }
                 why.push_str(&format!("; the rest of '{cmd}' is next for undo"));
                 if let Err(e) = self.rewrite() {
                     why.push_str(&format!("; but the journal couldn't be saved ({e}), so after a restart it is lost"));

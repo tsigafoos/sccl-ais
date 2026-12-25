@@ -1381,8 +1381,6 @@ int32_t rsh_kill(int32_t pid, int32_t sig) {
 #define TIOCSWINSZ 0x5414
 #define O_NONBLOCK 04000
 #define O_NOCTTY 0400
-// What a Terminal window's programs may write to one file (as the M1 Terminal's capture).
-#define PTY_FSIZE (2ull * 1024 * 1024)
 
 // The Terminal window's rsh: not PID 1, and it knows it runs in a window (AIS_PTY: it logs what
 // Tim types as the Controller and leaves the mice to aisui).
@@ -1390,8 +1388,9 @@ static const char *const PTY_ENVP[] = {"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HO
                                        "DM_DISABLE_UDEV=1", "AIS_PTY=1", 0};
 
 // A new pseudo-terminal of `cols` x `rows` running this program again (/bin/rsh, else /proc/self/exe; no --ui)
-// as its own session leader with the terminal as its controlling tty and stdio, signals reset
-// and RLIMIT_FSIZE at PTY_FSIZE. out[0] gets the master (non-blocking, close-on-exec). Gives the
+// as its own session leader with the terminal as its controlling tty and stdio, signals reset.
+// No file size limit here: the shell's own builtins copy and log (it limits the programs it runs,
+// rsh_child_fsize). out[0] gets the master (non-blocking, close-on-exec). Gives the
 // child's pid, or -errno. The caller reaps it (rsh_waitpid).
 int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len) {
     if (out_len < 1) return -22;
@@ -1432,8 +1431,6 @@ int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len
         sc2(SYS_dup2, s, 1);
         sc2(SYS_dup2, s, 2);
         if (s > 2) sc1(SYS_close, s);
-        uint64_t lim[2] = {PTY_FSIZE, PTY_FSIZE};
-        sc2(SYS_setrlimit, RLIMIT_FSIZE, lim);
         char *argv[] = {"rsh", 0};
         sc3(SYS_execve, "/bin/rsh", argv, PTY_ENVP);  // the initramfs's link to /init (ps shows rsh)
         sc3(SYS_execve, "/proc/self/exe", argv, PTY_ENVP);
