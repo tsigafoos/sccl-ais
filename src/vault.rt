@@ -286,9 +286,15 @@ pub fn update_conf(keys: &[(&str, Option<&str>)]) -> Result<(), String> {
 }
 
 pub fn update_conf_at(path: &str, keys: &[(&str, Option<&str>)]) -> Result<(), String> {
+    update_conf_if(path, &|_| true, keys)
+}
+
+/// `update_conf_at` if `ok` says so of the config as it is under the lock.
+pub fn update_conf_if(path: &str, ok: &dyn Fn(&BTreeMap<String, String>) -> bool, keys: &[(&str, Option<&str>)]) -> Result<(), String> {
     let _held = files::lock(path)?;
     let text = fs::read_to_string(path).map_err(|e| format!("AIS is not configured ({path}: {e})"))?;
     let mut map = conf::parse(&text);
+    if !ok(&map) { return Ok(()); }
     for (k, v) in keys {
         match v {
             Some(v) => { map.insert(k.to_string(), v.to_string()); }

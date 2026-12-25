@@ -42,11 +42,34 @@ pub fn save_key(id: &str, key: &str) -> Result<(), String> {
     let path = key_path(id);
     let tmp = format!("{path}.tmp");
     write_private(&tmp, key)?;
-    fs::rename(&tmp, &path).map_err(|e| format!("{path}: {e}"))
+    fs::rename(&tmp, &path).map_err(|e| format!("{path}: {e}"))?;
+    unverify(id);
+    Ok(())
+}
+
+/// Provider `id`'s key changed: if the link uses it, it is not verified any more.
+fn unverify(id: &str) {
+    let _ = vault::update_conf_if(vault::CONF, &|c| c.get("provider").map(|p| p == id).unwrap_or(false), &[("link_verified", None)]);
+}
+
+/// Whether the provider, endpoint and key in ais.conf and the vault are still `link`'s.
+pub fn current(conf: &BTreeMap<String, String>, link: &Link, key: Option<String>) -> bool {
+    let endpoint = conf.get("endpoint").map(|e| e.as_str()).filter(|e| !e.is_empty()).unwrap_or(link.p.endpoint);
+    conf.get("provider").map(|p| p == link.p.id).unwrap_or(false) && endpoint == link.endpoint && key == link.key
+}
+
+/// The provider answered on `link`: marks it verified, unless it is already or was changed meanwhile.
+fn mark_verified(link: &Link) {
+    let set = |c: &BTreeMap<String, String>| c.get("link_verified").map(|v| !v.is_empty()).unwrap_or(false);
+    if vault::read_conf().map(|c| set(&c)).unwrap_or(true) { return; }
+    let now = crate::ais::local_now();
+    let _ = vault::update_conf_if(vault::CONF, &|c| !set(c) && current(c, link, key(link.p.id)), &[("link_verified", Some(&now))]);
 }
 
 pub fn forget_key(id: &str) -> bool {
-    fs::remove_file(key_path(id)).is_ok()
+    let gone = fs::remove_file(key_path(id)).is_ok();
+    if gone { unverify(id); }
+    gone
 }
 
 /// The link as configured: provider, endpoint, model and key.
@@ -186,7 +209,10 @@ pub fn models(link: &Link) -> Result<Vec<String>, String> {
     if code != 200 {
         return Err(agent::http_error(code, &body));
     }
-    Ok(model_ids(&body))
+    let ids = model_ids(&body);
+    // A 200 that is no model list (a login page, say) proves nothing.
+    if !ids.is_empty() { mark_verified(link); }
+    Ok(ids)
 }
 
 /// The ids in a model list reply: {"data": [{"id": ..}, ..]} (Anthropic, OpenAI, xAI, Ollama).
@@ -211,5 +237,7 @@ pub fn chat(link: &Link, body: &str) -> Result<Json, String> {
     if code != 200 {
         return Err(agent::http_error(code, &text));
     }
-    json::parse(&text).map_err(|e| format!("unreadable reply from {} ({e})", link.p.name))
+    let reply = json::parse(&text).map_err(|e| format!("unreadable reply from {} ({e})", link.p.name))?;
+    mark_verified(link);
+    Ok(reply)
 }

@@ -1648,7 +1648,6 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
             let link = link::from_conf(&conf)?;
             let m = choose_model(&link)?;
             set_conf("model", &m)?;
-            set_conf("link_verified", "")?;
             link_verify()?;
         }
         Some("verify") => link_verify()?,
@@ -1661,7 +1660,6 @@ fn link_cmd(args: &[&str]) -> Result<(), String> {
             let id = args.get(2).copied().unwrap_or(get("provider").as_str()).to_string();
             let p = provider::get(&id).ok_or(format!("no provider named {id}"))?;
             if link::forget_key(p.id) { println!("{} key removed from the vault.", p.name); } else { println!("No {} key was stored.", p.name); }
-            let _ = set_conf("link_verified", "");
         }
         Some(o) => return Err(format!("unknown: ais link {o}; try: ais link | pair | setup | model | verify | import | forget")),
     }
@@ -1677,10 +1675,7 @@ fn report_import(r: Option<Result<(Vec<&'static str>, String), String>>) -> bool
             let conf = vault::read_conf().unwrap_or_default();
             if link::from_conf(&conf).is_err() {
                 if let Some(p) = ids.first().and_then(|i| provider::get(i)) {
-                    let _ = set_conf("provider", p.id);
-                    let _ = set_conf("endpoint", p.endpoint);
-                    let _ = set_conf("model", p.model);
-                    let _ = set_conf("link_verified", "");
+                    let _ = vault::update_conf(&[("provider", Some(p.id)), ("endpoint", Some(p.endpoint)), ("model", Some(p.model)), ("link_verified", None)]);
                     if p.model.is_empty() { println!("Pick {}'s model with: ais link model", p.name); }
                 }
             }
@@ -1969,9 +1964,7 @@ fn link_pair(tailnet: bool) -> Result<(), String> {
     let Got::Link(p) = got else { return Err("unexpected answer".to_string()) };
     let prov = provider::get(p.provider).ok_or("unknown provider")?;
     println!("\nReceived from your phone: {}{}.", prov.name, if p.key.is_some() { ", key sealed in the vault" } else { "" });
-    set_conf("provider", prov.id)?;
-    set_conf("endpoint", &p.endpoint)?;
-    set_conf("link_verified", "")?;
+    vault::update_conf(&[("provider", Some(prov.id)), ("endpoint", Some(p.endpoint.as_str())), ("link_verified", None)])?;
     let model = if !p.model.is_empty() { p.model.clone() } else {
         let link = link::Link { p: prov, endpoint: p.endpoint.clone(), model: prov.model.to_string(), key: link::key(prov.id) };
         choose_model(&link)?
