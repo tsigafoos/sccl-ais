@@ -1,0 +1,161 @@
+//! PSF2 bitmap fonts (the Terminus files under fonts/, packed at /etc/ais/fonts/). Pure: the caller
+//! reads the file. A glyph is `h` rows of `(w + 7) / 8` bytes, most significant bit leftmost.
+
+/// The most glyphs and the largest glyph a font may have (aisui has 64 MB; Terminus has 512).
+pub const MAX_GLYPHS: u32 = 1_024;
+pub const MAX_DIM: u32 = 64;
+/// The most Unicode table entries kept (a glyph may stand for several characters).
+const MAX_MAP: usize = 8_192;
+/// Characters below this are looked up in a direct table; the rest in `map`.
+const FAST: usize = 0x2600;
+const NONE: u32 = u32::MAX;
+
+pub struct Font {
+    pub w: u32,
+    pub h: u32,
+    /// Every glyph, `count()` of them, `bytes()` each.
+    pub glyphs: Vec<u8>,
+    /// (character, glyph index), in table order.
+    pub map: Vec<(char, u32)>,
+    /// The glyph index of each character below FAST (NONE: not in the font).
+    fast: Vec<u32>,
+}
+
+#[never_panics]
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    let mut v = 0u32;
+    let mut k = 0usize;
+    while k < 4 {
+        let byte = *b.get(at.checked_add(k)?)?;
+        v |= (byte as u32) << (8 * k as u32);
+        k = k.saturating_add(1);
+    }
+    Some(v)
+}
+
+impl Font {
+    /// The bytes per glyph row.
+    #[never_panics]
+    pub fn row(&self) -> usize {
+        (self.w as usize).saturating_add(7) / 8
+    }
+
+    /// The bytes per glyph.
+    #[never_panics]
+    pub fn bytes(&self) -> usize {
+        self.row().saturating_mul(self.h as usize)
+    }
+
+    /// The number of glyphs.
+    #[never_panics]
+    pub fn count(&self) -> usize {
+        let b = self.bytes();
+        if b == 0 { 0 } else { self.glyphs.len() / b }
+    }
+
+    #[never_panics]
+    fn index(&self, c: char) -> Option<u32> {
+        let n = c as usize;
+        if n < FAST {
+            return match self.fast.get(n) {
+                Some(&g) if g != NONE => Some(g),
+                _ => None,
+            };
+        }
+        for (ch, g) in self.map.iter() {
+            if *ch == c {
+                return Some(*g);
+            }
+        }
+        None
+    }
+
+    /// The glyph for `c`, or None when the font has none.
+    #[never_panics]
+    pub fn glyph(&self, c: char) -> Option<&[u8]> {
+        let g = self.index(c)? as usize;
+        let b = self.bytes();
+        let at = g.checked_mul(b)?;
+        self.glyphs.get(at..at.checked_add(b)?)
+    }
+}
+
+/// A PSF2 file: the header, the glyphs, then the Unicode table when the header has one. With no
+/// table, glyph N stands for character N (0..=255).
+#[never_panics]
+pub fn parse(bytes: &[u8]) -> Result<Font, String> {
+    if bytes.get(0..4) != Some(&[0x72u8, 0xb5, 0x4a, 0x86][..]) {
+        return Err("not a PSF2 font".to_string());
+    }
+    let (Some(hs), Some(flags), Some(len), Some(size), Some(h), Some(w)) =
+        (le32(bytes, 8), le32(bytes, 12), le32(bytes, 16), le32(bytes, 20), le32(bytes, 24), le32(bytes, 28))
+    else {
+        return Err("the font header is cut short".to_string());
+    };
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err(format!("glyphs of {w}x{h}: at most {MAX_DIM}x{MAX_DIM}"));
+    }
+    if len == 0 || len > MAX_GLYPHS {
+        return Err(format!("{len} glyphs: at most {MAX_GLYPHS}"));
+    }
+    let row = (w as usize).saturating_add(7) / 8;
+    if size as usize != row.saturating_mul(h as usize) || hs < 32 {
+        return Err("the font header does not add up".to_string());
+    }
+    let start = hs as usize;
+    let end = start.saturating_add((len as usize).saturating_mul(size as usize));
+    let glyphs = match bytes.get(start..end) {
+        Some(g) => g.to_vec(),
+        None => return Err("the font file is cut short".to_string()),
+    };
+    let mut map: Vec<(char, u32)> = Vec::new();
+    if flags & 1 == 1 {
+        // Per glyph: UTF-8 characters, then 0xFE-led sequences (skipped), ending in 0xFF.
+        let mut at = end;
+        let mut g = 0u32;
+        while g < len {
+            let mut from = at;
+            let mut seq = false;
+            loop {
+                let Some(&b) = bytes.get(at) else {
+                    return Err("the font's Unicode table is cut short".to_string());
+                };
+                if b == 0xff || b == 0xfe {
+                    if !seq {
+                        if let Some(Ok(s)) = bytes.get(from..at).map(std::str::from_utf8) {
+                            for c in s.chars() {
+                                if map.len() < MAX_MAP {
+                                    map.push((c, g));
+                                }
+                            }
+                        }
+                    }
+                    seq = true;
+                    from = at;
+                }
+                at = at.saturating_add(1);
+                if b == 0xff {
+                    break;
+                }
+            }
+            g = g.saturating_add(1);
+        }
+    } else {
+        let mut g = 0u32;
+        while g < len && g < 256 {
+            if let Some(c) = char::from_u32(g) {
+                map.push((c, g));
+            }
+            g = g.saturating_add(1);
+        }
+    }
+    let mut fast = vec![NONE; FAST];
+    for (c, g) in map.iter() {
+        if let Some(s) = fast.get_mut(*c as usize) {
+            if *s == NONE {
+                *s = *g;
+            }
+        }
+    }
+    Ok(Font { w, h, glyphs, map, fast })
+}

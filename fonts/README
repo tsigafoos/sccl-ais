@@ -1,0 +1,15 @@
+Terminus Font 4.49.1 (normal weight), SIL Open Font License 1.1 (OFL.TXT).
+
+Source: https://downloads.sourceforge.net/project/terminus-font/terminus-font-4.49/terminus-font-4.49.1.tar.gz
+  sha256 d961c1b781627bf417f9b340693d64fc219e0113ad3a3af1a3424c7aa373ef79
+  (matches Arch Linux's terminus-font PKGBUILD; md5 1b6acbd221957e33c8a792ebfaf3a659 matches
+  SourceForge's listing)
+
+Built with the release's own tools (./configure; make ter-v16n.psf ter-v24n.psf ter-v32n.psf),
+the 512-glyph "v" set (VGA + xos4-2: ASCII, Latin, box drawing, arrows) with a Unicode table.
+ter-v16n.psf was rebuilt with bdftopsf.py -2, since the default for 8-wide glyphs is PSF1.
+
+
+2b7e717859b57da1b923160e2e7d785db1ce3d8c743ab16b8218da4312f1d16f  ter-v16n.psf
+a22c05b53f7a09c3c38aa50b124ce108b6aaabd0a9e83d80a0a6f719207b82ea  ter-v24n.psf
+08a389d49ae897cc0b444b2baf9b79ddf38ff244aad3314a395cf0ae92709354  ter-v32n.psf

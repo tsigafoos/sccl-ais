@@ -1,0 +1,107 @@
+//! aisui's colours: the built-in themes and /vault/theme.conf. Pure: the caller reads the file.
+//! The file is `key=#rrggbb` lines (blank lines and `#` comments allowed), every key once:
+//! bg panel title title_text text dim accent warn approve. Parsing is strict: an unknown key, a
+//! bad colour, a repeat or a missing key is an error naming the line or the key.
+
+/// The largest theme file read.
+pub const MAX_BYTES: usize = 4_096;
+
+/// The built-in themes; the first is the default.
+pub const NAMES: [&str; 3] = ["teal", "amber", "mono"];
+
+const KEYS: [&str; 9] = ["bg", "panel", "title", "title_text", "text", "dim", "accent", "warn", "approve"];
+
+/// Colours as 0x00RRGGBB.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Theme {
+    pub bg: u32,
+    pub panel: u32,
+    pub title: u32,
+    pub title_text: u32,
+    pub text: u32,
+    pub dim: u32,
+    pub accent: u32,
+    pub warn: u32,
+    pub approve: u32,
+}
+
+#[never_panics]
+fn from(c: [u32; 9]) -> Theme {
+    let [bg, panel, title, title_text, text, dim, accent, warn, approve] = c;
+    Theme { bg, panel, title, title_text, text, dim, accent, warn, approve }
+}
+
+/// A built-in theme by name.
+#[never_panics]
+pub fn builtin(name: &str) -> Option<Theme> {
+    match name {
+        // The PDF look.
+        "teal" => Some(from([0x0f1a1c, 0x142326, 0x2c4a45, 0xcfe9e1, 0xd6e2df, 0x6f8783, 0x7fd1b9, 0xe0a458, 0xe06c6c])),
+        // Amber on black, like an old terminal.
+        "amber" => Some(from([0x0d0a04, 0x161107, 0x3d2c0a, 0xffd27a, 0xf2b84b, 0x8a6a2e, 0xffb000, 0xff7f2a, 0xff5050])),
+        // Grey shades only.
+        "mono" => Some(from([0x101010, 0x1a1a1a, 0x3a3a3a, 0xf0f0f0, 0xd0d0d0, 0x707070, 0xb8b8b8, 0xe8e8e8, 0xffffff])),
+        _ => None,
+    }
+}
+
+/// `#rrggbb` as 0x00RRGGBB.
+#[never_panics]
+pub fn color(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.len() != 7 || b.first() != Some(&b'#') {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in b.get(1..)?.iter() {
+        let d = match c {
+            b'0'..=b'9' => c.wrapping_sub(b'0'),
+            b'a'..=b'f' => c.wrapping_sub(b'a').wrapping_add(10),
+            b'A'..=b'F' => c.wrapping_sub(b'A').wrapping_add(10),
+            _ => return None,
+        };
+        v = (v << 4) | (d as u32 & 0xf);
+    }
+    Some(v & 0x00ff_ffff)
+}
+
+/// A theme file's text. Every key exactly once; anything else is an error.
+#[never_panics]
+pub fn parse(text: &str) -> Result<Theme, String> {
+    if text.len() > MAX_BYTES {
+        return Err(format!("theme.conf is over {MAX_BYTES} bytes"));
+    }
+    let mut got: [Option<u32>; 9] = [None; 9];
+    let mut n = 0usize;
+    for line in text.lines() {
+        n = n.saturating_add(1);
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else {
+            return Err(format!("theme.conf line {n}: expected key=#rrggbb"));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        let Some(i) = KEYS.iter().position(|x| *x == k) else {
+            return Err(format!("theme.conf line {n}: unknown key {k}"));
+        };
+        let Some(c) = color(v) else {
+            return Err(format!("theme.conf line {n}: {k} is not a #rrggbb colour"));
+        };
+        match got.get_mut(i) {
+            Some(slot) if slot.is_none() => *slot = Some(c),
+            _ => return Err(format!("theme.conf line {n}: {k} is set twice")),
+        }
+    }
+    let mut out = [0u32; 9];
+    let mut i = 0usize;
+    while i < 9 {
+        match (got.get(i), out.get_mut(i)) {
+            (Some(Some(c)), Some(o)) => *o = *c,
+            _ => return Err(format!("theme.conf: {} is missing", KEYS.get(i).copied().unwrap_or("?"))),
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(from(out))
+}
