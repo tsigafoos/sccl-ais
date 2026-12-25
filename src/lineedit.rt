@@ -42,15 +42,16 @@ fn redraw(out: &mut dyn FnMut(&str), sc: &mut Screen, prompt: &str, buf: &[char]
 }
 
 /// Reads one line. `history` is oldest first; the line is added to it (not blanks, not repeats).
+/// `width` is asked at each key: a Terminal window may be resized while a line is typed.
 /// `paste` is called on Ctrl+Shift+V; the pasted bytes then arrive through `next`.
-pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &mut dyn FnMut() -> Option<u8>, out: &mut dyn FnMut(&str), paste: &mut dyn FnMut()) -> Read {
+pub fn read_line(prompt: &str, width: &dyn Fn() -> usize, history: &mut Vec<String>, next: &mut dyn FnMut() -> Option<u8>, out: &mut dyn FnMut(&str), paste: &mut dyn FnMut()) -> Read {
     let mut buf: Vec<char> = Vec::new();
     let mut cur = 0usize;
     // Position in history while browsing; history.len() means "the line being typed".
     let mut pos = history.len();
     let mut draft: Vec<char> = Vec::new();
     let mut utf8: Vec<u8> = Vec::new();
-    let mut sc = Screen::new(width);
+    let mut sc = Screen::new(width());
     out(prompt);
     loop {
         let Some(b) = next() else {
@@ -64,7 +65,7 @@ pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &m
             0x01 => cur = 0,                                              // Ctrl-A
             0x05 => cur = buf.len(),                                      // Ctrl-E
             0x15 => { buf.drain(..cur); cur = 0; }                        // Ctrl-U
-            0x0c => sc = Screen::new(width),                               // Ctrl-L: redrawn below, from this row
+            0x0c => sc = Screen::new(width()),                               // Ctrl-L: redrawn below, from this row
             0x7f | 0x08 => { if cur > 0 { cur -= 1; buf.remove(cur); } }  // Backspace
             0x1b => {
                 // ESC [ X  or  ESC O X  or  ESC [ n ~  or  ESC [ n;m;k ~
@@ -117,6 +118,7 @@ pub fn read_line(prompt: &str, width: usize, history: &mut Vec<String>, next: &m
                 }
             }
         }
+        sc.width = width().max(2);
         redraw(out, &mut sc, prompt, &buf, cur);
     }
 }

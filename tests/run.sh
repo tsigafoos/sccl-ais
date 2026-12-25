@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-names=${1:-"mime imap smtp mailnet http sha2 chacha x25519 aesgcm bignum p256 rsa x509 tls13 tls12 tls decimal query seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent link skills pair commands mouse editor grid station station_io undo lex records join diff sources sources_io lineage lineage_io instrument role psf login fb theme ui vt files notes"}
+names=${1:-"mime imap smtp mailnet http sha2 chacha x25519 aesgcm bignum p256 rsa x509 tls13 tls12 tls decimal query seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent link skills pair commands mouse editor grid station station_io undo lex records join diff sources sources_io lineage lineage_io instrument role psf login fb theme ui vt files notes tile"}
 # rustc has no #[never_panics] or derive(Drop) (Rattle proof attributes): test a copy of src/ without them.
 mkdir -p "$out/src" "$out/tests"
 for f in "$here"/../src/*.rt; do sed -e '/^ *#\[never_panics\]$/d' -e '/^#\[derive(Drop)\]$/d' -e 's/, Drop)\]/)]/' "$f" > "$out/src/$(basename "$f")"; done

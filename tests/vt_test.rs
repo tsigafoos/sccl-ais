@@ -52,7 +52,7 @@ fn rsh_prompt() {
     let mut it = keys.iter().copied();
     let mut out = String::from("\r\n\r\n\r\n\x1b[3A");
     let mut hist = Vec::new();
-    let r = lineedit::read_line("rsh:/# ", 40, &mut hist, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
+    let r = lineedit::read_line("rsh:/# ", &|| 40, &mut hist, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
     assert!(matches!(r, lineedit::Read::Line(ref l) if l == "ls a-l"));
     let mut s = screen(40, 10, out.as_bytes());
     let shown = rows(&s);

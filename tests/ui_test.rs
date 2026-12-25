@@ -2,6 +2,8 @@
 mod editor;
 #[path = "../src/instrument.rt"]
 mod instrument;
+#[path = "../src/tile.rt"]
+mod tile;
 #[path = "../src/station.rt"]
 mod station;
 #[path = "../src/fb.rt"]
@@ -87,9 +89,10 @@ fn small_canvas_golden() {
     let f = psf::parse(TER16).unwrap();
     let (cols, rows) = grid(420, 230, &f);
     assert_eq!((cols, rows), (41, 12));
-    let mut l = Layout::first_run();
-    l.open = [true, true, true];
-    let p = panels(&l, cols, rows, &["hello", "Approve? (yes/no)"]);
+    let l = Layout::from_conf("open=agent,nano,terminal");
+    let mut p = panels(&l, cols, rows, &["hello", "Approve? (yes/no)"]);
+    // The golden's places: one column less for the Agent than tile.rt's minimum gives.
+    for (q, r) in p.iter_mut().zip([(0, 0, 16, 11), (16, 0, 25, 6), (16, 6, 25, 5)]) { q.1 = Rect { x: r.0, y: r.1, w: r.2, h: r.3 }; }
     let mut c = fb::Canvas::new(420, 230, 0);
     let s = Scene { panels: &p, status: " ROLE: Controller", clock: "09:30", cursor: Some((2, 3)), sel: Some((1, 2, 3, 2)), first_run: false, ask: Some((2, 3)), cells: &[] };
     paint(&mut c, &f, &teal(), &s);
@@ -119,8 +122,7 @@ fn too_small_says_so() {
 #[test]
 fn copy_takes_the_selected_cells_of_one_panel() {
     // Agent at x 0..39 (39 text cells, a separator), Nano at 40.. on an 100 x 30 grid.
-    let mut l = Layout::first_run();
-    l.open = [true, true, false];
+    let mut l = Layout::from_conf("open=agent,nano");
     let rs = station::rects(&l, 100, 30);
     let p: Panels = rs.iter().map(|(s, r)| (*s, *r, String::new(), if *s == Slot::Agent { vec!["first line  ".into(), "second".into(), "third".into()] } else { vec!["nano text".into()] }, false)).collect();
     let agent = rs.iter().find(|(s, _)| *s == Slot::Agent).unwrap().1;
@@ -145,8 +147,7 @@ fn repaint_matches_a_full_paint() {
     let th = teal();
     let (w, h) = (1280, 800);
     let (cols, rows) = grid(w, h, &f);
-    let mut l = Layout::first_run();
-    l.open = [true, true, true];
+    let mut l = Layout::from_conf("open=agent,nano,terminal");
     let a = panels(&l, cols, rows, &["one", "two", "three"]);
     let mut b = a.clone();
     // A changed line, a new line, and a removed line.
@@ -199,8 +200,7 @@ fn the_asking_row_is_approve_coloured() {
     let th = teal();
     let (w, h) = (1280, 800);
     let (cols, rows) = grid(w, h, &f);
-    let mut l = Layout::first_run();
-    l.open = [true, true, true];
+    let mut l = Layout::from_conf("open=agent,nano,terminal");
     let p = panels(&l, cols, rows, &["Approve? looks like a question", "yes"]);
     let (_, r, _, _, _) = p[0];
     let count = |c: &fb::Canvas| c.px.iter().filter(|&&x| x == th.approve).count();
@@ -218,7 +218,7 @@ fn terminal_cells_are_drawn_in_colour() {
     let f = psf::parse(TER16).unwrap();
     let th = teal();
     let mut l = Layout::first_run();
-    l.open_term(false).unwrap();
+    l.open_term(tile::Dir::Right, 100, 31).unwrap();
     let rs = station::rects(&l, 80, 30);
     let (cols, rows) = (80u16, 30u16);
     let (w, h) = ((cols as u32) * 10 + 8, (rows as u32) * 18 + 8);

@@ -152,9 +152,12 @@ pub fn secret_path(path: &str) -> bool {
 }
 
 /// True when `path` is the Controller's alone, out of the Agent's reach though Control may read and
-/// edit it: a secret, or aisui's theme file (a theme could hide what Control must see). However spelt.
+/// edit it: a secret, aisui's theme file (a theme could hide what Control must see), or a saved station
+/// layout, the station's or a mission's (it says where Control sees the Agent). However spelt.
 pub fn control_only(path: &str) -> bool {
-    secret_path(path) || resolve(path) == "/vault/theme.conf"
+    let r = resolve(path);
+    secret_path(path) || r == "/vault/theme.conf" || r == "/vault/station.conf"
+        || (r.starts_with("/vault/missions/") && r.ends_with("/station.conf"))
 }
 
 /// The paths a command (pipe stages split on `|`) writes to that its words don't spell out: a `cp` or

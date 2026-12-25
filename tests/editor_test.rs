@@ -211,9 +211,9 @@ fn status_line() {
     let mut e = Editor::new("ab\ncdefgh\n", 5, 80);
     e.key(Key::Down);
     keys(&mut e, &[|| Key::Right, || Key::Right]);
-    assert_eq!(e.status("notes.txt"), "notes.txt  Ln 2, Col 3  ^S save  ^Q quit  ^F find");
+    assert_eq!(e.status("notes.txt"), "notes.txt  Ln 2, Col 3  ^S save  ^Q quit  ^F find  Alt+W wrap");
     typ(&mut e, "x");
-    assert_eq!(e.status("notes.txt"), "notes.txt  Ln 2, Col 4  [modified]  ^S save  ^Q quit  ^F find");
+    assert_eq!(e.status("notes.txt"), "notes.txt  Ln 2, Col 4  [modified]  ^S save  ^Q quit  ^F find  Alt+W wrap");
     assert_eq!(Editor::new("", 1, 4).status("notes.txt"), "note");
 }
 
@@ -249,6 +249,7 @@ fn dec(b: &[u8]) -> Option<(String, usize)> {
             Key::Home => "Home".into(), Key::End => "End".into(), Key::PgUp => "PgUp".into(), Key::PgDn => "PgDn".into(),
             Key::Tab => "Tab".into(), Key::Save => "Save".into(), Key::Quit => "Quit".into(), Key::Find => "Find".into(),
             Key::Paste => "Paste".into(), Key::Esc => "Esc".into(), Key::Ignore => "Ignore".into(),
+            Key::Alt(c) => format!("Alt({c})"), Key::AltShift(c) => format!("AltShift({c})"),
             Key::Ctrl(c) => format!("Ctrl({c})"), Key::BackTab => "BackTab".into(),
         };
         (s, n)
@@ -296,6 +297,9 @@ fn decode_keys() {
     assert_eq!(dec(b"\x1b[Axyz"), Some(("Up".into(), 3)));
     assert_eq!(dec(b"ab"), Some(("Char(a)".into(), 1)));
     assert_eq!(dec(b"\x1bx"), Some(("Esc".into(), 1)));
+    one(b"\x1bw", "Alt(w)");
+    one(b"\x1b[1;3A", "Alt(↑)");
+    one(b"\x1b[1;4D", "AltShift(←)");
     assert_eq!(dec(b"\r\nx"), Some(("Enter".into(), 2)));
     assert_eq!(dec(b"\r"), Some(("Enter".into(), 1)));
     // unknown sequences are ignored, consumed whole
@@ -451,4 +455,139 @@ fn lines_render_into_a_panel() {
     // Zero sizes are clamped to one cell.
     let (l, _) = w.lines(0, 0);
     assert_eq!(l.len(), 1);
+}
+
+// ---- word wrap ----------------------------------------------------------------------------------
+
+fn wrapped(t: &str, rows: u16, cols: u16) -> Editor {
+    let mut e = Editor::new(t, rows, cols);
+    e.key(Key::Alt('w'));
+    assert!(e.wraps());
+    e
+}
+
+#[test]
+fn wrap_breaks_at_words() {
+    let e = wrapped("the quick brown fox\nab\n", 6, 11);
+    assert_eq!(e.view(), vec!["the quick ", "brown fox", "ab", "", "", ""]);
+    // A word longer than the panel is cut; what follows goes on.
+    let e = wrapped("a abcdefghijklmnop xy", 4, 9);
+    assert_eq!(e.view(), vec!["a ", "abcdefgh", "ijklmnop ", "xy"]);
+    // Off again: one row per line, scrolled sideways as before.
+    let mut e = wrapped("the quick brown fox", 2, 11);
+    e.key(Key::Alt('w'));
+    assert_eq!(e.view(), vec!["the quick b", ""]);
+    assert!(!e.dirty() && e.status("x").contains("Ln 1") && !e.wraps());
+}
+
+#[test]
+fn wrap_moves_by_rows_as_seen() {
+    let mut e = wrapped("the quick brown fox\nab\nlast", 4, 11);
+    e.key(Key::End);
+    assert_eq!(e.cursor(), (10, 1), "the row's last character, not the next row");
+    e.key(Key::Down);
+    assert_eq!(e.cursor(), (10, 2));
+    e.key(Key::Down);
+    assert_eq!(e.cursor(), (3, 3));
+    e.key(Key::Up);
+    assert_eq!(e.cursor(), (10, 2), "the remembered cell");
+    e.key(Key::Home);
+    assert_eq!(e.cursor(), (1, 2));
+    typ(&mut e, "X");
+    assert_eq!(e.text(), "the quick Xbrown fox\nab\nlast");
+    e.key(Key::Left);
+    e.key(Key::Left);
+    assert_eq!(e.cursor(), (10, 1), "Left goes on into the row above");
+    e.key(Key::PgDn);
+    assert_eq!(e.cursor(), (5, 4));
+    // The mouse, on the rows as seen.
+    e.click(3, 2);
+    assert_eq!(e.cursor(), (3, 2));
+    e.select(1, 2, 3, 3);
+    assert_eq!(e.selection(), Some(((10, 0), (2, 1))));
+    // Find goes to the row it is in.
+    assert!(e.find_next("fox"));
+    assert_eq!(e.cursor(), (8, 2));
+}
+
+#[test]
+fn wrap_leaves_a_cell_for_the_cursor() {
+    let mut e = wrapped("abc", 3, 4);
+    e.key(Key::End);
+    assert_eq!((e.view(), e.cursor()), (vec!["abc".to_string(), "".into(), "".into()], (4, 1)));
+    typ(&mut e, " ");
+    assert_eq!((e.view()[0].as_str(), e.cursor()), ("abc ", (1, 2)), "a full row: the cursor is in the next");
+    typ(&mut e, "d");
+    assert_eq!((e.view()[1].as_str(), e.cursor()), ("d", (2, 2)));
+}
+
+#[test]
+fn wrap_follows_a_resize() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n".repeat(30);
+    let mut e = wrapped(&text, 10, 60);
+    e.key(Key::PgDn);
+    e.key(Key::PgDn);
+    for (w, h) in [(20, 5), (9, 3), (70, 40), (1, 1), (25, 8)] {
+        let (v, (x, y)) = e.lines(w, h);
+        assert_eq!(v.len(), h as usize);
+        assert!(v.iter().all(|r| r.chars().count() <= w as usize), "{w}x{h}");
+        assert!(x >= 1 && x <= w && y >= 1 && y <= h, "{x},{y} in {w}x{h}");
+    }
+    assert_eq!(e.text(), text);
+}
+
+/// Random texts, keys and sizes: the rows are the text, whole words stay whole, the cursor is in view
+/// on its own character.
+#[test]
+fn wrap_at_random() {
+    let mut n = 88172645463325252u64;
+    let mut r = |k: usize| { n ^= n << 13; n ^= n >> 7; n ^= n << 17; (n % k as u64) as usize };
+    for _ in 0..1500 {
+        let text: String = (0..r(120)).map(|_| ['a', 'b', 'é', ' ', ' ', '\n', '\t', 'c', 'd'][r(9)]).collect();
+        let (rows, cols) = (1 + r(8), 1 + r(24));
+        let mut e = wrapped(&text, rows as u16, cols as u16);
+        let whole = wrapped(&text, 400, cols as u16).view();
+        if !text.contains('\t') {
+            assert_eq!(whole.concat(), text.replace('\n', ""), "every character once, {cols}");
+        }
+        // A row begins inside a word only when that word fills a row by itself.
+        if !text.contains(['\t', '\n']) {
+            for k in 1..whole.len() {
+                let (a, b) = (&whole[k - 1], &whole[k]);
+                if !b.is_empty() && !b.starts_with(' ') && !a.ends_with(' ') { assert!(!a.contains(' ') && a.chars().count() >= cols.max(2) - 1, "{a:?} {b:?} {cols}"); }
+            }
+        }
+        for _ in 0..30 {
+            match r(14) {
+                0 => e.key(Key::Up), 1 => e.key(Key::Down), 2 => e.key(Key::PgUp), 3 => e.key(Key::PgDn),
+                4 => e.key(Key::Home), 5 => e.key(Key::End), 6 => e.key(Key::Left), 7 => e.key(Key::Right),
+                8 => { e.click(1 + r(30) as u16, 1 + r(10) as u16); Effect::None }
+                9 => e.key(Key::Char('x')), 10 => e.key(Key::Char(' ')), 11 => e.key(Key::Enter), 12 => e.key(Key::Backspace),
+                _ => e.key(Key::Delete),
+            };
+            let (x, y) = e.cursor();
+            assert!(x >= 1 && x as usize <= cols && y >= 1 && y as usize <= rows, "{x},{y} in {cols}x{rows}");
+            let v = e.view();
+            assert_eq!(v.len(), rows);
+            // Typing a mark and taking it back lands where the cursor is shown.
+            let before = e.text();
+            e.key(Key::Char('Z'));
+            e.key(Key::Left);
+            let (x, y) = e.cursor();
+            assert_eq!(e.view()[y as usize - 1].chars().nth(x as usize - 1), Some('Z'), "{:?}", e.view());
+            e.key(Key::Delete);
+            assert_eq!(e.text(), before);
+        }
+    }
+}
+
+/// A 1 MiB file of long lines: a key wraps only what is in view.
+#[test]
+fn wrap_stays_fast_in_a_long_file() {
+    let text = format!("{}\n", "lorem ipsum dolor sit amet ".repeat(20)).repeat(1900);
+    let mut e = wrapped(&text, 50, 80);
+    let t = std::time::Instant::now();
+    for _ in 0..300 { e.key(Key::PgDn); let _ = e.lines(80, 50); }
+    for _ in 0..300 { e.key(Key::Char('x')); let _ = e.lines(80, 50); }
+    assert!(t.elapsed().as_millis() < 3000, "{:?}", t.elapsed());
 }

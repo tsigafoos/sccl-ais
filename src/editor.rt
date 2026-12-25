@@ -31,6 +31,10 @@ pub enum Key {
     /// Ctrl plus a letter the table editor uses (n, d, r, k, e) or the station uses (o, w, p, x, n),
     /// or Ctrl plus an arrow (`←` `→` `↑` `↓`); the text editor ignores the letters.
     Ctrl(char),
+    /// Alt plus w (word wrap), or plus an arrow as in Ctrl (the station's focus).
+    Alt(char),
+    /// Alt+Shift plus an arrow (the station's swap).
+    AltShift(char),
     /// A byte or sequence with no key: changes nothing.
     Ignore,
 }
@@ -44,7 +48,9 @@ pub enum Effect {
     FindPrompt,
 }
 
-/// The buffer and its view. `cx` is a char column on line `cy`; `want` is the column Up and Down aim for.
+/// The buffer and its view. `cx` is a char column on line `cy`; `want` is the column Up and Down aim for
+/// (with `wrap`, the cell in the row). `wrap`: long lines go on in the next row, and the view starts
+/// at row `sub` of line `top`.
 pub struct Editor {
     lines: Vec<String>,
     cx: usize,
@@ -56,6 +62,8 @@ pub struct Editor {
     dirty: bool,
     sel: Option<((usize, usize), (usize, usize))>,
     trailing_newline: bool,
+    wrap: bool,
+    sub: usize,
 }
 
 #[never_panics]
@@ -151,6 +159,110 @@ fn render(s: &str, left: usize, cols: usize) -> String {
     out
 }
 
+/// Where each row of `s` begins (char column) when it is wrapped to `cols` cells: after a space or tab
+/// where there is one, else inside the word. Text leaves the last cell to a space or the cursor, so
+/// a row that fills it to the end of the line is followed by an empty one.
+#[never_panics]
+fn breaks(s: &str, cols: usize) -> Vec<usize> {
+    let room = cols.saturating_sub(1).max(1);
+    let mut out: Vec<usize> = vec![0];
+    let mut d = 0usize; // cells used in the row
+    let mut begin = 0usize;
+    let mut word = 0usize; // the word being read, and the cell it is at
+    let mut word_d = 0usize;
+    let mut i = 0usize;
+    for c in s.chars() {
+        let blank = c == ' ' || c == '\t';
+        if (blank && d >= cols) || (!blank && d >= room) {
+            if !blank && word > begin {
+                begin = word;
+                d = d.saturating_sub(word_d);
+            } else {
+                begin = i;
+                d = 0;
+            }
+            out.push(begin);
+            word = begin;
+            word_d = 0;
+        }
+        d = if blank { advance(d, c).min(cols) } else { d.saturating_add(1) };
+        i = i.saturating_add(1);
+        if blank {
+            word = i;
+            word_d = d;
+        }
+    }
+    if d >= cols {
+        out.push(i);
+    }
+    out
+}
+
+/// The row of `starts` that char column `cx` is in.
+#[never_panics]
+fn row_of(starts: &[usize], cx: usize) -> usize {
+    let mut k = 0usize;
+    for s in starts.iter().skip(1) {
+        if *s > cx {
+            break;
+        }
+        k = k.saturating_add(1);
+    }
+    k
+}
+
+/// The first and last cursor columns of row `k` in a line of `len` chars.
+#[never_panics]
+fn ends(starts: &[usize], k: usize, len: usize) -> (usize, usize) {
+    let first = starts.get(k).copied().unwrap_or(0);
+    let last = match starts.get(k.saturating_add(1)) {
+        Some(n) => n.saturating_sub(1),
+        None => len,
+    };
+    (first, last)
+}
+
+/// Rows `from`.. of `s` wrapped to `cols` cells, at most `n`: tabs expanded, control chars as `?`.
+#[never_panics]
+fn rows_text(s: &str, cols: usize, from: usize, n: usize) -> Vec<String> {
+    let starts = breaks(s, cols);
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut k = 0usize;
+    let mut d = 0usize;
+    let mut i = 0usize;
+    for c in s.chars() {
+        if starts.get(k.saturating_add(1)) == Some(&i) {
+            if k >= from {
+                out.push(cur);
+            }
+            cur = String::new();
+            k = k.saturating_add(1);
+            d = 0;
+            if out.len() >= n {
+                return out;
+            }
+        }
+        i = i.saturating_add(1);
+        let to = advance(d, c).min(cols);
+        if k >= from {
+            let shown = if c == '\t' { ' ' } else if c.is_control() { '?' } else { c };
+            for _ in d..to {
+                cur.push(shown);
+            }
+        }
+        d = to;
+    }
+    if k >= from {
+        out.push(cur);
+    }
+    // The empty row for the cursor after a full one.
+    if starts.len() > k.saturating_add(1) && out.len() < n {
+        out.push(String::new());
+    }
+    out
+}
+
 /// The char column of the first `needle` at or after char column `from` in `line`.
 #[never_panics]
 fn find_in(line: &str, needle: &str, from: usize) -> Option<usize> {
@@ -185,6 +297,8 @@ impl Editor {
             dirty: false,
             sel: None,
             trailing_newline,
+            wrap: false,
+            sub: 0,
         }
     }
 
@@ -218,8 +332,113 @@ impl Editor {
         width_to(self.line(), self.cx).saturating_sub(self.cols.saturating_sub(1))
     }
 
+    /// Line `y`'s rows, wrapped.
+    #[never_panics]
+    fn starts(&self, y: usize) -> Vec<usize> {
+        breaks(self.lines.get(y).map(|s| s.as_str()).unwrap_or(""), self.cols)
+    }
+
+    /// The row `n` rows above row `k` of line `y`, or the first one.
+    #[never_panics]
+    fn above(&self, y: usize, k: usize, n: usize) -> (usize, usize) {
+        let (mut y, mut k, mut n) = (y, k, n);
+        while n > k {
+            if y == 0 {
+                return (0, 0);
+            }
+            n = n.saturating_sub(k).saturating_sub(1);
+            y = y.saturating_sub(1);
+            k = self.starts(y).len().saturating_sub(1);
+        }
+        (y, k.saturating_sub(n))
+    }
+
+    /// The row `n` rows below row `k` of line `y`, or the last one.
+    #[never_panics]
+    fn below(&self, y: usize, k: usize, n: usize) -> (usize, usize) {
+        let (mut y, mut k) = (y, k.saturating_add(n));
+        loop {
+            let rows = self.starts(y).len().max(1);
+            if k < rows {
+                return (y, k);
+            }
+            if y >= self.last() {
+                return (y, rows.saturating_sub(1));
+            }
+            k = k.saturating_sub(rows);
+            y = y.saturating_add(1);
+        }
+    }
+
+    /// The char column at cell `target` (0-based) of row `k` of line `y`, or that row's last.
+    #[never_panics]
+    fn hit(&self, y: usize, k: usize, target: usize) -> usize {
+        let line = self.lines.get(y).map(|s| s.as_str()).unwrap_or("");
+        let (first, last) = ends(&self.starts(y), k, count(line));
+        let row: String = line.chars().skip(first).take(last.saturating_sub(first)).collect();
+        first.saturating_add(col_at(&row, target))
+    }
+
+    /// The cursor's row in its line, and its 0-based cell in that row.
+    #[never_panics]
+    fn spot(&self) -> (usize, usize) {
+        let starts = self.starts(self.cy);
+        let k = row_of(&starts, self.cx);
+        let first = starts.get(k).copied().unwrap_or(0);
+        let mut d = 0usize;
+        for c in self.line().chars().skip(first).take(self.cx.saturating_sub(first)) {
+            d = advance(d, c);
+        }
+        (k, d.min(self.cols.saturating_sub(1)))
+    }
+
+    /// Up and Down aim for where the cursor is now.
+    #[never_panics]
+    fn aim(&mut self) {
+        self.want = if self.wrap { self.spot().1 } else { self.cx };
+    }
+
+    /// With wrap: the cursor `n` rows up or down, at the remembered cell.
+    #[never_panics]
+    fn row_move(&mut self, up: bool, n: usize) {
+        let (k, _) = self.spot();
+        let (y, k) = if up { self.above(self.cy, k, n) } else { self.below(self.cy, k, n) };
+        self.cx = self.hit(y, k, self.want);
+        self.cy = y;
+    }
+
+    /// Word wrap on or off; the text is never changed by it.
+    #[never_panics]
+    pub fn set_wrap(&mut self, on: bool) {
+        self.wrap = on;
+        self.sub = 0;
+        self.aim();
+        self.scroll();
+    }
+
+    #[never_panics]
+    pub fn wraps(&self) -> bool {
+        self.wrap
+    }
+
     #[never_panics]
     fn scroll(&mut self) {
+        if self.wrap {
+            // Only the rows in view are wrapped, never the whole file.
+            let (k, _) = self.spot();
+            self.sub = self.sub.min(self.starts(self.top).len().saturating_sub(1));
+            if self.cy < self.top || (self.cy == self.top && k < self.sub) {
+                self.top = self.cy;
+                self.sub = k;
+                return;
+            }
+            let (y, k) = self.above(self.cy, k, self.rows.saturating_sub(1));
+            if self.top < y || (self.top == y && self.sub < k) {
+                self.top = y;
+                self.sub = k;
+            }
+            return;
+        }
         if self.cy < self.top {
             self.top = self.cy;
         }
@@ -295,7 +514,7 @@ impl Editor {
     pub fn key(&mut self, k: Key) -> Effect {
         let k = unmod(k);
         // Vertical moves (and keys that move nothing) keep the remembered column.
-        let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc | Key::Ignore | Key::BackTab | Key::Ctrl(_));
+        let keep_want = matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Save | Key::Quit | Key::Find | Key::Paste | Key::Esc | Key::Ignore | Key::BackTab | Key::Ctrl(_) | Key::Alt(_) | Key::AltShift(_));
         if matches!(k, Key::Char(_) | Key::Tab | Key::Enter | Key::Backspace | Key::Delete) {
             self.sel = None; // every edit drops the selection
         }
@@ -339,6 +558,21 @@ impl Editor {
                 }
                 Effect::None
             }
+            Key::Up | Key::Down | Key::PgUp | Key::PgDn if self.wrap => {
+                let n = if matches!(k, Key::PgUp | Key::PgDn) { page } else { 1 };
+                self.row_move(matches!(k, Key::Up | Key::PgUp), n);
+                Effect::None
+            }
+            Key::Home | Key::End if self.wrap => {
+                let starts = self.starts(self.cy);
+                let (first, last) = ends(&starts, row_of(&starts, self.cx), self.line_len());
+                self.cx = if matches!(k, Key::Home) { first } else { last };
+                Effect::None
+            }
+            Key::Alt('w') => {
+                self.set_wrap(!self.wrap);
+                Effect::None
+            }
             Key::Up => {
                 if self.cy > 0 {
                     self.goto_line(self.cy.saturating_sub(1));
@@ -376,10 +610,10 @@ impl Editor {
                 self.sel = None;
                 Effect::None
             }
-            Key::Ignore | Key::BackTab | Key::Ctrl(_) => Effect::None,
+            Key::Ignore | Key::BackTab | Key::Ctrl(_) | Key::Alt(_) | Key::AltShift(_) => Effect::None,
         };
         if !keep_want {
-            self.want = self.cx;
+            self.aim();
         }
         self.scroll();
         effect
@@ -390,6 +624,10 @@ impl Editor {
     fn pos_at(&self, x: u16, y: u16) -> (usize, usize) {
         // y past the text rows (the status line) stays on the last view row.
         let vy = (y as usize).saturating_sub(1).min(self.rows.saturating_sub(1));
+        if self.wrap {
+            let (y, k) = self.below(self.top, self.sub, vy);
+            return (self.hit(y, k, (x as usize).saturating_sub(1)), y);
+        }
         let row = self.top.saturating_add(vy).min(self.last());
         let d = self.left().saturating_add((x as usize).saturating_sub(1));
         let line = self.lines.get(row).map(|s| s.as_str()).unwrap_or("");
@@ -402,7 +640,7 @@ impl Editor {
         let (cx, cy) = self.pos_at(x, y);
         self.cx = cx;
         self.cy = cy;
-        self.want = cx;
+        self.aim();
         self.sel = None;
         self.scroll();
     }
@@ -433,7 +671,7 @@ impl Editor {
         if let Some((cx, cy)) = hit {
             self.cx = cx;
             self.cy = cy;
-            self.want = cx;
+            self.aim();
             self.scroll();
             return true;
         }
@@ -466,9 +704,24 @@ impl Editor {
         self.sel
     }
 
-    /// `rows` display lines: tabs expanded, clipped to `cols`, scrolled so the cursor shows.
+    /// `rows` display lines: tabs expanded, clipped (or wrapped) to `cols`, scrolled so the cursor shows.
     #[never_panics]
     pub fn view(&self) -> Vec<String> {
+        if self.wrap {
+            let mut out: Vec<String> = Vec::new();
+            let mut from = self.sub;
+            for l in self.lines.iter().skip(self.top) {
+                if out.len() >= self.rows {
+                    break;
+                }
+                out.extend(rows_text(l, self.cols, from, self.rows.saturating_sub(out.len())));
+                from = 0;
+            }
+            while out.len() < self.rows {
+                out.push(String::new());
+            }
+            return out;
+        }
         let left = self.left();
         (0..self.rows)
             .map(|i| match self.lines.get(self.top.saturating_add(i)) {
@@ -491,6 +744,16 @@ impl Editor {
     /// The cursor's 1-based screen cell.
     #[never_panics]
     pub fn cursor(&self) -> (u16, u16) {
+        if self.wrap {
+            let (k, x) = self.spot();
+            let mut y = k.saturating_add(1);
+            let mut l = self.top;
+            while l < self.cy {
+                y = y.saturating_add(self.starts(l).len());
+                l = l.saturating_add(1);
+            }
+            return (to16(x.saturating_add(1)), to16(y.saturating_sub(self.sub)));
+        }
         let x = width_to(self.line(), self.cx).saturating_sub(self.left()).saturating_add(1);
         let y = self.cy.saturating_sub(self.top).saturating_add(1);
         (to16(x), to16(y))
@@ -500,7 +763,8 @@ impl Editor {
     #[never_panics]
     pub fn status(&self, name: &str) -> String {
         let modified = if self.dirty { "  [modified]" } else { "" };
-        let s = format!("{name}  Ln {}, Col {}{modified}  ^S save  ^Q quit  ^F find", self.cy.saturating_add(1), self.cx.saturating_add(1));
+        let wrap = if self.wrap { "  [wrap]" } else { "" };
+        let s = format!("{name}  Ln {}, Col {}{modified}{wrap}  ^S save  ^Q quit  ^F find  Alt+W wrap", self.cy.saturating_add(1), self.cx.saturating_add(1));
         take(&s, self.cols)
     }
 }
@@ -559,6 +823,9 @@ pub fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
 fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
     let k = *bytes.get(1)?;
     if k != b'[' && k != b'O' {
+        if k == b'w' || k == b'W' {
+            return Some((Key::Alt('w'), 2));
+        }
         return Some((Key::Esc, 1)); // ESC then a plain byte: the ESC alone
     }
     let mut ps: Vec<u32> = vec![0];
@@ -588,11 +855,16 @@ fn escape(bytes: &[u8]) -> Option<(Key, usize)> {
             let num = ps.first().copied().unwrap_or(0);
             // Ctrl+arrows (xterm's `1;5` modifier; with Shift `1;6`) resize the station; the editors read them as arrows.
             let ctrl = matches!(ps.as_slice(), [1, 5] | [1, 6]);
+            let arrow = match c {
+                b'A' => '↑',
+                b'B' => '↓',
+                b'C' => '→',
+                _ => '←',
+            };
             let key = match c {
-                b'A' if ctrl => Key::Ctrl('↑'),
-                b'B' if ctrl => Key::Ctrl('↓'),
-                b'C' if ctrl => Key::Ctrl('→'),
-                b'D' if ctrl => Key::Ctrl('←'),
+                b'A'..=b'D' if matches!(ps.as_slice(), [1, 3]) => Key::Alt(arrow),
+                b'A'..=b'D' if matches!(ps.as_slice(), [1, 4]) => Key::AltShift(arrow),
+                b'A'..=b'D' if ctrl => Key::Ctrl(arrow),
                 b'A' => Key::Up,
                 b'B' => Key::Down,
                 b'C' => Key::Right,

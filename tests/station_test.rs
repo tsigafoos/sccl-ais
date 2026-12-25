@@ -2,13 +2,19 @@
 mod editor;
 #[path = "../src/instrument.rt"]
 mod instrument;
+#[path = "../src/tile.rt"]
+mod tile;
 #[path = "../src/station.rt"]
 mod station;
 use editor::Key;
 use station::*;
+use tile::Dir;
 
 fn r(x: u16, y: u16, w: u16, h: u16) -> Rect { Rect { x, y, w, h } }
-fn all_open() -> Layout { let mut l = Layout::first_run(); l.open = [true, true, true]; l }
+/// The Agent, Nano and the Terminal as before the tree: 40% and 60% splits.
+fn all_open() -> Layout { Layout::from_conf("open=agent,nano,terminal\n") }
+/// A command on a 100x31 screen; its note.
+fn act(l: &mut Layout, c: Cmd) -> Option<&'static str> { apply(l, &c, 100, 31) }
 
 /// The frame's text, escape sequences dropped, one string per cursor move.
 fn screen(f: &str) -> Vec<String> {
@@ -43,13 +49,6 @@ fn moves(f: &str) -> Vec<(usize, usize)> {
 }
 
 #[test]
-fn first_run_is_the_agent_alone() {
-    let l = Layout::first_run();
-    assert_eq!((l.split_x, l.split_y, l.open, l.max, l.focus), (40, 60, [true, false, false], None, Slot::Agent));
-    assert_eq!(rects(&l, 100, 30), vec![(Slot::Agent, r(0, 0, 100, 29))]);
-}
-
-#[test]
 fn default_split() {
     let l = all_open();
     assert_eq!(rects(&l, 100, 31), vec![
@@ -57,124 +56,6 @@ fn default_split() {
         (Slot::Nano, r(40, 0, 60, 18)),
         (Slot::Terminal, r(40, 18, 60, 12)),
     ]);
-}
-
-#[test]
-fn closed_panels_give_their_space() {
-    let mut l = all_open();
-    l.open = [true, true, false];
-    assert_eq!(rects(&l, 100, 31), vec![(Slot::Agent, r(0, 0, 40, 30)), (Slot::Nano, r(40, 0, 60, 30))]);
-    l.open = [true, false, true];
-    assert_eq!(rects(&l, 100, 31), vec![(Slot::Agent, r(0, 0, 40, 30)), (Slot::Terminal, r(40, 0, 60, 30))]);
-}
-
-#[test]
-fn maximized_takes_all() {
-    let mut l = all_open();
-    l.max = Some(Slot::Terminal);
-    assert_eq!(rects(&l, 80, 25), vec![(Slot::Terminal, r(0, 0, 80, 24))]);
-    // A maximized panel that is closed is ignored.
-    l.open = [true, true, false];
-    assert_eq!(rects(&l, 80, 25).len(), 2);
-}
-
-#[test]
-fn out_of_range_ratios_are_clamped() {
-    let mut l = all_open();
-    l.split_x = 0;
-    l.split_y = 255;
-    assert_eq!(rects(&l, 100, 31), vec![
-        (Slot::Agent, r(0, 0, 20, 30)),
-        (Slot::Nano, r(20, 0, 80, 24)),
-        (Slot::Terminal, r(20, 24, 80, 6)),
-    ]);
-}
-
-#[test]
-fn too_small_screen_has_no_panels() {
-    let l = all_open();
-    assert!(rects(&l, 39, 30).is_empty());
-    assert!(rects(&l, 100, 11).is_empty());
-    assert!(rects(&l, 0, 0).is_empty());
-    // The smallest screen: every panel has a title row and a line.
-    for (_, x) in rects(&l, 40, 12) { assert!(x.w >= 8 && x.h >= 2, "{x:?}"); }
-    let f = compose(&[], "status", 30, 10);
-    assert!(screen(&f).concat().contains("screen too small"));
-}
-
-#[test]
-fn instruments_split_right_or_down() {
-    let mut l = Layout::first_run();
-    assert_eq!(l.open_inst("system", false), Ok(Slot::Inst(0)));
-    assert_eq!(rects(&l, 100, 31), vec![(Slot::Agent, r(0, 0, 40, 30)), (Slot::Inst(0), r(40, 0, 60, 30))]);
-    l.open_inst("mail", true).unwrap();
-    assert_eq!(rects(&l, 100, 31), vec![
-        (Slot::Agent, r(0, 0, 40, 30)),
-        (Slot::Inst(0), r(40, 0, 60, 15)),
-        (Slot::Inst(1), r(40, 15, 60, 15)),
-    ]);
-    l.open = [true, true, true];
-    assert_eq!(l.open_inst("data", false), Ok(Slot::Inst(2)));
-    assert_eq!(rects(&l, 100, 31), vec![
-        (Slot::Agent, r(0, 0, 40, 30)),
-        (Slot::Nano, r(40, 0, 20, 18)),
-        (Slot::Terminal, r(40, 18, 20, 12)),
-        (Slot::Inst(0), r(60, 0, 20, 15)),
-        (Slot::Inst(1), r(60, 15, 20, 15)),
-        (Slot::Inst(2), r(80, 0, 20, 30)),
-    ]);
-    // Six panels at most.
-    assert_eq!(l.count(), 6);
-    assert!(l.open_inst("events", false).unwrap_err().contains("at most 6 panels"));
-    l.open[2] = false;
-    l.open_inst("events", false).unwrap();
-    assert!(l.open(Slot::Terminal).is_err());
-    assert_eq!(l.open(Slot::Nano), Ok(())); // already open: focused
-    assert_eq!(l.focus, Slot::Nano);
-    // A down split with only the Agent open goes under the Agent.
-    let mut l = Layout::first_run();
-    l.open_inst("events", true).unwrap();
-    assert_eq!(rects(&l, 100, 31), vec![(Slot::Agent, r(0, 0, 100, 15)), (Slot::Inst(0), r(0, 15, 100, 15))]);
-}
-
-#[test]
-fn closing_an_instrument_moves_the_later_ones_up() {
-    let mut l = Layout::first_run();
-    for n in ["a", "b", "c"] { l.open_inst(n, false).unwrap(); }
-    l.max = Some(Slot::Inst(2));
-    l.focus = Slot::Inst(1);
-    apply(&mut l, &Cmd::Close);
-    assert_eq!(l.insts, vec![("a".to_string(), false), ("c".to_string(), false)]);
-    assert_eq!((l.max, l.focus), (Some(Slot::Inst(1)), Slot::Inst(1)));
-    apply(&mut l, &Cmd::Close);
-    assert_eq!((l.max, l.focus), (None, Slot::Agent));
-    // Focus cycles through instruments after the Terminal.
-    l.open = [true, false, true];
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Terminal);
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Inst(0));
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Agent);
-    l.remove_inst(7); // no such panel: nothing
-    assert_eq!(l.insts.len(), 1);
-}
-
-#[test]
-fn instruments_are_saved_and_restored() {
-    let mut l = Layout::first_run();
-    l.open_inst("system", false).unwrap();
-    l.open_inst("mail", true).unwrap();
-    l.max = Some(Slot::Inst(1));
-    let text = l.to_conf();
-    assert!(text.contains("max=instrument:1\nfile=\ninstruments=system,mail down\n"), "{text}");
-    let back = Layout::from_conf(&text);
-    assert_eq!((back.insts.clone(), back.max, back.focus), (l.insts.clone(), Some(Slot::Inst(1)), Slot::Inst(1)));
-    // Bad names are dropped, a maximized instrument must be open, six panels at most.
-    let l = Layout::from_conf("open=agent,nano,terminal\ninstruments=a,Bad,b c,x;y, c down ,d,e,f\nmax=instrument:9\n");
-    assert_eq!(l.insts, vec![("a".to_string(), false), ("b".to_string(), false), ("c".to_string(), true)]);
-    assert_eq!(l.max, None);
-    assert_eq!(Layout::from_conf("max=instrument:x\n").max, None);
 }
 
 #[test]
@@ -193,126 +74,6 @@ fn picked_keeps_the_selection_in_view() {
     assert!(picked(&sc, 0, 2, 2).is_empty());
     assert_eq!(sc.line(1), Some("k"));
     assert_eq!(sc.line(2), None);
-}
-
-#[test]
-fn rects_tile_the_screen() {
-    for (sx, sy) in [(20, 20), (40, 60), (80, 80), (35, 45)] {
-        for (cols, rows) in [(40u16, 12u16), (80, 25), (213, 61), (65535, 65535)] {
-            let mut l = all_open();
-            l.split_x = sx;
-            l.split_y = sy;
-            let rs = rects(&l, cols, rows);
-            let area: u64 = rs.iter().map(|(_, x)| x.w as u64 * x.h as u64).sum();
-            assert_eq!(area, cols as u64 * (rows as u64 - 1));
-            for (_, x) in rs { assert!(x.x as u32 + x.w as u32 <= cols as u32 && x.y as u32 + x.h as u32 <= rows as u32 - 1); }
-        }
-    }
-}
-
-#[test]
-fn conf_round_trip() {
-    let mut l = all_open();
-    l.split_x = 55;
-    l.split_y = 30;
-    l.open = [true, false, true];
-    l.max = Some(Slot::Terminal);
-    l.file = "/vault/notes.txt".into();
-    let text = l.to_conf();
-    assert!(text.contains("split_x=55\nsplit_y=30\nopen=agent,terminal\nmax=terminal\nfile=/vault/notes.txt\n"), "{text}");
-    let back = Layout::from_conf(&text);
-    assert_eq!(back.focus, Slot::Terminal); // focus starts on the maximized panel
-    l.focus = Slot::Terminal;
-    assert_eq!(back, l);
-    let first = Layout::first_run();
-    assert_eq!(Layout::from_conf(&first.to_conf()), first);
-    assert!(first.to_conf().contains("open=agent\nmax=\nfile=\n"));
-}
-
-#[test]
-fn conf_bad_values() {
-    let l = Layout::from_conf("split_x=abc\nsplit_y=-3\nopen=nano,bogus\nmax=nano\n");
-    assert_eq!((l.split_x, l.split_y), (40, 60));
-    assert_eq!(l.open, [true, true, false]); // the Agent is always open
-    assert_eq!(l.max, Some(Slot::Nano));
-    let l = Layout::from_conf("split_x=5\nsplit_y=99999999999\nmax=terminal\n# c\nnonsense\n=x\n");
-    assert_eq!((l.split_x, l.split_y), (20, 60)); // too big to be a number here: the default
-    assert_eq!(l.max, None); // the Terminal is not open
-    assert_eq!(l.focus, Slot::Agent);
-    let l = Layout::from_conf(" split_y = 95 \nopen=\nmax=Agent\nfile=a\x1bb\n");
-    assert_eq!(l.split_y, 80);
-    assert_eq!(l.open, [true, false, false]);
-    assert_eq!(l.max, None);
-    assert_eq!(l.file, "a?b");
-    assert_eq!(Layout::from_conf(""), Layout::first_run());
-}
-
-#[test]
-fn command_mapping() {
-    assert!(matches!(command(Key::Ctrl('o')), Cmd::FocusNext));
-    assert!(matches!(command(Key::Ctrl('w')), Cmd::Close));
-    assert!(matches!(command(Key::Ctrl('p')), Cmd::Open));
-    assert!(matches!(command(Key::Ctrl('x')), Cmd::Maximize));
-    assert!(matches!(command(Key::Ctrl('→')), Cmd::Wider));
-    assert!(matches!(command(Key::Ctrl('←')), Cmd::Narrower));
-    assert!(matches!(command(Key::Ctrl('↓')), Cmd::Taller));
-    assert!(matches!(command(Key::Ctrl('↑')), Cmd::Shorter));
-    assert!(matches!(command(Key::Quit), Cmd::Quit));
-    assert!(matches!(command(Key::Char('a')), Cmd::Pass(Key::Char('a'))));
-    assert!(matches!(command(Key::Save), Cmd::Pass(Key::Save)));
-    assert!(matches!(command(Key::Ctrl('n')), Cmd::Pass(Key::Ctrl('n'))));
-    assert!(matches!(command(Key::Left), Cmd::Pass(Key::Left)));
-}
-
-#[test]
-fn focus_cycles_open_panels() {
-    let mut l = Layout::first_run();
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Agent); // alone
-    l.open = [true, true, true];
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Nano);
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Terminal);
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Agent);
-    l.open = [true, false, true];
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Terminal);
-}
-
-#[test]
-fn close_and_maximize() {
-    let mut l = all_open();
-    apply(&mut l, &Cmd::Close);
-    assert_eq!(l.open, [true, true, true]); // the Agent can't be closed
-    apply(&mut l, &Cmd::FocusNext);
-    apply(&mut l, &Cmd::Maximize);
-    assert_eq!(l.max, Some(Slot::Nano));
-    apply(&mut l, &Cmd::FocusNext); // maximized: the focused panel is shown
-    assert_eq!((l.focus, l.max), (Slot::Terminal, Some(Slot::Terminal)));
-    apply(&mut l, &Cmd::Close);
-    assert_eq!((l.open, l.max, l.focus), ([true, true, false], None, Slot::Agent));
-    apply(&mut l, &Cmd::Maximize);
-    apply(&mut l, &Cmd::Maximize);
-    assert_eq!(l.max, None);
-    apply(&mut l, &Cmd::Maximize);
-    assert_eq!(l.open(Slot::Terminal), Ok(()));
-    assert_eq!((l.open, l.max, l.focus), ([true, true, true], None, Slot::Terminal));
-}
-
-#[test]
-fn resize_clamps() {
-    let mut l = all_open();
-    for _ in 0..20 { apply(&mut l, &Cmd::Wider); apply(&mut l, &Cmd::Taller); }
-    assert_eq!((l.split_x, l.split_y), (80, 80));
-    for _ in 0..20 { apply(&mut l, &Cmd::Narrower); apply(&mut l, &Cmd::Shorter); }
-    assert_eq!((l.split_x, l.split_y), (20, 20));
-    apply(&mut l, &Cmd::Wider);
-    assert_eq!(l.split_x, 25);
-    apply(&mut l, &Cmd::Quit);
-    apply(&mut l, &Cmd::Pass(Key::Char('a')));
-    assert_eq!((l.split_x, l.split_y), (25, 20));
 }
 
 #[test]
@@ -525,57 +286,6 @@ fn captured_output_is_cut_at_1_mib() {
 
 // ---- aisui's Terminal windows ------------------------------------------------------------------
 
-#[test]
-fn terminal_windows_open_side_by_side_and_close() {
-    let mut l = Layout::first_run();
-    assert_eq!(l.open_term(false), Ok(Slot::Term(0)));
-    assert_eq!(l.open_term(false), Ok(Slot::Term(1)));
-    assert_eq!(l.focus, Slot::Term(1));
-    let rs = rects(&l, 120, 41);
-    assert_eq!(rs, vec![(Slot::Agent, r(0, 0, 48, 40)), (Slot::Term(0), r(48, 0, 36, 40)), (Slot::Term(1), r(84, 0, 36, 40))]);
-    // Down: under the last column.
-    assert_eq!(l.open_term(true), Ok(Slot::Term(2)));
-    let rs = rects(&l, 120, 41);
-    assert_eq!(rs[2], (Slot::Term(1), r(84, 0, 36, 20)));
-    assert_eq!(rs[3], (Slot::Term(2), r(84, 20, 36, 20)));
-    // Focus cycles through them after the instruments, and back to the Agent.
-    l.focus = Slot::Agent;
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Term(0));
-    apply(&mut l, &Cmd::FocusNext);
-    apply(&mut l, &Cmd::FocusNext);
-    apply(&mut l, &Cmd::FocusNext);
-    assert_eq!(l.focus, Slot::Agent);
-    // Closing the middle one: the next takes its place and its number.
-    l.focus = Slot::Term(1);
-    l.max = Some(Slot::Term(2));
-    apply(&mut l, &Cmd::Close);
-    assert_eq!(l.terms, vec![false, true]);
-    assert_eq!(l.focus, Slot::Term(1));
-    assert_eq!(l.max, Some(Slot::Term(1)));
-    apply(&mut l, &Cmd::Close);
-    assert_eq!((l.focus, l.max), (Slot::Term(0), None));
-    apply(&mut l, &Cmd::Close);
-    assert_eq!(l.focus, Slot::Agent);
-    assert!(l.terms.is_empty());
-    // Never saved: the layout file has no trace of them.
-    let mut l = Layout::first_run();
-    l.open_term(false).unwrap();
-    assert!(!l.to_conf().contains("term"));
-}
-
-#[test]
-fn terminal_windows_are_capped() {
-    let mut l = Layout::first_run();
-    for i in 0..(MAX_PANELS - 1) {
-        assert_eq!(l.open_term(i % 2 == 1), Ok(Slot::Term(i as u8)));
-    }
-    assert!(l.open_term(false).unwrap_err().contains("at most 6 panels"));
-    let mut l = Layout::first_run();
-    l.terms = vec![false; MAX_TERMS];
-    assert!(l.open_term(false).unwrap_err().contains("at most 8 Terminal windows"));
-}
-
 fn tk(b: &[u8], alt: bool, app: bool) -> (String, usize) {
     match term_key(b, alt, app) {
         None => ("incomplete".to_string(), 0),
@@ -584,6 +294,8 @@ fn tk(b: &[u8], alt: bool, app: bool) -> (String, usize) {
         Some((TermKey::Station(k), n)) => (
             match k {
                 Key::Ctrl(c) => format!("station ^{c}"),
+                Key::Alt(c) => format!("station alt{c}"),
+                Key::AltShift(c) => format!("station alt+shift{c}"),
                 Key::Quit => "station quit".to_string(),
                 Key::Paste => "station paste".to_string(),
                 Key::Ignore => "station ignore".to_string(),
@@ -628,7 +340,12 @@ fn terminal_keys() {
     assert_eq!(tk(b"\x1b[5;2~", false, false), ("back true".to_string(), 6));
     assert_eq!(tk(b"\x1b[6;2~", true, false), ("back false".to_string(), 6));
     // Alt is an ESC prefix; a lone ESC and cut sequences wait.
-    assert_eq!(tk(b"\x1bx", false, false), s("\x1b", 1));
+    assert_eq!(tk(b"\x1bx", false, false), s("\x1bx", 2));
+    assert_eq!(tk(b"\x1bw\x1b.", true, false), s("\x1bw", 2));
+    assert_eq!(tk(b"\x1b\x0f", false, false), s("\x1b", 1));
+    // Alt+arrows and Alt+Shift+arrows are the station's, even while a full-screen program runs.
+    assert_eq!(tk(b"\x1b[1;3C", true, true), ("station alt→".to_string(), 6));
+    assert_eq!(tk(b"\x1b[1;4A", false, false), ("station alt+shift↑".to_string(), 6));
     assert_eq!(tk(b"\x1b", false, false).0, "incomplete");
     assert_eq!(tk(b"\x1b[1;", false, false).0, "incomplete");
     assert_eq!(tk(b"\x1b[[", false, false).0, "incomplete");
@@ -651,4 +368,258 @@ fn a_paste_is_cut_whole_with_its_end_marker() {
         assert!(std::str::from_utf8(&b).is_ok());
         assert!(std::str::from_utf8(&paste_bytes("héé漢字😀", false, room)).is_ok());
     }
+}
+
+// ---- the layout (tile.rt does the maths) ---------------------------------------------------------
+
+#[test]
+fn first_run_is_the_agent_alone() {
+    let l = Layout::first_run();
+    assert_eq!((l.count(), l.max, l.focus, l.wrap), (1, None, Slot::Agent, false));
+    assert_eq!(rects(&l, 100, 30), vec![(Slot::Agent, r(0, 0, 100, 29))]);
+}
+
+/// Every file the old station wrote gives the layout it showed.
+#[test]
+fn an_old_conf_gives_the_old_layout() {
+    let old = |s: &str| rects(&Layout::from_conf(s), 100, 31);
+    assert_eq!(old("open=agent,nano\n"), vec![(Slot::Agent, r(0, 0, 40, 30)), (Slot::Nano, r(40, 0, 60, 30))]);
+    assert_eq!(old("open=agent,terminal\n"), vec![(Slot::Agent, r(0, 0, 40, 30)), (Slot::Terminal, r(40, 0, 60, 30))]);
+    assert_eq!(old("split_x=55\nsplit_y=30\nopen=agent,nano,terminal\n"), vec![
+        (Slot::Agent, r(0, 0, 55, 30)),
+        (Slot::Nano, r(55, 0, 45, 9)),
+        (Slot::Terminal, r(55, 9, 45, 21)),
+    ]);
+    // Splits are clamped to 20..80, bad ones the default.
+    assert_eq!(old("split_x=5\nopen=nano\n")[0].1.w, 20);
+    assert_eq!(old("split_x=abc\nsplit_y=-3\nopen=nano,terminal,bogus\n"), rects(&all_open(), 100, 31));
+    let l = Layout::from_conf("open=agent,nano,terminal\ninstruments=a,Bad,b c,x;y, c down ,d\nmax=instrument:9\nfile=a\x1bb\n");
+    assert_eq!((l.insts.join(","), l.max, l.focus, l.file.as_str()), ("a,b,c,d".to_string(), None, Slot::Agent, "a?b"));
+    // The Agent, Nano over the Terminal, then a, b over c, and d, on a screen with room for 5 columns.
+    assert_eq!(rects(&l, 200, 31), vec![
+        (Slot::Agent, r(0, 0, 80, 30)), (Slot::Nano, r(80, 0, 30, 18)), (Slot::Terminal, r(80, 18, 30, 12)),
+        (Slot::Inst(0), r(110, 0, 30, 30)), (Slot::Inst(1), r(140, 0, 30, 15)), (Slot::Inst(2), r(140, 15, 30, 15)),
+        (Slot::Inst(3), r(170, 0, 30, 30)),
+    ]);
+    // `down` with only the Agent open goes under the Agent.
+    assert_eq!(old("instruments=events down\n"), vec![(Slot::Agent, r(0, 0, 100, 15)), (Slot::Inst(0), r(0, 15, 100, 15))]);
+    let l = Layout::from_conf("open=nano\nmax=nano\n");
+    assert_eq!((l.max, l.focus), (Some(Slot::Nano), Slot::Nano));
+    assert_eq!(Layout::from_conf("open=nano\nmax=terminal\n").max, None);
+    assert_eq!(Layout::from_conf(""), Layout::first_run());
+    // Nine panels at most.
+    assert_eq!(Layout::from_conf("instruments=a,b,c,d,e,f,g,h,i,j,k\n").count(), 9);
+}
+
+#[test]
+fn panels_open_on_any_side() {
+    let mut l = Layout::first_run();
+    l.open(Slot::Nano, Dir::Left, 100, 31).unwrap();
+    assert_eq!(rects(&l, 100, 31), vec![(Slot::Nano, r(0, 0, 50, 30)), (Slot::Agent, r(50, 0, 50, 30))]);
+    assert_eq!(l.focus, Slot::Nano);
+    assert_eq!(l.open_inst("mail", Dir::Up, 100, 31), Ok(Slot::Inst(0)));
+    assert_eq!(l.open_term(Dir::Right, 100, 31), Ok(Slot::Term(0)));
+    assert_eq!(rects(&l, 100, 31), vec![
+        (Slot::Inst(0), r(0, 0, 25, 15)),
+        (Slot::Term(0), r(25, 0, 25, 15)),
+        (Slot::Nano, r(0, 15, 50, 15)),
+        (Slot::Agent, r(50, 0, 50, 30)),
+    ]);
+    // An open one is focused where it is, and shown.
+    l.max = Some(Slot::Agent);
+    assert_eq!(l.open(Slot::Nano, Dir::Down, 100, 31), Ok(()));
+    assert_eq!((l.focus, l.max, l.count()), (Slot::Nano, None, 4));
+    // No room: a note, nothing changed.
+    let was = l.clone();
+    l.focus = Slot::Term(0);
+    for _ in 0..9 { let _ = l.open_term(Dir::Down, 100, 12); }
+    l.focus = was.focus;
+    assert_eq!(l, was);
+}
+
+#[test]
+fn nine_panels_and_eight_terminal_windows() {
+    let mut l = Layout::first_run();
+    for i in 0..MAX_TERMS {
+        assert_eq!(l.open_term(if i % 2 == 1 { Dir::Down } else { Dir::Right }, 151, 53), Ok(Slot::Term(i as u8)));
+    }
+    assert_eq!((l.count(), MAX_PANELS), (9, 9));
+    assert!(l.open_term(Dir::Down, 151, 53).unwrap_err().contains("at most 8 Terminal windows"));
+    assert!(l.open(Slot::Nano, Dir::Down, 151, 53).unwrap_err().contains("at most 9 panels"));
+    assert!(l.open_inst("mail", Dir::Down, 151, 53).unwrap_err().contains("at most 9 panels"));
+    assert_eq!((l.insts.len(), l.terms), (0, 8));
+}
+
+#[test]
+fn closing_renumbers_the_later_ones() {
+    let mut l = Layout::first_run();
+    for n in ["a", "b", "c"] { l.open_inst(n, Dir::Right, 151, 31).unwrap(); }
+    l.max = Some(Slot::Inst(2));
+    l.focus = Slot::Inst(1);
+    act(&mut l, Cmd::Close);
+    assert_eq!(l.insts, vec!["a", "c"]);
+    assert_eq!((l.max, l.focus), (Some(Slot::Inst(1)), Slot::Inst(1)), "the next takes its place and number");
+    act(&mut l, Cmd::Close);
+    assert_eq!((l.max, l.focus), (None, Slot::Inst(0)));
+    l.remove_inst(7);
+    assert_eq!(l.insts.len(), 1);
+    for _ in 0..3 { l.open_term(Dir::Right, 151, 31).unwrap(); }
+    l.max = Some(Slot::Term(2));
+    l.remove_term(0);
+    assert_eq!((l.terms, l.focus, l.max), (2, Slot::Term(1), Some(Slot::Term(1))));
+    assert_eq!(rects(&{ l.max = None; l.clone() }, 151, 31).iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![Slot::Agent, Slot::Inst(0), Slot::Term(0), Slot::Term(1)]);
+    // The Agent stays.
+    l.focus = Slot::Agent;
+    assert!(act(&mut l, Cmd::Close).is_some() && l.is_open(Slot::Agent));
+}
+
+#[test]
+fn maximized_takes_all() {
+    let mut l = all_open();
+    act(&mut l, Cmd::FocusNext);
+    act(&mut l, Cmd::Maximize);
+    assert_eq!(rects(&l, 80, 25), vec![(Slot::Nano, r(0, 0, 80, 24))]);
+    act(&mut l, Cmd::FocusNext); // the focused panel is shown
+    assert_eq!((l.focus, l.max), (Slot::Terminal, Some(Slot::Terminal)));
+    act(&mut l, Cmd::Focus(Dir::Up));
+    assert_eq!((l.focus, l.max), (Slot::Nano, Some(Slot::Nano)));
+    let tree = l.tree.clone();
+    assert!(act(&mut l, Cmd::Grow(Dir::Left)).unwrap().contains("Ctrl+X"));
+    assert!(act(&mut l, Cmd::Swap(Dir::Left)).unwrap().contains("Ctrl+X"));
+    assert_eq!(l.tree, tree);
+    act(&mut l, Cmd::Close);
+    assert_eq!((l.is_open(Slot::Nano), l.max, l.focus), (false, None, Slot::Terminal));
+}
+
+#[test]
+fn focus_and_swap_by_direction() {
+    let mut l = all_open();
+    act(&mut l, Cmd::Focus(Dir::Right));
+    assert_eq!(l.focus, Slot::Nano, "the longer border");
+    act(&mut l, Cmd::Focus(Dir::Down));
+    assert_eq!(l.focus, Slot::Terminal);
+    let was = rects(&l, 100, 31);
+    act(&mut l, Cmd::Swap(Dir::Left));
+    assert_eq!(rects(&l, 100, 31), vec![(Slot::Terminal, was[0].1), (Slot::Nano, was[1].1), (Slot::Agent, was[2].1)]);
+    assert_eq!(l.focus, Slot::Terminal, "the focus goes with the panel");
+    assert!(act(&mut l, Cmd::Focus(Dir::Left)).is_some());
+    for want in [Slot::Nano, Slot::Agent, Slot::Terminal] {
+        act(&mut l, Cmd::FocusNext);
+        assert_eq!(l.focus, want);
+    }
+}
+
+#[test]
+fn grow_and_drag() {
+    let mut l = all_open();
+    act(&mut l, Cmd::Grow(Dir::Right));
+    assert_eq!(rects(&l, 100, 31)[0].1.w, 45);
+    assert!(act(&mut l, Cmd::Grow(Dir::Up)).is_some());
+    let b = l.border(45, 9, 100, 31).unwrap();
+    l.drag(b, 30, 9, 100, 31);
+    assert_eq!(rects(&l, 100, 31)[0].1.w, 30);
+    assert!(l.border(45, 9, 100, 31).is_none());
+    assert!(l.border(30, 31, 100, 31).is_none(), "the status bar");
+    l.max = Some(Slot::Agent);
+    assert!(l.border(30, 9, 100, 31).is_none());
+}
+
+#[test]
+fn too_small_screen() {
+    let l = all_open();
+    assert!(rects(&l, 39, 30).is_empty() && rects(&l, 100, 11).is_empty() && rects(&l, 0, 0).is_empty());
+    assert_eq!(rects(&l, 40, 12).len(), 3);
+    assert!(screen(&compose(&[], "status", 30, 10)).concat().contains("screen too small"));
+    // Too many for the screen: the focused one shows.
+    let mut l = Layout::first_run();
+    for _ in 0..8 { l.open_term(Dir::Right, 400, 31).unwrap(); }
+    let rs = rects(&l, 40, 12);
+    assert!(rs.len() == 2 && rs.iter().any(|(s, _)| *s == l.focus), "{rs:?}");
+}
+
+#[test]
+fn conf_round_trip() {
+    let mut l = all_open();
+    l.open_inst("system", Dir::Left, 151, 31).unwrap();
+    l.open_term(Dir::Down, 151, 31).unwrap();
+    l.open_term(Dir::Up, 151, 31).unwrap();
+    l.file = "/vault/notes.txt".into();
+    l.wrap = true;
+    for m in [None, Some(Slot::Agent), Some(Slot::Terminal), Some(Slot::Inst(0)), Some(Slot::Term(1))] {
+        l.max = m;
+        l.focus = m.unwrap_or(Slot::Agent);
+        assert_eq!(Layout::from_conf(&l.to_conf()), l, "{}", l.to_conf());
+    }
+    let first = Layout::first_run();
+    assert_eq!(first.to_conf(), "# AIS station layout. Managed by rsh.\nlayout=0p0:1000000\nmax=\nfile=\ninstruments=\nwrap=off\n");
+    assert_eq!(Layout::from_conf(&first.to_conf()), first);
+}
+
+#[test]
+fn a_garbage_tree_gives_the_first_run() {
+    let two = "0r:1000000 1p0:500000 1p3:500000";
+    assert_eq!(Layout::from_conf(&format!("layout={two}\ninstruments=mail\n")).insts, vec!["mail"]);
+    for (tree, insts) in [
+        ("", ""), ("junk", ""), (two, ""), (two, "mail,data"), (two, "mail down"), (two, "Mail"), (two, "mail,"),
+        ("0p1:1000000", ""), // no Agent
+        ("0r:1000000 1p0:500000 1p4:500000", "mail"),
+        ("0r:1000000 1p0:500000 1p260:500000", ""), // the second window without the first
+        ("0r:1000000 1p0:500000 1p9999999:500000", ""),
+        ("0r:1000000 1p0:500000 1p1:400000", ""),
+    ] {
+        let l = Layout::from_conf(&format!("layout={tree}\nopen=nano\ninstruments={insts}\nmax=nano\nfile=/vault/a\n"));
+        let mut want = Layout::first_run();
+        want.file = "/vault/a".into();
+        assert_eq!(l, want, "{tree} {insts}");
+    }
+}
+
+#[test]
+fn a_layout_fits_who_shows_it() {
+    // aisui turns the Terminal panel into a window, in its place.
+    let mut l = all_open();
+    l.max = Some(Slot::Terminal);
+    l.focus = Slot::Terminal;
+    l.fit_to(true);
+    assert_eq!((l.terms, l.max, l.focus, l.is_open(Slot::Terminal)), (1, Some(Slot::Term(0)), Slot::Term(0), false));
+    l.open_term(Dir::Right, 151, 31).unwrap();
+    l.open_term(Dir::Right, 151, 31).unwrap();
+    l.focus = Slot::Term(2);
+    // The console's station has one Terminal panel.
+    l.fit_to(false);
+    assert_eq!((l.terms, l.is_open(Slot::Terminal), l.count()), (0, true, 3));
+    assert!(l.is_open(l.focus));
+    let same = l.clone();
+    l.fit_to(false);
+    assert_eq!(l, same);
+}
+
+#[test]
+fn windows_are_added_where_there_is_room() {
+    let mut l = Layout::first_run();
+    assert!(l.make_terms(8, 151, 53));
+    assert_eq!((l.terms, l.count()), (8, 9));
+    let mut l = Layout::first_run();
+    assert!(!l.make_terms(8, 40, 12));
+    let mut l = Layout::first_run();
+    assert!(!l.make_terms(9, 400, 100));
+}
+
+#[test]
+fn command_mapping() {
+    assert!(matches!(command(Key::Ctrl('o')), Cmd::FocusNext));
+    assert!(matches!(command(Key::Ctrl('w')), Cmd::Close));
+    assert!(matches!(command(Key::Ctrl('p')), Cmd::Open));
+    assert!(matches!(command(Key::Ctrl('x')), Cmd::Maximize));
+    assert!(matches!(command(Key::Quit), Cmd::Quit));
+    for (c, d) in [('←', Dir::Left), ('→', Dir::Right), ('↑', Dir::Up), ('↓', Dir::Down)] {
+        assert!(matches!(command(Key::Ctrl(c)), Cmd::Grow(x) if x == d));
+        assert!(matches!(command(Key::Alt(c)), Cmd::Focus(x) if x == d));
+        assert!(matches!(command(Key::AltShift(c)), Cmd::Swap(x) if x == d));
+    }
+    assert!(matches!(command(Key::Alt('w')), Cmd::Pass(Key::Alt('w'))));
+    assert!(matches!(command(Key::Char('a')), Cmd::Pass(Key::Char('a'))));
+    assert!(matches!(command(Key::Save), Cmd::Pass(Key::Save)));
+    assert!(matches!(command(Key::Ctrl('n')), Cmd::Pass(Key::Ctrl('n'))));
+    assert!(matches!(command(Key::Left), Cmd::Pass(Key::Left)));
 }

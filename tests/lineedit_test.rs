@@ -5,13 +5,13 @@ use lineedit::*;
 fn feed(keys: &[u8], hist: &mut Vec<String>) -> Read {
     let mut it = keys.iter().copied();
     let mut screen = String::new();
-    read_line("> ", 80, hist, &mut || it.next(), &mut |s: &str| screen.push_str(s), &mut || {})
+    read_line("> ", &|| 80, hist, &mut || it.next(), &mut |s: &str| screen.push_str(s), &mut || {})
 }
 /// Like feed, and counts the paste hook's calls.
 fn feed_paste(keys: &[u8]) -> (Read, usize) {
     let mut it = keys.iter().copied();
     let mut pastes = 0;
-    let r = read_line("> ", 80, &mut Vec::new(), &mut || it.next(), &mut |_: &str| {}, &mut || pastes += 1);
+    let r = read_line("> ", &|| 80, &mut Vec::new(), &mut || it.next(), &mut |_: &str| {}, &mut || pastes += 1);
     (r, pastes)
 }
 const CTRL_SHIFT_C: &[u8] = b"\x1b[27;6;99~";
@@ -107,7 +107,7 @@ fn run_screen(keys: &[u8], w: usize) -> (Read, Vec<String>) {
     let mut it = keys.iter().copied();
     let mut out = String::new();
     let mut h = Vec::new();
-    let r = read_line("$ ", w, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
+    let r = read_line("$ ", &|| w, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
     (r, screen(&out, w, 20))
 }
 
@@ -128,7 +128,7 @@ fn exact_width_and_history_on_wrapped_lines() {
     let mut out = String::new();
     let mut h = vec!["a long command that wraps".to_string(), "ls".to_string()];
     let mut it = [UP, UP, DOWN].concat().into_iter();
-    let _ = read_line("$ ", 10, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
+    let _ = read_line("$ ", &|| 10, &mut h, &mut || it.next(), &mut |s: &str| out.push_str(s), &mut || {});
     assert_eq!(screen(&out, 10, 20), ["$ ls"]);
 }
 
@@ -167,4 +167,14 @@ fn ctrl_l_redraws_the_prompt_and_keeps_the_line() {
     let (r, rows) = run_screen(b"ab\x0cc\r", 20);
     assert_eq!(r, line("abc"));
     assert_eq!(rows, ["$ abc"]);
+}
+
+/// A window made narrow after the prompt was drawn: the line still wraps in place.
+#[test]
+fn a_new_width_counts_from_the_next_key() {
+    let width = std::cell::Cell::new(80);
+    let mut it = b"abcdefghijklmn\r".iter().copied();
+    let mut out = String::new();
+    let _ = read_line("$ ", &|| width.get(), &mut Vec::new(), &mut || { width.set(10); it.next() }, &mut |s: &str| out.push_str(s), &mut || {});
+    assert_eq!(screen(&out, 10, 20), ["$ abcdefgh", "ijklmn"]);
 }

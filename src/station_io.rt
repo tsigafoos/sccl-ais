@@ -1,5 +1,5 @@
 //! The station's layout in the vault, `ROOT/station.conf`: read when the station opens, written
-//! when it closes. The text format is `station::Layout`'s (`conf` lines).
+//! when it changes or closes. A mission's own is the same file in its folder. The text format is `station::Layout`'s (`conf` lines).
 
 use std::fs;
 use std::io::Read;
@@ -26,6 +26,18 @@ pub fn load(root: &str) -> Layout {
         Ok(t) => Layout::from_conf(&t),
         Err(_) => Layout::first_run(),
     }
+}
+
+/// Whether there is a saved layout.
+pub fn saved(root: &str) -> bool {
+    fs::metadata(path(root)).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// Remembers Nano's word wrap in ROOT/station.conf, leaving the layout saved there.
+pub fn save_wrap(root: &str, on: bool) -> Result<bool, String> {
+    let mut l = load(root);
+    l.wrap = on;
+    save(root, &l)
 }
 
 /// Saves the layout atomically. Without the vault (no `root` directory) nothing is written: Ok(false).

@@ -1,20 +1,22 @@
-//! The station: a full-screen workspace of panels in a split grid: Agent, Nano, Terminal, and
+//! The station: a full-screen workspace of panels in a split tree (tile.rt): Agent, Nano, Terminal, and
 //! instruments (instrument.rt), at most MAX_PANELS at once.
 //! Pure: the layout and its saved form, the station's keys, panel scrollback and the frame.
 //! The caller (`station` in main.rt) does all I/O. Rects are 0-based; the frame's cells are 1-based.
 
 use crate::editor::Key;
 use crate::instrument;
+use crate::tile;
+use crate::tile::{Dir, Tree, SHARE};
 
 /// The smallest screen the station draws on; smaller shows `screen too small`.
 pub const MIN_COLS: u16 = 40;
 pub const MIN_ROWS: u16 = 12;
 
+// The old station.conf's splits, in %: the Agent's width, Nano's height.
 const SPLIT_X: u8 = 40;
 const SPLIT_Y: u8 = 60;
 const SPLIT_LO: u8 = 20;
 const SPLIT_HI: u8 = 80;
-const STEP: u8 = 5;
 
 /// A panel's scrollback: at most this many lines and bytes (PID 1 has 457 MiB); the oldest go first.
 pub const MAX_LINES: usize = 2_000;
@@ -25,22 +27,32 @@ pub const DROPPED: &str = "(older lines dropped)";
 const TOO_SMALL: &str = "screen too small";
 
 /// The most panels open at once (PID 1 has 457 MiB; each panel keeps up to MAX_BYTES).
-pub const MAX_PANELS: usize = 6;
+pub const MAX_PANELS: usize = tile::MAX_TILES;
 
-const FULL: &str = "at most 6 panels: close one first (Ctrl+W)";
+const FULL: &str = "at most 9 panels: close one first (Ctrl+W)";
+
+const MAXED: &str = "restore the panel first (Ctrl+X)";
+const ALONE: &str = "no panel on that side";
 
 pub const HINTS: &str = "^O focus  ^W close  ^P open  ^X max  ^arrows size  ^Q quit";
+const WIDE_HINTS: &str = "^P open  ^W close  ^X max  ^arrows size  Alt+arrows focus  Alt+Shift+arrows swap  ^Q quit";
 
 /// The station's keys while a full-screen program runs in the focused Terminal window (its own
 /// Ctrl keys are its own then).
 pub const ALT_HINTS: &str = "full screen, Ctrl+Shift: O focus  W close  P open  X max  arrows size  Q quit";
+
+/// The key hints that fit a `cols` wide status bar.
+#[never_panics]
+pub fn hints(cols: u16) -> &'static str {
+    if cols >= 130 { WIDE_HINTS } else { HINTS }
+}
 
 /// The most Terminal windows open at once (aisui).
 pub const MAX_TERMS: usize = 8;
 
 const TERMS_FULL: &str = "at most 8 Terminal windows: close one first (Ctrl+W)";
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
 pub enum Slot {
     Agent,
     Nano,
@@ -51,26 +63,31 @@ pub enum Slot {
     Term(u8),
 }
 
+/// The panels' numbers in the tree: Agent 0, Nano 1, Terminal 2, then the instruments, and aisui's
+/// Terminal windows from TERM_ID.
+const INST_ID: u16 = 3;
+const TERM_ID: u16 = 259;
+
 impl Slot {
     #[never_panics]
-    fn index(self) -> usize {
+    fn id(self) -> u16 {
         match self {
             Slot::Agent => 0,
             Slot::Nano => 1,
             Slot::Terminal => 2,
-            Slot::Inst(i) => (i as usize).saturating_add(3),
-            // Never an index of `open`; Layout::pos orders Terminal windows after the instruments.
-            Slot::Term(i) => (i as usize).saturating_add(3).saturating_add(256),
+            Slot::Inst(i) => (i as u16).saturating_add(INST_ID),
+            Slot::Term(i) => (i as u16).saturating_add(TERM_ID),
         }
     }
 
     #[never_panics]
-    fn at(i: usize) -> Slot {
-        match i {
+    fn of(id: u16) -> Slot {
+        match id {
             0 => Slot::Agent,
             1 => Slot::Nano,
             2 => Slot::Terminal,
-            n => Slot::Inst((n.saturating_sub(3) & 0xff) as u8),
+            n if n < TERM_ID => Slot::Inst((n.saturating_sub(INST_ID) & 0xff) as u8),
+            n => Slot::Term((n.saturating_sub(TERM_ID) & 0xff) as u8),
         }
     }
 
@@ -115,22 +132,18 @@ pub struct Rect {
     pub h: u16,
 }
 
-/// The workspace: `split_x` is the Agent panel's width in % of the screen, `split_y` Nano's height in
-/// % of the right column; `open` is indexed Agent, Nano, Terminal (the Agent is always open);
-/// `file` is Nano's file (empty: a scratch buffer); `insts` the open instruments' names, each true
-/// when it splits down (it goes under the last column) instead of right (a column of its own);
-/// `terms` aisui's Terminal windows, each true when it splits down (never saved: a restart cannot
-/// bring their shells back).
-#[derive(Debug, PartialEq)]
+/// The workspace: `tree` is where the open panels are (the Agent is always there); `max` the one that
+/// fills the screen; `file` Nano's file (empty: a scratch buffer); `insts` the open instruments' names;
+/// `terms` how many Terminal windows aisui has open; `wrap` Nano's word wrap.
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Layout {
-    pub split_x: u8,
-    pub split_y: u8,
-    pub open: [bool; 3],
+    pub tree: Tree,
     pub max: Option<Slot>,
     pub focus: Slot,
     pub file: String,
-    pub insts: Vec<(String, bool)>,
-    pub terms: Vec<bool>,
+    pub insts: Vec<String>,
+    pub terms: usize,
+    pub wrap: bool,
 }
 
 #[never_panics]
@@ -159,242 +172,340 @@ fn mask(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
+/// `total` in `n` equal shares, the last with what is left over.
+#[never_panics]
+fn even(total: u32, n: usize) -> Vec<u32> {
+    let n = (n & 0xff) as u32;
+    let each = total.checked_div(n).unwrap_or(0);
+    let mut out: Vec<u32> = Vec::new();
+    for _ in 1..n {
+        out.push(each);
+    }
+    out.push(total.saturating_sub(each.saturating_mul(n.saturating_sub(1))));
+    out
+}
+
+/// The layout of a station.conf from before the tree: the Agent is the first column (`x` % wide when
+/// there are others), Nano and the Terminal the second (split at `y` %), an instrument a column of
+/// its own, or with `true` under the last column; the others share evenly.
+#[never_panics]
+fn old_tree(x: u8, y: u8, nano: bool, term: bool, insts: &[(String, bool)]) -> Option<Tree> {
+    let mut cols: Vec<Vec<u16>> = Vec::new();
+    cols.push(vec![0u16]);
+    let mut second: Vec<u16> = Vec::new();
+    if nano {
+        second.push(1);
+    }
+    if term {
+        second.push(2);
+    }
+    if !second.is_empty() {
+        cols.push(second);
+    }
+    let mut id = INST_ID;
+    for (_, down) in insts.iter() {
+        match cols.last_mut() {
+            Some(c) if *down => c.push(id),
+            _ => cols.push(vec![id]),
+        }
+        id = id.saturating_add(1);
+    }
+    let first = if cols.len() > 1 { (x as u32).saturating_mul(SHARE / 100) } else { SHARE };
+    let mut widths: Vec<u32> = vec![first];
+    widths.extend(even(SHARE.saturating_sub(first), cols.len().saturating_sub(1)));
+    let mut out: Vec<(u32, Vec<(u16, u32)>)> = Vec::new();
+    for (c, w) in cols.iter().zip(widths.iter()) {
+        let top = (y as u32).saturating_mul(SHARE / 100);
+        let heights = if matches!(c.as_slice(), [1, 2]) { vec![top, SHARE.saturating_sub(top)] } else { even(SHARE, c.len()) };
+        let mut panels: Vec<(u16, u32)> = Vec::new();
+        for (p, h) in c.iter().zip(heights.iter()) {
+            panels.push((*p, *h));
+        }
+        out.push((*w, panels));
+    }
+    Tree::columns(&out)
+}
+
+/// The instruments and Terminal windows of a saved tree: (names, windows), or None unless the Agent is
+/// there, `names` (comma-separated) are the instruments' and each kind is numbered from its first.
+#[never_panics]
+fn members(tree: &Tree, names: &str) -> Option<(Vec<String>, usize)> {
+    let mut insts: Vec<String> = Vec::new();
+    for n in names.split(',') {
+        if names.is_empty() {
+            break;
+        }
+        if !instrument::valid_name(n) {
+            return None;
+        }
+        insts.push(n.to_string());
+    }
+    let (mut i, mut t) = (0usize, 0usize);
+    let (mut top_i, mut top_t) = (0usize, 0usize);
+    for id in tree.ids() {
+        if id >= TERM_ID {
+            t = t.saturating_add(1);
+            top_t = top_t.max((id.saturating_sub(TERM_ID) as usize).saturating_add(1));
+        } else if id >= INST_ID {
+            i = i.saturating_add(1);
+            top_i = top_i.max((id.saturating_sub(INST_ID) as usize).saturating_add(1));
+        }
+    }
+    if !tree.has(0) || i != insts.len() || top_i != i || top_t != t || t > MAX_TERMS {
+        return None;
+    }
+    Some((insts, t))
+}
+
 impl Layout {
     /// No saved layout: only the Agent panel, the overview's minimal first run.
     #[never_panics]
     pub fn first_run() -> Layout {
-        Layout { split_x: SPLIT_X, split_y: SPLIT_Y, open: [true, false, false], max: None, focus: Slot::Agent, file: String::new(), insts: Vec::new(), terms: Vec::new() }
+        Layout { tree: Tree::one(0), max: None, focus: Slot::Agent, file: String::new(), insts: Vec::new(), terms: 0, wrap: false }
     }
 
-    /// station.conf (`key=value` lines, `#` comments). Bad values give the defaults, splits are
-    /// clamped, the Agent is always open, and a maximized panel must be open; `instruments` lists
-    /// `NAME` or `NAME down`, bad names dropped, up to MAX_PANELS panels in all. Focus starts on the
-    /// maximized panel, else the Agent.
+    /// station.conf (`key=value` lines, `#` comments). `layout` is the tree (tile.rt's text) and
+    /// `instruments` the names in it, both strict: anything else in them gives the first run's. A file
+    /// from before the tree has `split_x`, `split_y`, `open` and `instruments` (`NAME` or `NAME down`)
+    /// instead: bad values give the defaults, splits are clamped, bad names dropped. A maximized panel
+    /// must be open. Focus starts on it, else on the Agent.
     #[never_panics]
     pub fn from_conf(text: &str) -> Layout {
         let mut l = Layout::first_run();
-        let mut insts = "";
+        let mut names = "";
+        let mut max = "";
+        let mut tree: Option<&str> = None;
+        let (mut x, mut y) = (SPLIT_X, SPLIT_Y);
+        let (mut nano, mut term) = (false, false);
         for raw in text.lines() {
             let line = raw.trim();
             if line.starts_with('#') {
                 continue;
             }
-            let eq = match line.find('=') {
-                Some(e) => e,
+            let (key, val) = match line.split_once('=') {
+                Some((k, v)) => (k.trim(), v.trim()),
                 None => continue,
             };
-            let key = line.get(..eq).unwrap_or("").trim();
-            let val = line.get(eq.saturating_add(1)..).unwrap_or("").trim();
             match key {
-                "split_x" => l.split_x = split_value(val, SPLIT_X),
-                "split_y" => l.split_y = split_value(val, SPLIT_Y),
+                "layout" => tree = Some(val),
+                "split_x" => x = split_value(val, SPLIT_X),
+                "split_y" => y = split_value(val, SPLIT_Y),
                 "open" => {
-                    let mut open = [true, false, false];
-                    for name in val.split(',') {
-                        if let Some(s) = Slot::named(name.trim()) {
-                            if let Some(o) = open.get_mut(s.index()) {
-                                *o = true;
-                            }
-                        }
-                    }
-                    l.open = open;
+                    nano = val.split(',').any(|n| n.trim() == "nano");
+                    term = val.split(',').any(|n| n.trim() == "terminal");
                 }
-                "max" => {
-                    l.max = match val.strip_prefix("instrument:") {
-                        Some(n) => match n.parse::<u8>() {
-                            Ok(i) => Some(Slot::Inst(i)),
-                            Err(_) => None,
-                        },
-                        None => Slot::named(val),
-                    }
-                }
+                "max" => max = val,
                 "file" => l.file = mask(val),
-                "instruments" => insts = val,
+                "instruments" => names = val,
+                "wrap" => l.wrap = val == "on",
                 _ => {}
             }
         }
-        for item in insts.split(',') {
-            let mut ws = item.split_whitespace();
-            if let Some(name) = ws.next() {
-                let down = ws.next() == Some("down");
-                if instrument::valid_name(name) && l.count() < MAX_PANELS {
-                    l.insts.push((name.to_string(), down));
+        if let Some(t) = tree {
+            let t = match Tree::parse(t) {
+                Some(t) => t,
+                None => return l,
+            };
+            let (insts, terms) = match members(&t, names) {
+                Some(m) => m,
+                None => return l,
+            };
+            l.tree = t;
+            l.insts = insts;
+            l.terms = terms;
+        } else {
+            let mut n = 1usize;
+            if nano {
+                n = n.saturating_add(1);
+            }
+            if term {
+                n = n.saturating_add(1);
+            }
+            let mut insts: Vec<(String, bool)> = Vec::new();
+            for item in names.split(',') {
+                let mut ws = item.split_whitespace();
+                if let Some(name) = ws.next() {
+                    let down = ws.next() == Some("down");
+                    if instrument::valid_name(name) && n < MAX_PANELS {
+                        insts.push((name.to_string(), down));
+                        n = n.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(t) = old_tree(x, y, nano, term, &insts) {
+                l.tree = t;
+                for (name, _) in insts.iter() {
+                    l.insts.push(name.clone());
                 }
             }
         }
-        if let Some(m) = l.max {
-            if !l.is_open(m) {
-                l.max = None;
+        let slot = match max.split_once(':') {
+            Some(("instrument", n)) => n.parse::<u8>().ok().map(Slot::Inst),
+            Some(("window", n)) => n.parse::<u8>().ok().map(Slot::Term),
+            _ => Slot::named(max),
+        };
+        if let Some(m) = slot {
+            if l.is_open(m) {
+                l.max = Some(m);
+                l.focus = m;
             }
         }
-        l.focus = match l.max {
-            Some(m) => m,
-            None => Slot::Agent,
-        };
         l
     }
 
     /// station.conf text, as `from_conf` reads it.
     #[never_panics]
     pub fn to_conf(&self) -> String {
-        let mut open: Vec<&str> = Vec::new();
-        for i in 0..3usize {
-            let s = Slot::at(i);
-            if self.is_open(s) {
-                open.push(s.name());
-            }
-        }
         let max = match self.max {
             Some(Slot::Inst(i)) => format!("instrument:{i}"),
+            Some(Slot::Term(i)) => format!("window:{i}"),
             Some(m) => m.name().to_string(),
             None => String::new(),
         };
-        let mut insts: Vec<String> = Vec::new();
-        for (name, down) in self.insts.iter() {
-            insts.push(if *down { format!("{} down", mask(name)) } else { mask(name) });
-        }
         format!(
-            "# AIS station layout. Managed by rsh.\nsplit_x={}\nsplit_y={}\nopen={}\nmax={max}\nfile={}\ninstruments={}\n",
-            self.split_x,
-            self.split_y,
-            open.join(","),
+            "# AIS station layout. Managed by rsh.\nlayout={}\nmax={max}\nfile={}\ninstruments={}\nwrap={}\n",
+            self.tree.text(),
             mask(&self.file),
-            insts.join(",")
+            mask(&self.insts.join(",")),
+            if self.wrap { "on" } else { "off" }
         )
     }
 
     #[never_panics]
     pub fn is_open(&self, s: Slot) -> bool {
-        match s {
-            Slot::Inst(i) => (i as usize) < self.insts.len(),
-            Slot::Term(i) => (i as usize) < self.terms.len(),
-            _ => self.open.get(s.index()).copied().unwrap_or(false),
-        }
+        self.tree.has(s.id())
     }
 
     /// How many panels are open.
     #[never_panics]
     pub fn count(&self) -> usize {
-        let mut n = self.insts.len().saturating_add(self.terms.len());
-        for o in self.open.iter() {
-            if *o {
-                n = n.saturating_add(1);
+        self.tree.ids().len()
+    }
+
+    /// The open panel after the focused one, in reading order.
+    #[never_panics]
+    fn next_open(&self) -> Slot {
+        let ids = self.tree.ids();
+        let mut found = false;
+        for id in ids.iter() {
+            if found {
+                return Slot::of(*id);
             }
+            found = *id == self.focus.id();
         }
-        n
+        Slot::of(ids.first().copied().unwrap_or(0))
     }
 
-    /// `s`'s place in the order Agent, Nano, Terminal, the instruments, the Terminal windows.
+    /// Focuses `s`; a maximized station shows the focused panel.
     #[never_panics]
-    fn pos(&self, s: Slot) -> usize {
-        match s {
-            Slot::Term(i) => self.insts.len().saturating_add(3).saturating_add(i as usize),
-            other => other.index(),
-        }
-    }
-
-    /// The slot at place `i` of that order.
-    #[never_panics]
-    fn slot_at(&self, i: usize) -> Slot {
-        let first = self.insts.len().saturating_add(3);
-        if i >= first {
-            Slot::Term((i.saturating_sub(first) & 0xff) as u8)
-        } else {
-            Slot::at(i)
+    fn go(&mut self, s: Slot) {
+        self.focus = s;
+        if self.max.is_some() {
+            self.max = Some(s);
         }
     }
 
-    /// The open panel after `from`, in the order Agent, Nano, Terminal, the instruments, the
-    /// Terminal windows.
+    /// Splits the focused panel for `s` on its `dir` side of a `cols` x `rows` screen, and focuses it.
     #[never_panics]
-    fn next_open(&self, from: Slot) -> Slot {
-        let total = self.insts.len().saturating_add(self.terms.len()).saturating_add(3);
-        let mut i = self.pos(from);
-        for _ in 0..total {
-            i = if i.saturating_add(1) >= total { 0 } else { i.saturating_add(1) };
-            if self.is_open(self.slot_at(i)) {
-                return self.slot_at(i);
-            }
+    fn add(&mut self, s: Slot, dir: Dir, cols: u16, rows: u16) -> Result<(), &'static str> {
+        if self.count() >= MAX_PANELS {
+            return Err(FULL);
         }
-        Slot::Agent
+        self.tree.split(self.focus.id(), dir, s.id(), cols, rows.saturating_sub(1))?;
+        self.focus = s;
+        self.max = None;
+        Ok(())
     }
 
-    /// Opens Nano or the Terminal (the Agent is always open) and focuses it. Err: MAX_PANELS are open.
+    /// Focuses the Agent, Nano or the Terminal, opening it first on the `dir` side of the focused panel.
+    /// Err: MAX_PANELS are open, or there is no room.
     #[never_panics]
-    pub fn open(&mut self, s: Slot) -> Result<(), &'static str> {
+    pub fn open(&mut self, s: Slot, dir: Dir, cols: u16, rows: u16) -> Result<(), &'static str> {
         if !self.is_open(s) {
-            if self.count() >= MAX_PANELS {
-                return Err(FULL);
-            }
-            match s {
-                Slot::Nano | Slot::Terminal => {
-                    if let Some(o) = self.open.get_mut(s.index()) {
-                        *o = true;
-                    }
-                }
-                _ => return Ok(()),
-            }
+            return self.add(s, dir, cols, rows);
         }
         self.focus = s;
         self.max = None;
         Ok(())
     }
 
-    /// Opens the instrument `name` in a new panel, split right or `down`, and focuses it.
-    /// Err: MAX_PANELS are open.
+    /// Opens the instrument `name` in a new panel on the `dir` side of the focused one, and focuses it.
     #[never_panics]
-    pub fn open_inst(&mut self, name: &str, down: bool) -> Result<Slot, &'static str> {
-        if self.count() >= MAX_PANELS {
-            return Err(FULL);
-        }
+    pub fn open_inst(&mut self, name: &str, dir: Dir, cols: u16, rows: u16) -> Result<Slot, &'static str> {
         let s = Slot::Inst((self.insts.len() & 0xff) as u8);
-        self.insts.push((mask(name), down));
-        self.focus = s;
-        self.max = None;
+        self.add(s, dir, cols, rows)?;
+        self.insts.push(mask(name));
         Ok(s)
     }
 
-    /// Opens a new Terminal window, split right or `down`, and focuses it. Err: MAX_PANELS panels or
-    /// MAX_TERMS Terminal windows are open.
+    /// Opens a new Terminal window on the `dir` side of the focused panel, and focuses it.
     #[never_panics]
-    pub fn open_term(&mut self, down: bool) -> Result<Slot, &'static str> {
-        if self.terms.len() >= MAX_TERMS {
+    pub fn open_term(&mut self, dir: Dir, cols: u16, rows: u16) -> Result<Slot, &'static str> {
+        if self.terms >= MAX_TERMS {
             return Err(TERMS_FULL);
         }
-        if self.count() >= MAX_PANELS {
-            return Err(FULL);
-        }
-        let s = Slot::Term((self.terms.len() & 0xff) as u8);
-        self.terms.push(down);
-        self.focus = s;
-        self.max = None;
+        let s = Slot::Term((self.terms & 0xff) as u8);
+        self.add(s, dir, cols, rows)?;
+        self.terms = self.terms.saturating_add(1);
         Ok(s)
     }
 
-    /// Closes Terminal window `i`; the ones after it move up one. Focus goes to the window that
-    /// takes its place, else the one before it, else the Agent.
+    /// Closes panel `id`; those numbered after it up to `last` move up one. The panel after it in
+    /// reading order gets its focus, else the one before.
     #[never_panics]
-    pub fn remove_term(&mut self, i: usize) {
-        if i >= self.terms.len() {
+    fn close(&mut self, id: u16, last: u16) {
+        let mut place = 0usize;
+        for p in self.tree.ids() {
+            if p == id {
+                break;
+            }
+            place = place.saturating_add(1);
+        }
+        if !self.tree.remove(id) {
             return;
         }
-        let mut kept: Vec<bool> = Vec::new();
-        for (k, d) in self.terms.iter().enumerate() {
-            if k != i {
-                kept.push(*d);
+        let ids = self.tree.ids();
+        let next = match ids.get(place) {
+            Some(p) => *p,
+            None => ids.last().copied().unwrap_or(0),
+        };
+        if self.focus.id() == id {
+            self.focus = Slot::of(next);
+        }
+        if let Some(m) = self.max {
+            if m.id() == id {
+                self.max = None;
             }
         }
-        self.terms = kept;
-        self.max = match self.max {
-            Some(m) => term_shifted(m, i),
-            None => None,
-        };
-        self.focus = match term_shifted(self.focus, i) {
-            Some(f) => f,
-            None if i < self.terms.len() => Slot::Term((i & 0xff) as u8),
-            None if !self.terms.is_empty() => Slot::Term((self.terms.len().saturating_sub(1) & 0xff) as u8),
-            None => Slot::Agent,
-        };
+        for p in id..last {
+            let from = p.saturating_add(1);
+            self.renumber(from, p);
+        }
+    }
+
+    /// Panel `from` is `to` from now on, wherever it is named.
+    #[never_panics]
+    fn renumber(&mut self, from: u16, to: u16) {
+        self.tree.rename(from, to);
+        if self.focus.id() == from {
+            self.focus = Slot::of(to);
+        }
+        if let Some(m) = self.max {
+            if m.id() == from {
+                self.max = Some(Slot::of(to));
+            }
+        }
+    }
+
+    /// Closes Terminal window `i`; the ones after it move up one.
+    #[never_panics]
+    pub fn remove_term(&mut self, i: usize) {
+        if i >= self.terms {
+            return;
+        }
+        let last = Slot::Term((self.terms.saturating_sub(1) & 0xff) as u8);
+        self.close(Slot::Term((i & 0xff) as u8).id(), last.id());
+        self.terms = self.terms.saturating_sub(1);
     }
 
     /// Closes the instrument panel `i`; the ones after it move up one.
@@ -403,57 +514,88 @@ impl Layout {
         if i >= self.insts.len() {
             return;
         }
-        let mut kept: Vec<(String, bool)> = Vec::new();
-        for (k, x) in self.insts.iter().enumerate() {
-            if k != i {
-                kept.push((x.0.clone(), x.1));
+        let last = Slot::Inst((self.insts.len().saturating_sub(1) & 0xff) as u8);
+        self.insts.remove(i);
+        self.close(Slot::Inst((i & 0xff) as u8).id(), last.id());
+    }
+
+    /// Fits a saved layout to who shows it. aisui (`ui`): the Terminal panel is a window. The console's
+    /// station: the first window is its one Terminal panel, the others are closed.
+    #[never_panics]
+    pub fn fit_to(&mut self, ui: bool) {
+        let panel = Slot::Terminal.id();
+        if ui {
+            if self.tree.has(panel) {
+                if self.terms < MAX_TERMS {
+                    self.renumber(panel, Slot::Term((self.terms & 0xff) as u8).id());
+                    self.terms = self.terms.saturating_add(1);
+                } else {
+                    self.close(panel, panel);
+                }
             }
+            return;
         }
-        self.insts = kept;
-        self.max = match self.max {
-            Some(m) => shifted(m, i),
-            None => None,
-        };
-        self.focus = match shifted(self.focus, i) {
-            Some(f) => f,
-            None if i < self.insts.len() => Slot::Inst((i & 0xff) as u8),
-            None => Slot::Agent,
-        };
+        if self.terms > 0 && !self.tree.has(panel) {
+            self.renumber(TERM_ID, panel);
+            for i in 1..self.terms {
+                let from = TERM_ID.saturating_add((i & 0xff) as u16);
+                self.renumber(from, from.saturating_sub(1));
+            }
+            self.terms = self.terms.saturating_sub(1);
+        }
+        for _ in 0..self.terms {
+            self.remove_term(self.terms.saturating_sub(1));
+        }
+    }
+
+    /// Adds Terminal windows until there are `n`, wherever there is room. False: there is none.
+    #[never_panics]
+    pub fn make_terms(&mut self, n: usize, cols: u16, rows: u16) -> bool {
+        for _ in self.terms..n {
+            if self.terms >= MAX_TERMS {
+                return false;
+            }
+            let id = Slot::Term((self.terms & 0xff) as u8).id();
+            let mut done = false;
+            for p in self.tree.ids() {
+                for dir in [Dir::Right, Dir::Down] {
+                    if !done && self.tree.split(p, dir, id, cols, rows.saturating_sub(1)).is_ok() {
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                return false;
+            }
+            self.terms = self.terms.saturating_add(1);
+        }
+        true
+    }
+
+    /// The border under the 1-based cell (x, y), for `drag`; none while a panel is maximized.
+    #[never_panics]
+    pub fn border(&self, x: u16, y: u16, cols: u16, rows: u16) -> Option<(usize, usize)> {
+        if self.max.is_some() || cols < MIN_COLS || rows < MIN_ROWS {
+            return None;
+        }
+        self.tree.grab(x.saturating_sub(1), y.saturating_sub(1), cols, rows.saturating_sub(1))
+    }
+
+    /// Moves that border to the 1-based cell (x, y): only the two sides that meet there change.
+    #[never_panics]
+    pub fn drag(&mut self, border: (usize, usize), x: u16, y: u16, cols: u16, rows: u16) {
+        self.tree.drag(border, x.saturating_sub(1), y.saturating_sub(1), cols, rows.saturating_sub(1));
     }
 }
 
-/// `s` once instrument `i` is closed: None if it was that one.
 #[never_panics]
-fn shifted(s: Slot, i: usize) -> Option<Slot> {
-    match s {
-        Slot::Inst(j) if (j as usize) == i => None,
-        Slot::Inst(j) if (j as usize) > i => Some(Slot::Inst(j.saturating_sub(1))),
-        other => Some(other),
-    }
+fn cells(v: u32) -> u16 {
+    (v.min(0xffff) & 0xffff) as u16
 }
 
-/// `s` once Terminal window `i` is closed: None if it was that one.
-#[never_panics]
-fn term_shifted(s: Slot, i: usize) -> Option<Slot> {
-    match s {
-        Slot::Term(j) if (j as usize) == i => None,
-        Slot::Term(j) if (j as usize) > i => Some(Slot::Term(j.saturating_sub(1))),
-        other => Some(other),
-    }
-}
-
-/// `n` × `pct` / 100, at most `n`.
-#[never_panics]
-fn part(n: u16, pct: u8) -> u16 {
-    let v = (n as u32).saturating_mul(pct as u32).checked_div(100).unwrap_or(0);
-    if v > n as u32 { n } else { (v & 0xffff) as u16 }
-}
-
-/// Where each open panel goes. The status bar takes the last row; closed panels give their space
-/// to the others; a maximized panel takes it all. The Agent is the first column (`split_x` % wide
-/// when there are others), Nano and the Terminal the second (split at `split_y` %); an instrument
-/// splits right (a column of its own) or down (under the last column). Columns after the first, and
-/// panels in one column, share the space evenly. Nothing on a screen under 40x12.
+/// Where each open panel goes. The status bar takes the last row; a maximized panel takes all the
+/// rest. On a screen too small for every panel the focused one shows, and as many others as fit.
+/// Nothing on a screen under 40x12.
 #[never_panics]
 pub fn rects(l: &Layout, cols: u16, rows: u16) -> Vec<(Slot, Rect)> {
     let mut out: Vec<(Slot, Rect)> = Vec::new();
@@ -467,58 +609,8 @@ pub fn rects(l: &Layout, cols: u16, rows: u16) -> Vec<(Slot, Rect)> {
             return out;
         }
     }
-    // Each open panel and its column.
-    let mut at: Vec<(Slot, usize)> = Vec::new();
-    at.push((Slot::Agent, 0));
-    let mut ncol = 1usize;
-    let nano = l.is_open(Slot::Nano);
-    let term = l.is_open(Slot::Terminal);
-    if nano || term {
-        ncol = 2;
-        if nano {
-            at.push((Slot::Nano, 1));
-        }
-        if term {
-            at.push((Slot::Terminal, 1));
-        }
-    }
-    for (i, (_, down)) in l.insts.iter().enumerate() {
-        if !*down {
-            ncol = ncol.saturating_add(1);
-        }
-        at.push((Slot::Inst((i & 0xff) as u8), ncol.saturating_sub(1)));
-    }
-    for (i, down) in l.terms.iter().enumerate() {
-        if !*down {
-            ncol = ncol.saturating_add(1);
-        }
-        at.push((Slot::Term((i & 0xff) as u8), ncol.saturating_sub(1)));
-    }
-    let aw = if ncol > 1 { part(cols, clamp_split(l.split_x as u32)) } else { cols };
-    let others = ncol.saturating_sub(1);
-    let cw = (cols.saturating_sub(aw) as usize).checked_div(others).unwrap_or(0);
-    for c in 0..ncol {
-        let x = if c == 0 { 0 } else { (aw as usize).saturating_add(cw.saturating_mul(c.saturating_sub(1))) };
-        let w = if c == 0 { aw as usize } else if c.saturating_add(1) == ncol { (cols as usize).saturating_sub(x) } else { cw };
-        let mut members: Vec<Slot> = Vec::new();
-        for (s, k) in at.iter() {
-            if *k == c {
-                members.push(*s);
-            }
-        }
-        let n = members.len();
-        let split = n == 2 && matches!(members.first(), Some(Slot::Nano)) && matches!(members.get(1), Some(Slot::Terminal));
-        let ph = (h as usize).checked_div(n).unwrap_or(0);
-        for (j, s) in members.iter().enumerate() {
-            let (y, ph) = if split {
-                let nh = part(h, clamp_split(l.split_y as u32)) as usize;
-                if j == 0 { (0, nh) } else { (nh, (h as usize).saturating_sub(nh)) }
-            } else {
-                let y = ph.saturating_mul(j);
-                (y, if j.saturating_add(1) == n { (h as usize).saturating_sub(y) } else { ph })
-            };
-            out.push((*s, Rect { x: (x & 0xffff) as u16, y: (y & 0xffff) as u16, w: (w & 0xffff) as u16, h: (ph & 0xffff) as u16 }));
-        }
+    for (id, a) in l.tree.places(l.focus.id(), cols, h) {
+        out.push((Slot::of(id), Rect { x: cells(a.x), y: cells(a.y), w: cells(a.w), h: cells(a.h) }));
     }
     out
 }
@@ -530,10 +622,12 @@ pub enum Cmd {
     /// Ctrl+P: the caller asks which panel to open (`Layout::open`, `Layout::open_inst`).
     Open,
     Maximize,
-    Wider,
-    Narrower,
-    Taller,
-    Shorter,
+    /// Ctrl+arrow: the focused panel grows that way.
+    Grow(Dir),
+    /// Alt+arrow: focus the panel on that side.
+    Focus(Dir),
+    /// Alt+Shift+arrow: change places with it.
+    Swap(Dir),
     Quit,
     Pass(Key),
 }
@@ -546,11 +640,18 @@ pub fn command(k: Key) -> Cmd {
         Key::Ctrl('w') => Cmd::Close,
         Key::Ctrl('p') => Cmd::Open,
         Key::Ctrl('x') => Cmd::Maximize,
-        Key::Ctrl('→') => Cmd::Wider,
-        Key::Ctrl('←') => Cmd::Narrower,
-        // The border between Nano and the Terminal moves with the arrow.
-        Key::Ctrl('↓') => Cmd::Taller,
-        Key::Ctrl('↑') => Cmd::Shorter,
+        Key::Ctrl('→') => Cmd::Grow(Dir::Right),
+        Key::Ctrl('←') => Cmd::Grow(Dir::Left),
+        Key::Ctrl('↓') => Cmd::Grow(Dir::Down),
+        Key::Ctrl('↑') => Cmd::Grow(Dir::Up),
+        Key::Alt('→') => Cmd::Focus(Dir::Right),
+        Key::Alt('←') => Cmd::Focus(Dir::Left),
+        Key::Alt('↓') => Cmd::Focus(Dir::Down),
+        Key::Alt('↑') => Cmd::Focus(Dir::Up),
+        Key::AltShift('→') => Cmd::Swap(Dir::Right),
+        Key::AltShift('←') => Cmd::Swap(Dir::Left),
+        Key::AltShift('↓') => Cmd::Swap(Dir::Down),
+        Key::AltShift('↑') => Cmd::Swap(Dir::Up),
         Key::Quit => Cmd::Quit,
         other => Cmd::Pass(other),
     }
@@ -605,7 +706,7 @@ const MAX_KEY_SEQ: usize = 32;
 /// Terminal window, and how many bytes it used; None: incomplete (a lone ESC too: the caller sends it
 /// after a short wait). Ctrl+Shift+O, W, P, X, Q and Ctrl+Shift+arrows are always the station's;
 /// plain Ctrl+O, W, P, X, Q and Ctrl+arrows are too, unless `alt` (a full-screen program runs, and
-/// they are its own). `app`: the program asked for ESC O arrows (?1). Other keys are xterm's:
+/// they are its own). Alt+arrows and Alt+Shift+arrows are always the station's. `app`: the program asked for ESC O arrows (?1). Other keys are xterm's:
 /// Alt is an ESC prefix, Ctrl+letters are control bytes.
 #[never_panics]
 pub fn term_key(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
@@ -644,12 +745,12 @@ fn station_byte(b: u8) -> Option<Key> {
 }
 
 #[never_panics]
-fn arrow(f: u8) -> Key {
+fn arrow(f: u8) -> char {
     match f {
-        b'A' => Key::Ctrl('↑'),
-        b'B' => Key::Ctrl('↓'),
-        b'C' => Key::Ctrl('→'),
-        _ => Key::Ctrl('←'),
+        b'A' => '↑',
+        b'B' => '↓',
+        b'C' => '→',
+        _ => '←',
     }
 }
 
@@ -662,7 +763,8 @@ fn send(v: &[u8], n: usize) -> Option<(TermKey, usize)> {
 fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
     let k = *bytes.get(1)?;
     if k != b'[' && k != b'O' {
-        return send(b"\x1b", 1); // Alt+key: ESC, then the key
+        // Alt+key: ESC and the key in one write, so the program never takes the ESC for the Esc key.
+        return if (0x20..0x7f).contains(&k) { send(bytes.get(..2).unwrap_or(&[]), 2) } else { send(b"\x1b", 1) };
     }
     if k == b'O' {
         bytes.get(2)?;
@@ -713,8 +815,10 @@ fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
                         send(seq, i)
                     }
                 }
-                (b'A'..=b'D', [1, 5]) if !alt => Some((TermKey::Station(arrow(c)), i)),
-                (b'A'..=b'D', [1, 6]) => Some((TermKey::Station(arrow(c)), i)),
+                (b'A'..=b'D', [1, 5]) if !alt => Some((TermKey::Station(Key::Ctrl(arrow(c))), i)),
+                (b'A'..=b'D', [1, 6]) => Some((TermKey::Station(Key::Ctrl(arrow(c))), i)),
+                (b'A'..=b'D', [1, 3]) => Some((TermKey::Station(Key::Alt(arrow(c))), i)),
+                (b'A'..=b'D', [1, 4]) => Some((TermKey::Station(Key::AltShift(arrow(c))), i)),
                 (b'~', [5, 2]) => Some((TermKey::Back(true), i)),
                 (b'~', [6, 2]) => Some((TermKey::Back(false), i)),
                 (b'~', [27, 6, 118]) => Some((TermKey::Station(Key::Paste), i)),
@@ -732,53 +836,35 @@ fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
     }
 }
 
+/// Applies a station command on a `cols` x `rows` screen (`Open`, `Quit` and `Pass` change nothing
+/// here). Gives a note for the status bar when it could not.
 #[never_panics]
-fn grow(v: u8) -> u8 {
-    clamp_split((v as u32).saturating_add(STEP as u32))
-}
-
-#[never_panics]
-fn shrink(v: u8) -> u8 {
-    clamp_split((v as u32).saturating_sub(STEP as u32))
-}
-
-/// Applies a station command (`Open`, `Quit` and `Pass` change nothing here).
-#[never_panics]
-pub fn apply(l: &mut Layout, c: &Cmd) {
+pub fn apply(l: &mut Layout, c: &Cmd, cols: u16, rows: u16) -> Option<&'static str> {
+    let h = rows.saturating_sub(1);
     match c {
-        Cmd::FocusNext => {
-            l.focus = l.next_open(l.focus);
-            // A maximized station shows the focused panel.
-            if l.max.is_some() {
-                l.max = Some(l.focus);
-            }
-        }
-        Cmd::Close => {
-            if let Slot::Inst(i) = l.focus {
-                l.remove_inst(i as usize);
-            } else if let Slot::Term(i) = l.focus {
-                l.remove_term(i as usize);
-            } else if !matches!(l.focus, Slot::Agent) {
-                if let Some(o) = l.open.get_mut(l.focus.index()) {
-                    *o = false;
-                }
-                if let Some(m) = l.max {
-                    if m.index() == l.focus.index() {
-                        l.max = None;
-                    }
-                }
-                l.focus = l.next_open(l.focus);
-            }
-        }
+        Cmd::FocusNext => l.go(l.next_open()),
+        Cmd::Focus(d) => match l.tree.neighbour(l.focus.id(), *d, cols, h) {
+            Some(id) => l.go(Slot::of(id)),
+            None => return Some(ALONE),
+        },
+        Cmd::Grow(_) | Cmd::Swap(_) if l.max.is_some() => return Some(MAXED),
+        Cmd::Grow(d) => return l.tree.grow(l.focus.id(), *d, cols, h).err(),
+        Cmd::Swap(d) => match l.tree.neighbour(l.focus.id(), *d, cols, h) {
+            Some(id) => l.tree.swap(l.focus.id(), id),
+            None => return Some(ALONE),
+        },
+        Cmd::Close => match l.focus {
+            Slot::Inst(i) => l.remove_inst(i as usize),
+            Slot::Term(i) => l.remove_term(i as usize),
+            Slot::Agent => return Some("the Agent's panel stays open"),
+            s => l.close(s.id(), s.id()),
+        },
         Cmd::Maximize => {
             l.max = if l.max.is_some() { None } else { Some(l.focus) };
         }
-        Cmd::Wider => l.split_x = grow(l.split_x),
-        Cmd::Narrower => l.split_x = shrink(l.split_x),
-        Cmd::Taller => l.split_y = grow(l.split_y),
-        Cmd::Shorter => l.split_y = shrink(l.split_y),
         Cmd::Open | Cmd::Quit | Cmd::Pass(_) => {}
     }
+    None
 }
 
 /// A panel's scrollback lines, masked, capped at MAX_LINES and MAX_BYTES (oldest dropped).
@@ -1164,7 +1250,7 @@ pub fn input_line(prompt: &str, text: &str, w: u16) -> (String, u16) {
 /// focused panel and the key hints right, in `cols`.
 #[never_panics]
 pub fn status_bar(role: &str, agent: &str, focus: Slot, cols: u16) -> String {
-    status_keys(role, agent, focus, cols, HINTS)
+    status_keys(role, agent, focus, cols, hints(cols))
 }
 
 /// As status_bar, with `keys` as the hints (ALT_HINTS while a full-screen program runs in the

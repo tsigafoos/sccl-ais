@@ -426,6 +426,11 @@ fn theme_conf_is_control_only_but_not_a_secret() {
     // Control still opens it with edit and cat (secret_path refuses everyone).
     assert!(!undo::secret_path("/vault/theme.conf"));
     assert!(!undo::control_only("/vault/theme.confX"));
+    // The station's layout and a mission's: the Agent writes neither.
+    for p in ["/vault/station.conf", "/vault/./station.conf", "/vault/missions/20261225-01/station.conf", "/vault/missions/../missions/20261225-01//station.conf"] {
+        assert!(undo::control_only(p) && !undo::secret_path(p), "{p}");
+    }
+    assert!(!undo::control_only("/vault/work/station.conf") && !undo::control_only("/vault/missions/20261225-01/notes.md"));
     let c = vec![undo::Change::MadeFile("/vault/theme.conf".to_string())];
     assert!(undo::names(&c, undo::control_only));
     assert!(!undo::names_secret(&c));

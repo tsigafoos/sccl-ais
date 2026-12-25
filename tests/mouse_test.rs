@@ -43,6 +43,9 @@ fn left_drag_selects() {
     m.feed(ev(1, 0x110, 0));
     assert!(matches!(syn(&mut m), Action::Select { xs: 41, ys: 13, xe: 45, ye: 14 }));
     assert!(matches!(rel(&mut m, 8, 0), Action::Pointer { x: 46, y: 14 }));
+    assert!(!m.held());
+    m.feed(ev(1, 0x110, 1));
+    assert!(m.held(), "a drag goes on until the button is up");
 }
 
 #[test]

@@ -22,7 +22,7 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 39 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 40 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
 Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's Terminal emulator, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 39 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 40 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -93,9 +93,10 @@ rsh:/# exit
 | `src/dns.rt`: DNS (RFC 1035) stub resolver | **Proven never to panic**: all 4 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh dns`. |
 | `src/http.rt`: HTTP/1.1 client bytes | **Proven never to panic**: all 13 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh http`. |
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
-| `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, find and key decoding | **Proven never to panic**: all 40 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
+| `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, word wrap, find and key decoding | **Proven never to panic**: all 53 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
-| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and frame | **Proven never to panic**: all 56 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type and `instrument.rt` for instrument names). |
+| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and frame | **Proven never to panic**: all 62 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type, `tile.rt` for the tiling and `instrument.rt` for instrument names). |
+| `src/tile.rt`: The tiling: a tree of rows and columns with shares; split, close, resize, swap, neighbours, borders and its text form | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tile`. |
 | `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
 | `src/role.rt`: Agent roles | **Proven never to panic**: all 27 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
 | `src/verdict.rt`: The gate's verdicts (`Class`, `Disposition`) | **Proven never to panic**: its one function is `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh verdict`. |
@@ -104,7 +105,7 @@ rsh:/# exit
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
@@ -418,7 +419,13 @@ A FILE ending `.csv` (any case) opens in the table editor below; `edit --text FI
 | Ctrl+S | save: like `write`, journaled, so `undo` at the prompt brings the old file back (or removes a new one) |
 | Ctrl+Q | quit; with unsaved changes it asks "Save changes? (y/n/Esc)" |
 | Ctrl+F | find: type the text and Enter; the search wraps once |
+| Alt+W | word wrap on or off (the title or status line shows `[wrap]`) |
 | Mouse | click moves the cursor, drag selects (the console's highlight), right or middle click or Ctrl+Shift+V pastes |
+
+With word wrap on, long lines go on in the next row at a space, and a word longer than a row is cut. Up, Down, Home,
+End, PgUp, PgDn and the mouse work on the rows as seen, and a new size wraps again; the file is never changed. It is off at first.
+Alt+W in the station's Nano is remembered in /vault/station.conf, and `edit` starts with that setting; in `edit` Alt+W
+is for that session only.
 
 Limits: regular text files up to 1 MiB, UTF-8 without NUL bytes; anything else (devices, FIFOs) is refused.
 A save keeps the file's mode, and through a symlink it changes the target and leaves the link. No syntax colours, no undo
@@ -456,20 +463,27 @@ with `edit --text`. The Agent cannot use it, as with `edit`.
 
 ## Station
 
-`station [FILE]` opens the Controller's full-screen workspace: the Agent panel on the left, Nano (an editor on
-FILE, else a scratch buffer) top right, a Terminal bottom right, and instrument panels (below), with a status bar
+`station [FILE]` opens the Controller's full-screen workspace: the Agent panel, Nano (an editor on
+FILE, else a scratch buffer), a Terminal and instrument panels (below), tiled as you like, with a status bar
 (`ROLE: Controller`, then `AGENT ROLE: NAME` when the Agent has a role, the focused panel and the keys). The first run shows only the Agent panel; Ctrl+P opens the
-others. At most 6 panels are open at once. Screens under 40x12 show `screen too small`.
+others, each on the side of the active panel that you choose. At most 9 panels are open at once. Screens under 40x12 show `screen too small`.
 
 | Key | Does |
 |---|---|
-| Ctrl+O | focus the next open panel (Agent, Nano, Terminal, the instruments) |
-| Ctrl+W | close the focused panel (the Agent panel stays) |
-| Ctrl+P | the open menu: it lists `agent nano terminal` and every instrument that loads; type a name and Enter (`NAME down` splits an instrument down instead of right; Esc cancels) |
+| Alt+arrows | focus the panel on that side |
+| Alt+Shift+arrows | swap the focused panel with the one on that side |
+| Ctrl+O | focus the next open panel, in reading order |
+| Ctrl+W | close the focused panel (the Agent panel stays); its space goes to its neighbours in proportion |
+| Ctrl+P | the open menu: it lists `agent nano terminal` and every instrument that loads. Type a name and Enter, then an arrow for the side of the active panel it opens on (Enter = right, Esc cancels). `NAME left`, `right`, `up` or `down` skips the question. A panel already open is focused |
 | Ctrl+X | maximize the focused panel, or restore |
-| Ctrl+Left / Ctrl+Right | the Agent panel 5% narrower / wider (20% to 80% of the screen) |
-| Ctrl+Up / Ctrl+Down | the border between Nano and the Terminal 5% up / down (20% to 80%) |
+| Ctrl+Right / Ctrl+Left | the focused panel grows to that side by 5% of the screen, taking the same amount from each column there |
+| Ctrl+Up / Ctrl+Down | the same with rows, only among the rows that the focused panel is one of |
 | Ctrl+Q | leave the station; with unsaved changes in Nano it asks "Save Nano's changes? (y/n/Esc)" |
+
+A panel is at least 16 columns by 3 rows inside. One at that size gives no more, and when nothing can be given the
+status bar says so. An edge that comes within one step of another edge of the layout (a column border in another row,
+say) lands exactly on it, so rows and columns even up; the next press leaves it again. A split that cannot fit is refused with a note. On a screen too small for the layout the focused
+panel and those that fit are drawn, the others hidden. While a panel is maximized, sizes and places stay as they are.
 
 Every other key goes to the focused panel. Nano is `edit`'s editor (same 1 MiB limit, Ctrl+S journaled save,
 Ctrl+F find); in a scratch buffer Ctrl+S asks for a new file's name (an existing file is not overwritten). The
@@ -563,17 +577,29 @@ error that keeps it from loading. `src/instrument.rt` (the parser and `{line:N}`
 
 ### The saved layout
 
-On leaving, the layout (`split_x`, `split_y`, the open panels, the maximized one, Nano's file and the open
-instruments, in order, each split right or down) is written
-to /vault/station.conf with an atomic write; without the vault nothing is saved. Plain `station` reopens the layout
-with an empty scratch buffer in Nano; `station FILE` opens FILE in Nano. Bad values in the file fall back to the
-defaults. Instruments reopen and fill at once, running only their Observe commands; one that is gone or no
+The layout is written to /vault/station.conf with an atomic write on leaving, and in aisui also when it has changed
+and the keys rest, so a power cut keeps it; without the vault it is lost at power off. The file has the tree
+(`layout=`, checked strictly, at most 9 panels), the maximized panel, Nano's file, the instruments and Nano's word
+wrap. A file from before the tree (`split_x`, `split_y`, `open`) gives the layout it gave then, and is written in the
+new form. A bad tree gives the first run's layout, never an error. Plain `station` reopens the layout with an empty
+scratch buffer in Nano; `station FILE` opens FILE in Nano. A saved Terminal window opens in its place with a new shell.
+Instruments reopen and fill at once, running only their Observe commands; one that is gone or no
 longer loads is not opened (the status bar says why). The explorer reopens in rsh's working folder.
 
+A mission has its own layout, /vault/missions/ID/station.conf. It is saved when another mission is resumed, when the
+mission ends, and when the station closes; `ais mission resume ID` brings it back. A new mission starts with the
+layout as it is, and with no active mission the plain station's file is used. Terminal windows that are open go on in
+the new layout, the focused one first, then the busy ones; one too many is closed only when nothing runs in it,
+else it gets a place of its own. Nano keeps its text. The word wrap is one setting for all.
+Both files are Control's: an Agent action or `undo` that would change one is refused, as for theme.conf.
+The console's `station` (tty2) and aisui use the same files: the one that saves last wins, and the console's keeps
+one Terminal panel of the saved windows.
+
 On the console, rsh binds Ctrl+arrows to xterm's `ESC[1;5A..D` (with Ctrl+Shift+C/V), and Ctrl+Shift+O, W, P, X, Q and Ctrl+Shift+arrows do what they do without Shift, in every panel and in `edit`; elsewhere in rsh they
-move like plain arrows. The Agent cannot open the station (`ais act station` is refused: it cannot type).
+move like plain arrows. Alt+arrows and Alt+Shift+arrows are bound the same way (`ESC[1;3A..D`, `ESC[1;4A..D`), so
+Alt+Left and Alt+Right no longer change the virtual console; Ctrl+Alt+F1 and F2 do. The Agent cannot open the station (`ais act station` is refused: it cannot type).
 `src/station.rt` (layout, keys, scrollback, the frame) is pure and proven never to panic:
-`boot/prove.sh station` (it brings `editor.rt` for the key type).
+`boot/prove.sh station` (it brings `editor.rt` for the key type). `src/tile.rt` (the tree) is too: `boot/prove.sh tile`.
 
 ### Agent roles
 
@@ -660,7 +686,7 @@ for it to allow a console switch); it then puts tty1 back to text mode, so the s
 aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is killed if the middle is
 (`PR_SET_PDEATHSIG`), so PID 1 never starts a second aisui beside a running one.
 
-- **Keys:** as in the station (Ctrl+P open, Ctrl+O focus, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
+- **Keys:** as in the station (Ctrl+P open, Alt+arrows and Ctrl+O focus, Alt+Shift+arrows swap, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
   "Leave the UI? (y/n)", and says so when windows are running something; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
   (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C
   and Ctrl+\ stop the command a Terminal window runs, never aisui or the window's shell (both ignore them; the
@@ -694,9 +720,10 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   aisui) and again on the opened file. aisui picks up a change within a quarter second.
 - **Mouse:** a drag selects text in one panel, Ctrl+Shift+C copies it to aisui's own clipboard, Ctrl+Shift+V or a
   two-finger click pastes it into the focused input (Nano, the Agent's line, or a Terminal window). A click focuses the
-  panel under it. Paste is blocked while a question is open, so it never answers `Approve?`.
-- **Terminal windows:** in aisui the Terminal is a real terminal: Ctrl+P `terminal` (or `terminal down`) opens a
-  window with its own `rsh` on a pseudo-terminal, at most 5 beside the Agent (the station holds 6 panels, and an
+  panel under it. Dragging the border between two panels resizes just the two sides that meet there; the programs in
+  Terminal windows get the new size at most every 33 ms meanwhile, and at the end. Paste is blocked while a question is open, so it never answers `Approve?`.
+- **Terminal windows:** in aisui the Terminal is a real terminal: Ctrl+P `terminal` and an arrow (or `terminal down`) opens a
+  window with its own `rsh` on a pseudo-terminal, at most 8 beside the Agent (the station holds 9 panels, and an
   open Nano or instrument takes one too). Each window's shell is a new process (`/bin/rsh`, `AIS_PTY=1`, not PID 1), the
   leader of its own session with the window as its controlling terminal; it has its own working folder, uses the
   same vault and papertrail, and logs what you type there as the Controller. The Agent never types into a Terminal
@@ -704,7 +731,7 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   up`) run as at PID 1's prompt. A program a window's shell runs may write at most 2 MiB to one
   file (RLIMIT_FSIZE); the shell's own commands (`cp`, `write`, the papertrail) and daemons have no such limit.
   Keys go to the window as xterm's (arrows, Home/End, PgUp/PgDn, F1-F12, Delete, Ctrl+letters, Alt as an ESC
-  prefix). Ctrl+O, W, P, X, Q and Ctrl+arrows stay the station's, except while a full-screen program (the
+  prefix). Alt+arrows and Alt+Shift+arrows are always the station's. Ctrl+O, W, P, X, Q and Ctrl+arrows stay the station's, except while a full-screen program (the
   alternate screen, as `edit` uses) runs there: then they are the program's, and Ctrl+Shift+O, W, P, X, Q and
   Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first when anything runs in the window, a full-screen program or a command (rsh's own, such as a long `cp`, too), and Ctrl+Q says so in its question; a program that puts the terminal in raw mode without the alternate screen is not noticed. Shift+PgUp and Shift+PgDn scroll back (2,000
   lines or 1 MiB of memory per window). A paste goes to the window, between `ESC[200~` and `ESC[201~` when its program
@@ -754,6 +781,14 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   Ctrl+Shift+W on `edit` asking first; Ctrl+W during a `cp` over an existing file asking first, and after `y` the file still whole, the temp file gone with the next journal use; Ctrl+Q during a `cp` saying that a window runs something; Ctrl+Shift+Q in `edit` on tty2. Host tests replay a recorded GNU `ls --color` and check colours
   pixel by pixel. **Not yet tested:** on the Surface; with a vault (Controller log lines, notes and ais.conf from two shells, `ais net tailscale up`, a
   QR page); a program that prints colour on the image (rsh's own `ls` prints none).
+- **Tiling, mission layouts and word wrap tested** in QEMU (q35, OVMF, bochs-drm at 2736x1824, a USB mouse, 512 MB;
+  a throwaway unsealed vault for what is saved): panels opened on every side; Ctrl+arrows, an edge evening up with the
+  row below and leaving it again; Alt+arrows and Alt+Shift+arrows, with no modifier left down in either release
+  order; a border dragged with the mouse; eight Terminal windows and the Agent, then `at most 9 panels` (aisui at 45 MB,
+  each window's shell at about 3.5 MB); an old station.conf, and a garbage one; the layout kept over a power cut, with a
+  mission active; two missions each with its own layout, back to the plain one, and a window running `sleep` kept;
+  Alt+W in Nano and in `edit`; the saved layout at 1024x768; `station` on tty2. **Not yet tested:** on the Surface (the Type
+  Cover's keys, a border dragged with the touchpad), and an `Approve?` in a small tiled panel.
 - **Not yet:** wide (CJK) characters take one cell; no mouse reporting to programs; the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
   does; no `ONLINE` title status.
 
