@@ -1,6 +1,6 @@
 # AIS browser: design
 
-Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); M2–M4 design only; M5 (app mode) added 2026-12-26, spec only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
+Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); milestone 2 built in QEMU only (branch `feat/browser-m2`, results at the end); M3–M4 design only; M5 (app mode) added 2026-12-26, spec only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
 
 AIS gets a real web browser: Chromium, fullscreen under `cage` (a Wayland kiosk compositor), on its own virtual terminal. Chromium is not Rattle and is not proven. It is a large C++ program taken from Arch Linux packages, and it runs as an unprivileged user in a jail that cannot see the vault's secrets.
 
@@ -255,7 +255,7 @@ Rules:
   Output: `out/browser-<chromium version>.sqfs` plus its sha256.
 - **Lock in the image:** `build-initramfs.sh --browser-lock FILE` puts `/etc/ais/browser.lock` into the initramfs (version, sqfs sha256, size, and optionally the verity root hash; about 200 bytes).
 
-### Disk and size estimates (UNVERIFIED; M2 measures them)
+### Disk and size estimates (written before M2; the measured sizes follow the table)
 
 | Part | Installed | In squashfs (zstd) |
 |---|---|---|
@@ -268,6 +268,21 @@ Rules:
 | **Total** | **≈ 600–760 MB** | **≈ 210–290 MB** |
 
 Tim's brief said 300–400 MB. That is the right order for Chromium alone; the full stack is larger installed and smaller compressed.
+
+**Measured in M2** (`boot/browser/packages-m2.lock`: Arch Linux Archive 2026-12-25, chromium 159.0.8154.112-1, mesa 26.3.3, cage 0.3.1, seatd 0.9.3, 218 packages; no intel-media-driver, that is M3):
+
+| Part | Installed (in the trimmed squashfs) |
+|---|---|
+| Chromium (`/usr/lib/chromium`, `en-US.pak` only) | 391.7 MB |
+| mesa, libLLVM (155 MB), libgallium (56 MB) and the other GL/Vulkan libraries | 211.8 MB |
+| fonts (Noto + DejaVu; no CJK) | 134.7 MB |
+| everything else (glibc, gtk3 and its dependencies, ICU data 33 MB, nss, cage, wlroots, seatd, ...) | 289.8 MB |
+| **Total** (13,514 files) | **1,028 MB** |
+
+- squashfs (zstd): **379,035,648 bytes (361.5 MiB)**. sha256 `a05796805ca0eacc71cb3d9727880238f0e59bb5d608ac69ff2a0a463a0487ca`.
+- Before trimming it was 411 MiB (1.19 GB of file data). The trim removes the other Chromium locales, every program in `/usr/bin` but `cage`, `seatd`, `bash` and `sh`, GObject introspection data, systemd and udev units, Python and the D-Bus launch helper.
+- So the estimate was low by about 300 MB installed and 70–150 MB compressed. Noto alone is about 130 MB; a smaller font set is the cheapest cut if size matters later.
+- On the 1 GiB RSH partition (D3: the squashfs is on the FAT): the UKI is 54,522,368 bytes, all files together 433,558,312 bytes, and 638,054,400 bytes stay free. One more bundle of this size fits beside it during an update.
 
 ## 8. Partition layout and upgrade path
 
@@ -329,7 +344,8 @@ New **browser profile** (Surface Pro 7, about 3.5 GiB usable, from Tim's figure;
 | Chromium: browser, GPU, network, audio and utility processes, up to 4 renderers, `/dev/shm`, `/tmp` | cgroup `memory.max` = 2 GiB, `memory.high` = 1.75 GiB, `pids.max` = 512 |
 | Free for page cache and spikes | ≥ 700 MB |
 
-- **Out of memory:** the kernel kills inside the `browser` cgroup first, because of the cgroup limit. `aisui` and PID 1 are outside it, and PID 1 also sets `oom_score_adj = -1000` for itself and `aisui`.
+- **Out of memory:** the kernel kills inside the `browser` cgroup first, because of the cgroup limit. `aisui` and PID 1 are outside it, and PID 1 also sets `oom_score_adj = -1000` for itself and `aisui`. **Not done in M2:** children inherit `oom_score_adj`, so -1000 on PID 1 would also protect Chromium from the kernel's global OOM killer. It needs a reset to 0 in the jail child before exec; deferred.
+- **Measured in M2** (QEMU `-m 3072`, software rendering, two tabs and DevTools open): cgroup `memory.current` 1,229,504,512 bytes, `memory.peak` 1,320,513,536 (anon 195 MB, file cache 1,006 MB, kernel 28 MB, shmem 25 MB); `pids.current` 150 of 512. Most of the cgroup's charge is page cache for the squashfs, which the kernel can drop. Machine-wide: MemTotal 2,966,012 kB, MemAvailable 2,549,068 kB, AnonPages 198,196 kB. The 2 GiB `memory.max` was never close. Not measured on the Surface or with heavy sites.
 - **Needs:** `CONFIG_MEMCG=y`, and PID 1 mounts cgroup2 at `/sys/fs/cgroup`.
 - **No swap and no zram** in this spec (out of scope). They would be the next lever if 2 GiB proves tight.
 
@@ -506,4 +522,30 @@ Tim approved every recommendation below. They are binding; the table at the top 
 - Install: `ais browser install` found `browser-m1.sqfs` on a hot-plugged partitioned stick, checked size and sha256, and copied it to `/vault/apps`. A stick formatted whole (no partition table) is now also searched (code change only, not run in QEMU).
 - Low memory: at `-m 512M` the image boots to the login page. Unlocking a vault sealed at 2 GiB failed there, which looks like LUKS2's Argon2 memory cost and not the browser. Not looked into.
 - Not checked: the Surface (i915, iris GLES2, the DMC load, touch and pen input), audio, Chromium (M2).
+
+## M2 results (2026-12-26, QEMU only)
+
+Branch `feat/browser-m2`. QEMU: `-m 3072`, virtio-gpu (software rendering, as in M1), user-mode network, a fresh vault on a copy of the test image with throwaway setup answers.
+
+- **Acceptance 1 (login survives reboot):** passed in QEMU, not on the device. A cookie set 4 s before `reboot` was there after the reboot. The test page was opened as `/whoami`, because typing the bare site address let the omnibox autocomplete to an earlier `/login?user=..` URL. That made earlier checks log in again and look like lost cookies. Reading the vault's `Cookies` database directly confirmed nothing had been lost.
+- **Acceptance 2 (DevTools):** F12 opens DevTools (policy `DeveloperToolsAvailability` 1).
+- **Acceptance 3 (jail checks):** the profile is bound at `/home/web` and the jail root has no `/vault`. `/proc/net/tcp` and `tcp6` list no listening socket (CDP is a pipe on fds 3/4, `--remote-debugging-pipe`). `cat` of profile files is refused as a secret, both typed and through `ais act`. The Agent's `agent_act` refuses any word under `/vault/browser`; this is a host test only (no API key in the test). `chrome://sandbox`: namespace sandbox, PID and network namespaces, seccomp-BPF with TSYNC and the Yama broker are green, "adequately sandboxed". The one yellow row is "Yama (Non-broker)", which needs `ptrace_scope` 2; AIS keeps 1 as this spec says. The ptrace check against a broker cannot run: M2 has no broker (below).
+- **Acceptance 4 (power off):** at `poweroff` and `reboot`, PID 1 sends `Browser.close` on the CDP pipe and waits up to 5 s for the browser cgroup to empty (seatd aside), then SIGTERM, then `cgroup.kill`. Measured: "Chromium closed (122–127 ms)", logged to the kernel log at level 3 so it shows under `quiet`. Then the vault closes.
+- **Acceptance 5:** sizes and memory are in sections 7 and 9.
+- **Acceptance 6:** README has a Browser section.
+- Also checked: the lock's age warning (30 days after the snapshot date) in `ais browser status` and the show reply. Chromium gets a stale-warning page as its first tab then. The memory check refuses under 2.5 GiB and the vault check under 256 MiB free (host tests). `ais browser status` in an aisui Terminal window reads PID 1's status file (M1 review H1).
+- M1 review items folded in: R1 (the log is in its own 2 MiB tmpfs, `/run/ais/log`), R2 (`rsh_mount_tmpfs` takes a size and mode; `rsh_mount` no longer special-cases tmpfs), R3 (seatd's `/dev/input` is bound read-only, nosuid, noexec), H1 (above).
+
+### Deviations from this spec in M2
+
+- **No broker yet.** PID 1 holds the CDP pipe (two pipes made in `rsh_jail_spawn`, the parent keeps the ends) and sends exactly one message, `Browser.close`, at shutdown. The broker of section 4 arrives with M4, where the Agent needs CDP. Section 9's broker line is unused until then.
+- **DNS:** `/etc/resolv.conf` is bound read-only as a file into the jail, not a `/run/ais/net` directory. The squashfs ships an empty file as the mount point.
+- **Lock file name:** `boot/browser/packages-m2.lock` (M1's stays `packages-m1.lock`). Built by `boot/build-browser.sh --relock-m2 DATE` and `--m2`, which use pacman as a normal user against the archive's `core`/`extra` databases. There is no separate `lock.sh`.
+- **oom_score_adj** is not set (section 9).
+- **Downloads** go to `/vault/downloads`, bound at `/home/web/Downloads` (policy `DownloadDirectory`), uid 1100, mode 0700.
+
+### Not checked
+
+- The Surface (GLES2 on iris, touch, the 2736×1824 buffers), a real site login over HTTPS, the 60-day Agent refusal (M4), audio and video (M3).
+- `ais act ls /vault/browser/profile` lists the profile's file names to the Controller. It is the Controller's manual path, not the Agent's, but names such as site storage folders do leak there.
 
