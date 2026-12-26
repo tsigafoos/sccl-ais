@@ -27,6 +27,12 @@ pub const LOG: &str = "/run/ais/browser.log";
 const LOG_MAX: u64 = 1 << 20;
 const CGROUP: &str = "/sys/fs/cgroup";
 const USB_MNT: &str = "/run/ais-usb";
+/// The AIS stick's boot (RSH) partition, mounted read-only only while PID 1 checks or loop-mounts the
+/// browser on it (make-usb-image.sh --browser), then detached: it may hold a key file. undo.rt keeps it
+/// from the Agent (secret_path) for the moments it is there.
+const BOOT_MNT: &str = "/run/ais/boot";
+/// Where other shells look at it, for `ais browser`.
+const BOOT_CHECK: &str = "/run/ais/boot.check";
 /// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
 const WEB: u32 = 1100;
 const RENDER: u32 = 1101;
@@ -41,11 +47,14 @@ pub struct State {
     pub sup: browser::Sup,
     /// The monotonic clock's zero for browser.rt's milliseconds.
     t0: Instant,
+    /// The boot partition's copy, checked against the lock (size and sha256) once per boot: None until
+    /// the first start.
+    boot: Option<Result<(), String>>,
 }
 
 impl State {
     pub fn new() -> State {
-        State { sup: browser::Sup::new(), t0: Instant::now() }
+        State { sup: browser::Sup::new(), t0: Instant::now(), boot: None }
     }
 
     fn now_ms(&self) -> u64 {
@@ -68,10 +77,60 @@ fn running() -> bool {
     sys::jail_pid(CAGE) > 0
 }
 
+/// The boot partition: partition 1 of the vault's disk (the AIS stick).
+fn boot_part() -> Option<String> {
+    match vault::find() {
+        vault::Found::Plain(d) | vault::Found::Sealed(d) => Some(format!("{}1", link::disk_prefix(&d))),
+        vault::Found::Missing => None,
+    }
+}
+
+/// The boot partition's copy of the squashfs, mounting the partition if needed. Gives its path if it
+/// is there with the lock's size; the sha256 is checked at the first start (`source`).
+fn boot_copy(l: &browser::Lock, at: &str) -> Result<String, String> {
+    let path = format!("{at}/{}.sqfs", l.name);
+    // Mounted already if not empty (the partition always holds EFI/).
+    let mounted = fs::read_dir(at).map(|mut d| d.next().is_some()).unwrap_or(false);
+    if !mounted {
+        let dev = boot_part().ok_or("no AIS stick found")?;
+        fs::create_dir_all(at).map_err(|e| format!("{at}: {e}"))?;
+        let r = sys::mount_ro(&dev, at, "vfat", true);
+        if r != 0 { return Err(format!("could not mount the boot partition {dev} (error {r})")); }
+    }
+    let size = fs::metadata(&path).map_err(|_| format!("the boot partition has no {}.sqfs", l.name))?.len();
+    if size != l.size {
+        return Err(format!("{path} is {size} bytes; this image's browser lock says {}", l.size));
+    }
+    Ok(path)
+}
+
+/// The squashfs to mount: the boot partition's copy if its size and sha256 match the lock (hashed once
+/// per boot), else the vault's (hashed when `ais browser install` copied it).
+fn source(st: &mut State, l: &browser::Lock) -> Result<String, String> {
+    if st.boot.is_none() {
+        st.boot = Some(boot_copy(l, BOOT_MNT).and_then(|p| {
+            let sum = copy_hash(&p, None)?;
+            if sum == l.sha256 { Ok(()) } else { Err(format!("{p}: sha256 {sum} is not the lock's {}", l.sha256)) }
+        }));
+    }
+    match &st.boot {
+        Some(Ok(())) => return boot_copy(l, BOOT_MNT), // mounted again if it was detached
+        Some(Err(e)) if fs::metadata(l.file()).is_err() => {
+            return Err(format!("{e}; and no copy in the vault. {}", browser::status_text(Some(l), false, false, true, &st.sup)));
+        }
+        _ => {}
+    }
+    Ok(l.file())
+}
+
 /// `ais browser` / `status` in PID 1.
 pub fn status(st: &State) -> String {
     let l = lock().ok();
-    let installed = l.as_ref().map(|l| fs::metadata(l.file()).is_ok()).unwrap_or(false);
+    let installed = l.as_ref().map(|l| {
+        let boot = boot_copy(l, BOOT_MNT).is_ok();
+        let _ = sys::umount_detach(BOOT_MNT);
+        boot || fs::metadata(l.file()).is_ok()
+    }).unwrap_or(false);
     browser::status_text(l.as_ref(), installed, running(), kms(), &st.sup)
 }
 
@@ -81,7 +140,12 @@ pub fn status_elsewhere() -> String {
         return s.trim_end().to_string();
     }
     let l = lock().ok();
-    let installed = l.as_ref().map(|l| fs::metadata(l.file()).is_ok()).unwrap_or(false);
+    let installed = l.as_ref().map(|l| {
+        // Not PID 1's mount point: detaching it here must not pull it from under a start.
+        let boot = boot_copy(l, BOOT_CHECK).is_ok();
+        let _ = sys::umount_detach(BOOT_CHECK);
+        boot || fs::metadata(l.file()).is_ok()
+    }).unwrap_or(false);
     browser::status_text(l.as_ref(), installed, false, kms(), &browser::Sup::new())
 }
 
@@ -127,7 +191,7 @@ pub fn hide() -> Result<String, String> {
 
 /// Mounts the cgroup tree, the squashfs and the jail's /run; gives DRM render nodes to `render`; writes
 /// the udev entries. Each step is skipped when already done.
-fn prepare(l: &browser::Lock) -> Result<(), String> {
+fn prepare(src: &str) -> Result<(), String> {
     if fs::metadata(format!("{CGROUP}/cgroup.controllers")).is_err() {
         let r = sys::mount("cgroup2", CGROUP, "cgroup2");
         if r != 0 { return Err(format!("could not mount cgroup2 at {CGROUP} (error {r})")); }
@@ -137,8 +201,8 @@ fn prepare(l: &browser::Lock) -> Result<(), String> {
     fs::create_dir_all(format!("{CGROUP}/browser")).map_err(|e| format!("cgroup browser: {e}"))?;
     if fs::metadata(format!("{MNT}/usr")).is_err() {
         fs::create_dir_all(MNT).map_err(|e| format!("{MNT}: {e}"))?;
-        let r = sys::loop_mount(&l.file(), MNT);
-        if r != 0 { return Err(format!("could not mount {} (error {r})", l.file())); }
+        let r = sys::loop_mount(src, MNT);
+        if r != 0 { return Err(format!("could not mount {src} (error {r})")); }
     }
     if fs::metadata(format!("{RUN}/web")).is_err() {
         fs::create_dir_all(RUN).map_err(|e| format!("{RUN}: {e}"))?;
@@ -192,11 +256,10 @@ fn udev_entries() -> Result<(), String> {
 /// current level. seatd binds a client to the virtual terminal in front when it connects, so tty3 must
 /// be in front first.
 fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
-    let installed = fs::metadata(l.file()).is_ok();
-    if !installed {
-        return Err(browser::status_text(Some(l), false, false, true, &st.sup));
-    }
-    prepare(l)?;
+    let r = source(st, l).and_then(|src| prepare(&src));
+    // The loop device keeps the squashfs (and its FAT) alive; the boot partition leaves the tree.
+    let _ = sys::umount_detach(BOOT_MNT);
+    r?;
     if sys::vt_activate(TTY) != 0 || !wait_for(3000, || sys::vt_active() == TTY as i32) {
         return Err("tty3 did not come to the front".to_string());
     }
@@ -276,7 +339,7 @@ pub fn install(file: Option<&str>) -> Result<String, String> {
     let want = format!("{}.sqfs", l.name);
     let _ = fs::create_dir_all(USB_MNT);
     for dev in usb_partitions() {
-        let ok = ["vfat", "ext4"].iter().any(|t| sys::mount_ro(&dev, USB_MNT, t) == 0);
+        let ok = ["vfat", "ext4"].iter().any(|t| sys::mount_ro(&dev, USB_MNT, t, false) == 0);
         if !ok { continue; }
         let path = format!("{USB_MNT}/{want}");
         let r = if fs::metadata(&path).is_ok() { Some(install_from(&l, &path)) } else { None };
@@ -320,7 +383,7 @@ fn install_from(l: &browser::Lock, src: &str) -> Result<String, String> {
     let dir = browser::APPS;
     fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     let tmp = format!("{dir}/.incoming");
-    let r = copy_hash(src, &tmp);
+    let r = copy_hash(src, Some(&tmp));
     let sum = match r {
         Ok(s) => s,
         Err(e) => { let _ = fs::remove_file(&tmp); return Err(e); }
@@ -333,11 +396,16 @@ fn install_from(l: &browser::Lock, src: &str) -> Result<String, String> {
     Ok(format!("installed {} ({} bytes, sha256 checked); ais browser show starts it", l.file(), size))
 }
 
-/// Copies `src` to `dst` (created 0600) in 1 MiB pieces and gives the sha256 of what was copied, in hex.
-fn copy_hash(src: &str, dst: &str) -> Result<String, String> {
+/// Copies `src` to `dst` (created 0600; None: only reads) in 1 MiB pieces and gives the sha256 of what
+/// was read, in hex.
+fn copy_hash(src: &str, dst: Option<&str>) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut i = fs::File::open(src).map_err(|e| format!("{src}: {e}"))?;
-    let mut o = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dst).map_err(|e| format!("{dst}: {e}"))?;
+    let mut o = match dst {
+        Some(d) => Some(fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(d).map_err(|e| format!("{d}: {e}"))?),
+        None => None,
+    };
+    let dst = dst.unwrap_or("");
     let mut h = sha2::Sha256::default();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -345,8 +413,8 @@ fn copy_hash(src: &str, dst: &str) -> Result<String, String> {
         if n == 0 { break; }
         let part = &buf[..n];
         h.update(part);
-        o.write_all(part).map_err(|e| format!("{dst}: {e}"))?;
+        if let Some(o) = o.as_mut() { o.write_all(part).map_err(|e| format!("{dst}: {e}"))?; }
     }
-    o.sync_all().map_err(|e| format!("{dst}: {e}"))?;
+    if let Some(o) = o { o.sync_all().map_err(|e| format!("{dst}: {e}"))?; }
     Ok(h.finish().iter().map(|b| format!("{b:02x}")).collect())
 }

@@ -418,11 +418,12 @@ int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *targe
 #define SYS_umount2 166
 #define BLKRRPART 0x125F
 
-// Unmounts `target`. Gives 0, or -errno.
-int32_t rsh_umount(const uint8_t *target, size_t target_len) {
+// Unmounts `target`; with `detach`, lazily (MNT_DETACH: gone from the tree now, the filesystem stays
+// while something, such as a loop device, still uses it). Gives 0, or -errno.
+int32_t rsh_umount(const uint8_t *target, size_t target_len, uint32_t detach) {
     char t[PATH_MAX_LEN];
     if (!to_path(t, target, target_len)) return -22;
-    return (int32_t)sc2(SYS_umount2, t, 0);
+    return (int32_t)sc2(SYS_umount2, t, detach ? 2 /* MNT_DETACH */ : 0);
 }
 
 #define SYS_renameat2 316
@@ -2057,11 +2058,18 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
 }
 
 // Mounts `source` at `target` as `fstype`, read-only, nosuid, nodev, noexec (a USB stick that only
-// gives a file). Gives 0, or -errno.
+// gives a file). With `shared`, only this mount is read-only and the filesystem itself stays
+// writable, so another read-write mount of it (link.rt's key file, on the boot partition) still
+// works. Gives 0, or -errno.
 int32_t rsh_mount_ro(const uint8_t *source, size_t source_len, const uint8_t *target, size_t target_len,
-                     const uint8_t *fstype, size_t fstype_len) {
+                     const uint8_t *fstype, size_t fstype_len, uint32_t shared) {
     char s[PATH_MAX_LEN], t[PATH_MAX_LEN], f[PATH_MAX_LEN];
     if (!to_path(s, source, source_len) || !to_path(t, target, target_len) || !to_path(f, fstype, fstype_len))
         return -22;
-    return (int32_t)sc5(SYS_mount, s, t, f, MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
+    if (!shared) return (int32_t)sc5(SYS_mount, s, t, f, MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
+    long r = sc5(SYS_mount, s, t, f, MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
+    if (r < 0) return (int32_t)r;
+    r = sc5(SYS_mount, 0, t, 0, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
+    if (r < 0) sc2(SYS_umount2, t, 0);
+    return (int32_t)r;
 }
