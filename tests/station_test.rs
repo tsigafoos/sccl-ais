@@ -16,38 +16,6 @@ fn all_open() -> Layout { Layout::from_conf("open=agent,nano,terminal\n") }
 /// A command on a 100x31 screen; its note.
 fn act(l: &mut Layout, c: Cmd) -> Option<&'static str> { apply(l, &c, 100, 31) }
 
-/// The frame's text, escape sequences dropped, one string per cursor move.
-fn screen(f: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut it = f.chars();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            let mut last = c;
-            for d in it.by_ref() { last = d; if d.is_ascii_alphabetic() { break; } }
-            if last == 'H' { out.push(String::new()); }
-        } else if let Some(l) = out.last_mut() {
-            l.push(c);
-        }
-    }
-    out
-}
-
-/// The 1-based cells of every cursor move in the frame.
-fn moves(f: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for part in f.split("\x1b[").skip(1) {
-        if let Some(end) = part.find('H') {
-            let p = &part[..end];
-            if let Some((y, x)) = p.split_once(';') {
-                if let (Ok(y), Ok(x)) = (y.parse(), x.parse()) { out.push((y, x)); }
-            } else if p.is_empty() {
-                out.push((1, 1));
-            }
-        }
-    }
-    out
-}
-
 #[test]
 fn default_split() {
     let l = all_open();
@@ -198,44 +166,6 @@ fn status_bar_layout() {
 }
 
 #[test]
-fn compose_clips_to_rects_and_screen() {
-    let l = all_open();
-    let (cols, rows) = (60u16, 14u16);
-    let rs = rects(&l, cols, rows);
-    let long = "w".repeat(500);
-    let panels: Vec<(Slot, Rect, String, Vec<String>, bool)> = rs.iter().map(|(s, x)| {
-        let lines: Vec<String> = (0..100).map(|i| format!("{i} {long}\x1b[2J")).collect();
-        (*s, *x, s.title().to_string(), lines, *s == Slot::Nano)
-    }).collect();
-    let f = compose(&panels, &"s".repeat(200), cols, rows);
-    for (y, x) in moves(&f) { assert!(y >= 1 && y <= rows as usize && x >= 1 && x <= cols as usize, "{y};{x}"); }
-    assert!(!f.contains("\x1b[2J"), "panel text is masked");
-    let sc = screen(&f);
-    // Each piece fits in its panel's width, and the status bar stops one cell short.
-    let widths: Vec<usize> = sc.iter().map(|s| s.chars().count()).collect();
-    assert!(widths.iter().all(|w| *w <= cols as usize), "{widths:?}");
-    assert_eq!(sc.last().map(|s| s.chars().count()), Some(cols as usize - 1));
-    // Rows written: titles plus lines fill the body exactly, then the status bar.
-    assert_eq!(sc.len(), (rows as usize - 1) * 2 + 1);
-    // The focused title is reverse video, the others dim.
-    assert!(f.contains("\x1b[7m Nano"));
-    assert!(f.contains("\x1b[2;7m Agent"));
-    assert!(sc.iter().any(|s| s.starts_with("0 www")));
-}
-
-#[test]
-fn compose_never_leaves_the_screen_with_bad_rects() {
-    let panels = vec![
-        (Slot::Agent, r(50, 5, 500, 500), "Agent".to_string(), vec!["x".repeat(900)], true),
-        (Slot::Nano, r(70, 0, 10, 10), "Nano".to_string(), vec![], false),
-        (Slot::Terminal, r(0, 0, 0, 5), "T".to_string(), vec![], false),
-    ];
-    let f = compose(&panels, "st", 60, 12);
-    for (y, x) in moves(&f) { assert!(y <= 12 && x <= 60, "{y};{x}"); }
-    for s in screen(&f).iter().rev().skip(1) { assert!(s.chars().count() <= 10, "{s}"); }
-}
-
-#[test]
 fn inner_size_leaves_title_and_separator() {
     assert_eq!(inner(r(0, 0, 40, 30), 100), (39, 29)); // a panel to its right: one column for `│`
     assert_eq!(inner(r(40, 0, 60, 18), 100), (60, 17));
@@ -244,7 +174,7 @@ fn inner_size_leaves_title_and_separator() {
 
 #[test]
 fn terminal_refuses_interactive_commands() {
-    for line in ["edit a.txt", "edit", "station", "station f", "ais ask what", "exit",
+    for line in ["edit a.txt", "edit", "ais ask what", "exit",
                  "ais link setup", "ais link pair", "ais link pair --tailscale", "ais link model", "ais net join",
                  "ais net join --tailscale", "ais secret add K", "ais reset", "ais resume-ops", "ais net tailscale up",
                  "ais mail setup", "ais mail send a@b.c", "ais mail send a@b.c --subject s",
@@ -529,7 +459,6 @@ fn too_small_screen() {
     let l = all_open();
     assert!(rects(&l, 39, 30).is_empty() && rects(&l, 100, 11).is_empty() && rects(&l, 0, 0).is_empty());
     assert_eq!(rects(&l, 40, 12).len(), 3);
-    assert!(screen(&compose(&[], "status", 30, 10)).concat().contains("screen too small"));
     // Too many for the screen: the focused one shows.
     let mut l = Layout::first_run();
     for _ in 0..8 { l.open_term(Dir::Right, 400, 31).unwrap(); }
@@ -575,22 +504,15 @@ fn a_garbage_tree_gives_the_first_run() {
 }
 
 #[test]
-fn a_layout_fits_who_shows_it() {
-    // aisui turns the Terminal panel into a window, in its place.
+fn a_layout_fits_aisui() {
+    // aisui turns an old layout's Terminal panel into a window, in its place.
     let mut l = all_open();
     l.max = Some(Slot::Terminal);
     l.focus = Slot::Terminal;
-    l.fit_to(true);
+    l.fit_to();
     assert_eq!((l.terms, l.max, l.focus, l.is_open(Slot::Terminal)), (1, Some(Slot::Term(0)), Slot::Term(0), false));
-    l.open_term(Dir::Right, 151, 31).unwrap();
-    l.open_term(Dir::Right, 151, 31).unwrap();
-    l.focus = Slot::Term(2);
-    // The console's station has one Terminal panel.
-    l.fit_to(false);
-    assert_eq!((l.terms, l.is_open(Slot::Terminal), l.count()), (0, true, 3));
-    assert!(l.is_open(l.focus));
     let same = l.clone();
-    l.fit_to(false);
+    l.fit_to();
     assert_eq!(l, same);
 }
 

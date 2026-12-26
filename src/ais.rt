@@ -398,7 +398,8 @@ fn wireless_iface(args: &[&str]) -> Result<String, String> {
         .ok_or("no Wi-Fi interface (no driver for this machine's Wi-Fi, or none fitted)".to_string())
 }
 
-fn net_cmd(args: &[&str]) -> Result<(), String> {
+/// `ais net ...` (`args` from `net`). Public for PID 1's child that carries out a Terminal window's request (req.rt).
+pub fn net_cmd(args: &[&str]) -> Result<(), String> {
     let host = hostname(&vault::read_conf().and_then(|c| c.get("sphere").cloned()).unwrap_or_default());
     match args.get(1).copied() {
         None | Some("status") => {
@@ -425,6 +426,21 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
                 r.router.map(|g| format!(" via {}", dhcp::show(g))).unwrap_or_default(),
                 r.dns.iter().map(|d| dhcp::show(*d)).collect::<Vec<_>>().join(", "));
             let _ = clock_sync();
+        }
+        // Every hardware interface down: addresses and routes go with them. `ais net up` (or join) brings one back.
+        Some("down") => {
+            let all = net::interfaces();
+            if all.is_empty() {
+                return Err("no network interfaces".to_string());
+            }
+            let mut failed = Vec::new();
+            for i in &all {
+                if sys::if_up(&i.name, false) != 0 { failed.push(i.name.clone()); }
+            }
+            if !failed.is_empty() {
+                return Err(format!("would not go down: {}", failed.join(", ")));
+            }
+            println!("Network down: {}.", all.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", "));
         }
         Some("time") => match net::sync_clock() {
             Ok((server, moved)) => println!("Clock set from {server} (moved {moved}s)."),
@@ -520,7 +536,7 @@ fn net_cmd(args: &[&str]) -> Result<(), String> {
             }
             Some(other) => return Err(format!("unknown: ais net tailscale {other}; try: status | up | down | logout | ip | ping HOST")),
         },
-        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | time | resolve HOST | get URL | scan | join | forget NAME | tailscale")),
+        Some(other) => return Err(format!("unknown: ais net {other}; try: ais net | up [IF] | down | time | resolve HOST | get URL | scan | join | forget NAME | tailscale")),
     }
     Ok(())
 }

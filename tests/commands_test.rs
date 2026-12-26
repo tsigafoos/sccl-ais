@@ -65,7 +65,7 @@ fn schema_covers_every_builtin() {
     let usage = words(ais[1]);
     for s in &subs { assert!(usage.contains(s), "ais {s} is not in SCHEMA's ais usage"); }
     let net = between(AIS, "fn net_cmd(", "\n}\n");
-    for n in ["status", "up", "time", "resolve", "get", "scan", "join", "forget", "tailscale"] {
+    for n in ["status", "up", "down", "time", "resolve", "get", "scan", "join", "forget", "tailscale"] {
         assert!(net.contains(&format!("Some(\"{n}\")")) && usage.contains(n), "ais net {n}");
     }
 }
@@ -91,7 +91,27 @@ fn agent_cannot_edit() {
         assert!(refuse < body.find("run(sh, words)").unwrap(), "{f} refuses edit too late");
     }
     let list = between(MAIN, "fn interactive(", "\n}\n");
-    assert!(list.contains("Some(&\"edit\")") && list.contains("Some(&\"station\")"));
+    assert!(list.contains("Some(&\"edit\")"));
+}
+
+#[test]
+fn pid1_requests_come_only_from_typed_lines() {
+    // A Terminal window's shell asks PID 1 only for a line typed at its prompt (main's loop)...
+    let main = between(MAIN, "fn main(", "\n}\n");
+    assert!(main.contains("let chan = if pty { sys::req_take() } else { -1 };"));
+    assert!(main.contains("Some(r) if pty => req_ask(chan, r),"));
+    assert_eq!(MAIN.matches("req_ask(").count(), 2, "req_ask is called from main's loop only");
+    // ...and `ais act` (the Agent, through run) is refused there before anything runs.
+    let run = run_body();
+    let refuse = run.find("req::parse(words).is_some()").expect("run refuses PID 1's requests in a window");
+    assert!(refuse < run.find("let done = match").unwrap());
+    assert!(run.contains("\"reboot\" | \"poweroff\" if sh.pid1 && args.is_empty() =>"));
+    // aisui takes its end at once, close-on-exec, and never sends.
+    let ui = between(MAIN, "fn aisui(", "\n}\n");
+    assert!(ui.find("sys::req_take();").unwrap() < ui.find("ui_open()").unwrap());
+    // PID 1 takes only the closed set.
+    let serve = between(MAIN, "fn req_serve(", "\n}\n");
+    assert!(serve.contains("req::decode(&msg)") && !serve.contains("ais::command"));
 }
 
 #[test]
@@ -145,10 +165,6 @@ fn station_panels_act_through_the_gate() {
     assert!(between(MAIN, "fn gate(", "\n}\n").contains("say.approve("));
     let ask = between(MAIN, "fn approve(&mut self", "\n    }\n");
     assert!(ask.contains("ais::approve()") && ask.contains("== \"yes\""), "{ask}");
-    // The Terminal's ais act goes through act (the gate) with its prompt in the panel, never with stdin from /dev/null.
-    let term = between(MAIN, "fn terminal_run(", "\n}\n");
-    let at = term.find("act(sh, rest, &mut Say::Panel(").expect("terminal_run runs ais act in the panel");
-    assert!(at < term.find("station::refused(").unwrap() && at < term.find("terminal_capture(").unwrap());
     // In a panel, what hangs without a console is refused before the gate: Terminal
     // `ais act ais secret add K`, or the Agent asking for `ais link pair`.
     for f in ["fn act(", "fn agent_act("] {

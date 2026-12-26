@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 40 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 41 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's Terminal emulator, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 40 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 41 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -78,7 +78,7 @@ rsh:/# exit
 | Memory | `remember KEY VALUE..`, `recall [KEY] [--json]`, `forget KEY` (kept in /vault/memory.conf once the vault is set up, else in /tmp until power off; the file is read again under a lock for each command, so every running shell sees the same notes, and notes that can't be read are never written over) |
 | History | `why [PATH] [--json]`: which rsh command created or changed a path, and when (UTC) |
 | Triggers | `watch mem\|load\|disk PATH > N[%] -> CMD..`, `watch file PATH -> CMD..`, `watch --list`, `watch --stop N` (checks every 2 s on its own thread; fires when the condition turns true) |
-| Shell | `help`, `exit` (powers off as PID 1) |
+| Shell | `help`, `exit` (powers off as PID 1), `reboot`, `poweroff` (PID 1; a Terminal window asks PID 1) |
 | Other words | run a program from /bin, /sbin, /usr/bin, /usr/sbin; `$?`-style status shows in the prompt |
 
 `next/main.rt` is a fuller version, parked: quotes, pipes, `<` `>` `>>`, `cat` `rm` `rmdir` `uname` `history` `reboot`. It also passed the QEMU test.
@@ -95,7 +95,7 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, word wrap, find and key decoding | **Proven never to panic**: all 53 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
-| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and frame | **Proven never to panic**: all 62 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type, `tile.rt` for the tiling and `instrument.rt` for instrument names). |
+| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and status text | **Proven never to panic**: all 61 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type, `tile.rt` for the tiling and `instrument.rt` for instrument names). |
 | `src/tile.rt`: The tiling: a tree of rows and columns with shares; split, close, resize, swap, neighbours, borders and its text form | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tile`. |
 | `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
 | `src/role.rt`: Agent roles | **Proven never to panic**: all 27 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
@@ -111,6 +111,7 @@ rsh:/# exit
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
 | `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows; Terminal windows' cells in colour | **Proven never to panic**: all 24 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf, theme and vt). |
 | `src/login.rt`: the login page: the access-code field, PID 1's messages to the drawing process, the picture | **Proven never to panic**: all 16 functions are `#[never_panics]`. Check it: `boot/prove.sh login` (it brings ui and what ui uses). |
+| `src/req.rt`: what a Terminal window may ask PID 1 (reboot, power off, network up/down, Tailscale up) | **Proven never to panic**: all 9 functions are `#[never_panics]`. Check it: `boot/prove.sh req`. |
 | `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 50 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -132,8 +133,8 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 62 C imports | **Axioms.** The verdict prints them as assumptions. |
-| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| `src/sys.rt`: 68 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
 
@@ -150,9 +151,10 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 62 C imports, as axioms
+src/sys.rt              the 68 C imports, as axioms
 src/login.rt            the login page: the code field, the messages, the picture (proven)
 src/login_io.rt         PID 1's side of the login page
+src/req.rt              the closed set of requests a Terminal window sends PID 1 (proven)
 src/vt.rt               aisui's Terminal emulator (proven)
 src/files.rt            lock between shells, regular-file reads
 src/notes.rt            remember's notes
@@ -218,7 +220,7 @@ docs/specs/2026-12-20-ais-sealed-vault-design.md.
 
 ## Network
 
-`ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net scan` and
+`ais net` shows interfaces, address, route and DNS. `ais net up [IF]` gets a DHCP lease; `ais net down` takes every hardware interface down; `ais net scan` and
 `ais net join` (numbered pick list, password typed hidden) do Wi-Fi; `ais net forget NAME`; `ais net resolve HOST`; `ais net get URL` (an http:// or https:// GET, native TLS 1.3 or 1.2, roots from `/etc/ais/roots.der`). TLS 1.2 uses X25519 key exchange only and requires the extended master secret, so TLS 1.2 servers without them are refused.
 After every lease the clock is set by SNTP (time.cloudflare.com, time.google.com, pool.ntp.org, then the
 gateway); `ais net time` does it by hand. Machines whose hardware clock the kernel can't read (Surface Pro 7)
@@ -463,8 +465,8 @@ with `edit --text`. The Agent cannot use it, as with `edit`.
 
 ## Station
 
-`station [FILE]` opens the Controller's full-screen workspace: the Agent panel, Nano (an editor on
-FILE, else a scratch buffer), a Terminal and instrument panels (below), tiled as you like, with a status bar
+The station is the Controller's full-screen workspace, drawn by aisui (see TUI below; the old text-mode `station`
+command is gone): the Agent panel, Nano (a scratch buffer), Terminal windows and instrument panels (below), tiled as you like, with a status bar
 (`ROLE: Controller`, then `AGENT ROLE: NAME` when the Agent has a role, the focused panel and the keys). The first run shows only the Agent panel; Ctrl+P opens the
 others, each on the side of the active panel that you choose. At most 9 panels are open at once. Screens under 40x12 show `screen too small`.
 
@@ -478,7 +480,7 @@ others, each on the side of the active panel that you choose. At most 9 panels a
 | Ctrl+X | maximize the focused panel, or restore |
 | Ctrl+Right / Ctrl+Left | the focused panel grows to that side by 5% of the screen, taking the same amount from each column there |
 | Ctrl+Up / Ctrl+Down | the same with rows, only among the rows that the focused panel is one of |
-| Ctrl+Q | leave the station; with unsaved changes in Nano it asks "Save Nano's changes? (y/n/Esc)" |
+| Ctrl+Q | leave the UI (it asks first); with unsaved changes in Nano it then asks "Save Nano's changes? (y/n/Esc)" |
 
 A panel is at least 16 columns by 3 rows inside. One at that size gives no more, and when nothing can be given the
 status bar says so. An edge that comes within one step of another edge of the layout (a column border in another row,
@@ -486,24 +488,18 @@ say) lands exactly on it, so rows and columns even up; the next press leaves it 
 panel and those that fit are drawn, the others hidden. While a panel is maximized, sizes and places stay as they are.
 
 Every other key goes to the focused panel. Nano is `edit`'s editor (same 1 MiB limit, Ctrl+S journaled save,
-Ctrl+F find); in a scratch buffer Ctrl+S asks for a new file's name (an existing file is not overwritten). The
-Terminal runs a typed line as the prompt would and shows its output under `> line`: stdin is /dev/null (nothing
-run can read the console's keys), at most 1 MiB of output is shown (the rest is cut, with a note), a program
-may write at most 2 MiB to a file (past that it is stopped, so the capture in /tmp stays small), and Ctrl+C
-stops a program. `ais act CMD..` runs as at the prompt: the approval report goes into the panel and, when the
-gate escalates, `Approve? (yes/no)` is answered by typing in the panel (only `yes` approves). While the question
+Ctrl+F find); in a scratch buffer Ctrl+S asks for a new file's name (an existing file is not overwritten).
+Terminal windows are real terminals, each with its own rsh (see TUI below). When a panel asks `Approve? (yes/no)`
+(the Agent panel, an instrument), only a typed `yes` approves. While the question
 is open the report's Command, To and Subject stay pinned above it, wrapped report rows are indented under the
 values, and nothing typed or pasted before it can answer it: a console paste still being typed is stopped,
 queued mouse events and keys are dropped, then any input until 150 ms pass with none, and the mouse can't paste.
 A panel too small to show the pinned lines and the question is not asked in ("make the panel bigger (Ctrl+X)");
-the action is not carried out. `ais act` refuses in the station what the Terminal refuses (`ais act ais secret
-add K` too), and shows the command's own status. `ais mail send TO --subject TEXT --body TEXT` runs in the
-Terminal and sends at once, as when typed at the prompt (only `ais act` asks Control). It refuses `edit`, `station`, `ais ask` (use the Agent panel), `exit`, `ais mail send`
-without `--body` (it asks for the subject and opens the editor), and the commands that ask questions at the
-console or show a pairing page: `ais link setup|pair|model`, `ais mail setup`, `ais net join`, `ais net tailscale
-up`, `ais secret add`, `ais reset` and `ais resume-ops`. Nano's file is made
-absolute when it is opened or saved as, so a `cd` in the Terminal does not move it. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`;
-long lines in the Agent and Terminal panels wrap at the panel's width instead of being cut at its edge.
+the action is not carried out. In a panel, what would wait on the console is refused before the gate: `edit`,
+`ais ask` (use the Agent panel), `exit`, `ais mail send` without `--body` (it asks for the subject and opens the
+editor), and the commands that ask questions at the console or show a pairing page: `ais link setup|pair|model`,
+`ais mail setup`, `ais net join`, `ais net tailscale up`, `ais secret add`, `ais reset` and `ais resume-ops`. Each panel keeps its last 2,000 lines and 1 MiB; control characters show as `?`;
+long lines in the Agent panel wrap at the panel's width instead of being cut at its edge.
 
 The Agent panel is `ais ask` in a panel: Enter sends the line (the first starts a conversation, later ones
 answer the Agent), and the reply is added to the panel, with `[<agent name> is working]` in the input line
@@ -512,9 +508,9 @@ same gate under the current autonomy: what PROCEEDs (observe commands such as `a
 `ls`, `cat`, `ais query`) runs at once; otherwise the approval report (Command, and To, Subject and Body for a
 mail send) goes into the panel and `Approve? (yes/no)` is answered there; only `yes` runs it. Output goes into
 the panel; mail the Agent reads reaches it between the untrusted markers, as at the prompt; each action is in
-the papertrail as actor `agent`, and changes are journaled (`undo` reverts them). Secrets, `edit`, `station`
-and `ais mail setup` stay refused to the Agent, and so does what the Terminal refuses (the Agent is told why).
-The question works as in the Terminal (pinned head, no paste can answer it). Errors (AIS not configured, the link down) go into the panel.
+the papertrail as actor `agent`, and changes are journaled (`undo` reverts them). Secrets, `edit`
+and `ais mail setup` stay refused to the Agent, and so does what a panel refuses (the Agent is told why).
+The question works as above (pinned head, no paste can answer it). Errors (AIS not configured, the link down) go into the panel.
 Each line sent is logged in the papertrail as `ais ask` is.
 
 ### Instruments
@@ -581,8 +577,8 @@ The layout is written to /vault/station.conf with an atomic write on leaving, an
 and the keys rest, so a power cut keeps it; without the vault it is lost at power off. The file has the tree
 (`layout=`, checked strictly, at most 9 panels), the maximized panel, Nano's file, the instruments and Nano's word
 wrap. A file from before the tree (`split_x`, `split_y`, `open`) gives the layout it gave then, and is written in the
-new form. A bad tree gives the first run's layout, never an error. Plain `station` reopens the layout with an empty
-scratch buffer in Nano; `station FILE` opens FILE in Nano. A saved Terminal window opens in its place with a new shell.
+new form. A bad tree gives the first run's layout, never an error. aisui reopens the layout with an empty
+scratch buffer in Nano. A saved Terminal window opens in its place with a new shell.
 Instruments reopen and fill at once, running only their Observe commands; one that is gone or no
 longer loads is not opened (the status bar says why). The explorer reopens in rsh's working folder.
 
@@ -592,13 +588,12 @@ layout as it is, and with no active mission the plain station's file is used. Te
 the new layout, the focused one first, then the busy ones; one too many is closed only when nothing runs in it,
 else it gets a place of its own. Nano keeps its text. The word wrap is one setting for all.
 Both files are Control's: an Agent action or `undo` that would change one is refused, as for theme.conf.
-The console's `station` (tty2) and aisui use the same files: the one that saves last wins, and the console's keeps
-one Terminal panel of the saved windows.
+An old station.conf with the text station's Terminal panel opens it as a Terminal window.
 
 On the console, rsh binds Ctrl+arrows to xterm's `ESC[1;5A..D` (with Ctrl+Shift+C/V), and Ctrl+Shift+O, W, P, X, Q and Ctrl+Shift+arrows do what they do without Shift, in every panel and in `edit`; elsewhere in rsh they
 move like plain arrows. Alt+arrows and Alt+Shift+arrows are bound the same way (`ESC[1;3A..D`, `ESC[1;4A..D`), so
 Alt+Left and Alt+Right no longer change the virtual console; Ctrl+Alt+F1 and F2 do. The Agent cannot open the station (`ais act station` is refused: it cannot type).
-`src/station.rt` (layout, keys, scrollback, the frame) is pure and proven never to panic:
+`src/station.rt` (layout, keys, scrollback, status text) is pure and proven never to panic:
 `boot/prove.sh station` (it brings `editor.rt` for the key type). `src/tile.rt` (the tree) is too: `boot/prove.sh tile`.
 
 ### Agent roles
@@ -645,10 +640,9 @@ ais.conf that no longer loads still limits: nothing above Observe runs unasked. 
 Control's own instrument actions are not narrowed by it.
 
 Commands: `ais role` (the active role and its limits), `ais role list` (built-in and vault roles, with any
-parse error), `ais role show NAME`, and, at the prompt only (the station's Terminal refuses them), `ais role use
+parse error), `ais role show NAME`, and, at a prompt only (PID 1's or a Terminal window's; a panel's `ais act` refuses them), `ais role use
 NAME` and `ais role clear`. `ais mission new NAME --role NAME` names a role that `ais mission resume` offers:
-it shows `role: OLD -> NEW` and asks `Switch role? (yes/no)`; only yes switches (in the station's Terminal the
-answer is no).
+it shows `role: OLD -> NEW` and asks `Switch role? (yes/no)`; only yes switches (in a panel, where nothing can answer, it is no).
 The role shows on the station's status bar (`AGENT ROLE: NAME`), before the console prompt (`(accountant)
 agent@sphere:/#`), in `ais status`, on the report of every action the gate weighs, and as `role=NAME` on every
 papertrail entry the Agent writes.
@@ -673,7 +667,7 @@ Escalation: Always confirm destructive actions (destructive)
 `autonomy`, `tone` and `escalation` in ais.conf and regenerates `/vault/orders.md`. Both writes are journaled:
 `undo` puts them back. For ais.conf only those three keys are journaled: undo puts back their old values in
 ais.conf as it is then, so a standdown, role, model or link setting made since stays as it is. Only the Controller changes them: the Agent's `ais orders edit` is Unknown (INVESTIGATE),
-and the station's Terminal refuses it (it asks at the console).
+and a panel refuses it (it asks at the console).
 
 ## TUI (aisui)
 
@@ -686,6 +680,32 @@ for it to allow a console switch); it then puts tty1 back to text mode, so the s
 aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is killed if the middle is
 (`PR_SET_PDEATHSIG`), so PID 1 never starts a second aisui beside a running one.
 
+| Key or command | Does |
+|---|---|
+| Ctrl+P | open a panel: type `agent`, `nano`, `terminal` or an instrument's name, then an arrow for the side it splits the active panel on (Enter = right, Esc cancels); `NAME left`, `right`, `up` or `down` skips the question |
+| Ctrl+arrows | resize: the active panel grows to that side, taking an even share from the panels there; with nothing on that side (the screen's edge) it shrinks instead |
+| Alt+arrows | focus the panel on that side (Ctrl+O cycles) |
+| Alt+Shift+arrows | swap the active panel with the one on that side |
+| Alt+W | word wrap on or off in Nano and in `edit` |
+| Ctrl+Alt+F2 | the rescue console: PID 1's own prompt on tty2 (Ctrl+Alt+F1 goes back) |
+| `ui` / `ui off` | at PID 1's prompt: start aisui / keep it from starting at boot |
+| `ais theme` / `ais theme NAME` | show the theme / switch to `teal`, `amber` or `mono` (at a prompt) |
+| `reboot`, `poweroff`, `ais net up`, `ais net down`, `ais net tailscale up` | typed in a Terminal window: PID 1 does it (below) |
+
+- **Requests to PID 1:** these five lines, typed exactly so in a Terminal window, are routed to PID 1 over a socket
+  pair PID 1 made when it started aisui, so what they start (the lease, tailscaled's sign-in) belongs to PID 1, not to
+  the window. This is routing, not a security boundary: the window's shell runs as root, and other network commands
+  typed there (`ais net up IF`, `join`, `forget`, `tailscale down`) still run in the window's shell itself. Only those
+  five messages exist on the channel; any other is refused. Only a line Control types at the window's prompt is sent:
+  `ais act ...` (the Agent's way to act) is refused for them in a window, aisui never sends, and no program run by
+  aisui or a window holds the socket (close-on-exec). The Agent still needs Control's approval for `reboot` and
+  `poweroff` (Irreversible) at PID 1's prompt, as for `exit`. PID 1 answers while its prompt waits: it reboots or
+  powers off itself, and runs the network ones in a child of its own whose output is relayed to the asking window, so
+  the lease and Tailscale's sign-in link and QR code show there (closing the window does not stop the child).
+  `ais net down` takes every hardware interface down; `ais net up` (or `ais net join`) brings one back. A request is
+  not answered while PID 1's own prompt is running a command.
+- **No framebuffer, no station:** on a machine where aisui cannot start (no `/dev/fb0`, or not 32 bits per pixel),
+  there is no full-screen station: the text-mode `station` is gone. PID 1's plain prompt and `edit` are all there is.
 - **Keys:** as in the station (Ctrl+P open, Alt+arrows and Ctrl+O focus, Alt+Shift+arrows swap, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
   "Leave the UI? (y/n)", and says so when windows are running something; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
   (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C
@@ -746,7 +766,7 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   can type into the shell. Each frame reads at most 256 KiB, for about 8 ms, per window, so a flood cannot freeze
   aisui. While the Agent waits for its model, and while aisui runs a command itself, the windows pause: their
   programs run on until the pseudo-terminal is full, and what they printed shows afterwards. PID 1
-  mounts devpts at `/dev/pts`. The console's station (`station` on tty2) keeps its line-at-a-time Terminal panel.
+  mounts devpts at `/dev/pts`.
 - **Drawing:** one back buffer in RAM (screen width x height x 4 bytes, about 20 MB on the Surface). When only text
   changed (same panels, titles, focus, theme, no selection, not the first-run screen) aisui paints and copies just
   the changed rows of each panel, the rows the old and new cursor are on, and the status bar when it or the clock
@@ -787,10 +807,9 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
   order; a border dragged with the mouse; eight Terminal windows and the Agent, then `at most 9 panels` (aisui at 45 MB,
   each window's shell at about 3.5 MB); an old station.conf, and a garbage one; the layout kept over a power cut, with a
   mission active; two missions each with its own layout, back to the plain one, and a window running `sleep` kept;
-  Alt+W in Nano and in `edit`; the saved layout at 1024x768; `station` on tty2. **Not yet tested:** on the Surface (the Type
+  Alt+W in Nano and in `edit`; the saved layout at 1024x768. **Not yet tested:** on the Surface (the Type
   Cover's keys, a border dragged with the touchpad), and an `Approve?` in a small tiled panel.
-- **Not yet:** wide (CJK) characters take one cell; no mouse reporting to programs; the request channel to PID 1 (reboot, network) is not there, so aisui runs those commands itself as the station
-  does; no `ONLINE` title status.
+- **Not yet:** wide (CJK) characters take one cell; no mouse reporting to programs; no `ONLINE` title status.
 
 ## Login page
 

@@ -133,6 +133,18 @@ unsafe extern "C" {
     safe fn rsh_login_spawn(out: &mut [i32]) -> i32;
     #[unconfined]
     safe fn rsh_tty1_graphics(on: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_req_take() -> i32;
+    #[unconfined]
+    safe fn rsh_ui_req() -> i32;
+    #[unconfined]
+    safe fn rsh_ui_req_close();
+    #[unconfined]
+    safe fn rsh_req_send(fd: i32, msg: &[u8], out_fd: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_req_recv(fd: i32, buf: &mut [u8], out: &mut [i32]) -> i32;
+    #[unconfined]
+    safe fn rsh_req_spawn(name: &[u8], out_fd: i32, reply_fd: i32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -519,6 +531,52 @@ pub fn login_spawn() -> Result<(i32, i32), i32> {
     let mut out = [0i32; 1];
     let pid = rsh_login_spawn(&mut out);
     if pid < 0 { Err(pid) } else { Ok((out[0], pid)) }
+}
+
+/// The request channel to PID 1 this process was given as fd 3 (aisui; a Terminal window's shell; PID 1's
+/// child for a request, its reply socket), moved to a close-on-exec fd so nothing it runs holds it. -1: none.
+pub fn req_take() -> i32 {
+    rsh_req_take()
+}
+
+/// PID 1: its end of the running aisui's request channel, or -1.
+pub fn ui_req() -> i32 {
+    rsh_ui_req()
+}
+
+/// PID 1: closes the request channel (every other end is gone).
+pub fn ui_req_close() {
+    rsh_ui_req_close()
+}
+
+/// Sends request `msg` on channel `fd` with `out_fd`, the terminal to show what happens on. Gives the
+/// reply socket to read the answer from, or -errno.
+pub fn req_send(fd: i32, msg: &[u8], out_fd: i32) -> Result<i32, i32> {
+    match rsh_req_send(fd, msg, out_fd) {
+        r if r < 0 => Err(r),
+        r => Ok(r),
+    }
+}
+
+/// PID 1: one request waiting on channel `fd`, without waiting: (message, reply socket, terminal),
+/// each -1 when missing. Ok(None): the channel ended. Err(-11): nothing waits. Err(-74): an empty message.
+pub fn req_recv(fd: i32, max: usize) -> Result<Option<(Vec<u8>, i32, i32)>, i32> {
+    let mut buf = vec![0u8; max];
+    let mut fds = [-1i32; 2];
+    let n = rsh_req_recv(fd, &mut buf, &mut fds);
+    if n < 0 {
+        return Err(n);
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    buf.truncate(n as usize);
+    Ok(Some((buf, fds[0], fds[1])))
+}
+
+/// PID 1: starts `aisui --req NAME` with `out_fd` as its output and `reply_fd` to answer on. Pid, or -errno.
+pub fn req_spawn(name: &str, out_fd: i32, reply_fd: i32) -> i32 {
+    rsh_req_spawn(name.as_bytes(), out_fd, reply_fd)
 }
 
 /// Graphics (true) or text mode on tty1 (the login page). Gives 0, or -errno.

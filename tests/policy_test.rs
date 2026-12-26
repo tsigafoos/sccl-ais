@@ -2,7 +2,20 @@
 mod verdict;
 #[path = "../src/policy.rt"]
 mod policy;
+#[path = "../src/req.rt"]
+mod req;
 use policy::*;
+
+/// Everything a Terminal window may ask PID 1 (req.rt) is Irreversible: the Agent never does it
+/// without Control's approval, and never through the channel at all.
+#[test]
+fn pid1_requests_are_irreversible() {
+    fn no(_: &str) -> bool { false }
+    for r in req::ALL {
+        assert_eq!(classify(r.words(), no, no), Class::Irreversible, "{r:?}");
+        for x in all_contexts() { assert_ne!(decide(classify(r.words(), no, no), x), Disposition::Proceed); }
+    }
+}
 
 const CLASSES: [Class; 6] = [Class::Observe, Class::Reversible, Class::Overwrite, Class::Irreversible, Class::Unissued, Class::Unknown];
 const AUTO: [Autonomy; 3] = [Autonomy::Ask, Autonomy::Report, Autonomy::Discretion];

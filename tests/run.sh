@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-names=${1:-"mime imap smtp mailnet http sha2 chacha x25519 aesgcm bignum p256 rsa x509 tls13 tls12 tls decimal query seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent link skills pair commands mouse editor grid station station_io undo lex records join diff sources sources_io lineage lineage_io instrument role psf login fb theme ui vt files notes tile"}
+names=${1:-"mime imap smtp mailnet http sha2 chacha x25519 aesgcm bignum p256 rsa x509 tls13 tls12 tls decimal query seal conf report zones wizard vault policy missions intel inspect transform format lineedit net agent link skills pair commands mouse editor grid station station_io undo req lex records join diff sources sources_io lineage lineage_io instrument role psf login fb theme ui vt files notes tile"}
 # rustc has no #[never_panics] or derive(Drop) (Rattle proof attributes): test a copy of src/ without them.
 mkdir -p "$out/src" "$out/tests"
 for f in "$here"/../src/*.rt; do sed -e '/^ *#\[never_panics\]$/d' -e '/^#\[derive(Drop)\]$/d' -e 's/, Drop)\]/)]/' "$f" > "$out/src/$(basename "$f")"; done
@@ -18,4 +18,9 @@ export TMPDIR=$out  # lock files and scratch folders go with it
 for n in $names; do
   rustc --edition 2024 --test -A dead_code "$out/tests/${n}_test.rs" -o "$out/$n" 
   "$out/$n" -q
+  # The request channel's descriptor passing is C (c/rsh_sys.c): checked with the host's gcc.
+  if [ "$n" = req ]; then
+    gcc -O1 -fno-stack-protector -c "$out/c/rsh_sys.c" -o "$out/rsh_sys.o"
+    gcc "$here/req_c_test.c" "$out/rsh_sys.o" -o "$out/req_c" && "$out/req_c"
+  fi
 done
