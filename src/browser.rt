@@ -404,3 +404,159 @@ pub fn status_text(lock: Option<&Lock>, installed: bool, running: bool, kms: boo
     }
     format!("browser: {what} not running; ais browser show (or Ctrl+B in aisui) starts it, rendering {}", sup.level.name())
 }
+
+// ---- Milestone 2: Chromium ----
+
+/// The browser's cgroup (spec section 9): memory.max, memory.high (1.75 GiB) and pids.max.
+pub const MEMORY_MAX: u64 = 2 << 30;
+pub const MEMORY_HIGH: u64 = 1_879_048_192;
+pub const PIDS_MAX: u64 = 512;
+/// The least MemTotal (KiB) the browser starts with: 2.5 GiB (spec section 9, base profile refusal).
+pub const MIN_MEMORY_KIB: u64 = 2_621_440;
+/// The least free space in the vault the browser starts with: its profile and downloads live there.
+pub const MIN_VAULT_FREE: u64 = 256 << 20;
+/// At power off: how long Chromium gets after `Browser.close`, then after SIGTERM (spec section 5).
+pub const CLOSE_WAIT_MS: u64 = 5000;
+pub const TERM_WAIT_MS: u64 = 2000;
+/// The one CDP message PID 1 sends in milestone 2, on Chromium's pipe (NUL-ended, as
+/// --remote-debugging-pipe reads). PID 1 never reads the replies: they can carry page text.
+pub const CDP_CLOSE: &[u8] = b"{\"id\":1,\"method\":\"Browser.close\"}\0";
+/// Chromium's age (days from the lock's snapshot) from which it is called stale (decision D10).
+pub const STALE_DAYS: u64 = 30;
+
+/// Chromium and its flags (spec section 3, "Launch flags"). The debugging channel is the pipe on fds
+/// 3 and 4 only: never a TCP port.
+const CHROMIUM: [&str; 11] = [
+    "/usr/lib/chromium/chromium",
+    "--ozone-platform=wayland",
+    "--remote-debugging-pipe",
+    "--user-data-dir=/home/web",
+    "--disk-cache-dir=/tmp/cache",
+    "--disk-cache-size=50000000",
+    "--password-store=basic",
+    "--renderer-process-limit=4",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--lang=en-US",
+];
+
+/// Days from 1970-01-01 to a YYYY-MM-DD of 1970 or later (H. Hinnant's days_from_civil). None for a
+/// month or day out of range.
+#[never_panics]
+fn civil_days(date: &str) -> Option<u64> {
+    if !date_ok(date) {
+        return None;
+    }
+    let y = number(date.get(0..4)?)?;
+    let m = number(date.get(5..7)?)?;
+    let d = number(date.get(8..10)?)?;
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return None;
+    }
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
+    let era = y.checked_div(400)?;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
+    let mp = if m > 2 { m.checked_sub(3)? } else { m.checked_add(9)? };
+    let doy = mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?.checked_add(d.checked_sub(1)?)?;
+    let doe = yoe.checked_mul(365)?.checked_add(yoe.checked_div(4)?)?.checked_sub(yoe.checked_div(100)?)?.checked_add(doy)?;
+    era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
+}
+
+/// Whole days from the snapshot date (YYYY-MM-DD) to `now` (seconds since 1970, UTC). None if the
+/// date is bad or the clock is before it (not set yet).
+#[never_panics]
+pub fn days_old(snapshot: &str, now: u64) -> Option<u64> {
+    let s = civil_days(snapshot)?;
+    now.checked_div(86_400)?.checked_sub(s)
+}
+
+/// The staleness line (decision D10), from STALE_DAYS on.
+#[never_panics]
+pub fn age_warning(days: Option<u64>) -> Option<String> {
+    match days {
+        Some(n) if n >= STALE_DAYS => Some(format!("browser {n} days old: security updates pending")),
+        _ => None,
+    }
+}
+
+/// `status_text` with the staleness line after it, when there is one.
+#[never_panics]
+pub fn status_text_aged(lock: Option<&Lock>, installed: bool, running: bool, kms: bool, sup: &Sup, days: Option<u64>) -> String {
+    let t = status_text(lock, installed, running, kms, sup);
+    match age_warning(days) {
+        Some(w) => format!("{t}; {w}"),
+        None => t,
+    }
+}
+
+/// Refuses a machine with less than 2.5 GiB (MemTotal in /proc/meminfo's text), or whose size cannot
+/// be read: the browser would only push AIS into the OOM killer there.
+#[never_panics]
+pub fn memory_check(meminfo: &str) -> Result<(), String> {
+    let mut kib: Option<u64> = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let v = rest.trim();
+            kib = number(v.strip_suffix("kB").unwrap_or(v).trim());
+        }
+    }
+    match kib {
+        Some(k) if k >= MIN_MEMORY_KIB => Ok(()),
+        Some(k) => Err(format!("the browser needs 2.5 GiB of memory; this machine has {} MiB", k / 1024)),
+        None => Err("the browser could not read this machine's memory size (/proc/meminfo)".to_string()),
+    }
+}
+
+/// Refuses a vault with less than MIN_VAULT_FREE bytes free: a full vault breaks AIS's own writes.
+#[never_panics]
+pub fn vault_check(free: u64) -> Result<(), String> {
+    if free >= MIN_VAULT_FREE {
+        return Ok(());
+    }
+    Err(format!(
+        "the browser needs {} MiB free in the vault for its profile; this vault has {} MiB free",
+        MIN_VAULT_FREE >> 20,
+        free >> 20
+    ))
+}
+
+/// `s` percent-encoded for a data: URL: letters, digits and `-._~:,;=/()!` stay, every other byte is %XX.
+#[never_panics]
+fn pct(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = match b.get(i) { Some(c) => *c, None => break };
+        if c.is_ascii_alphanumeric() || b"-._~:,;=/()!".contains(&c) {
+            out.push(c as char);
+        } else {
+            out.push('%');
+            out.push(HEX.get((c >> 4) as usize).map(|h| *h as char).unwrap_or('0'));
+            out.push(HEX.get((c & 15) as usize).map(|h| *h as char).unwrap_or('0'));
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Chromium's argv inside the jail. A stale browser (decision D10) opens with a first tab saying so.
+#[never_panics]
+pub fn chromium_argv(days: Option<u64>) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < CHROMIUM.len() {
+        if let Some(f) = CHROMIUM.get(i) {
+            a.push(f.to_string());
+        }
+        i = i.saturating_add(1);
+    }
+    if let Some(w) = age_warning(days) {
+        let page = format!(
+            "<title>AIS browser</title><h1>{w}</h1><p>A newer Chromium comes with a new AIS image (write-stick.sh --keep-vault). Until then, take care with untrusted sites.</p>"
+        );
+        a.push(format!("data:text/html,{}", pct(&page)));
+    }
+    a
+}

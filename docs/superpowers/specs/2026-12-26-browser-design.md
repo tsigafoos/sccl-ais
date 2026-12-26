@@ -1,6 +1,6 @@
 # AIS browser: design
 
-Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); M2–M4 design only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
+Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); milestone 2 built in QEMU only (branch `feat/browser-m2`, results at the end); M3–M4 design only; M5 (app mode) added 2026-12-26, spec only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
 
 AIS gets a real web browser: Chromium, fullscreen under `cage` (a Wayland kiosk compositor), on its own virtual terminal. Chromium is not Rattle and is not proven. It is a large C++ program taken from Arch Linux packages, and it runs as an unprivileged user in a jail that cannot see the vault's secrets.
 
@@ -18,7 +18,7 @@ Items marked **UNVERIFIED** were not checked against a running system or upstrea
 | Privilege | Chromium runs as an unprivileged user. It has no access to `/vault` secrets or API keys, only its profile folder. |
 | Page content | Untrusted data for the Agent, like mail. |
 | README | Stays truthful: Chromium is not Rattle and not proven. |
-| Milestones | 1 graphics stack and handoff key; 2 Chromium and vault profile; 3 audio and video; 4 Agent browser tool and policy. |
+| Milestones | 1 graphics stack and handoff key; 2 Chromium and vault profile; 3 audio and video; 4 Agent browser tool and policy; 5 app mode (Chromium as the place for all GUI; approved by Tim 2026-12-26, spec only). |
 | D1 Handoff key | Ctrl+Alt+F3 to the browser, Ctrl+Alt+F1 back, plus Ctrl+B in `aisui`. Revisit after device use. |
 | D2 Chromium sandbox | `CONFIG_USER_NS=y` (in M2, with Chromium). No setuid helper. |
 | D3 Squashfs location | **Revised 2026-12-27 (one stick):** on the RSH boot partition, now 1 GiB, checked against the sha256 lock in the initramfs before use; a copy in the vault (`/vault/apps`, `ais browser install`) as a fallback; new bundles come with a new image. |
@@ -255,7 +255,7 @@ Rules:
   Output: `out/browser-<chromium version>.sqfs` plus its sha256.
 - **Lock in the image:** `build-initramfs.sh --browser-lock FILE` puts `/etc/ais/browser.lock` into the initramfs (version, sqfs sha256, size, and optionally the verity root hash; about 200 bytes).
 
-### Disk and size estimates (UNVERIFIED; M2 measures them)
+### Disk and size estimates (written before M2; the measured sizes follow the table)
 
 | Part | Installed | In squashfs (zstd) |
 |---|---|---|
@@ -268,6 +268,21 @@ Rules:
 | **Total** | **≈ 600–760 MB** | **≈ 210–290 MB** |
 
 Tim's brief said 300–400 MB. That is the right order for Chromium alone; the full stack is larger installed and smaller compressed.
+
+**Measured in M2** (`boot/browser/packages-m2.lock`: Arch Linux Archive 2026-12-25, chromium 159.0.8154.112-1, mesa 26.3.3, cage 0.3.1, seatd 0.9.3, 218 packages; no intel-media-driver, that is M3):
+
+| Part | Installed (in the trimmed squashfs) |
+|---|---|
+| Chromium (`/usr/lib/chromium`, `en-US.pak` only) | 391.7 MB |
+| mesa, libLLVM (155 MB), libgallium (56 MB) and the other GL/Vulkan libraries | 211.8 MB |
+| fonts (Noto + DejaVu; no CJK) | 134.7 MB |
+| everything else (glibc, gtk3 and its dependencies, ICU data 33 MB, nss, cage, wlroots, seatd, ...) | 289.8 MB |
+| **Total** (13,514 files) | **1,028 MB** |
+
+- squashfs (zstd): **379,035,648 bytes (361.5 MiB)**. sha256 `a05796805ca0eacc71cb3d9727880238f0e59bb5d608ac69ff2a0a463a0487ca`.
+- Before trimming it was 411 MiB (1.19 GB of file data). The trim removes the other Chromium locales, every program in `/usr/bin` but `cage`, `seatd`, `bash` and `sh`, GObject introspection data, systemd and udev units, Python and the D-Bus launch helper.
+- So the estimate was low by about 300 MB installed and 70–150 MB compressed. Noto alone is about 130 MB; a smaller font set is the cheapest cut if size matters later.
+- On the 1 GiB RSH partition (D3: the squashfs is on the FAT): the UKI is 54,522,368 bytes, all files together 433,558,312 bytes, and 638,054,400 bytes stay free. One more bundle of this size fits beside it during an update.
 
 ## 8. Partition layout and upgrade path
 
@@ -329,7 +344,8 @@ New **browser profile** (Surface Pro 7, about 3.5 GiB usable, from Tim's figure;
 | Chromium: browser, GPU, network, audio and utility processes, up to 4 renderers, `/dev/shm`, `/tmp` | cgroup `memory.max` = 2 GiB, `memory.high` = 1.75 GiB, `pids.max` = 512 |
 | Free for page cache and spikes | ≥ 700 MB |
 
-- **Out of memory:** the kernel kills inside the `browser` cgroup first, because of the cgroup limit. `aisui` and PID 1 are outside it, and PID 1 also sets `oom_score_adj = -1000` for itself and `aisui`.
+- **Out of memory:** the kernel kills inside the `browser` cgroup first, because of the cgroup limit. `aisui` and PID 1 are outside it, and PID 1 also sets `oom_score_adj = -1000` for itself and `aisui`. **Not done in M2:** children inherit `oom_score_adj`, so -1000 on PID 1 would also protect Chromium from the kernel's global OOM killer. It needs a reset to 0 in the jail child before exec; deferred.
+- **Measured in M2** (QEMU `-m 3072`, software rendering, two tabs and DevTools open): cgroup `memory.current` 1,229,504,512 bytes, `memory.peak` 1,320,513,536 (anon 195 MB, file cache 1,006 MB, kernel 28 MB, shmem 25 MB); `pids.current` 150 of 512. Most of the cgroup's charge is page cache for the squashfs, which the kernel can drop. Machine-wide: MemTotal 2,966,012 kB, MemAvailable 2,549,068 kB, AnonPages 198,196 kB. The 2 GiB `memory.max` was never close. Not measured on the Surface or with heavy sites.
 - **Needs:** `CONFIG_MEMCG=y`, and PID 1 mounts cgroup2 at `/sys/fs/cgroup`.
 - **No swap and no zram** in this spec (out of scope). They would be the next lever if 2 GiB proves tight.
 
@@ -441,6 +457,23 @@ Stays off: `INPUT_UINPUT` (see Security), `FANOTIFY`, `UDMABUF`.
   3. Tim completes one real task (for example "find X on site Y and fill the form; stop before submit") on the device, approving each step.
   4. The papertrail shows every browser action with its origin.
 
+### M5: App mode (Chromium as the place for all GUI)
+Approved by Tim on 2026-12-26 as the direction for every graphical screen AIS gets. This milestone is spec only; nothing here is built yet, and each point below is a requirement on the later design and code.
+
+- **What it is.** An app is one of AIS's own screens (for example the papertrail, a mission board, the vault's file list, settings) shown in a frameless Chromium window started with `--app=URL`. There is no address bar, no tabs and no way to type a URL. The page is HTML, CSS and JSON served by a Rattle service.
+- **A separate instance that never browses the web.** App windows run in their own Chromium instance with its own profile (`/vault/browser/apps`, not the web profile), its own jail, its own CDP pipe and its own user (uid/gid 1101 `app`, not `web`'s 1100: a shared uid would share kernel keyrings, rlimits and inotify limits, and let one instance signal or ptrace the other). The `apps` profile is owned by 1101 and the web jail never binds it. That instance can open only AIS's app origin: managed policy `URLBlocklist: ["*"]` with `URLAllowlist` naming only the app origin, no network namespace route except the app socket (it gets a network namespace of its own with only loopback, unlike the web instance, decision D11), and navigation away from the app origin is cancelled. The web profile never opens app URLs. Cookies, storage and caches are never shared between the two.
+- **The UI never holds more power than the shell.** A Rattle service behind an app screen answers only what the same request typed at `rsh` would give: it runs the request through `policy::classify` and the gate with the caller's role, and through `undo::secret_path` and `control_only`. A button in an app is a request, not a capability. Anything Irreversible still raises Control's approval in `aisui`'s pinned overlay, never in a page the app itself draws (a page can fake a dialog; `aisui` cannot be drawn over).
+- **Websites must never reach local apps.** The app service is not a TCP port on localhost or any address: any page in the web instance could send it requests (CSRF), and DNS rebinding can turn a public name into 127.0.0.1. Instead it is one of:
+  - a private scheme (`ais-app://NAME/`) registered only in the app instance (a small handler in the squashfs; the web instance does not know the scheme, so links to it do nothing), or
+  - a Unix socket bound inside the app instance's jail only (for example `/run/app/ais.sock`, owner of the app uid, mode 0600), which the web instance's jail does not mount and cannot name. No abstract sockets (they are per network namespace, section 3).
+  Either way the service also checks the `Host` and `Origin` of every request against the exact app origin and refuses anything else, so a rebinding or a confused-deputy request fails even if it got through.
+- **Per-app capability tokens.** Each app window is started with a fresh random token for that app and that window only (passed in the start URL's fragment, never in a cookie, so it is not sent automatically). Every request carries it; the service maps it to the app's fixed set of request kinds (the papertrail app may read the papertrail and nothing else). Tokens end when the window closes, the app instance stops, or the session ends (power off or reboot; AIS never locks the vault in a running session). A token never grants more than the role that opened the window.
+- **The Agent uses app screens through the same gate.** The Agent may drive an app window over that instance's CDP pipe, held by the broker as in section 4, with the same CDP subset (no `Runtime.evaluate`, no `Network.*`). Every click and typed value is classed by what the resulting service request does, through the same `classify` and `decide`, so going through a screen is never a way around the gate. App pages are AIS's own, but text in them can come from untrusted data (mail, pages, notes), so CDP replies are wrapped as untrusted like web pages.
+- **`aisui` stays the core.** The text UI on tty1 remains the always-working way to do everything: every app screen has a text equivalent in `rsh` and `aisui`, and nothing is only reachable through Chromium. If Chromium is missing, stale past D10's limit, out of memory or crashing, AIS loses nothing but the pictures.
+- **Windows.** `cage` shows one window, fullscreen. App mode needs several windows at once (the web browser plus one or more apps), and native Wayland apps later. That needs a tiling compositor instead of `cage`: sway or labwc, jailed the same way (seatd, its own uid, no `CAP_SYS_ADMIN`; each Chromium instance keeps its own uid). The compositor change is its own step before or inside M5, with its own QEMU and device checks; until then one app or the browser shows at a time.
+- **Memory.** About 100 MB per app window (a renderer plus its share of the GPU process; **UNVERIFIED**, measure as M2 did). The app instance gets its own cgroup (`/sys/fs/cgroup/apps`) with its own `memory.max`, so a heavy app cannot push the web browser out and the reverse. On a 3.5 GiB machine that leaves room for a few app windows beside the browser, not many.
+- **Accepted when (draft):** one app screen (the papertrail, read only) shows in an app window served over the private scheme or socket; the web instance cannot fetch it (tested from a host page with `fetch`, a link, an iframe and a DNS-rebinding name); a request with no token, a stale token or another app's token is refused; the Agent reading it through CDP gets wrapped output and an Irreversible action from a screen raises `aisui`'s overlay; `aisui` still does the same task with Chromium stopped.
+
 ## 15. Security notes and risks
 
 - **Chromium is the largest attack surface AIS has ever had.** The jail, its sandbox and the cgroup limit the damage. A full browser compromise (renderer plus sandbox escape) gets uid `web`: the profile (all logins), the downloads, the network, the screen and keyboard while tty3 is in front. It does not get the vault secrets, the API keys, the Agent or the approval path.
@@ -489,4 +522,30 @@ Tim approved every recommendation below. They are binding; the table at the top 
 - Install: `ais browser install` found `browser-m1.sqfs` on a hot-plugged partitioned stick, checked size and sha256, and copied it to `/vault/apps`. A stick formatted whole (no partition table) is now also searched (code change only, not run in QEMU).
 - Low memory: at `-m 512M` the image boots to the login page. Unlocking a vault sealed at 2 GiB failed there, which looks like LUKS2's Argon2 memory cost and not the browser. Not looked into.
 - Not checked: the Surface (i915, iris GLES2, the DMC load, touch and pen input), audio, Chromium (M2).
+
+## M2 results (2026-12-26, QEMU only)
+
+Branch `feat/browser-m2`. QEMU: `-m 3072`, virtio-gpu (software rendering, as in M1), user-mode network, a fresh vault on a copy of the test image with throwaway setup answers.
+
+- **Acceptance 1 (login survives reboot):** passed in QEMU, not on the device. A cookie set 4 s before `reboot` was there after the reboot. The test page was opened as `/whoami`, because typing the bare site address let the omnibox autocomplete to an earlier `/login?user=..` URL. That made earlier checks log in again and look like lost cookies. Reading the vault's `Cookies` database directly confirmed nothing had been lost.
+- **Acceptance 2 (DevTools):** F12 opens DevTools (policy `DeveloperToolsAvailability` 1).
+- **Acceptance 3 (jail checks):** the profile is bound at `/home/web` and the jail root has no `/vault`. `/proc/net/tcp` and `tcp6` list no listening socket (CDP is a pipe on fds 3/4, `--remote-debugging-pipe`). `cat` of profile files is refused as a secret, both typed and through `ais act`. After the M2 review, `ais act` (Control-typed too) refuses any command that names a secret path, so `ais act ls /vault/browser/profile` and `ais act ls /vault/secrets` are refused (host test `undo_test::an_act_naming_a_secret_is_refused`; not re-run in QEMU). The Agent's `agent_act` refuses any word under `/vault/browser`; this is a host test only (no API key in the test). `chrome://sandbox`: namespace sandbox, PID and network namespaces, seccomp-BPF with TSYNC and the Yama broker are green, "adequately sandboxed". The one yellow row is "Yama (Non-broker)", which needs `ptrace_scope` 2; AIS keeps 1 as this spec says. The ptrace check against a broker cannot run: M2 has no broker (below).
+- **Acceptance 4 (power off):** at `poweroff` and `reboot`, PID 1 sends `Browser.close` on the CDP pipe and waits up to 5 s for the browser cgroup to empty (seatd aside), then SIGTERM, then `cgroup.kill`. Measured: "Chromium closed (122–127 ms)", logged to the kernel log at level 3 so it shows under `quiet`. Then PID 1 syncs and powers off. The vault is synced, not unmounted or locked (as everywhere in AIS: `rsh_poweroff` syncs, then reboots). The kernel log line now reads "...; PID 1 syncs and powers off next".
+- **Acceptance 5:** sizes and memory are in sections 7 and 9.
+- **Acceptance 6:** README has a Browser section.
+- Also checked: the lock's age warning (30 days after the snapshot date) in `ais browser status` and the show reply. Chromium gets a stale-warning page as its first tab then. The memory check refuses under 2.5 GiB and the vault check under 256 MiB free (host tests). `ais browser status` in an aisui Terminal window reads PID 1's status file (M1 review H1).
+- M1 review items folded in: R1 (the log is in its own 2 MiB tmpfs, `/run/ais/log`), R2 (`rsh_mount_tmpfs` takes a size and mode; `rsh_mount` no longer special-cases tmpfs), R3 (seatd's `/dev/input` is bound read-only, nosuid, noexec), H1 (above).
+
+### Deviations from this spec in M2
+
+- **No broker yet.** PID 1 holds the CDP pipe (two pipes made in `rsh_jail_spawn`, the parent keeps the ends) and sends exactly one message, `Browser.close`, at shutdown. The broker of section 4 arrives with M4, where the Agent needs CDP. Section 9's broker line is unused until then.
+- **DNS:** `/etc/resolv.conf` is bound read-only as a file into the jail, not a `/run/ais/net` directory. The squashfs ships an empty file as the mount point.
+- **Lock file name:** `boot/browser/packages-m2.lock` (M1's stays `packages-m1.lock`). Built by `boot/build-browser.sh --relock-m2 DATE` and `--m2`, which use pacman as a normal user against the archive's `core`/`extra` databases. There is no separate `lock.sh`.
+- **oom_score_adj** is not set (section 9).
+- **Downloads** go to `/vault/downloads`, bound at `/home/web/Downloads` (policy `DownloadDirectory`), uid 1100, mode 0700.
+
+### Not checked
+
+- The Surface (GLES2 on iris, touch, the 2736×1824 buffers), a real site login over HTTPS, the 60-day Agent refusal (M4), audio and video (M3).
+- Fixed after the review: `ais act ls /vault/browser/profile` listed the profile's file names; `ais act` now refuses it. Plain `ls` typed by Control still lists them (Control's own shell).
 

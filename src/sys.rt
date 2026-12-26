@@ -142,6 +142,12 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_jail_spawn(words: &[u8], env: &[u8], uid: u32, seat: u32, log: &[u8], slot: u32) -> i32;
     #[unconfined]
+    safe fn rsh_mount_tmpfs(target: &[u8], kib: u64, mode: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_cdp_send(msg: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_cdp_close();
+    #[unconfined]
     safe fn rsh_jail_pid(slot: u32) -> i32;
     #[unconfined]
     safe fn rsh_jail_ended(slot: u32) -> i32;
@@ -213,10 +219,24 @@ pub fn power_off(reboot: bool) -> ! {
     rsh_poweroff(if reboot { 1 } else { 0 })
 }
 
-/// Mounts `source` at `target` as `fstype` (noatime). A tmpfs is capped at 16 MiB, nosuid and nodev
-/// (PID 1's only tmpfs is the browser's /run). Gives 0, or -errno.
+/// Mounts `source` at `target` as `fstype` (noatime). Gives 0, or -errno.
 pub fn mount(source: &str, target: &str, fstype: &str) -> i32 {
     rsh_mount(source.as_bytes(), target.as_bytes(), fstype.as_bytes())
+}
+
+/// Mounts a tmpfs of at most `kib` KiB at `target` (nosuid, nodev, noexec), its root `mode`. 0 or -errno.
+pub fn mount_tmpfs(target: &str, kib: u64, mode: u32) -> i32 {
+    rsh_mount_tmpfs(target.as_bytes(), kib, mode)
+}
+
+/// Writes `msg` to the browser's CDP pipe (Chromium's fd 3) without blocking. Bytes written, or -errno.
+pub fn cdp_send(msg: &[u8]) -> i32 {
+    rsh_cdp_send(msg)
+}
+
+/// Closes PID 1's ends of the browser's CDP pipe.
+pub fn cdp_close() {
+    rsh_cdp_close()
 }
 
 /// Shows (true) or hides (false) what's typed on the terminal.

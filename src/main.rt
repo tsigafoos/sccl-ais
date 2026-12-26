@@ -1731,6 +1731,18 @@ fn ui_watch(sup: &mut Sup) -> bool {
     true
 }
 
+/// PID 1's power off and reboot: the browser closes first (its profile is in the vault), then
+/// sys::power_off syncs.
+fn power_off(reboot: bool) -> ! {
+    if let Some(said) = browser_io::stop() {
+        print!("\r\n{said}\r\n");
+        let _ = io::stdout().flush();
+        // Level 3 so it passes `quiet`: kept on a serial console, after the screen is gone.
+        let _ = fs::write("/dev/kmsg", format!("<3>ais: {said}\n"));
+    }
+    sys::power_off(reboot)
+}
+
 /// `ais browser [status | show | hide | install [FILE]]` (browser.rt). Show and hide are PID 1's: a
 /// Terminal window sends them on its channel (req.rt), aisui on Ctrl+B.
 fn browser_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
@@ -1871,7 +1883,7 @@ fn req_serve(mut sup: Option<&mut Sup>) {
                 let _ = sys::tcp_write(reply, &req::reply(req::DONE, said));
                 print!("\r\n{said} (asked from a Terminal window)\r\n");
                 let _ = io::stdout().flush();
-                sys::power_off(reboot);
+                power_off(reboot);
             }
             // The browser: PID 1's own work (browser_io.rt), answered with what happened.
             Some(r @ (req::Req::BrowserShow | req::Req::BrowserHide)) => {
@@ -3167,6 +3179,11 @@ fn act(sh: &mut Shell, words: &[&str], say: &mut Say) -> Result<(), String> {
     if words.is_empty() {
         return Err("usage: ais act CMD ARGS..".to_string());
     }
+    // Secrets are refused here too, not only for the model: `ais act ls /vault/browser/profile` lists nothing.
+    if let Some(w) = undo::secret_word(words) {
+        ais::log("agent", words, "REFUSED-SECRET", "-");
+        return Err(format!("not carried out: {w} is a secret"));
+    }
     if interactive(words) {
         ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
         return Err(no_edit(words).to_string());
@@ -3323,7 +3340,7 @@ fn run_pipe(sh: &mut Shell, stages: &[Vec<String>]) -> i32 {
 /// (and shown). Gives what the model is told, and whether it failed.
 fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     // Secrets are the Controller's alone: no Agent action may name one (copying, moving, reading).
-    if let Some(w) = words.iter().skip(1).find(|w| secret_path(w)) {
+    if let Some(w) = undo::secret_word(words) {
         say.line(&format!("Not carried out: {w} is a secret."));
         ais::log("agent", words, "REFUSED-SECRET", "-");
         return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
@@ -3794,7 +3811,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "ais" if args.first() == Some(&"browser") => browser_cmd(sh, args.get(1..).unwrap_or(&[])),
         "reboot" | "poweroff" if sh.pid1 && args.is_empty() => {
             let _ = io::stdout().flush();
-            sys::power_off(words[0] == "reboot")
+            power_off(words[0] == "reboot")
         }
         "reboot" | "poweroff" if sh.pid1 => Err(format!("usage: {}", words[0])),
         "reboot" | "poweroff" => Err("PID 1 does this: type it in a Terminal window, or at PID 1's prompt (Ctrl+Alt+F2)".to_string()),
@@ -3833,7 +3850,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             let _ = io::stdout().flush();
             if sh.pid1 {
                 // PID 1 must never exit, or the kernel panics. Power off instead.
-                sys::power_off(false);
+                power_off(false);
             }
             std::process::exit(0);
         }
@@ -3928,6 +3945,7 @@ fn main() {
     if pid1 {
         sh.journal.clean();
         vault::clean_temps(vault::ROOT);
+        browser_io::save_status(&sh.sup.browser); // for `ais browser status` in the other shells
     }
     let ui = pid1 && ui_wanted();
     // The login page's last picture stays until aisui draws; without aisui the text console comes back.

@@ -24,14 +24,14 @@ What makes it different:
 
 **Status: compiled with Rattle; 44 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command and restart policy) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command, restart and age policy and its memory checks) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
 execve, mount, sockets), which the verdict lists as 62 axioms; the Linux kernel; and the outside tools the image
-carries (wpa_supplicant, tailscaled, cryptsetup). The browser's test bundle (seatd, cage, foot and their Arch
-libraries, in a squashfs installed to the vault) is not Rattle and is not proven. A rustc stand-in build (`boot/build-standin.sh`)
+carries (wpa_supplicant, tailscaled, cryptsetup). The browser (Chromium, cage, seatd, mesa and their Arch
+libraries, in a squashfs on the boot partition) is not Rattle and is not proven. A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
 **How it was built.** The author directed the design and tested every piece on real hardware; much of
@@ -135,12 +135,12 @@ rsh:/# exit
 | `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 29 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
-| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
+| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 25 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
 | Other `src/*.rt` (33 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
-| Browser bundle: seatd, cage (wlroots), foot, mesa and the other Arch packages in `boot/browser/packages-m1.lock` | Outside Rattle, not proven. Jailed on tty3 (`rsh_jail_spawn`): own mount, PID, IPC and UTS namespaces (network shared); the squashfs as `/` by pivot_root; `nodev` `/dev` with only the device nodes PID 1 binds in; `/sys` = read-only `devices`, `class` and `dev` only; no_new_privs for all. cage and foot run as uid 1100. seatd runs as root with only `CAP_SYS_TTY_CONFIG` and `CAP_CHOWN` and a pid-only `/proc`. Checked in QEMU, not on the Surface. |
+| Browser bundle: Chromium, seatd, cage (wlroots), mesa and the other Arch packages in `boot/browser/packages-m2.lock` (M1's test bundle with foot: `packages-m1.lock`) | Outside Rattle, not proven. Chromium also runs its own sandbox (user namespaces, seccomp-BPF). Jailed on tty3 (`rsh_jail_spawn`): own mount, PID, IPC and UTS namespaces (network shared); the squashfs as `/` by pivot_root; `nodev` `/dev` with only the device nodes PID 1 binds in; `/sys` = read-only `devices`, `class` and `dev` only; no_new_privs for all. cage and Chromium (or foot) run as uid 1100, in cgroup `browser` (2 GiB memory, 512 tasks). seatd runs as root with only `CAP_SYS_TTY_CONFIG` and `CAP_CHOWN` and a pid-only `/proc`. Checked in QEMU, not on the Surface. |
 <!-- proof-status:end -->
 
 Wycheproof test vectors: C2SP/wycheproof, Apache-2.0.
@@ -174,7 +174,7 @@ next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
 boot/run-qemu.sh        boot kernel + initramfs on this terminal
 boot/make-usb-image.sh  one UEFI file (kernel + initramfs + cmdline) on a 1 GiB FAT partition [--browser SQFS]
-boot/build-browser.sh   the browser bundle: pinned Arch packages to a squashfs (--m1), or relock them
+boot/build-browser.sh   the browser bundle: pinned Arch packages to a squashfs (--m2 Chromium, --m1 test), or relock them
 boot/run-qemu-uefi.sh   boot that image in QEMU with OVMF, like a real PC
 boot/build-standin.sh   build rsh with rustc instead of Rattle, to test now
 boot/build-rattle.sh    build rsh with the real Rattle compiler (on the Rattle build box)
@@ -998,7 +998,7 @@ a pipe still sends CSV:
     ais query s.jsonl --where 'qty > 2' | ais query --where 'price.amount > 6' --format jsonl
 Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspect-design.md.
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
-The boot (RSH) partition is 1 GiB (`RSH_SECTORS=2097152`). `--browser out/browser-m1.sqfs` puts the
+The boot (RSH) partition is 1 GiB (`RSH_SECTORS=2097152`). `--browser out/browser-m2.sqfs` puts the
 browser's squashfs in its top folder; PID 1 mounts the partition read-only, checks the file against the
 sha256 lock in the initramfs once per boot, and uses it with no install step. A new browser bundle comes
 with a new image (written with `write-stick.sh --keep-vault`), because the lock in the initramfs names the
@@ -1006,6 +1006,34 @@ one bundle the image accepts. `ais browser install` copies that same bundle into
 a missing or damaged boot copy, not a way to install a newer one. `write-stick.sh --keep-vault` refuses a stick whose RSH partition
 is a different size: sticks written before the 1 GiB change (67 MiB) need one full write, which erases the
 vault.
+
+### Browser
+
+Ctrl+B shows Chromium on tty3; Ctrl+Alt+F1 goes back to aisui. **Chromium is not Rattle and is not proven**, and
+neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, jails, limits and stops them.
+
+- **Where it comes from:** Arch Linux packages from one Arch Linux Archive day (`boot/browser/packages-m2.lock`:
+  2026-12-25, chromium 159.0.8154.112-1, 218 packages with name, version, file and sha256).
+  `boot/build-browser.sh --m2` fetches exactly those files, checks each sha256, and packs a squashfs
+  (`out/browser-m2.sqfs`, 361.5 MiB; 1.03 GB unpacked) and a lock (name, version, snapshot date, size, sha256)
+  that goes into the initramfs. PID 1 refuses a squashfs whose sha256 differs.
+- **Profile:** `/vault/browser/profile` (inside the vault, so encrypted at rest when sealed), seen by Chromium as
+  `/home/web`; downloads go to `/vault/downloads`. The profile counts as a secret: `cat` refuses it, and
+  `ais act` refuses any command that names it (typed by Control or asked for by the model), as for
+  `/vault/secrets`. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed.
+- **Limits:** it needs 2.5 GiB of memory and 256 MiB free in the vault, or it does not start and says why. Its
+  cgroup has `memory.max` 2 GiB. The kernel needs `CONFIG_USER_NS=y` for Chromium's sandbox.
+- **Shutdown:** `poweroff` and `reboot` ask Chromium to close (`Browser.close` on its debugging pipe; there is
+  no TCP debugging port), wait up to 5 s, then stop it, and only then sync the disks and power off. The vault is not unmounted or
+  locked: its data is synced like the rest.
+- **Age:** 30 days after the snapshot date, `ais browser status` and Ctrl+B say `browser N days old: security
+  updates pending`, and Chromium opens a warning page first.
+- **Updating:** `boot/build-browser.sh --relock-m2 YYYY-MM-DD` writes a new lock from that day's archive, then
+  `--m2` builds the bundle, then a new image with `--browser` is written with `write-stick.sh --keep-vault`.
+  The profile stays in the vault.
+- Checked in QEMU only (software rendering), not on the Surface. Spec and measurements:
+  docs/superpowers/specs/2026-12-26-browser-design.md.
+
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
 
 Host tests: `tests/run.sh` (rustc; vault test needs mkfs.ext4). Design: docs/specs/.

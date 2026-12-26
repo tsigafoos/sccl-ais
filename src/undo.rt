@@ -140,7 +140,7 @@ fn original(path: &str) -> &str {
 /// True when `path` is one of the vault's secrets: provider keys, named secrets, Wi-Fi passwords, the
 /// configuration with the access-code seal (its .bak and temp files too), a key file in /tmp, or the
 /// undo store (it keeps old copies of whatever was overwritten, secrets too, and says what undo
-/// restores where). However the path is spelt: `.`, `..`, `//`, relative, or through symlinks. A
+/// restores where), and the browser's profile. However the path is spelt: `.`, `..`, `//`, relative, or through symlinks. A
 /// secret's temp file and what an undo kept beside it (NAME.kept, a file or a folder) are secret too,
 /// and so is any wifi.conf in the vault: its folder may have been moved.
 pub fn secret_path(path: &str) -> bool {
@@ -148,8 +148,18 @@ pub fn secret_path(path: &str) -> bool {
     let under = |d: &str| r == d || r.starts_with(&format!("{d}/"));
     r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || (r.starts_with("/vault/") && r.ends_with("/wifi.conf"))
         || r.starts_with("/vault/ais.conf") || r.starts_with("/tmp/.ais") || r.ends_with(".key")
-        || under(VAULT_DIR) || under(TMP_DIR) || r.starts_with(BOOT_MNT)
+        || under(VAULT_DIR) || under(TMP_DIR) || r.starts_with(BOOT_MNT) || under(BROWSER_PROFILE)
 }
+
+/// The first word after the command (`ls`, `cp`..) that names a secret, if any: no `ais act`, typed by
+/// Control or asked for by the model, may name one.
+pub fn secret_word<'a>(words: &[&'a str]) -> Option<&'a str> {
+    words.iter().skip(1).find(|w| secret_path(w)).copied()
+}
+
+/// The browser's profile (cookies, local storage, history): a cookie database is a login (browser
+/// spec section 5). /vault/downloads stays the Agent's to read: downloads are ordinary data.
+const BROWSER_PROFILE: &str = "/vault/browser";
 
 /// The stick's boot partition while the browser on it is checked (browser_io.rt: /run/ais/boot, and
 /// /run/ais/boot.check for other shells): it can hold a key file (ais-key.txt) waiting for import.
