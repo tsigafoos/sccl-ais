@@ -1087,6 +1087,8 @@ struct Station {
     ed: editor::Editor,
     agent: station::Scroll,
     agent_in: String,
+    /// Where the cursor is in agent_in, in characters.
+    agent_cur: usize,
     /// A question on the status bar and the answer typed so far.
     ask: Option<(Ask, String)>,
     /// A message on the status bar until the next key.
@@ -1171,6 +1173,7 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
         ed: editor::Editor::new(&text, 1, 1),
         agent: station::Scroll::new(),
         agent_in: String::new(),
+        agent_cur: 0,
         ask: None,
         msg,
         working: None,
@@ -1868,14 +1871,14 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
 
 /// A Scroll panel's lines: its newest lines wrapped to the panel's width, the `pinned` rows, then the
 /// input line (or a question asked there) at the bottom; and the cursor column.
-fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &str, working: Option<&str>, w: u16, h: u16) -> (Vec<String>, u16) {
+fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &str, cur: usize, working: Option<&str>, w: u16, h: u16) -> (Vec<String>, u16) {
     let above = (h as usize).saturating_sub(1).saturating_sub(pinned.len());
     let mut lines = sc.wrapped(w as usize, above);
     while lines.len() < above { lines.insert(0, String::new()); }
     lines.extend(pinned.iter().cloned());
     let (line, col) = match working {
         Some(wk) => (station::input_line("", wk, w).0, 0),
-        None => station::input_line(prompt, input, w),
+        None => station::input_at(prompt, input, cur, w),
     };
     lines.push(line);
     (lines, col)
@@ -1900,8 +1903,8 @@ fn station_draw(st: &mut Station, m: &Mice) {
         let (title, lines, (cx, cy)) = match slot {
             station::Slot::Agent => {
                 let (l, c) = match &st.asking {
-                    Some((station::Slot::Agent, q, a, head)) => scroll_lines(&st.agent, &station::hang(head, w as usize, HANG), q, a, None, w, h),
-                    _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.working.as_deref(), w, h),
+                    Some((station::Slot::Agent, q, a, head)) => scroll_lines(&st.agent, &station::hang(head, w as usize, HANG), q, a, a.chars().count(), None, w, h),
+                    _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.agent_cur, st.working.as_deref(), w, h),
                 };
                 ("Agent".to_string(), l, (c.saturating_add(1), h))
             }
@@ -1917,7 +1920,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
             station::Slot::Inst(i) => match st.insts.get(i as usize) {
                 Some(x) => {
                     let (l, c) = match &st.asking {
-                        Some((s, q, a, head)) if *s == slot => scroll_lines(&x.out, &station::hang(head, w as usize, HANG), q, a, None, w, h),
+                        Some((s, q, a, head)) if *s == slot => scroll_lines(&x.out, &station::hang(head, w as usize, HANG), q, a, a.chars().count(), None, w, h),
                         _ => (station::picked(&x.out, x.sel, w as usize, h as usize), 0),
                     };
                     (inst_title(x), l, (c.saturating_add(1), h))
@@ -2088,6 +2091,11 @@ fn nano_save(sh: &mut Shell, st: &mut Station) -> String {
     edit_save(sh, &real, &mut st.ed)
 }
 
+/// The byte offset of character `n` of `s` (its end past the last).
+fn byte_at(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map(|(b, _)| b).unwrap_or(s.len())
+}
+
 /// A key for the focused panel.
 fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
     if matches!(k, editor::Key::Paste) {
@@ -2106,9 +2114,26 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             },
         },
         station::Slot::Agent => match k {
-            editor::Key::Char(c) => { if st.agent_in.len() < INPUT_MAX { st.agent_in.push(c); } }
-            editor::Key::Backspace => { st.agent_in.pop(); }
+            editor::Key::Char(c) => if st.agent_in.len() < INPUT_MAX {
+                let b = byte_at(&st.agent_in, st.agent_cur);
+                st.agent_in.insert(b, c);
+                st.agent_cur = st.agent_cur.saturating_add(1);
+            },
+            editor::Key::Backspace => if st.agent_cur > 0 {
+                st.agent_cur -= 1;
+                let b = byte_at(&st.agent_in, st.agent_cur);
+                st.agent_in.remove(b);
+            },
+            editor::Key::Delete => if st.agent_cur < st.agent_in.chars().count() {
+                let b = byte_at(&st.agent_in, st.agent_cur);
+                st.agent_in.remove(b);
+            },
+            editor::Key::Left => st.agent_cur = st.agent_cur.saturating_sub(1),
+            editor::Key::Right => st.agent_cur = st.agent_cur.saturating_add(1).min(st.agent_in.chars().count()),
+            editor::Key::Home => st.agent_cur = 0,
+            editor::Key::End => st.agent_cur = st.agent_in.chars().count(),
             editor::Key::Enter => {
+                st.agent_cur = 0;
                 let line = std::mem::take(&mut st.agent_in);
                 agent_send(sh, st, m, line.trim());
             }
