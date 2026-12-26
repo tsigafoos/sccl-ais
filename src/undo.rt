@@ -148,8 +148,12 @@ pub fn secret_path(path: &str) -> bool {
     let under = |d: &str| r == d || r.starts_with(&format!("{d}/"));
     r.starts_with("/vault/intel") || r.starts_with("/vault/secrets") || (r.starts_with("/vault/") && r.ends_with("/wifi.conf"))
         || r.starts_with("/vault/ais.conf") || r.starts_with("/tmp/.ais") || r.ends_with(".key")
-        || under(VAULT_DIR) || under(TMP_DIR)
+        || under(VAULT_DIR) || under(TMP_DIR) || r.starts_with(BOOT_MNT)
 }
+
+/// The stick's boot partition while the browser on it is checked (browser_io.rt: /run/ais/boot, and
+/// /run/ais/boot.check for other shells): it can hold a key file (ais-key.txt) waiting for import.
+const BOOT_MNT: &str = "/run/ais/boot";
 
 /// True when `path` is the Controller's alone, out of the Agent's reach though Control may read and
 /// edit it: a secret, aisui's theme file (a theme could hide what Control must see), or a saved station

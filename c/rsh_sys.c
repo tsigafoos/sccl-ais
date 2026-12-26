@@ -418,11 +418,12 @@ int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *targe
 #define SYS_umount2 166
 #define BLKRRPART 0x125F
 
-// Unmounts `target`. Gives 0, or -errno.
-int32_t rsh_umount(const uint8_t *target, size_t target_len) {
+// Unmounts `target`; with `detach`, lazily (MNT_DETACH: gone from the tree now, the filesystem stays
+// while something, such as a loop device, still uses it). Gives 0, or -errno.
+int32_t rsh_umount(const uint8_t *target, size_t target_len, uint32_t detach) {
     char t[PATH_MAX_LEN];
     if (!to_path(t, target, target_len)) return -22;
-    return (int32_t)sc2(SYS_umount2, t, 0);
+    return (int32_t)sc2(SYS_umount2, t, detach ? 2 /* MNT_DETACH */ : 0);
 }
 
 #define SYS_renameat2 316

@@ -27,13 +27,24 @@ browser=
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --keep-vault) keep=${2:?--keep-vault needs an image}; shift 2 ;;
-    --browser) browser=${2:?--browser needs a squashfs}; shift 2; [[ -f $browser ]] || { echo "no file $browser" >&2; exit 1; } ;;
+    --browser) browser=${2:?--browser needs a squashfs}; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 1 ;;
   esac
 done
 kernel=${1:?usage: make-usb-image.sh KERNEL INITRAMFS [OUT]}
 initrd=${2:?usage: make-usb-image.sh KERNEL INITRAMFS [OUT]}
 out=${3:-out/rsh-usb.img}
+# --browser: the file must be the one the initramfs's lock names (PID 1 looks for NAME.sqfs and
+# checks its size and sha256 against the lock).
+if [[ -n $browser ]]; then
+  [[ -f $browser ]] || { echo "no file $browser" >&2; exit 1; }
+  lock=$(gzip -dc "$initrd" | cpio -i --quiet --to-stdout etc/ais/browser.lock 2>/dev/null || true)
+  name=$(sed -n 's/^name=//p' <<<"$lock")
+  size=$(sed -n 's/^size=//p' <<<"$lock")
+  [[ -n $name ]] || { echo "--browser: $initrd has no browser lock (build-initramfs.sh --browser-lock)" >&2; exit 1; }
+  [[ $(basename "$browser") == "$name.sqfs" ]] || { echo "--browser: $(basename "$browser") is not $name.sqfs, the name in $initrd's browser lock" >&2; exit 1; }
+  [[ $(stat -c %s "$browser") == "$size" ]] || { echo "--browser: $browser is $(stat -c %s "$browser") bytes; the lock says $size" >&2; exit 1; }
+fi
 # The last console= is /dev/console, where rsh talks: the screen. ttyS0 also gets
 # kernel messages, which helps in QEMU and on machines with a serial port.
 # fbcon=font:TER16x32: the big Terminus font, built into Ubuntu kernels (CONFIG_FONT_TER16x32).

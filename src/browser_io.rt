@@ -27,9 +27,12 @@ pub const LOG: &str = "/run/ais/browser.log";
 const LOG_MAX: u64 = 1 << 20;
 const CGROUP: &str = "/sys/fs/cgroup";
 const USB_MNT: &str = "/run/ais-usb";
-/// The AIS stick's boot (RSH) partition, mounted read-only when it carries the browser
-/// (make-usb-image.sh --browser).
+/// The AIS stick's boot (RSH) partition, mounted read-only only while PID 1 checks or loop-mounts the
+/// browser on it (make-usb-image.sh --browser), then detached: it may hold a key file. undo.rt keeps it
+/// from the Agent (secret_path) for the moments it is there.
 const BOOT_MNT: &str = "/run/ais/boot";
+/// Where other shells look at it, for `ais browser`.
+const BOOT_CHECK: &str = "/run/ais/boot.check";
 /// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
 const WEB: u32 = 1100;
 const RENDER: u32 = 1101;
@@ -84,14 +87,14 @@ fn boot_part() -> Option<String> {
 
 /// The boot partition's copy of the squashfs, mounting the partition if needed. Gives its path if it
 /// is there with the lock's size; the sha256 is checked at the first start (`source`).
-fn boot_copy(l: &browser::Lock) -> Result<String, String> {
-    let path = format!("{BOOT_MNT}/{}.sqfs", l.name);
+fn boot_copy(l: &browser::Lock, at: &str) -> Result<String, String> {
+    let path = format!("{at}/{}.sqfs", l.name);
     // Mounted already if not empty (the partition always holds EFI/).
-    let mounted = fs::read_dir(BOOT_MNT).map(|mut d| d.next().is_some()).unwrap_or(false);
+    let mounted = fs::read_dir(at).map(|mut d| d.next().is_some()).unwrap_or(false);
     if !mounted {
         let dev = boot_part().ok_or("no AIS stick found")?;
-        fs::create_dir_all(BOOT_MNT).map_err(|e| format!("{BOOT_MNT}: {e}"))?;
-        let r = sys::mount_ro(&dev, BOOT_MNT, "vfat", true);
+        fs::create_dir_all(at).map_err(|e| format!("{at}: {e}"))?;
+        let r = sys::mount_ro(&dev, at, "vfat", true);
         if r != 0 { return Err(format!("could not mount the boot partition {dev} (error {r})")); }
     }
     let size = fs::metadata(&path).map_err(|_| format!("the boot partition has no {}.sqfs", l.name))?.len();
@@ -105,13 +108,13 @@ fn boot_copy(l: &browser::Lock) -> Result<String, String> {
 /// per boot), else the vault's (hashed when `ais browser install` copied it).
 fn source(st: &mut State, l: &browser::Lock) -> Result<String, String> {
     if st.boot.is_none() {
-        st.boot = Some(boot_copy(l).and_then(|p| {
+        st.boot = Some(boot_copy(l, BOOT_MNT).and_then(|p| {
             let sum = copy_hash(&p, None)?;
             if sum == l.sha256 { Ok(()) } else { Err(format!("{p}: sha256 {sum} is not the lock's {}", l.sha256)) }
         }));
     }
     match &st.boot {
-        Some(Ok(())) => return Ok(format!("{BOOT_MNT}/{}.sqfs", l.name)),
+        Some(Ok(())) => return boot_copy(l, BOOT_MNT), // mounted again if it was detached
         Some(Err(e)) if fs::metadata(l.file()).is_err() => {
             return Err(format!("{e}; and no copy in the vault. {}", browser::status_text(Some(l), false, false, true, &st.sup)));
         }
@@ -123,7 +126,11 @@ fn source(st: &mut State, l: &browser::Lock) -> Result<String, String> {
 /// `ais browser` / `status` in PID 1.
 pub fn status(st: &State) -> String {
     let l = lock().ok();
-    let installed = l.as_ref().map(|l| fs::metadata(l.file()).is_ok() || boot_copy(l).is_ok()).unwrap_or(false);
+    let installed = l.as_ref().map(|l| {
+        let boot = boot_copy(l, BOOT_MNT).is_ok();
+        let _ = sys::umount_detach(BOOT_MNT);
+        boot || fs::metadata(l.file()).is_ok()
+    }).unwrap_or(false);
     browser::status_text(l.as_ref(), installed, running(), kms(), &st.sup)
 }
 
@@ -133,7 +140,12 @@ pub fn status_elsewhere() -> String {
         return s.trim_end().to_string();
     }
     let l = lock().ok();
-    let installed = l.as_ref().map(|l| fs::metadata(l.file()).is_ok() || fs::metadata(format!("{BOOT_MNT}/{}.sqfs", l.name)).is_ok()).unwrap_or(false);
+    let installed = l.as_ref().map(|l| {
+        // Not PID 1's mount point: detaching it here must not pull it from under a start.
+        let boot = boot_copy(l, BOOT_CHECK).is_ok();
+        let _ = sys::umount_detach(BOOT_CHECK);
+        boot || fs::metadata(l.file()).is_ok()
+    }).unwrap_or(false);
     browser::status_text(l.as_ref(), installed, false, kms(), &browser::Sup::new())
 }
 
@@ -244,8 +256,10 @@ fn udev_entries() -> Result<(), String> {
 /// current level. seatd binds a client to the virtual terminal in front when it connects, so tty3 must
 /// be in front first.
 fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
-    let src = source(st, l)?;
-    prepare(&src)?;
+    let r = source(st, l).and_then(|src| prepare(&src));
+    // The loop device keeps the squashfs (and its FAT) alive; the boot partition leaves the tree.
+    let _ = sys::umount_detach(BOOT_MNT);
+    r?;
     if sys::vt_activate(TTY) != 0 || !wait_for(3000, || sys::vt_active() == TTY as i32) {
         return Err("tty3 did not come to the front".to_string());
     }

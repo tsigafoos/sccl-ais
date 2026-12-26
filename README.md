@@ -995,8 +995,10 @@ Demo files are in `/samples` on the image. Spec: docs/specs/2026-12-20-ais-inspe
 `make-usb-image.sh` adds the vault partition; `--keep-vault OLD.img` keeps an existing one.
 The boot (RSH) partition is 1 GiB (`RSH_SECTORS=2097152`). `--browser out/browser-m1.sqfs` puts the
 browser's squashfs in its top folder; PID 1 mounts the partition read-only, checks the file against the
-sha256 lock in the initramfs once per boot, and uses it with no install step. `ais browser install` copies
-a newer one into the vault for updates. `write-stick.sh --keep-vault` refuses a stick whose RSH partition
+sha256 lock in the initramfs once per boot, and uses it with no install step. A new browser bundle comes
+with a new image (written with `write-stick.sh --keep-vault`), because the lock in the initramfs names the
+one bundle the image accepts. `ais browser install` copies that same bundle into the vault: a fallback for
+a missing or damaged boot copy, not a way to install a newer one. `write-stick.sh --keep-vault` refuses a stick whose RSH partition
 is a different size: sticks written before the 1 GiB change (67 MiB) need one full write, which erases the
 vault.
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.

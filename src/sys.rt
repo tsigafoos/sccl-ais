@@ -28,7 +28,7 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_raw(on: u32) -> i32;
     #[unconfined]
-    safe fn rsh_umount(target: &[u8]) -> i32;
+    safe fn rsh_umount(target: &[u8], detach: u32) -> i32;
     #[unconfined]
     safe fn rsh_rename_new(from: &[u8], to: &[u8]) -> i32;
     #[unconfined]
@@ -236,7 +236,13 @@ pub fn raw_flushed() -> bool {
 
 /// Unmounts `target`. Gives 0, or -errno.
 pub fn umount(target: &str) -> i32 {
-    rsh_umount(target.as_bytes())
+    rsh_umount(target.as_bytes(), 0)
+}
+
+/// Unmounts `target` lazily: it leaves the tree now; the filesystem lives on while a loop device (or
+/// an open file) still uses it. Gives 0, or -errno.
+pub fn umount_detach(target: &str) -> i32 {
+    rsh_umount(target.as_bytes(), 1)
 }
 
 /// Renames `from` to `to` only if nothing is at `to`. Gives 0, or -errno (-17: something is).

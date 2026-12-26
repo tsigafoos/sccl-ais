@@ -21,7 +21,7 @@ Items marked **UNVERIFIED** were not checked against a running system or upstrea
 | Milestones | 1 graphics stack and handoff key; 2 Chromium and vault profile; 3 audio and video; 4 Agent browser tool and policy. |
 | D1 Handoff key | Ctrl+Alt+F3 to the browser, Ctrl+Alt+F1 back, plus Ctrl+B in `aisui`. Revisit after device use. |
 | D2 Chromium sandbox | `CONFIG_USER_NS=y` (in M2, with Chromium). No setuid helper. |
-| D3 Squashfs location | **Revised 2026-12-27 (one stick):** on the RSH boot partition, now 1 GiB, checked against the sha256 lock in the initramfs before use; a copy in the vault (`/vault/apps`, `ais browser install`) for updates. |
+| D3 Squashfs location | **Revised 2026-12-27 (one stick):** on the RSH boot partition, now 1 GiB, checked against the sha256 lock in the initramfs before use; a copy in the vault (`/vault/apps`, `ais browser install`) as a fallback; new bundles come with a new image. |
 | D4 Integrity | sha256 once, at install. dm-verity later, with the signed manifest. |
 | D5 Saved passwords | Off. |
 | D6 Extensions | All blocked. |
@@ -275,7 +275,8 @@ Tim's brief said 300–400 MB. That is the right order for Chromium alone; the f
 **As decided now (one stick):**
 - The RSH partition is 1 GiB (`RSH_SECTORS=2097152`). `make-usb-image.sh --browser SQFS` puts the squashfs in its top folder, so one stick boots straight into a working browser with no install step.
 - PID 1 looks there first: it mounts the RSH partition at `/run/ais/boot` read-only (only that mount is read-only; the FAT itself stays writable, so `link.rt`'s key-file import can still mount it read-write at the same time) and checks the file's size and sha256 against `/etc/ais/browser.lock` in the initramfs at the first start of each boot. Then it loop-mounts it. If the boot copy is missing or does not match, the vault copy is used, as before.
-- `ais browser install` stays: it copies a newer squashfs into `/vault/apps` for updates between stick writes.
+- `ais browser install` stays, as a fallback: it copies the bundle the lock names into `/vault/apps`, for a missing or damaged boot copy. A newer bundle needs a new lock, so it comes with a new image (`write-stick.sh --keep-vault`).
+- PID 1 detaches the boot mount right after the loop mount (the loop device keeps the file alive), so a key file waiting there is not left in the tree; `undo::secret_path` covers `/run/ais/boot*` for the moments it is mounted.
 - Cost: sticks written before this change have a 67 MiB RSH partition, so the first 1 GiB image is a full write and wipes the vault. `write-stick.sh --keep-vault` refuses with a message saying so. After that, `--keep-vault` works again: the size is pinned at 1 GiB.
 - The previous text below is kept for the reasoning.
 
@@ -469,7 +470,7 @@ Tim approved every recommendation below. They are binding; the table at the top 
 
 - **D1 Handoff key.** Is Ctrl+Alt+F3 to the browser and Ctrl+Alt+F1 back (plus Ctrl+B in `aisui`) enough? A single key that toggles in both directions needs a cage patch or an evdev hotkey watcher in PID 1. *Recommend: yes, F1/F3 plus Ctrl+B for M1. Revisit after device use.* **Decided: yes.**
 - **D2 Chromium sandbox.** Turn on `CONFIG_USER_NS` for Chromium's namespace sandbox, or use the setuid `chrome-sandbox` helper with user namespaces off? *Recommend: `USER_NS=y`. It is Chromium's main path, and the jail is already in place. Setuid helpers are their own risk.* **Decided: `USER_NS=y`.**
-- **D3 Where the squashfs lives.** As a file in the vault (`/vault/apps`, no layout change, existing sticks keep their vault), or a new `AIS-APPS` partition (needs a fresh stick and the wizard again)? *Recommend: a file in the vault.* **Decided: a file in the vault.** **Revised 2026-12-27:** on the 1 GiB RSH partition, sha256-checked against the lock before use; the vault copy for updates (section 8).
+- **D3 Where the squashfs lives.** As a file in the vault (`/vault/apps`, no layout change, existing sticks keep their vault), or a new `AIS-APPS` partition (needs a fresh stick and the wizard again)? *Recommend: a file in the vault.* **Decided: a file in the vault.** **Revised 2026-12-27:** on the 1 GiB RSH partition, sha256-checked against the lock before use; the vault copy as a fallback (section 8).
 - **D4 Block-level integrity.** Check the squashfs with dm-verity on every read, or sha256 once at install? *Recommend: sha256 at install for M2. Add dm-verity with the signed manifest (D9).* **Decided: sha256 at install.**
 - **D5 Saved passwords.** May Chromium's password manager save passwords in the profile? *Recommend: off. Logins stay via cookies, and passwords stay in Tim's own manager.* **Decided: off.**
 - **D6 Extensions.** Block all extensions? *Recommend: block all for now. Allow a named list later if one is needed (for example a password manager's extension).* **Decided: block all.**
