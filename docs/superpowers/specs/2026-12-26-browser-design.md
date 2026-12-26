@@ -90,17 +90,17 @@ Facts read from `origin/main` (35baa97) and from `out/kernel/config-ais-6.18.69`
 
 - **tty1:** `aisui` (unchanged: fbdev on `/dev/fb0`, `KD_GRAPHICS` and `VT_PROCESS`).
 - **tty2:** PID 1's rescue console (unchanged).
-- **tty3:** the browser. `seatd` opens tty3, puts it in graphics mode, and hands DRM and input fds to `cage`. On a switch away, seatd revokes the input fds and wlroots drops DRM master. **UNVERIFIED:** seatd's exact VT handling with no logind and no udev.
+- **tty3:** the browser. `seatd` opens tty3, puts it in graphics mode, and hands DRM and input fds to `cage`. On a switch away, seatd revokes the input fds and wlroots drops DRM master. **Checked in M1 (seatd 0.9.3 source and QEMU):** the socket path is fixed at build time (`/run/seatd.sock`; `SEATD_SOCK` only tells libseat where to look). seatd binds a client to the VT that is active when the client connects, so PID 1 must activate tty3 before it starts cage. With no udev, wlroots still finds `card0`, but libinput needs udev database entries: PID 1 writes `/run/udev/data/c13:N` for each event device (`E:ID_INPUT=1` and the KEY/KEYBOARD/MOUSE/... tags from evdev capability bits). Keyboard and mouse worked in QEMU. Hotplugged input is not seen until cage restarts.
 - **The key:**
   - From `aisui`: Ctrl+Alt+F3 goes to the browser (the kernel switches; tty1 is `VT_PROCESS`, and `aisui` releases as today). Also a new `aisui` key, Ctrl+B, and the command `ais browser show`. These send a new request, `Req::BrowserShow`, to PID 1. PID 1 starts the browser if it is not running, then calls `VT_ACTIVATE 3`.
-  - From the browser: Ctrl+Alt+F1 goes back to `aisui`, and Ctrl+Alt+F2 to the rescue console. The kernel does not see these keys while cage runs. wlroots receives them as `XF86Switch_VT_n` and asks seatd to switch. **UNVERIFIED:** that cage handles `XF86Switch_VT_n`; check in cage's `seat.c` before M1 starts.
+  - From the browser: Ctrl+Alt+F1 goes back to `aisui`, and Ctrl+Alt+F2 to the rescue console. The kernel does not see these keys while cage runs. wlroots receives them as `XF86Switch_VT_n` and asks seatd to switch. **Checked in M1:** cage 0.3.1 handles `XF86Switch_VT_n` only when started with `-s` (`seat.c`); PID 1 passes `-s`. In QEMU, Ctrl+Alt+F1 and Ctrl+Alt+F2 from cage switched VTs.
   - A single key that toggles in both directions needs either a small cage patch or a hotkey watcher in PID 1 that reads evdev. See decision D1.
 - **No uinput.** Nothing in this design injects keys at the kernel level. The Agent's input goes only through CDP into Chromium. A uinput device could type into `aisui`'s approval overlay.
-- **Biggest M1 risk: fbdev after KMS.** `aisui` draws through i915's fbdev emulation. When cage has used KMS on the same card and the VT switches back to tty1, the screen may still show cage's last frame. The fbdev helper restores its mode reliably for text consoles, but `aisui`'s tty1 is `KD_GRAPHICS`. **UNVERIFIED.** Plan:
+- **Biggest M1 risk: fbdev after KMS.** `aisui` draws through i915's fbdev emulation. When cage has used KMS on the same card and the VT switches back to tty1, the screen may still show cage's last frame. The fbdev helper restores its mode reliably for text consoles, but `aisui`'s tty1 is `KD_GRAPHICS`. **Checked in M1 on QEMU only** (bochs `-vga std` and virtio-gpu): with step 1 below, `aisui` came back fully redrawn in 20 of 20 swaps each way (Ctrl+B or Ctrl+Alt+F3 to the browser, Ctrl+Alt+F1 back), screendumps compared. i915 on the Surface is still to be checked on the device. Plan:
   1. On VT acquire (SIGUSR2), `aisui` calls `FBIOPAN_DISPLAY` (or re-puts the var screeninfo), then damages the whole screen and redraws.
   2. If that does not restore the picture on i915 and virtio-gpu, M1 moves `aisui` to KMS dumb buffers (a bigger change; it would get its own spec).
 - **GPU stack:** cage uses the wlroots DRM backend. Its renderer is GLES2 on mesa (`iris` on the Surface's Ice Lake GPU). Chromium uses EGL/ANGLE on the same mesa, with the render node `/dev/dri/renderD128`.
-- **Firmware in the initramfs** (built-in i915 probes before any mount): `i915/icl_dmc_ver1_09.bin`. GuC and HuC are not needed for display or decode. **UNVERIFIED:** the exact DMC file name the 6.18 driver requests; read it from the boot log on the device.
+- **Firmware in the initramfs** (built-in i915 probes before any mount): `i915/icl_dmc_ver1_09.bin`. GuC and HuC are not needed for display or decode. **Checked in M1 from source:** 6.18's `intel_dmc.c` requests `i915/icl_dmc_ver1_09.bin` for Ice Lake (`DMC_LEGACY_PATH(icl, 1, 09)`). `build-initramfs.sh` now keeps a firmware file's subfolder. Still to confirm in the device's boot log.
 
 ### Fallback when the GPU fails
 
@@ -127,7 +127,7 @@ The crash rule follows the TUI spec: after 3 browser crashes within a minute, PI
    - `/tmp` = tmpfs, 64 MiB. `/dev/shm` = tmpfs, 512 MiB.
    - `/run/web` = tmpfs, owner 1100, mode 0700: `XDG_RUNTIME_DIR`, the Wayland socket and `seatd.sock`. It is shared by seatd, cage and Chromium, and by nothing else.
    - `/dev`: only `null`, `zero`, `full`, `random`, `urandom`, `tty3` (seatd only), `dri/`, `snd/`, `input/` (seatd only).
-   - `/proc`: a new procfs for the new PID namespace. `/sys`: read-only, only what mesa and ALSA need (`/sys/dev/char`, `/sys/devices/pci*`). **UNVERIFIED:** the exact sysfs set; found in M1/M3 by running with `strace -f -e trace=file` in QEMU.
+   - `/proc`: a new procfs for the new PID namespace. `/sys`: read-only, only what mesa and ALSA need (`/sys/dev/char`, `/sys/devices/pci*`). **Not done in M1:** M1 binds the whole of `/sys` read-only. The subset is still to be found (M2/M3, `strace -f -e trace=file`).
    - `/etc/resolv.conf`: a read-only bind of a directory PID 1 owns (`/run/ais/net/`), because DHCP rewrites the file by rename and a bind of the file would go stale.
    - Not in the jail: `/vault` (except the two binds), `/tmp/.ais-key`, `/run/ais/browser.sock`, `/etc/ais`, the initramfs.
 3. Cgroup: the process joins `/sys/fs/cgroup/browser` (cgroup v2; PID 1 mounts it at boot). Memory and PID limits are in section 8.
@@ -325,7 +325,7 @@ New **browser profile** (Surface Pro 7, about 3.5 GiB usable, from Tim's figure;
 
 | Milestone | Options |
 |---|---|
-| M1 | `MEMCG`, `SECURITY_YAMA`, `SQUASHFS`, `SQUASHFS_ZSTD`, `SQUASHFS_FILE_DIRECT`, `SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU`. Initramfs firmware `i915/icl_dmc_ver1_09.bin` (**UNVERIFIED** name). |
+| M1 | `MEMCG`, `SECURITY_YAMA`, `SQUASHFS`, `SQUASHFS_ZSTD`, `SQUASHFS_FILE_DIRECT`, `SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU`. Initramfs firmware `i915/icl_dmc_ver1_09.bin` (name checked in 6.18 source). |
 | M2 | `USER_NS` (decision D2). `DM_VERITY` only if D4 = yes. |
 | M3 | `SND_SOC`, `SND_SOC_SOF_TOPLEVEL`, `SND_SOC_SOF_PCI`, `SND_SOC_SOF_INTEL_TOPLEVEL`, `SND_SOC_SOF_ICELAKE`, `SND_SOC_SOF_HDA_LINK`, `SND_SOC_SOF_HDA_AUDIO_CODEC`, `SND_SOC_INTEL_SKL_HDA_DSP_GENERIC_MACH`, `SND_HDA_CODEC_HDMI`, `SND_HDA_GENERIC` (QEMU `hda-duplex`), and the Surface's analog codec driver (**UNVERIFIED** which: read `/proc/asound/card*/codec#*` on the device; Realtek is likely). Initramfs firmware `intel/sof/sof-icl.ri` and the topology the driver asks for (likely `intel/sof-tplg/sof-hda-generic-2ch.tplg` or `-4ch`). **UNVERIFIED:** names and whether 6.18 loads them from `intel/sof-ipc4/…` instead. |
 
@@ -469,3 +469,12 @@ Tim approved every recommendation below. They are binding; the table at the top 
 - **D11 Network reach.** Should the browser be able to reach the LAN and the tailnet? *Recommend: accept for now (out of scope). Revisit with a separate network namespace if Tailscale services matter.* **Decided: allowed for now.**
 - **D12 Agent navigation.** Every `open` and `click` asks Control, even under `discretion`. Is that acceptable, or should Control be able to grant an origin for a time? *Recommend: ship strict in M4. Design grants only after real use shows the cost.* **Decided: every navigation and click asks.**
 - **D13 Download hosting.** Where does `ais browser install URL` fetch from (a GitHub release on `tsigafoos/sccl-ais`, which may be private, or a second USB stick only)? *Recommend: second USB stick only for M2, with no hosting and no streaming download code. Add a URL with D9.* **Decided: USB stick only.**
+
+## M1 results (2026-12-26, QEMU only)
+
+- Kernel: the M1 options build. The symbol is `SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU` (the old name is hidden).
+- Renderer: on bochs (`-vga std`) and on virtio-gpu without virgl, mesa has no DRI driver for the card. GLES2 fails ("DRI2: failed to load driver"), cage exits, and PID 1 falls back to pixman as designed. The fallback took two quick crashes, so the first Ctrl+B shows the browser a few seconds late. Not seen on real GLES2 hardware yet.
+- Install: `ais browser install` found `browser-m1.sqfs` on a hot-plugged partitioned stick, checked size and sha256, and copied it to `/vault/apps`. A stick formatted whole (no partition table) is now also searched (code change only, not run in QEMU).
+- Low memory: at `-m 512M` the image boots to the login page. Unlocking a vault sealed at 2 GiB failed there, which looks like LUKS2's Argon2 memory cost and not the browser. Not looked into.
+- Not checked: the Surface (i915, iris GLES2, the DMC load, touch and pen input), audio, Chromium (M2).
+

@@ -106,6 +106,7 @@ pub fn show(st: &mut State) -> Result<String, String> {
     }
     st.sup.show();
     if !running() {
+        let _ = fs::write(LOG, ""); // restarts after a crash append, so the log shows why
         start(st, &l)?;
     } else if sys::vt_activate(TTY) != 0 {
         return Err("could not switch to tty3".to_string());
@@ -194,7 +195,6 @@ fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
         return Err(browser::status_text(Some(l), false, false, true, &st.sup));
     }
     prepare(l)?;
-    let _ = fs::write(LOG, "");
     if sys::vt_activate(TTY) != 0 || !wait_for(3000, || sys::vt_active() == TTY as i32) {
         return Err("tty3 did not come to the front".to_string());
     }
@@ -216,7 +216,8 @@ fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
         "LANG=C.UTF-8".to_string(),
     ];
     // -s: cage passes Ctrl+Alt+Fn (XF86Switch_VT_n) to seatd, so Ctrl+Alt+F1 and F2 leave the browser.
-    let argv = ["/usr/bin/cage", "-s", "--", "/usr/bin/foot", "--hold", "/usr/share/ais/m1-client"];
+    // The font by name: without fontconfig's cache "monospace" can pick a font that is not.
+    let argv = ["/usr/bin/cage", "-s", "--", "/usr/bin/foot", "--font=DejaVu Sans Mono:size=12", "--hold", "/usr/share/ais/m1-client"];
     let pid = sys::jail_spawn(&argv, &env, WEB, false, LOG, CAGE);
     if pid <= 0 { return Err(format!("could not start cage (error {pid})")); }
     Ok(())
@@ -279,17 +280,30 @@ pub fn install(file: Option<&str>) -> Result<String, String> {
     Err(format!("no USB stick with {want} in its top folder (FAT or ext4); or give its path: ais browser install FILE"))
 }
 
-/// Partitions of removable disks other than the AIS stick itself.
+/// Partitions of removable disks other than the AIS stick itself, and removable disks with no
+/// partition table (a stick formatted whole).
 fn usb_partitions() -> Vec<String> {
     let own = match vault::find() {
         vault::Found::Plain(d) | vault::Found::Sealed(d) => link::disk_prefix(&d).to_string(),
         vault::Found::Missing => String::new(),
     };
-    vault::partitions().into_iter().filter(|p| {
+    let removable = |disk: &str| fs::read_to_string(format!("/sys/class/block/{disk}/removable")).map(|s| s.trim() == "1").unwrap_or(false);
+    let parts = vault::partitions();
+    let mut out: Vec<String> = parts.iter().filter(|p| {
         let disk = link::disk_prefix(p).trim_start_matches("/dev/").trim_end_matches('p').to_string();
-        let removable = fs::read_to_string(format!("/sys/class/block/{disk}/removable")).map(|s| s.trim() == "1").unwrap_or(false);
-        removable && (own.is_empty() || !p.starts_with(&own))
-    }).collect()
+        removable(&disk) && (own.is_empty() || !p.starts_with(&own))
+    }).cloned().collect();
+    if let Ok(d) = fs::read_dir("/sys/class/block") {
+        for e in d.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let dev = format!("/dev/{n}");
+            let whole = fs::metadata(format!("/sys/class/block/{n}/partition")).is_err();
+            if whole && removable(&n) && !parts.iter().any(|p| p.starts_with(&dev)) && (own.is_empty() || !dev.starts_with(&own)) {
+                out.push(dev);
+            }
+        }
+    }
+    out
 }
 
 fn install_from(l: &browser::Lock, src: &str) -> Result<String, String> {

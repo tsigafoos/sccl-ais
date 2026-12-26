@@ -13,9 +13,8 @@ pub const MAX_SIZE: u64 = 1 << 32;
 
 /// Two failures this close (ms) at the full level: software rendering from then on.
 pub const FAIL_WINDOW_MS: u64 = 10_000;
-/// Three crashes this close (ms): no more restarts until `ais browser show`.
+/// Three crashes this close (ms): no more restarts until `ais browser show`. The third stops it.
 pub const CRASH_WINDOW_MS: u64 = 60_000;
-pub const CRASHES: usize = 3;
 
 /// The AIS lock (`/etc/ais/browser.lock` in the initramfs, from build-browser.sh): which squashfs this
 /// image accepts.
@@ -220,19 +219,28 @@ pub enum Next {
 
 /// PID 1's record of the browser's ends.
 #[derive(Clone, PartialEq, Debug)]
-#[derive(Drop)]
 pub struct Sup {
     pub level: Level,
-    /// The ends within the last CRASH_WINDOW_MS (ms, monotonic), oldest first.
-    pub ends: Vec<u64>,
+    /// The last two ends (ms, monotonic), the newest first.
+    pub ends: [Option<u64>; 2],
     /// After CRASHES crashes in CRASH_WINDOW_MS: not restarted until `ais browser show`.
     pub stopped: bool,
+}
+
+/// Whether an end at `t` is within the crash window before `now` (an end "after" now, from a clock
+/// that went back, is not).
+#[never_panics]
+fn recent(t: Option<u64>, now: u64) -> bool {
+    match t {
+        Some(t) => t <= now && now.saturating_sub(t) < CRASH_WINDOW_MS,
+        None => false,
+    }
 }
 
 impl Sup {
     #[never_panics]
     pub fn new() -> Sup {
-        Sup { level: Level::Full, ends: Vec::new(), stopped: false }
+        Sup { level: Level::Full, ends: [None, None], stopped: false }
     }
 
     /// The browser ended at `now` (ms): restart it (at `self.level`, which may have dropped to
@@ -242,33 +250,26 @@ impl Sup {
         if self.stopped {
             return Next::Stop;
         }
-        let mut kept: Vec<u64> = Vec::new();
-        let mut i = 0usize;
-        while i < self.ends.len() {
-            if let Some(t) = self.ends.get(i) {
-                if *t <= now && now.saturating_sub(*t) < CRASH_WINDOW_MS {
-                    kept.push(*t);
-                }
-            }
-            i = i.saturating_add(1);
-        }
-        kept.push(now);
-        self.ends = kept;
-        if self.level == Level::Full {
-            let n = self.ends.len();
-            if let Some(prev) = n.checked_sub(2).and_then(|k| self.ends.get(k)) {
-                if now.saturating_sub(*prev) <= FAIL_WINDOW_MS {
+        let [a, b] = self.ends;
+        if matches!(self.level, Level::Full) {
+            if let Some(t) = a {
+                if t <= now && now.saturating_sub(t) <= FAIL_WINDOW_MS {
                     // The next level gets a fresh count.
                     self.level = Level::Software;
-                    self.ends = Vec::new();
+                    self.ends = [None, None];
                     return Next::Restart;
                 }
             }
         }
-        if self.ends.len() >= CRASHES {
+        let ra = recent(a, now);
+        let rb = ra && recent(b, now);
+        if ra && rb {
+            // This is the third within the window (CRASHES).
             self.stopped = true;
+            self.ends = [None, None];
             return Next::Stop;
         }
+        self.ends = [Some(now), if ra { a } else { None }];
         Next::Restart
     }
 
@@ -276,7 +277,7 @@ impl Sup {
     #[never_panics]
     pub fn show(&mut self) {
         self.stopped = false;
-        self.ends = Vec::new();
+        self.ends = [None, None];
     }
 }
 

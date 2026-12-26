@@ -507,7 +507,7 @@ const SCHEMA: [(&str, &str, &str, &str); 34] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO] | ais browser [status|show|hide|install [FILE]]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/down/join/forget change the network (in a Terminal window, net up, net down and net tailscale up ask PID 1), net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("ui", "ui [off]", "none",
@@ -3665,6 +3665,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
             println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
             println!("screen:   ui [off]  (aisui on tty1: Agent, Nano, Terminal and instrument panels; Ctrl+Alt+F2 is this console)   ais theme [NAME]  (teal, amber, mono)");
+            println!("browser:  ais browser [status|show|hide|install [FILE]]  (tty3; Ctrl+B in aisui, Ctrl+Alt+F1 back)");
             println!("power:    reboot  poweroff  (PID 1; in a Terminal window they ask PID 1, as do ais net up, down and tailscale up)");
             println!("system:   uptime mem ps [-a] [--json] health [--json]   kill [-9] PID");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
