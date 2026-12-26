@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 41 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 43 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -63,7 +63,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 41 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 43 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -111,6 +111,8 @@ rsh:/# exit
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
 | `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows; Terminal windows' cells in colour | **Proven never to panic**: all 24 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf, theme and vt). |
 | `src/login.rt`: the login page: the access-code field, PID 1's messages to the drawing process, the picture | **Proven never to panic**: all 16 functions are `#[never_panics]`. Check it: `boot/prove.sh login` (it brings ui and what ui uses). |
+| `src/setup.rt`: first-boot setup's screens and fields and every answer's check, shared by the text wizard and aisui's setup pages | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh setup` (it brings provider). |
+| `src/setup_ui.rt`: aisui's setup pages: Guided and Form, keys, PID 1's messages to the drawing process (secrets as dots), the picture | **Proven never to panic**: all 32 functions are `#[never_panics]`. Check it: `boot/prove.sh setup_ui` (it brings setup, editor, ui and what ui uses). |
 | `src/req.rt`: what a Terminal window may ask PID 1 (reboot, power off, network up/down, Tailscale up) | **Proven never to panic**: all 9 functions are `#[never_panics]`. Check it: `boot/prove.sh req`. |
 | `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 50 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
@@ -153,7 +155,10 @@ BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
 src/sys.rt              the 68 C imports, as axioms
 src/login.rt            the login page: the code field, the messages, the picture (proven)
-src/login_io.rt         PID 1's side of the login page
+src/login_io.rt         PID 1's side of the login page; the drawing process it shares with setup
+src/setup.rt            first-boot setup's screens, fields and checks, shared by both wizards (proven)
+src/setup_ui.rt         aisui's setup pages: Guided and Form, the messages, the picture (proven)
+src/setup_io.rt         PID 1's side of aisui's setup pages
 src/req.rt              the closed set of requests a Terminal window sends PID 1 (proven)
 src/vt.rt               aisui's Terminal emulator (proven)
 src/files.rt            lock between shells, regular-file reads
@@ -680,6 +685,10 @@ for it to allow a console switch); it then puts tty1 back to text mode, so the s
 aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is killed if the middle is
 (`PR_SET_PDEATHSIG`), so PID 1 never starts a second aisui beside a running one.
 
+On first boot, before the station, setup is asked on aisui's pages: choose **Guided** (one screen at a time, the
+default on Enter) or **Form** (every question on one page); the theme comes first and recolours the page as it moves
+(see First-boot setup, below).
+
 | Key or command | Does |
 |---|---|
 | Ctrl+P | open a panel: type `agent`, `nano`, `terminal` or an instrument's name, then an arrow for the side it splits the active panel on (Enter = right, Esc cancels); `NAME left`, `right`, `up` or `down` skips the question |
@@ -817,8 +826,8 @@ With a sealed vault, a framebuffer, and PID 1's console on tty1, the access code
 teal theme (the theme setting is inside the locked vault): a large AIS, a box with one dot per character (as many as
 fit), and the clock in the corner, in UTC until the vault is open, or nothing while the clock is not set. A wrong code
 says so in the box; the third says `Clearance denied.` and powers off. After the code, the same page shows the vault,
-network, clock and Tailscale steps, each on its own line, until aisui draws over it. First-time setup, an unsealed vault,
-a serial console and `ais reset` keep the text prompt.
+network, clock and Tailscale steps, each on its own line, until aisui draws over it. An unsealed vault, a serial
+console and `ais reset` keep the text prompt. First-time setup has its own pages (below).
 
 - **Who does what:** PID 1 reads the keys, keeps the code and checks it with the same functions as the text prompt. A
   short-lived process (`aisui --login`) only draws: over a close-on-exec socket pair it is told how many characters are
@@ -837,10 +846,32 @@ a serial console and `ais reset` keep the text prompt.
   framebuffer; `ui off`; and Tailscale starting in the background (not signed in). **Not yet tested** on the Surface,
   on Wi-Fi, or with a signed-in Tailscale.
 
+## First-boot setup
+
+With a framebuffer and PID 1's console on tty1, first boot asks its questions on full-screen pages instead of the text
+wizard. The first page offers **Guided** (the default on Enter: the wizard's screens one at a time, Esc for Back and
+Enter for Next) or **Form** (every question on one page; Enter on Done checks them all and saves). Both have the same
+fields and refuse the same answers as the text wizard: the screens and checks are one table, `src/setup.rt`.
+
+- **Theme first:** the first question, in both and in the text wizard, is the theme (`teal`, `amber`, `mono`); the pages
+  take its colours as the selection moves. It is saved as `theme=NAME` in ais.conf, the key `ais theme NAME` sets.
+- **Keys:** Tab or Down next field, Shift+Tab or Up the one before, Left/Right change a choice or step through a
+  field's suggestions (Sphere, Agent, model; `?` lets the Agent choose), typing and Backspace edit, Enter the next field
+  (on the last: Next), Esc Back (from the first screen or the Form: the first page).
+- **Who does what:** as on the login page. PID 1 reads the keys and keeps every answer, the access code and the API
+  key included; `aisui --setup` only draws what it is sent over a close-on-exec socket pair, secrets as one dot per
+  character.
+- **Fallback:** if it cannot start, ends, or does not answer within 3 seconds, tty1 goes back to text and the text
+  wizard asks from the start. Nothing is sealed or written before every answer is in, so nothing is done twice.
+- **Tested** in QEMU (q35, OVMF, 1280x800) on fresh test images: Guided and Form each through to aisui, which came up
+  in the theme chosen (amber, mono); a refused answer; Esc back. **Not yet tested:** the fallback live (the drawing
+  process killed or not answering), Shift+Tab on a real keyboard, and the Surface.
+
 ## AIS (Agent in Shell)
 
 On boot, rsh looks for an ext4 partition labelled `AIS-VAULT` and mounts it at `/vault`.
-- No `/vault/ais.conf`: the 13-screen first-boot wizard runs, then writes `ais.conf`, `orders.md`,
+- No `/vault/ais.conf`: the 13-screen first-boot wizard runs (on aisui's setup pages when there is a framebuffer,
+  above), then writes `ais.conf`, `orders.md`,
   `armoury.conf` and `skills/`.
 - With `ais.conf`: asks for the access code (3 tries, then power off), greets the Controller. A sealed vault
   asks on the login page (above) when there is a framebuffer.
