@@ -1,8 +1,9 @@
-//! The browser's I/O (docs/superpowers/specs/2026-12-26-browser-design.md, milestone 1): PID 1 mounts
-//! the squashfs, makes the jail's /run, the `browser` cgroup and the udev entries, starts seatd and
-//! cage in the jail (c/rsh_sys.c rsh_jail_spawn) on tty3, and restarts or stops them by browser.rt's
-//! rules. Any root shell installs the squashfs from a USB stick. Not proven (I/O); the decisions are
-//! browser.rt's.
+//! The browser's I/O (docs/superpowers/specs/2026-12-26-browser-design.md, milestones 1 and 2): PID 1
+//! mounts the squashfs, makes the jail's /run, the `browser` cgroup (with its memory and process
+//! limits), the profile folders in the vault and the udev entries, starts seatd and cage running
+//! Chromium in the jail (c/rsh_sys.c rsh_jail_spawn) on tty3, restarts or stops them by browser.rt's
+//! rules, and closes Chromium before every power off. Any root shell installs the squashfs from a USB
+//! stick. Not proven (I/O); the decisions are browser.rt's.
 
 use crate::browser::{self, Level, Next};
 use crate::link;
@@ -19,20 +20,30 @@ pub const LOCK: &str = "/etc/ais/browser.lock";
 const MNT: &str = "/run/ais/browser";
 /// The jail's /run: seatd's socket, /run/web (XDG_RUNTIME_DIR) and the udev entries.
 const RUN: &str = "/run/ais/web";
-/// What PID 1 last knew, for `ais browser status` in other shells (and the Agent).
+/// What PID 1 last knew, for `ais browser status` in other shells (and the Agent). PID 1 writes it at
+/// its start and after each change.
 const STATUS: &str = "/run/ais/browser.status";
-/// seatd's and cage's output.
-pub const LOG: &str = "/run/ais/browser.log";
-/// The log is cut back to empty past this size (checked at each wake of PID 1).
+/// The log's own tmpfs: whatever seatd, cage and Chromium write, it cannot take more RAM than this.
+const LOG_DIR: &str = "/run/ais/log";
+const LOG_DIR_KIB: u64 = 2048;
+/// seatd's, cage's and Chromium's output.
+pub const LOG: &str = "/run/ais/log/browser.log";
+/// The log is cut back to empty past this size (checked at each wake of PID 1); LOG_DIR_KIB is the
+/// hard cap between wakes.
 const LOG_MAX: u64 = 1 << 20;
+/// The jail's /run tmpfs (seatd's socket, the Wayland socket, udev entries).
+const RUN_KIB: u64 = 16384;
 const CGROUP: &str = "/sys/fs/cgroup";
 const USB_MNT: &str = "/run/ais-usb";
 /// The AIS stick's boot (RSH) partition, mounted read-only only while PID 1 checks or loop-mounts the
 /// browser on it (make-usb-image.sh --browser), then detached: it may hold a key file. undo.rt keeps it
 /// from the Agent (secret_path) for the moments it is there.
 const BOOT_MNT: &str = "/run/ais/boot";
-/// Where other shells look at it, for `ais browser`.
-const BOOT_CHECK: &str = "/run/ais/boot.check";
+/// The profile (cookies, storage, history; undo.rt keeps it from the Agent) and the downloads, both
+/// owned by `web` (c/rsh_sys.c binds them at /home/web and /home/web/Downloads).
+const PROFILE_ROOT: &str = "/vault/browser";
+const PROFILE: &str = "/vault/browser/profile";
+const DOWNLOADS: &str = "/vault/downloads";
 /// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
 const WEB: u32 = 1100;
 const RENDER: u32 = 1101;
@@ -131,26 +142,40 @@ pub fn status(st: &State) -> String {
         let _ = sys::umount_detach(BOOT_MNT);
         boot || fs::metadata(l.file()).is_ok()
     }).unwrap_or(false);
-    browser::status_text(l.as_ref(), installed, running(), kms(), &st.sup)
+    browser::status_text_aged(l.as_ref(), installed, running(), kms(), &st.sup, days(l.as_ref()))
 }
 
-/// `ais browser` / `status` anywhere else: what PID 1 last wrote, or what the image and vault say.
+/// The browser's age in days, from the lock's snapshot date and the clock (None: no lock, or a clock
+/// that is not set yet).
+fn days(l: Option<&browser::Lock>) -> Option<u64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    browser::days_old(&l?.snapshot, now)
+}
+
+/// `ais browser` / `status` anywhere else: what PID 1 last wrote. Never mounts anything: the boot
+/// partition is PID 1's to mount.
 pub fn status_elsewhere() -> String {
-    if let Ok(s) = fs::read_to_string(STATUS) {
-        return s.trim_end().to_string();
+    match fs::read_to_string(STATUS) {
+        Ok(s) => s.trim_end().to_string(),
+        Err(_) => "browser: PID 1 has not written its status yet (ais browser status at its prompt, Ctrl+Alt+F2)".to_string(),
     }
-    let l = lock().ok();
-    let installed = l.as_ref().map(|l| {
-        // Not PID 1's mount point: detaching it here must not pull it from under a start.
-        let boot = boot_copy(l, BOOT_CHECK).is_ok();
-        let _ = sys::umount_detach(BOOT_CHECK);
-        boot || fs::metadata(l.file()).is_ok()
-    }).unwrap_or(false);
-    browser::status_text(l.as_ref(), installed, false, kms(), &browser::Sup::new())
 }
 
-fn save_status(st: &State) {
+/// PID 1: writes what it knows for the other shells (at its start, and after each change).
+pub fn save_status(st: &State) {
+    let _ = fs::create_dir_all("/run/ais");
     let _ = fs::write(STATUS, format!("{}\n", status(st)));
+}
+
+/// The log's tmpfs (once per boot).
+fn log_dir() -> Result<(), String> {
+    if fs::read_to_string("/proc/mounts").map(|m| m.contains(&format!(" {LOG_DIR} tmpfs "))).unwrap_or(false) {
+        return Ok(());
+    }
+    fs::create_dir_all(LOG_DIR).map_err(|e| format!("{LOG_DIR}: {e}"))?;
+    let r = sys::mount_tmpfs(LOG_DIR, LOG_DIR_KIB, 0o700);
+    if r != 0 { return Err(format!("could not mount {LOG_DIR} (error {r})")); }
+    Ok(())
 }
 
 /// Waits up to `ms` for `ok`, checking every 50 ms.
@@ -172,13 +197,15 @@ pub fn show(st: &mut State) -> Result<String, String> {
     }
     st.sup.show();
     if !running() {
+        log_dir()?;
         let _ = fs::write(LOG, ""); // restarts after a crash append, so the log shows why
         start(st, &l)?;
     } else if sys::vt_activate(TTY) != 0 {
         return Err("could not switch to tty3".to_string());
     }
     save_status(st);
-    Ok(format!("browser on tty3 ({}); Ctrl+Alt+F1 comes back", st.sup.level.name()))
+    let age = browser::age_warning(days(Some(&l))).map(|w| format!("; {w}")).unwrap_or_default();
+    Ok(format!("browser on tty3 ({}); Ctrl+Alt+F1 comes back{age}", st.sup.level.name()))
 }
 
 /// `ais browser hide`: aisui (tty1) to the front; the browser keeps running.
@@ -195,10 +222,13 @@ fn prepare(src: &str) -> Result<(), String> {
     if fs::metadata(format!("{CGROUP}/cgroup.controllers")).is_err() {
         let r = sys::mount("cgroup2", CGROUP, "cgroup2");
         if r != 0 { return Err(format!("could not mount cgroup2 at {CGROUP} (error {r})")); }
-        // Memory and process limits for the cgroup come with Chromium (milestone 2).
         let _ = fs::write(format!("{CGROUP}/cgroup.subtree_control"), "+memory +pids");
     }
     fs::create_dir_all(format!("{CGROUP}/browser")).map_err(|e| format!("cgroup browser: {e}"))?;
+    // Spec section 9: an out-of-memory browser is killed inside its cgroup, not AIS.
+    for (k, v) in [("memory.max", browser::MEMORY_MAX), ("memory.high", browser::MEMORY_HIGH), ("pids.max", browser::PIDS_MAX)] {
+        fs::write(format!("{CGROUP}/browser/{k}"), v.to_string()).map_err(|e| format!("cgroup browser {k}: {e}"))?;
+    }
     if fs::metadata(format!("{MNT}/usr")).is_err() {
         fs::create_dir_all(MNT).map_err(|e| format!("{MNT}: {e}"))?;
         let r = sys::loop_mount(src, MNT);
@@ -206,7 +236,7 @@ fn prepare(src: &str) -> Result<(), String> {
     }
     if fs::metadata(format!("{RUN}/web")).is_err() {
         fs::create_dir_all(RUN).map_err(|e| format!("{RUN}: {e}"))?;
-        let r = sys::mount("tmpfs", RUN, "tmpfs");
+        let r = sys::mount_tmpfs(RUN, RUN_KIB, 0o755);
         if r != 0 { return Err(format!("could not mount {RUN} (error {r})")); }
         let _ = sys::chown(RUN, 0, 0, 0o755);
         fs::create_dir_all(format!("{RUN}/web")).map_err(|e| format!("{RUN}/web: {e}"))?;
@@ -219,7 +249,30 @@ fn prepare(src: &str) -> Result<(), String> {
             if n.starts_with("renderD") { let _ = sys::chown(&format!("/dev/dri/{n}"), 0, RENDER, 0o660); }
         }
     }
+    // The jail binds the host's resolv.conf (net.rt rewrites it in place); it must exist to be bound.
+    if fs::metadata(crate::net::RESOLV).is_err() { let _ = fs::write(crate::net::RESOLV, ""); }
     udev_entries()
+}
+
+/// The vault side of a start: open, room for the profile, and the profile and downloads folders
+/// (owner `web`, 0700; the profile's parent root-only).
+fn vault_folders() -> Result<(), String> {
+    if fs::metadata(format!("{}/ais.conf", vault::ROOT)).is_err() {
+        return Err("the vault is not open".to_string());
+    }
+    let free = sys::disk(vault::ROOT).map(|(_, f)| f).unwrap_or(0);
+    browser::vault_check(free)?;
+    for (dir, uid) in [(PROFILE_ROOT, 0), (PROFILE, WEB), (DOWNLOADS, WEB)] {
+        fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        let r = sys::chown(dir, uid, uid, 0o700);
+        if r != 0 { return Err(format!("{dir}: error {r}")); }
+    }
+    // The mount point for the downloads bind, inside the profile.
+    let mnt = format!("{PROFILE}/Downloads");
+    fs::create_dir_all(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
+    let r = sys::chown(&mnt, WEB, WEB, 0o700);
+    if r != 0 { return Err(format!("{mnt}: error {r}")); }
+    Ok(())
 }
 
 /// /run/udev/data in the jail (RUN/udev/data): an entry per input device, tagged as udev's input_id
@@ -252,10 +305,12 @@ fn udev_entries() -> Result<(), String> {
     Ok(())
 }
 
-/// Brings tty3 to the front, then starts seatd (if needed) and cage with the test client at the
-/// current level. seatd binds a client to the virtual terminal in front when it connects, so tty3 must
-/// be in front first.
+/// Checks memory and the vault, brings tty3 to the front, then starts seatd (if needed) and cage
+/// running Chromium at the current level. seatd binds a client to the virtual terminal in front when it
+/// connects, so tty3 must be in front first.
 fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
+    browser::memory_check(&fs::read_to_string("/proc/meminfo").unwrap_or_default())?;
+    vault_folders()?;
     let r = source(st, l).and_then(|src| prepare(&src));
     // The loop device keeps the squashfs (and its FAT) alive; the boot partition leaves the tree.
     let _ = sys::umount_detach(BOOT_MNT);
@@ -281,8 +336,10 @@ fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
         "LANG=C.UTF-8".to_string(),
     ];
     // -s: cage passes Ctrl+Alt+Fn (XF86Switch_VT_n) to seatd, so Ctrl+Alt+F1 and F2 leave the browser.
-    // The font by name: without fontconfig's cache "monospace" can pick a font that is not.
-    let argv = ["/usr/bin/cage", "-s", "--", "/usr/bin/foot", "--font=DejaVu Sans Mono:size=12", "--hold", "/usr/share/ais/m1-client"];
+    // Chromium is cage's client; it inherits the CDP pipe (fds 3 and 4) that rsh_jail_spawn gives cage.
+    let chromium = browser::chromium_argv(days(Some(l)));
+    let mut argv: Vec<&str> = vec!["/usr/bin/cage", "-s", "--"];
+    argv.extend(chromium.iter().map(|a| a.as_str()));
     let pid = sys::jail_spawn(&argv, &env, WEB, false, LOG, CAGE);
     if pid <= 0 { return Err(format!("could not start cage (error {pid})")); }
     Ok(())
@@ -307,6 +364,7 @@ pub fn watch(st: &mut State) -> Option<String> {
         }
         return None;
     };
+    sys::cdp_close(); // Chromium has gone with cage
     let before = st.sup.level;
     let next = st.sup.exited(st.now_ms());
     let mut msg = format!("browser: cage stopped (status {code}; {LOG})");
@@ -323,6 +381,46 @@ pub fn watch(st: &mut State) -> Option<String> {
     }
     save_status(st);
     Some(msg)
+}
+
+/// PID 1, before power off or reboot (spec section 5): asks Chromium to close (`Browser.close` on its
+/// CDP pipe, so it writes its cookies), waits up to 5 s, then SIGTERM to cage, 2 s, then kills whatever
+/// is left in the `browser` cgroup (seatd too) and unmounts the squashfs. The jail's binds of the
+/// profile go with its mount namespace when its last process ends. The vault is synced after this, by
+/// sys::power_off. Gives a line to print, if the browser was running.
+pub fn stop() -> Option<String> {
+    if !running() && sys::jail_pid(SEAT) <= 0 {
+        return None;
+    }
+    let t0 = Instant::now();
+    // Chromium's browser process ends first and cage with it, but its network service, which writes
+    // the cookie database, may still be finishing: wait for every process but seatd.
+    let gone = |ms: u64| wait_for(ms, || { sys::reap(); !running() && only_seatd_left() });
+    let how = if !running() {
+        "was not running".to_string()
+    } else {
+        let sent = sys::cdp_send(browser::CDP_CLOSE);
+        if sent > 0 && gone(browser::CLOSE_WAIT_MS) {
+            "closed".to_string()
+        } else {
+            let _ = sys::kill(sys::jail_pid(CAGE), 15);
+            let why = if sent > 0 { "Browser.close sent, no exit in 5 s".to_string() } else { format!("no CDP pipe: error {sent}") };
+            format!("{} ({why})", if gone(browser::TERM_WAIT_MS) { "stopped by SIGTERM" } else { "killed" })
+        }
+    };
+    let _ = fs::write(format!("{CGROUP}/browser/cgroup.kill"), "1");
+    let _ = wait_for(2000, || { sys::reap(); sys::jail_pid(SEAT) <= 0 && !running() });
+    sys::cdp_close();
+    let _ = sys::umount_detach(MNT);
+    Some(format!("browser: Chromium {how} ({} ms); the vault closes next", t0.elapsed().as_millis()))
+}
+
+/// Whether the `browser` cgroup holds nothing but seatd.
+fn only_seatd_left() -> bool {
+    let seat = sys::jail_pid(SEAT).to_string();
+    fs::read_to_string(format!("{CGROUP}/browser/cgroup.procs"))
+        .map(|t| t.lines().all(|l| l.trim() == seat))
+        .unwrap_or(true)
 }
 
 /// `ais browser install [FILE]` (Control only; any root shell with the vault open): copies FILE, or

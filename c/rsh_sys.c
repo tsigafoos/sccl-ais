@@ -409,10 +409,34 @@ int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *targe
     if (!to_path(s, source, source_len) || !to_path(t, target, target_len) ||
         !to_path(f, fstype, fstype_len))
         return -22;  // EINVAL
-    // The one tmpfs PID 1 mounts this way (the browser's /run/ais/web) gets a size cap.
-    int tmpfs = f[0] == 't' && f[1] == 'm' && f[2] == 'p' && f[3] == 'f' && f[4] == 's' && f[5] == 0;
-    return (int32_t)sc5(SYS_mount, s, t, f, MS_NOATIME | (tmpfs ? 6 /* MS_NOSUID | MS_NODEV */ : 0),
-                        tmpfs ? "size=16m,mode=0755" : 0);
+    return (int32_t)sc5(SYS_mount, s, t, f, MS_NOATIME, 0);
+}
+
+// Appends `n` in base `base` (8 or 10) to `dst` at *i (kept below `cap`).
+static void put_num(char *dst, size_t *i, size_t cap, uint64_t n, unsigned base) {
+    char d[24];
+    int k = 0;
+    do { d[k++] = (char)('0' + n % base); n /= base; } while (n && k < 24);
+    while (k > 0 && *i + 1 < cap) dst[(*i)++] = d[--k];
+    dst[*i] = 0;
+}
+
+static void put_str(char *dst, size_t *i, size_t cap, const char *src) {
+    for (size_t k = 0; src[k] && *i + 1 < cap; k++) dst[(*i)++] = src[k];
+    dst[*i] = 0;
+}
+
+// Mounts a tmpfs of at most `kib` KiB at `target`, nosuid, nodev, noexec, with root mode `mode`.
+// Gives 0, or -errno.
+int32_t rsh_mount_tmpfs(const uint8_t *target, size_t target_len, uint64_t kib, uint32_t mode) {
+    char t[PATH_MAX_LEN], data[64];
+    size_t i = 0;
+    if (!to_path(t, target, target_len) || kib == 0) return -22;
+    put_str(data, &i, sizeof data, "size=");
+    put_num(data, &i, sizeof data, kib, 10);
+    put_str(data, &i, sizeof data, "k,mode=0");
+    put_num(data, &i, sizeof data, mode & 07777, 8);
+    return (int32_t)sc5(SYS_mount, "tmpfs", t, "tmpfs", MS_NOATIME | 14 /* MS_NOSUID | MS_NODEV | MS_NOEXEC */, data);
 }
 
 #define SYS_umount2 166
@@ -1876,6 +1900,24 @@ int32_t rsh_chown(const uint8_t *path, size_t path_len, uint32_t uid, uint32_t g
 static long jail_pid[JAIL_SLOTS] = {0, 0};
 static int32_t jail_end[JAIL_SLOTS] = {-1, -1};
 
+// Chromium's CDP pipe (--remote-debugging-pipe), PID 1's ends: it writes to cdp_w (Chromium's fd 3)
+// and holds cdp_r (Chromium's fd 4) open so Chromium's replies never hit a closed pipe. Both are
+// close-on-exec, so no other child of PID 1 gets them.
+static long cdp_w = -1, cdp_r = -1;
+
+void rsh_cdp_close(void) {
+    if (cdp_w >= 0) sc1(SYS_close, cdp_w);
+    if (cdp_r >= 0) sc1(SYS_close, cdp_r);
+    cdp_w = cdp_r = -1;
+}
+
+// Writes `msg` to Chromium's pipe without blocking. Gives the bytes written, or -errno (-9 EBADF: no
+// pipe).
+int32_t rsh_cdp_send(const uint8_t *msg, size_t len) {
+    if (cdp_w < 0) return -9;
+    return (int32_t)sc3(SYS_write, cdp_w, msg, len);
+}
+
 static void jail_reaped(long p, int status) {
     for (int i = 0; i < JAIL_SLOTS; i++) {
         if (p == jail_pid[i]) {
@@ -1964,6 +2006,19 @@ static int split_words(const uint8_t *w, size_t len, char **list, int max) {
     return n;
 }
 
+// The browser's own vault folders, bound into the web jail (spec section 5).
+#define WEB_PROFILE "/vault/browser/profile"
+#define WEB_DOWNLOADS "/vault/downloads"
+
+// Binds `src` over `rel` in the jail, then remounts the bind with `fl` (nosuid, nodev, ...).
+static void jail_bind(const char *root, const char *src, const char *rel, unsigned long fl) {
+    char p[PATH_MAX_LEN];
+    jail_path(p, root, rel);
+    long r = sc5(SYS_mount, src, p, 0, MS_BIND, 0);
+    if (r >= 0) r = sc5(SYS_mount, 0, p, 0, MS_REMOUNT | MS_BIND | fl, 0);
+    if (r < 0) jail_fail(rel, r);
+}
+
 // Starts `argv` (absolute path in the squashfs) in a jail (spec section 3): new mount, PID, IPC and UTS
 // namespaces (the network is shared); root = the squashfs mounted at /run/ais/browser, by pivot_root;
 // /run = PID 1's /run/ais/web; a new nodev /dev with only null, zero, full, random, urandom, tty, pts
@@ -1973,9 +2028,13 @@ static int split_words(const uint8_t *w, size_t len, char **list, int max) {
 // and /dev/shm (512 MiB). It joins the cgroup /sys/fs/cgroup/browser. For uid != 0 it takes uid and gid
 // `uid` with the one supplementary group 1101 (render). For uid 0 (seatd) it keeps root but drops every
 // capability from the bounding set except CAP_SYS_TTY_CONFIG (VT ioctls on tty3) and CAP_CHOWN (seatd
-// gives its socket to group web). Both get no_new_privs. Every other descriptor is closed; stdout and
-// stderr go to `log` (appended). `env`: NUL-separated, like argv. Recorded in `slot`. Gives the pid, or
-// -errno.
+// gives its socket to group web). Both get no_new_privs. For uid != 0 (cage and Chromium, milestone 2)
+// the jail also has /home/web = /vault/browser/profile and /home/web/Downloads = /vault/downloads
+// (read-write, nosuid, nodev), /etc/resolv.conf = the host's (read-only), and a fresh CDP pipe on fds 3
+// (Chromium reads) and 4 (Chromium writes), whose other ends PID 1 keeps (rsh_cdp_send). seatd's
+// /dev/input is read-only (it opens nodes, it must not chown them). Every other descriptor is closed;
+// stdout and stderr go to `log` (appended). `env`: NUL-separated, like argv. Recorded in `slot`. Gives
+// the pid, or -errno.
 int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *env, size_t env_len,
                        uint32_t uid, uint32_t seat, const uint8_t *log, size_t log_len, uint32_t slot) {
     char *argv[MAX_ARGS + 1], *envp[MAX_ARGS + 1];
@@ -1984,7 +2043,29 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     if (split_words(words, words_len, argv, MAX_ARGS) < 1 || argv[0][0] != '/') return -22;
     if (split_words(env, env_len, envp, MAX_ARGS) < 0) return -22;
     if (!to_path(log_path, log, log_len)) return -22;
+    int to[2] = {-1, -1}, from[2] = {-1, -1};
+    if (uid != 0) {
+        rsh_cdp_close();
+        long e = sc2(SYS_pipe2, to, O_CLOEXEC);
+        if (e >= 0) e = sc2(SYS_pipe2, from, O_CLOEXEC);
+        if (e < 0) {
+            if (to[0] >= 0) { sc1(SYS_close, to[0]); sc1(SYS_close, to[1]); }
+            return (int32_t)e;
+        }
+    }
     long pid = sc5(SYS_clone, 17 /* SIGCHLD */ | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS, 0, 0, 0, 0);
+    if (pid != 0 && uid != 0) {
+        sc1(SYS_close, to[0]);
+        sc1(SYS_close, from[1]);
+        if (pid < 0) {
+            sc1(SYS_close, to[1]);
+            sc1(SYS_close, from[0]);
+        } else {
+            cdp_w = to[1];
+            cdp_r = from[0];
+            sc3(SYS_fcntl, cdp_w, 4 /* F_SETFL */, O_NONBLOCK);  // PID 1 never waits on Chromium
+        }
+    }
     if (pid < 0) return (int32_t)pid;
     if (pid > 0) {
         jail_pid[slot] = pid;
@@ -2028,7 +2109,11 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
         jail_node(R, "/dev/tty0", 0600, 4, 0);
         jail_node(R, "/dev/tty3", 0600, 4, 3);
         jail_dir(R, "/dev/input", 0755);
-        jail_mount(R, "/dev/input", "/dev/input", 0, MS_BIND, 0);
+        jail_bind(R, "/dev/input", "/dev/input", MS_RDONLY | MS_NOSUID | MS_NOEXEC);
+    } else {
+        jail_bind(R, WEB_PROFILE, "/home/web", MS_NOSUID | MS_NODEV);
+        jail_bind(R, WEB_DOWNLOADS, "/home/web/Downloads", MS_NOSUID | MS_NODEV);
+        jail_bind(R, "/etc/resolv.conf", "/etc/resolv.conf", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
     }
     // seatd is root: subset=pid hides /proc/sys, /proc/sysrq-trigger and the like, which root may
     // write with no capability at all.
@@ -2071,7 +2156,15 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
         }
         if ((r = sc5(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) < 0) jail_fail("no_new_privs", r);
     }
-    sc3(SYS_close_range, 3, ~0u, 0);
+    if (uid != 0) {
+        // The CDP pipe to fds 3 and 4 (dup2 clears close-on-exec); first above 10, so neither end is
+        // already 3 or 4 when the other is moved.
+        long a = sc3(SYS_fcntl, to[0], 0 /* F_DUPFD */, 10), b = sc3(SYS_fcntl, from[1], 0 /* F_DUPFD */, 10);
+        if (a < 0 || b < 0 || sc2(SYS_dup2, a, 3) < 0 || sc2(SYS_dup2, b, 4) < 0) jail_fail("cdp pipe", a < 0 ? a : b);
+        sc3(SYS_close_range, 5, ~0u, 0);
+    } else {
+        sc3(SYS_close_range, 3, ~0u, 0);
+    }
     r = sc3(SYS_execve, argv[0], argv, envp);
     jail_fail(argv[0], r);
 }

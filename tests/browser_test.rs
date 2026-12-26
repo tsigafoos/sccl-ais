@@ -202,3 +202,104 @@ fn status_text_says_what_is_true() {
     let t = status_text(Some(&l), true, false, true, &st);
     assert!(t.contains("stopped after 3 crashes"), "{t}");
 }
+
+// ---- milestone 2 ----
+
+/// Seconds since 1970 at midnight UTC of a date.
+fn at(y: u64, m: u64, d: u64) -> u64 {
+    // Days from 1970-01-01, computed the long way for the test.
+    let leap = |y: u64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mut days = 0u64;
+    for yy in 1970..y { days += if leap(yy) { 366 } else { 365 }; }
+    let ml = [31, if leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for mm in 0..(m - 1) as usize { days += ml[mm]; }
+    (days + d - 1) * 86_400
+}
+
+#[test]
+fn the_browser_age_in_days() {
+    assert_eq!(days_old("2026-12-25", at(2026, 12, 25)), Some(0));
+    assert_eq!(days_old("2026-12-25", at(2026, 12, 25) + 86_399), Some(0));
+    assert_eq!(days_old("2026-12-25", at(2026, 12, 26)), Some(1));
+    assert_eq!(days_old("2026-12-25", at(2027, 1, 24)), Some(30));
+    assert_eq!(days_old("2024-02-28", at(2024, 3, 1)), Some(2)); // leap year
+    assert_eq!(days_old("2100-02-28", at(2100, 3, 1)), Some(1)); // not a leap year
+    assert_eq!(days_old("2000-02-28", at(2000, 3, 1)), Some(2)); // a leap year
+    assert_eq!(days_old("1970-01-01", 0), Some(0));
+    // A clock before the snapshot (not set yet): unknown, not "fresh".
+    assert_eq!(days_old("2026-12-25", at(2026, 12, 24)), None);
+    assert_eq!(days_old("2026-12-25", 0), None);
+    for bad in ["2026-13-01", "2026-00-10", "2026-12-32", "2026-12-00", "1969-12-31", "x", "", "2026-1-1"] {
+        assert_eq!(days_old(bad, at(2027, 1, 1)), None, "{bad}");
+    }
+    let _ = days_old("2026-12-25", u64::MAX); // no panic
+}
+
+#[test]
+fn the_age_warning_starts_at_30_days() {
+    assert_eq!(age_warning(Some(29)), None);
+    assert_eq!(age_warning(None), None);
+    assert_eq!(age_warning(Some(30)).unwrap(), "browser 30 days old: security updates pending");
+    assert_eq!(age_warning(Some(400)).unwrap(), "browser 400 days old: security updates pending");
+}
+
+#[test]
+fn status_text_carries_the_age_warning() {
+    let l = parse_lock(&lock_text()).unwrap();
+    let s = Sup::new();
+    let t = status_text_aged(Some(&l), true, false, true, &s, Some(31));
+    assert!(t.contains("not running") && t.ends_with("; browser 31 days old: security updates pending"), "{t}");
+    let t = status_text_aged(Some(&l), true, false, true, &s, Some(3));
+    assert_eq!(t, status_text(Some(&l), true, false, true, &s));
+}
+
+#[test]
+fn memory_below_2_5_gib_is_refused() {
+    let mi = |kib: u64| format!("MemTotal:       {kib} kB\nMemFree:        1000 kB\nMemAvailable:   900 kB\n");
+    assert_eq!(memory_check(&mi(2_621_440)), Ok(()));
+    assert_eq!(memory_check(&mi(3_900_000)), Ok(()));
+    assert_eq!(memory_check(&mi(2_621_439)).unwrap_err(), "the browser needs 2.5 GiB of memory; this machine has 2559 MiB");
+    assert_eq!(memory_check(&mi(468_000)).unwrap_err(), "the browser needs 2.5 GiB of memory; this machine has 457 MiB");
+    // Unreadable: refused rather than started into an OOM.
+    assert!(memory_check("").is_err());
+    assert!(memory_check("MemTotal: lots kB\n").is_err());
+    assert!(memory_check("MemFree: 9999999 kB\n").is_err());
+}
+
+#[test]
+fn a_full_vault_is_refused() {
+    assert_eq!(vault_check(256 << 20), Ok(()));
+    assert_eq!(vault_check((256 << 20) - 1).unwrap_err(),
+        "the browser needs 256 MiB free in the vault for its profile; this vault has 255 MiB free");
+    assert!(vault_check(0).is_err());
+}
+
+#[test]
+fn chromium_runs_with_the_spec_flags_and_no_tcp_debugging() {
+    let a = chromium_argv(None);
+    assert_eq!(a.first().map(|s| s.as_str()), Some("/usr/lib/chromium/chromium"));
+    for f in ["--ozone-platform=wayland", "--remote-debugging-pipe", "--user-data-dir=/home/web", "--disk-cache-dir=/tmp/cache",
+              "--disk-cache-size=50000000", "--password-store=basic", "--renderer-process-limit=4", "--no-first-run",
+              "--no-default-browser-check", "--lang=en-US"] {
+        assert!(a.iter().any(|x| x == f), "{f} missing");
+    }
+    assert!(!a.iter().any(|x| x.starts_with("--remote-debugging-port") || x.starts_with("--remote-debugging-address")));
+    assert!(!a.iter().any(|x| x == "--no-sandbox" || x.starts_with("--disable-setuid") || x == "--no-zygote"));
+    assert!(!a.iter().any(|x| x.starts_with("data:")));
+    // Stale: the first tab says so.
+    let a = chromium_argv(Some(45));
+    let page = a.last().unwrap();
+    assert!(page.starts_with("data:text/html,"), "{page}");
+    assert!(page.contains("browser%2045%20days%20old"), "{page}");
+    assert!(!page.contains(' ') && !page.contains('#') && !page.contains('<'), "{page}");
+    assert_eq!(chromium_argv(Some(29)).len(), chromium_argv(None).len());
+}
+
+#[test]
+fn the_shutdown_message_and_limits() {
+    assert_eq!(CDP_CLOSE, b"{\"id\":1,\"method\":\"Browser.close\"}\0");
+    assert_eq!(MEMORY_MAX, 2 << 30);
+    assert_eq!(MEMORY_HIGH, 1879048192); // 1.75 GiB
+    assert_eq!(PIDS_MAX, 512);
+    assert_eq!((CLOSE_WAIT_MS, TERM_WAIT_MS), (5000, 2000));
+}

@@ -125,10 +125,14 @@ fn secret_paths_however_spelt() {
               "/vault/net.kept/wifi.conf", "/vault/net.kept-2/wifi.conf.kept", "/vault/oldnet/wifi.conf", "/vault/a/b/wifi.conf", "/vault/secrets.kept/k",
               "/vault/intel.kept-3/x", "/vault/.undo.kept/1",
               // The stick's boot partition while the browser on it is checked: a key file may wait there.
-              "/run/ais/boot", "/run/ais/boot/ais-key.txt", "/run/ais/boot/./x/../ais-key.txt", "/run/ais/boot.check/ais-key.txt"] {
+              "/run/ais/boot", "/run/ais/boot/ais-key.txt", "/run/ais/boot/./x/../ais-key.txt", "/run/ais/boot.check/ais-key.txt",
+              // The browser's profile: a cookie database is a login (browser spec section 5).
+              "/vault/browser", "/vault/browser/profile/Default/Cookies", "/vault//browser/", "/vault/x/../browser/profile",
+              "/vault/browser.kept/profile/Default/Cookies"] {
         assert!(undo::secret_path(p), "{p}");
     }
-    for p in ["/vault/.undone", "/vault/notes", "/tmp/x", "/run/ais/browser.log", "/run/ais/browser/usr/bin/cage"] {
+    for p in ["/vault/.undone", "/vault/notes", "/tmp/x", "/run/ais/browser.log", "/run/ais/browser/usr/bin/cage",
+              "/vault/downloads/a.pdf", "/vault/browsers-notes.txt"] {
         assert!(!undo::secret_path(p), "{p}");
     }
     // Relative, and through a dangling symlink (the target doesn't exist yet).
