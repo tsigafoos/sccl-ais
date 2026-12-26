@@ -12,6 +12,7 @@ use crate::skills;
 use crate::link;
 use crate::login::Phase;
 use crate::login_io::Login;
+use crate::setup_io;
 use crate::mailnet;
 use crate::mime;
 use crate::smtp;
@@ -91,10 +92,14 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     let mut input = stdin.lock();
     let mut out = io::stdout();
     let sealed = matches!(vault_at, vault::Found::Sealed(_));
-    let skip: &[&'static str] = if sealed || !vault::can_seal() { &["04b"] } else { &[] };
-    let answers = {
-        let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now(), skip, key_file: link::dropped_present() };
-        wizard::run(&mut w, now()).ok_or("wizard ended early")?
+    let skip: &'static [&'static str] = if sealed || !vault::can_seal() { &["04b"] } else { &[] };
+    // aisui's setup pages when tty1 can show them; else, or if they go away, the text wizard.
+    let answers = match setup_io::run(skip, link::dropped_present(), now(), now) {
+        Some(a) => a,
+        None => {
+            let mut w = Io { input: &mut input, out: &mut out, echo, type_ms: 12, seed: now(), skip, key_file: link::dropped_present() };
+            wizard::run(&mut w, now()).ok_or("wizard ended early")?
+        }
     };
     let mut conf = answers.clone();
     let code = conf.remove("code").ok_or("no access code")?;

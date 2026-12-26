@@ -2,6 +2,8 @@
 #[path = "../src/zones.rt"] mod zones;
 #[path = "../src/provider.rt"]
 mod provider;
+#[path = "../src/setup.rt"]
+mod setup;
 #[path = "../src/wizard.rt"] mod wizard;
 #[path = "../src/verdict.rt"]
 mod verdict;

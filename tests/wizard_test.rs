@@ -2,6 +2,8 @@
 mod zones;
 #[path = "../src/provider.rt"]
 mod provider;
+#[path = "../src/setup.rt"]
+mod setup;
 #[path = "../src/wizard.rt"]
 mod wizard;
 use std::io::Cursor;
@@ -222,4 +224,26 @@ fn orders_summary_names_the_choices() {
     assert!(s.contains("Autonomy: Act and report (report)"));
     assert!(s.contains("Communication style: Dry wit (wit)"));
     assert!(s.contains("Escalation: (not set)"));
+}
+
+#[test]
+fn theme_is_asked_first_and_enter_keeps_teal() {
+    let (r, out) = run(HAPPY);
+    assert_eq!(r.unwrap()["theme"], "teal");
+    let theme = out.find("Theme (Enter = 1)").expect("theme asked");
+    assert!(theme < out.find("02 / The Controller").unwrap());
+    let ids: Vec<&str> = wizard::SCREENS[0].fields.iter().filter_map(|f| match f {
+        wizard::Field::Choice { key: "theme", options, .. } => Some(options.iter().map(|o| o.0).collect::<Vec<_>>()),
+        _ => None,
+    }).next().unwrap();
+    assert_eq!(ids, ["teal", "amber", "mono"]);
+}
+
+#[test]
+fn theme_can_be_chosen() {
+    let (r, _) = run(&format!("2{HAPPY}"));
+    assert_eq!(r.unwrap()["theme"], "amber");
+    let (r, out) = run(&format!("7\n3{HAPPY}"));
+    assert!(out.contains("Choose 1 to 3."));
+    assert_eq!(r.unwrap()["theme"], "mono");
 }

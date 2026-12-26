@@ -59,6 +59,9 @@ mod report;
 mod req;
 mod rsa;
 mod seal;
+mod setup;
+mod setup_io;
+mod setup_ui;
 mod sha2;
 mod smtp;
 mod skills;
@@ -1598,6 +1601,26 @@ fn login_main() -> i32 {
         };
         login::paint(c, f, &th, &p, &clock);
         // shortcut: the whole screen for every key; copy only the box if typing lags on the Surface.
+        let all = [(0, 0, c.w, c.h)];
+        if sys::fb_flush(&c.px, c.w, c.h, &all) != 0 || sys::tcp_write(0, b"k") != 0 { return 1; }
+    }
+}
+
+/// `rsh --setup`: draws first-boot setup for PID 1 (setup_io.rt), as `--login` draws the login page.
+/// Each message on stdin is a whole page (setup_ui::View), in the theme being chosen; it answers one
+/// byte when it is on the screen. It never sees a secret, only a dot per character.
+fn setup_main() -> i32 {
+    let mut screen: Option<(fb::Canvas, psf::Font)> = None;
+    loop {
+        let Some(v) = sys::read_fd(0, setup_ui::MAX_MSG).ok().and_then(|m| setup_ui::decode(&m)) else { return 1 };
+        let th = setup::THEMES.get(v.theme as usize).and_then(|t| theme::builtin(t.0)).unwrap_or_else(theme::teal);
+        if screen.is_none() {
+            let Ok((w, h)) = sys::fb_open() else { return UI_CANNOT };
+            let Ok(f) = font_for(w, h, "") else { return UI_CANNOT };
+            screen = Some((fb::Canvas::new(w, h, th.bg), f));
+        }
+        let Some((c, f)) = screen.as_mut() else { return 1 };
+        setup_ui::paint(c, f, &th, &v);
         let all = [(0, 0, c.w, c.h)];
         if sys::fb_flush(&c.px, c.w, c.h, &all) != 0 || sys::tcp_write(0, b"k") != 0 { return 1; }
     }
@@ -3719,6 +3742,7 @@ fn main() {
     match mode.as_slice() {
         b"--ui" => std::process::exit(aisui()),
         b"--login" => std::process::exit(login_main()),
+        b"--setup" => std::process::exit(setup_main()),
         b"--req" => std::process::exit(req_main()),
         _ => {}
     }
