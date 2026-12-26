@@ -6,13 +6,15 @@ mod policy;
 mod req;
 use policy::*;
 
-/// Everything a Terminal window may ask PID 1 (req.rt) is Irreversible: the Agent never does it
-/// without Control's approval, and never through the channel at all.
+/// Everything a Terminal window may ask PID 1 (req.rt) is Irreversible, or Unknown (the browser's
+/// show and hide: Control's screen): the Agent never does it without Control's approval, and never
+/// through the channel at all.
 #[test]
 fn pid1_requests_are_irreversible() {
     fn no(_: &str) -> bool { false }
     for r in req::ALL {
-        assert_eq!(classify(r.words(), no, no), Class::Irreversible, "{r:?}");
+        let want = if r.words().get(1) == Some(&"browser") { Class::Unknown } else { Class::Irreversible };
+        assert_eq!(classify(r.words(), no, no), want, "{r:?}");
         for x in all_contexts() { assert_ne!(decide(classify(r.words(), no, no), x), Disposition::Proceed); }
     }
 }
@@ -88,6 +90,12 @@ fn classify_commands() {
     assert_eq!(classify(&["ais", "orders", "x"], no, no), Class::Unknown);
     assert_eq!(classify(&["ais", "theme"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "theme", "amber"], no, no), Class::Unknown);
+    // The browser (spec section 6): looking is fine; Control's screen and installs are Control's alone.
+    assert_eq!(classify(&["ais", "browser"], no, no), Class::Observe);
+    assert_eq!(classify(&["ais", "browser", "status"], no, no), Class::Observe);
+    for w in [&["ais", "browser", "show"][..], &["ais", "browser", "hide"], &["ais", "browser", "install", "/x.sqfs"], &["ais", "browser", "status", "x"], &["ais", "browser", "zap"]] {
+        assert_eq!(classify(w, no, no), Class::Unknown, "{w:?}");
+    }
     assert_eq!(classify(&["ui"], no, no), Class::Unknown);
     assert_eq!(classify(&["ui", "off"], no, no), Class::Unknown);
     assert_eq!(classify(&["kill", "42"], no, no), Class::Unknown);

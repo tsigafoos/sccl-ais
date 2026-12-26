@@ -15,6 +15,8 @@ mod aesgcm;
 mod agent;
 mod ais;
 mod bignum;
+mod browser;
+mod browser_io;
 mod chacha;
 mod conf;
 mod decimal;
@@ -505,7 +507,7 @@ const SCHEMA: [(&str, &str, &str, &str); 34] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO] | ais browser [status|show|hide|install [FILE]]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/down/join/forget change the network (in a Terminal window, net up, net down and net tailscale up ask PID 1), net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("ui", "ui [off]", "none",
@@ -1096,6 +1098,9 @@ struct Station {
     ask: Option<(Ask, String)>,
     /// A message on the status bar until the next key.
     msg: Option<String>,
+    /// Ctrl+B sent: PID 1's reply descriptor and when it was sent. The loop polls it, so aisui keeps
+    /// drawing while PID 1 starts the browser.
+    browser: Option<(i32, Instant)>,
     /// Shown in place of the Agent's input line while a turn runs.
     working: Option<String>,
     /// The Agent panel's conversation, between turns.
@@ -1179,6 +1184,7 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
         agent_cur: 0,
         ask: None,
         msg,
+        browser: None,
         working: None,
         talk: None,
         asking: None,
@@ -1399,6 +1405,12 @@ fn ui_clock(tz: &str) -> String {
 /// while tty1 is in front (after Ctrl+Alt+F1 everything is painted again).
 fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool, ask: Option<(u16, u16)>, cells: Cells) {
     let u = &mut st.ui;
+    // Back from another console (the browser's KMS may have drawn over the screen): paint it all;
+    // the flush pans, which puts the fbdev framebuffer back on the display.
+    if sys::vt_back() {
+        u.last = None;
+        u.ptr = None;
+    }
     if sys::vt_active() != 1 {
         u.last = None;
         u.ptr = None;
@@ -1559,7 +1571,7 @@ fn aisui() -> i32 {
         events: Vec::new(),
         watches: Vec::new(),
         next_watch: 0,
-        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
     };
     u.sel = None;
     sys::vt_graphics(true);
@@ -1628,7 +1640,7 @@ fn setup_main() -> i32 {
 
 /// PID 1's watch over aisui: crash times (unix seconds) in the last minute, whether PID 1's prompt
 /// has moved to tty2, and whether it stays where it is (a serial console: not a VT).
-struct Sup { crashes: Vec<u64>, on_tty2: bool, serial: bool }
+struct Sup { crashes: Vec<u64>, on_tty2: bool, serial: bool, browser: browser_io::State }
 
 /// Whether PID 1 starts aisui at boot: a framebuffer, and ais.conf `ui` not `off`.
 fn ui_wanted() -> bool {
@@ -1667,7 +1679,12 @@ fn ui_start(sup: &mut Sup) -> Result<(), String> {
 /// the screen as it is: aisui paints once tty1 is in front. True when it printed a message.
 fn ui_watch(sup: &mut Sup) -> bool {
     sys::reap();
-    let Some(code) = sys::ui_ended() else { return false };
+    // The browser's jail processes are reaped here too.
+    let said = match browser_io::watch(&mut sup.browser) {
+        Some(m) => { print!("\r\n{m}\r\n"); let _ = io::stdout().flush(); true }
+        None => false,
+    };
+    let Some(code) = sys::ui_ended() else { return said };
     if code == UI_CANNOT {
         // No text station replaces it (Tim's ruling, M4): this prompt and edit are all there is.
         print!("\r\naisui cannot start on this screen (Ctrl+Alt+F1 shows why): there is no station without it, only this prompt and edit; type ui to try again\r\n");
@@ -1687,6 +1704,23 @@ fn ui_watch(sup: &mut Sup) -> bool {
     let _ = io::stdout().flush();
     if sup.on_tty2 { sys::vt_activate(2); }
     true
+}
+
+/// `ais browser [status | show | hide | install [FILE]]` (browser.rt). Show and hide are PID 1's: a
+/// Terminal window sends them on its channel (req.rt), aisui on Ctrl+B.
+fn browser_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+    let text = match browser::parse(args)? {
+        browser::Cmd::Status if sh.pid1 => browser_io::status(&sh.sup.browser),
+        browser::Cmd::Status => browser_io::status_elsewhere(),
+        browser::Cmd::Show if sh.pid1 => browser_io::show(&mut sh.sup.browser)?,
+        browser::Cmd::Hide if sh.pid1 => browser_io::hide()?,
+        browser::Cmd::Show | browser::Cmd::Hide => {
+            return Err("browser: PID 1 does this: Ctrl+B in aisui, or type it in a Terminal window".to_string());
+        }
+        browser::Cmd::Install(f) => browser_io::install(f.as_deref())?,
+    };
+    println!("{text}");
+    Ok(())
 }
 
 /// `ui [off]`: starts aisui (PID 1 only); `ui off` keeps it from starting at boot.
@@ -1752,11 +1786,44 @@ fn req_ask(chan: i32, r: req::Req) -> i32 {
     }
 }
 
+/// aisui itself asks PID 1 on its own end of the channel (aisui's keys, such as Ctrl+B): the answer.
+/// Sends aisui's own request `r` to PID 1. Gives the reply descriptor, to poll (`ui_reply`).
+fn ui_req(r: req::Req) -> Result<i32, String> {
+    let chan = sys::req_fd();
+    if chan < 0 { return Err("no channel to PID 1".to_string()); }
+    // PID 1 writes nothing to `out` for aisui's own requests; aisui's stdout will do.
+    sys::req_send(chan, &[r.byte()], 1).map_err(|e| format!("PID 1 did not take it (error {e})"))
+}
+
+/// PID 1 gets this long to start the browser before aisui stops waiting for the answer.
+const BROWSER_WAIT: Duration = Duration::from_secs(30);
+
+/// Checks, without waiting, for PID 1's answer to Ctrl+B. Sets the status bar from it.
+fn ui_reply(st: &mut Station) {
+    let Some((fd, sent)) = st.browser else { return };
+    if sys::wait2(fd, &[], 0) != 1 {
+        if sent.elapsed() >= BROWSER_WAIT {
+            sys::close(fd);
+            st.browser = None;
+            st.msg = Some("browser: PID 1 gave no answer in 30 s (ais browser shows its state)".to_string());
+        }
+        return;
+    }
+    let got = sys::read_fd(fd, req::MAX_REPLY);
+    sys::close(fd);
+    st.browser = None;
+    let (code, text) = match got {
+        Ok(m) if !m.is_empty() => req::read_reply(&m),
+        _ => (req::FAILED, "PID 1 gave no answer".to_string()),
+    };
+    st.msg = if code == req::DONE { None } else { Some(text) };
+}
+
 /// PID 1, while its prompt waits: what aisui's Terminal windows ask (req.rt). Only Control's typed
 /// lines get here: the channel is held by aisui and its windows' shells alone, close-on-exec, and a
 /// shell sends only what was typed at its prompt, never `ais act`. Reboot and power off happen here;
 /// the network in a child of PID 1's own, whose output is the asking window.
-fn req_serve() {
+fn req_serve(mut sup: Option<&mut Sup>) {
     let fd = sys::ui_req();
     if fd < 0 { return; }
     // A few per wake: a flood cannot hold PID 1's prompt.
@@ -1780,6 +1847,18 @@ fn req_serve() {
                 print!("\r\n{said} (asked from a Terminal window)\r\n");
                 let _ = io::stdout().flush();
                 sys::power_off(reboot);
+            }
+            // The browser: PID 1's own work (browser_io.rt), answered with what happened.
+            Some(r @ (req::Req::BrowserShow | req::Req::BrowserHide)) => {
+                let done = match (r, sup.as_deref_mut()) {
+                    (req::Req::BrowserShow, Some(s)) => browser_io::show(&mut s.browser),
+                    (_, Some(_)) => browser_io::hide(),
+                    (_, None) => Err("PID 1 is not supervising".to_string()),
+                };
+                Some(match done {
+                    Ok(t) => req::reply(req::DONE, &t),
+                    Err(e) => req::reply(req::FAILED, &e),
+                })
             }
             Some(r) => match sys::req_spawn(r.name(), out, reply) {
                 pid if pid > 0 => None, // it answers when done
@@ -1822,10 +1901,11 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     let mut pend: Vec<u8> = Vec::new();
     loop {
         mission_check(sh, st, m);
+        ui_reply(st);
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
         station_draw(st, m);
         // Ticks only while an instrument waits to refresh on its own.
-        let tick = st.insts.iter().any(|x| x.due != 0);
+        let tick = st.insts.iter().any(|x| x.due != 0) || st.browser.is_some();
         // Terminal windows' output wakes the loop; the focused one's keys are read as a terminal's.
         m.ptys = st.terms.iter().filter(|t| t.fd >= 0).map(|t| t.fd).take(station::MAX_TERMS).collect();
         m.term = term_keys(st);
@@ -1865,6 +1945,16 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         }
         match station::command(k) {
             station::Cmd::Quit => st.ask = Some((Ask::Leave, String::new())),
+            // Ctrl+B: PID 1 starts the browser if needed and brings tty3 to the front (aisui lets go
+            // of tty1 as for Ctrl+Alt+F3). The answer is polled by the loop; only a failure stays.
+            station::Cmd::Browser if st.browser.is_some() => st.msg = Some("browser: still starting".to_string()),
+            station::Cmd::Browser => match ui_req(req::Req::BrowserShow) {
+                Ok(fd) => {
+                    st.browser = Some((fd, Instant::now()));
+                    st.msg = Some("browser: starting (Ctrl+Alt+F1 comes back here)".to_string());
+                }
+                Err(e) => st.msg = Some(e),
+            },
             station::Cmd::Pass(k) => station_key(sh, st, m, k),
             station::Cmd::Open => {
                 // The menu: the fixed panels, then every instrument that loads.
@@ -3600,6 +3690,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
             println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
             println!("screen:   ui [off]  (aisui on tty1: Agent, Nano, Terminal and instrument panels; Ctrl+Alt+F2 is this console)   ais theme [NAME]  (teal, amber, mono)");
+            println!("browser:  ais browser [status|show|hide|install [FILE]]  (tty3; Ctrl+B in aisui, Ctrl+Alt+F1 back)");
             println!("power:    reboot  poweroff  (PID 1; in a Terminal window they ask PID 1, as do ais net up, down and tailscale up)");
             println!("system:   uptime mem ps [-a] [--json] health [--json]   kill [-9] PID");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
@@ -3651,6 +3742,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "write" => write_text(sh, words),
         "edit" => edit(sh, args),
         "ui" => ui_cmd(sh, args),
+        "ais" if args.first() == Some(&"browser") => browser_cmd(sh, args.get(1..).unwrap_or(&[])),
         "reboot" | "poweroff" if sh.pid1 && args.is_empty() => {
             let _ = io::stdout().flush();
             sys::power_off(words[0] == "reboot")
@@ -3782,7 +3874,7 @@ fn main() {
         events: Vec::new(),
         watches: Vec::new(),
         next_watch: 0,
-        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
     };
     if pid1 {
         sh.journal.clean();
@@ -3986,7 +4078,7 @@ fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
         match got {
             Input::Byte(b) => return Some(b),
             Input::End => return None,
-            Input::Pty if chan >= 0 => req_serve(),
+            Input::Pty if chan >= 0 => req_serve(sup.as_deref_mut()),
             Input::Timeout | Input::Mouse | Input::Select(..) | Input::Pty => {}
         }
     }
@@ -4002,6 +4094,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
     if r == 0 {
         return Input::Timeout;
     }
+    // 4: a Terminal window's output; 8: aisui's console came back (ui_show repaints). The caller draws.
     if r > 0 && r & 3 == 0 {
         return Input::Pty;
     }

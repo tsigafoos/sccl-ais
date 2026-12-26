@@ -130,6 +130,22 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_wait3(fd_a: i32, mice: &[i32], ptys: &[i32], ms: u32) -> i32;
     #[unconfined]
+    safe fn rsh_vt_back() -> i32;
+    #[unconfined]
+    safe fn rsh_req_fd() -> i32;
+    #[unconfined]
+    safe fn rsh_mount_ro(source: &[u8], target: &[u8], fstype: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_loop_mount(file: &[u8], target: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_chown(path: &[u8], uid: u32, gid: u32, mode: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_jail_spawn(words: &[u8], env: &[u8], uid: u32, seat: u32, log: &[u8], slot: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_jail_pid(slot: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_jail_ended(slot: u32) -> i32;
+    #[unconfined]
     safe fn rsh_login_spawn(out: &mut [i32]) -> i32;
     #[unconfined]
     safe fn rsh_tty1_graphics(on: u32) -> i32;
@@ -197,7 +213,8 @@ pub fn power_off(reboot: bool) -> ! {
     rsh_poweroff(if reboot { 1 } else { 0 })
 }
 
-/// Mounts `source` at `target` as `fstype` (noatime). Gives 0, or -errno.
+/// Mounts `source` at `target` as `fstype` (noatime). A tmpfs is capped at 16 MiB, nosuid and nodev
+/// (PID 1's only tmpfs is the browser's /run). Gives 0, or -errno.
 pub fn mount(source: &str, target: &str, fstype: &str) -> i32 {
     rsh_mount(source.as_bytes(), target.as_bytes(), fstype.as_bytes())
 }
@@ -611,7 +628,55 @@ pub fn waitpid(pid: i32) -> Option<i32> {
 }
 
 /// As wait2, also waiting on Terminal windows' masters. 0: timeout, -1: error; else bits: 1 `fd`
-/// is readable, 2 a mouse, 4 a master.
+/// is readable, 2 a mouse, 4 a master; or 8 alone: aisui's console came back (see `vt_back`).
 pub fn wait3(fd: i32, mice: &[i32], ptys: &[i32], ms: u32) -> i32 {
     rsh_wait3(fd, mice, ptys, ms)
+}
+
+/// This process's end of the request channel once taken (req_take), or -1.
+pub fn req_fd() -> i32 {
+    rsh_req_fd()
+}
+
+/// True once after aisui's console (tty1) came back to the front: repaint everything.
+pub fn vt_back() -> bool {
+    rsh_vt_back() == 1
+}
+
+/// Mounts the squashfs `file` read-only (nodev, nosuid) at `target` through a loop device. 0 or -errno.
+pub fn loop_mount(file: &str, target: &str) -> i32 {
+    rsh_loop_mount(file.as_bytes(), target.as_bytes())
+}
+
+/// Mounts `source` at `target` read-only (nosuid, nodev, noexec). 0 or -errno.
+pub fn mount_ro(source: &str, target: &str, fstype: &str) -> i32 {
+    rsh_mount_ro(source.as_bytes(), target.as_bytes(), fstype.as_bytes())
+}
+
+/// chown and chmod one path. 0 or -errno.
+pub fn chown(path: &str, uid: u32, gid: u32, mode: u32) -> i32 {
+    rsh_chown(path.as_bytes(), uid, gid, mode)
+}
+
+/// Starts `argv` (absolute, in the browser's squashfs) in the browser jail (c/rsh_sys.c
+/// rsh_jail_spawn) as `uid`, with `env`; `seat`: it may see tty0, tty3 and the input devices
+/// (seatd only). Recorded in `slot`. The pid, or -errno.
+pub fn jail_spawn(argv: &[&str], env: &[String], uid: u32, seat: bool, log: &str, slot: u32) -> i32 {
+    let mut w: Vec<u8> = Vec::new();
+    for a in argv { w.extend_from_slice(a.as_bytes()); w.push(0); }
+    w.push(0);
+    let mut e: Vec<u8> = Vec::new();
+    for a in env { e.extend_from_slice(a.as_bytes()); e.push(0); }
+    e.push(0);
+    rsh_jail_spawn(&w, &e, uid, if seat { 1 } else { 0 }, log.as_bytes(), slot)
+}
+
+/// The jail process in `slot`: its pid while it runs, else 0.
+pub fn jail_pid(slot: u32) -> i32 {
+    rsh_jail_pid(slot)
+}
+
+/// How the jail process in `slot` ended (status, or 128 + signal), once; None if not (yet).
+pub fn jail_ended(slot: u32) -> Option<i32> {
+    match rsh_jail_ended(slot) { e if e >= 0 => Some(e), _ => None }
 }

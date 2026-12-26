@@ -9,6 +9,8 @@ fn the_typed_commands_are_the_whole_set() {
     assert_eq!(parse(&["ais", "net", "up"]), Some(Req::NetUp));
     assert_eq!(parse(&["ais", "net", "down"]), Some(Req::NetDown));
     assert_eq!(parse(&["ais", "net", "tailscale", "up"]), Some(Req::TailscaleUp));
+    assert_eq!(parse(&["ais", "browser", "show"]), Some(Req::BrowserShow));
+    assert_eq!(parse(&["ais", "browser", "hide"]), Some(Req::BrowserHide));
     for r in ALL {
         assert_eq!(parse(r.words()), Some(r), "{r:?}");
     }
@@ -20,7 +22,8 @@ fn anything_else_is_not_a_request() {
         &[][..], &["reboot", "now"], &["poweroff", "-f"], &["ais", "net"], &["ais", "net", "up", "wlan0"],
         &["ais", "net", "status"], &["ais", "net", "tailscale"], &["ais", "net", "tailscale", "down"],
         &["ais", "net", "tailscale", "up", "--x"], &["exit"], &["halt"], &["ais", "reset"], &["Reboot"],
-        &["ais", "act", "reboot"], &["", "reboot"],
+        &["ais", "act", "reboot"], &["", "reboot"], &["ais", "browser"], &["ais", "browser", "status"],
+        &["ais", "browser", "show", "x"], &["ais", "browser", "install", "f"],
     ] {
         assert_eq!(parse(w), None, "{w:?}");
     }

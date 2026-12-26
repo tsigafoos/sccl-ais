@@ -1,0 +1,406 @@
+//! The browser, as PID 1 and the shell decide about it (docs/superpowers/specs/2026-12-26-browser-design.md,
+//! milestone 1): the AIS lock, the `ais browser` commands, the render levels and restart rules, and the
+//! udev database entries libinput needs. Pure, no I/O (browser_io.rt does the I/O).
+
+/// Where the squashfs files live: a folder in the vault (decision D3).
+pub const APPS: &str = "/vault/apps";
+/// What `ais browser show` says on a machine with no KMS device (spec section 2, fallback level 3).
+pub const NO_KMS: &str = "the browser needs a KMS display; this machine has none (aisui keeps working)";
+/// The longest name or version a lock may give.
+pub const MAX_WORD: usize = 64;
+/// The largest squashfs a lock may name: 4 GiB.
+pub const MAX_SIZE: u64 = 1 << 32;
+
+/// Two failures this close (ms) at the full level: software rendering from then on.
+pub const FAIL_WINDOW_MS: u64 = 10_000;
+/// Three crashes this close (ms): no more restarts until `ais browser show`. The third stops it.
+pub const CRASH_WINDOW_MS: u64 = 60_000;
+
+/// The AIS lock (`/etc/ais/browser.lock` in the initramfs, from build-browser.sh): which squashfs this
+/// image accepts.
+#[derive(Clone, PartialEq, Debug)]
+#[derive(Drop)]
+pub struct Lock {
+    pub name: String,
+    pub version: String,
+    /// The package snapshot's date, YYYY-MM-DD.
+    pub snapshot: String,
+    pub size: u64,
+    /// 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+impl Lock {
+    /// The installed file's path.
+    #[never_panics]
+    pub fn file(&self) -> String {
+        format!("{APPS}/{}.sqfs", self.name)
+    }
+}
+
+/// A name or version: 1 to MAX_WORD of a-z 0-9 . _ - + (and A-Z for versions), not starting with a dot.
+#[never_panics]
+fn word_ok(w: &str, upper: bool) -> bool {
+    let b = w.as_bytes();
+    if b.is_empty() || b.len() > MAX_WORD || b.first() == Some(&b'.') {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = match b.get(i) { Some(c) => *c, None => return false };
+        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'_' || c == b'-' || c == b'+'
+            || (upper && c.is_ascii_uppercase());
+        if !ok {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// A decimal number of at most 19 digits.
+#[never_panics]
+fn number(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 19 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = *b.get(i)?;
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+        i = i.saturating_add(1);
+    }
+    Some(n)
+}
+
+/// YYYY-MM-DD, digits only checked.
+#[never_panics]
+fn date_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = match b.get(i) { Some(c) => *c, None => return false };
+        let ok = if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() };
+        if !ok {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// 64 lowercase hex digits.
+#[never_panics]
+fn sha_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = match b.get(i) { Some(c) => *c, None => return false };
+        if !(c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Reads a lock: `key=value` lines, `#` comments; name, version, snapshot, size and sha256 must all be
+/// there and well formed (the name becomes a file name in the vault).
+#[never_panics]
+pub fn parse_lock(text: &str) -> Result<Lock, String> {
+    let mut l = Lock { name: String::new(), version: String::new(), snapshot: String::new(), size: 0, sha256: String::new() };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k {
+            "name" => l.name = v.to_string(),
+            "version" => l.version = v.to_string(),
+            "snapshot" => l.snapshot = v.to_string(),
+            "size" => l.size = number(v).ok_or_else(|| "browser lock: size is not a number".to_string())?,
+            "sha256" => l.sha256 = v.to_string(),
+            _ => {}
+        }
+    }
+    if !word_ok(&l.name, false) {
+        return Err("browser lock: no name, or one that is not a plain file name".to_string());
+    }
+    if !word_ok(&l.version, true) {
+        return Err("browser lock: no version, or a bad one".to_string());
+    }
+    if !date_ok(&l.snapshot) {
+        return Err("browser lock: snapshot is not YYYY-MM-DD".to_string());
+    }
+    if l.size == 0 || l.size > MAX_SIZE {
+        return Err("browser lock: size is 0 or over 4 GiB".to_string());
+    }
+    if !sha_ok(&l.sha256) {
+        return Err("browser lock: sha256 is not 64 lowercase hex digits".to_string());
+    }
+    Ok(l)
+}
+
+/// `ais browser ...`
+#[derive(Clone, PartialEq, Debug)]
+#[derive(Drop)]
+pub enum Cmd {
+    Status,
+    Show,
+    Hide,
+    /// The squashfs's path; None: look for it on a USB stick (decision D13).
+    Install(Option<String>),
+}
+
+pub const USAGE: &str = "usage: ais browser [status | show | hide | install [FILE]]";
+
+/// The words after `ais browser`.
+#[never_panics]
+pub fn parse(args: &[&str]) -> Result<Cmd, String> {
+    match (args.first().copied(), args.len()) {
+        (None, _) | (Some("status"), 1) => Ok(Cmd::Status),
+        (Some("show"), 1) => Ok(Cmd::Show),
+        (Some("hide"), 1) => Ok(Cmd::Hide),
+        (Some("install"), 1) => Ok(Cmd::Install(None)),
+        (Some("install"), 2) => match args.get(1) {
+            Some(p) => Ok(Cmd::Install(Some(p.to_string()))),
+            None => Err(USAGE.to_string()),
+        },
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+/// How cage draws (spec section 2, "Fallback when the GPU fails").
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Level {
+    /// GLES2 on mesa.
+    Full,
+    /// pixman, no GPU at all.
+    Software,
+}
+
+impl Level {
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Full => "full (GLES2)",
+            Level::Software => "software (pixman)",
+        }
+    }
+
+    /// cage's WLR_RENDERER.
+    #[never_panics]
+    pub fn renderer(self) -> &'static str {
+        match self {
+            Level::Full => "gles2",
+            Level::Software => "pixman",
+        }
+    }
+}
+
+/// What to do after the browser ended without being asked to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Next {
+    Restart,
+    Stop,
+}
+
+/// PID 1's record of the browser's ends.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Sup {
+    pub level: Level,
+    /// The last two ends (ms, monotonic), the newest first.
+    pub ends: [Option<u64>; 2],
+    /// After CRASHES crashes in CRASH_WINDOW_MS: not restarted until `ais browser show`.
+    pub stopped: bool,
+}
+
+/// Whether an end at `t` is within the crash window before `now` (an end "after" now, from a clock
+/// that went back, is not).
+#[never_panics]
+fn recent(t: Option<u64>, now: u64) -> bool {
+    match t {
+        Some(t) => t <= now && now.saturating_sub(t) < CRASH_WINDOW_MS,
+        None => false,
+    }
+}
+
+impl Sup {
+    #[never_panics]
+    pub fn new() -> Sup {
+        Sup { level: Level::Full, ends: [None, None], stopped: false }
+    }
+
+    /// The browser ended at `now` (ms): restart it (at `self.level`, which may have dropped to
+    /// Software), or stop.
+    #[never_panics]
+    pub fn exited(&mut self, now: u64) -> Next {
+        if self.stopped {
+            return Next::Stop;
+        }
+        let [a, b] = self.ends;
+        if matches!(self.level, Level::Full) {
+            if let Some(t) = a {
+                if t <= now && now.saturating_sub(t) <= FAIL_WINDOW_MS {
+                    // The next level gets a fresh count.
+                    self.level = Level::Software;
+                    self.ends = [None, None];
+                    return Next::Restart;
+                }
+            }
+        }
+        let ra = recent(a, now);
+        let rb = ra && recent(b, now);
+        if ra && rb {
+            // This is the third within the window (CRASHES).
+            self.stopped = true;
+            self.ends = [None, None];
+            return Next::Stop;
+        }
+        self.ends = [Some(now), if ra { a } else { None }];
+        Next::Restart
+    }
+
+    /// `ais browser show` (or Ctrl+B): restarts are allowed again, with a fresh count.
+    #[never_panics]
+    pub fn show(&mut self) {
+        self.stopped = false;
+        self.ends = [None, None];
+    }
+}
+
+/// One hex digit's value.
+#[never_panics]
+fn hex(c: u8) -> Option<u64> {
+    match c {
+        b'0'..=b'9' => Some((c - b'0') as u64),
+        b'a'..=b'f' => Some((c - b'a') as u64 + 10),
+        b'A'..=b'F' => Some((c - b'A') as u64 + 10),
+        _ => None,
+    }
+}
+
+/// Bit `n` of a sysfs capability mask (`/sys/class/input/eventN/device/capabilities/*`): longs in hex,
+/// the most significant first, separated by spaces. False for anything unreadable.
+#[never_panics]
+pub fn has_bit(caps: &str, n: usize) -> bool {
+    let words: Vec<&str> = caps.split_whitespace().collect();
+    let w = n / 64;
+    let Some(idx) = words.len().checked_sub(1).and_then(|last| last.checked_sub(w)) else { return false };
+    let Some(word) = words.get(idx) else { return false };
+    let b = word.as_bytes();
+    if b.is_empty() || b.len() > 16 {
+        return false;
+    }
+    let mut v: u64 = 0;
+    let mut i = 0usize;
+    while i < b.len() {
+        let Some(d) = b.get(i).and_then(|c| hex(*c)) else { return false };
+        v = (v << 4) | d;
+        i = i.saturating_add(1);
+    }
+    let bit = (n % 64) as u32;
+    (v >> bit) & 1 == 1
+}
+
+// Linux input event codes (linux/input-event-codes.h).
+const EV_KEY: usize = 1;
+const EV_REL: usize = 2;
+const EV_ABS: usize = 3;
+const BTN_MISC: usize = 0x100;
+const BTN_MOUSE: usize = 0x110;
+const BTN_TOOL_PEN: usize = 0x140;
+const BTN_TOOL_FINGER: usize = 0x145;
+const BTN_TOUCH: usize = 0x14a;
+const BTN_STYLUS: usize = 0x14b;
+
+/// The udev database entry (`/run/udev/data/c13:N`) for an input device with these capability masks
+/// (ev, key, rel, abs), as udev's input_id builtin would tag it; None when libinput would not use it.
+/// AIS runs no udevd, and libinput ignores devices udev has not tagged. As udev decides: a keyboard
+/// has every key from 1 (Esc) to 31 (S).
+#[never_panics]
+pub fn udev_entry(ev: &str, key: &str, rel: &str, abs: &str) -> Option<String> {
+    let keys = has_bit(ev, EV_KEY);
+    let mut out = String::from("I:1\nE:ID_INPUT=1\n");
+    let mut typed = false;
+    if keys {
+        let mut all = true;
+        let mut any = false;
+        let mut k = 1usize;
+        while k < BTN_MISC {
+            if has_bit(key, k) {
+                any = true;
+            } else if k < 32 {
+                all = false;
+            }
+            k = k.saturating_add(1);
+        }
+        if any {
+            out.push_str("E:ID_INPUT_KEY=1\n");
+            typed = true;
+        }
+        if all {
+            out.push_str("E:ID_INPUT_KEYBOARD=1\n");
+        }
+    }
+    let button = keys && has_bit(key, BTN_MOUSE);
+    if has_bit(ev, EV_REL) && has_bit(rel, 0) && has_bit(rel, 1) && button {
+        out.push_str("E:ID_INPUT_MOUSE=1\n");
+        typed = true;
+    } else if has_bit(ev, EV_ABS) && has_bit(abs, 0) && has_bit(abs, 1) && keys {
+        let pen = has_bit(key, BTN_TOOL_PEN) || has_bit(key, BTN_STYLUS);
+        let tag = if pen {
+            "E:ID_INPUT_TABLET=1\n"
+        } else if has_bit(key, BTN_TOOL_FINGER) {
+            "E:ID_INPUT_TOUCHPAD=1\n"
+        } else if has_bit(key, BTN_TOUCH) {
+            "E:ID_INPUT_TOUCHSCREEN=1\n"
+        } else if button {
+            "E:ID_INPUT_MOUSE=1\n"
+        } else {
+            ""
+        };
+        if !tag.is_empty() {
+            out.push_str(tag);
+            typed = true;
+        }
+    }
+    if typed { Some(out) } else { None }
+}
+
+/// `ais browser status`: what is installed, running and how it draws.
+#[never_panics]
+pub fn status_text(lock: Option<&Lock>, installed: bool, running: bool, kms: bool, sup: &Sup) -> String {
+    let Some(l) = lock else {
+        return "browser: this image has no browser lock (build-initramfs.sh --browser-lock)".to_string();
+    };
+    let what = format!("{} (version {}, packages of {})", l.name, l.version, l.snapshot);
+    if !kms {
+        return format!("browser: {what}: {NO_KMS}");
+    }
+    if !installed {
+        return format!(
+            "browser: {what} is not installed. Control: put {}.sqfs ({} bytes) on a USB stick, plug it in, then ais browser install",
+            l.name, l.size
+        );
+    }
+    if running {
+        return format!("browser: {what} running on tty3, rendering {}. Ctrl+Alt+F1: back to aisui", sup.level.name());
+    }
+    if sup.stopped {
+        return format!("browser: {what} stopped after 3 crashes within a minute; ais browser show starts it again");
+    }
+    format!("browser: {what} not running; ais browser show (or Ctrl+B in aisui) starts it, rendering {}", sup.level.name())
+}

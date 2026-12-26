@@ -249,10 +249,13 @@ fn terminal_keys() {
     assert_eq!(tk(b"\x11", false, false), ("station quit".to_string(), 1));
     assert_eq!(tk(b"a\x17", false, false), s("a", 1));
     assert_eq!(tk(b"\x0f\x17\x10\x18\x11", true, false), s("\u{f}\u{17}\u{10}\u{18}\u{11}", 5));
+    // Ctrl+B: the browser (spec decision D1), unless a full-screen program runs.
+    assert_eq!(tk(b"\x02", false, false), ("station ^b".to_string(), 1));
+    assert_eq!(tk(b"\x02", true, false), s("\u{2}", 1));
     assert_eq!(tk(b"\x1b[1;5A", false, false), ("station ^↑".to_string(), 6));
     assert_eq!(tk(b"\x1b[1;5A", true, false), s("\x1b[1;5A", 6));
     // Ctrl+Shift forms always.
-    for (seq, want) in [("\x1b[27;6;113~", "station quit"), ("\x1b[27;6;111~", "station ^o"), ("\x1b[27;6;119~", "station ^w"), ("\x1b[27;6;112~", "station ^p"), ("\x1b[27;6;120~", "station ^x"), ("\x1b[1;6D", "station ^←"), ("\x1b[27;6;118~", "station paste")] {
+    for (seq, want) in [("\x1b[27;6;113~", "station quit"), ("\x1b[27;6;111~", "station ^o"), ("\x1b[27;6;119~", "station ^w"), ("\x1b[27;6;112~", "station ^p"), ("\x1b[27;6;120~", "station ^x"), ("\x1b[1;6D", "station ^←"), ("\x1b[27;6;118~", "station paste"), ("\x1b[27;6;98~", "station ^b")] {
         assert_eq!(tk(seq.as_bytes(), true, false), (want.to_string(), seq.len()), "{seq:?}");
     }
     // Arrows: ESC O in application mode.
@@ -534,6 +537,7 @@ fn command_mapping() {
     assert!(matches!(command(Key::Ctrl('p')), Cmd::Open));
     assert!(matches!(command(Key::Ctrl('x')), Cmd::Maximize));
     assert!(matches!(command(Key::Quit), Cmd::Quit));
+    assert!(matches!(command(Key::Ctrl('b')), Cmd::Browser));
     for (c, d) in [('←', Dir::Left), ('→', Dir::Right), ('↑', Dir::Up), ('↓', Dir::Down)] {
         assert!(matches!(command(Key::Ctrl(c)), Cmd::Grow(x) if x == d));
         assert!(matches!(command(Key::Alt(c)), Cmd::Focus(x) if x == d));

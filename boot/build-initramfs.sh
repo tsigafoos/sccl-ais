@@ -20,6 +20,10 @@
 #   --firmware FILE put FILE in /lib/firmware (repeatable; .zst/.xz are unpacked),
 #               e.g. /usr/lib/firmware/iwlwifi-Qu-c0-hr-b0-77.ucode.zst for a Surface Pro 7,
 #               plus /usr/lib/firmware/regulatory.db and regulatory.db.p7s (Wi-Fi country rules).
+#               A file under a .../firmware/ folder keeps its subfolder: .../firmware/i915/X goes to
+#               /lib/firmware/i915/X (the i915 display firmware, i915/icl_dmc_ver1_09.bin on a Surface Pro 7).
+#   --browser-lock FILE  put FILE (build-browser.sh's lock) at /etc/ais/browser.lock: the one browser
+#               squashfs `ais browser install` accepts.
 #
 # Needs: cpio, gzip. No root: /dev/console comes from the kernel's built-in
 # initramfs, and rsh mounts devtmpfs on /dev at start.
@@ -36,6 +40,7 @@ vtools=0
 ntools=0
 tscale=0
 firmware=()
+block=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --busybox) busybox=1 ;;
@@ -45,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     --net-tools) ntools=1 ;;
     --tailscale) tscale=1 ;;
     --firmware) firmware+=("${2:?--firmware needs a file}"); shift ;;
+    --browser-lock) block=${2:?--browser-lock needs a file}; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -183,7 +189,9 @@ for f in "${firmware[@]}"; do
   # Keep the name asked for (the kernel requests it by that name) but read the real file:
   # distro firmware is often a symlink, which zstd refuses.
   base=$(basename "$f")
+  [[ $f == */firmware/*/* ]] && base=${f##*/firmware/}
   name=${base%.zst}; name=${name%.xz}
+  mkdir -p "$(dirname "$root/lib/firmware/$name")"
   real=$(readlink -f "$f")
   case $real in
     *.zst) zstd -qdc "$real" > "$root/lib/firmware/$name" || { echo "could not unpack $f" >&2; exit 1; } ;;
@@ -206,6 +214,12 @@ cp "$here"/fonts/*.psf "$here"/fonts/OFL.TXT "$root/etc/ais/fonts/"
 # Sample files for `ais inspect` (read-only demo data).
 if [ -d "$here/samples" ]; then
   mkdir -p "$root/samples" && cp "$here"/samples/*.csv "$root/samples/"
+fi
+
+if [[ -n $block ]]; then
+  grep -q '^sha256=[0-9a-f]\{64\}$' "$block" || { echo "$block is not a browser lock (build-browser.sh)" >&2; exit 1; }
+  install -m 0644 "$block" "$root/etc/ais/browser.lock"
+  echo "browser lock: $(grep '^name=' "$block" | cut -d= -f2)"
 fi
 
 mkdir -p "$(dirname "$out")"

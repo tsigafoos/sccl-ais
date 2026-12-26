@@ -2237,7 +2237,7 @@ fn mail_setup(args: &[&str]) -> Result<(), String> {
 /// runs itself. tests/commands_test.rs fails if this and the dispatch disagree.
 pub const SUBCOMMANDS: &[&str] = &["orient", "whoami", "controller", "sphere", "standing-orders", "clearance",
     "quartermaster", "skills", "mission", "debrief", "inspect", "transform", "query", "join", "diff", "sources", "receipts", "trace", "papertrail",
-    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role", "orders", "theme"];
+    "discretion", "act", "ask", "standdown", "resume-ops", "status", "sitrep", "net", "link", "secret", "mail", "reset", "instruments", "role", "orders", "theme", "browser"];
 
 pub fn command(args: &[&str], session: &mut Session, journal: &mut undo::Journal) -> Result<(), String> {
     let sub = args.first().copied().unwrap_or("status");

@@ -22,15 +22,16 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 43 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 44 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command and restart policy) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
 What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
 execve, mount, sockets), which the verdict lists as 62 axioms; the Linux kernel; and the outside tools the image
-carries (wpa_supplicant, tailscaled, cryptsetup). A rustc stand-in build (`boot/build-standin.sh`)
+carries (wpa_supplicant, tailscaled, cryptsetup). The browser's test bundle (seatd, cage, foot and their Arch
+libraries, in a squashfs installed to the vault) is not Rattle and is not proven. A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
 
 **How it was built.** The author directed the design and tested every piece on real hardware; much of
@@ -63,7 +64,7 @@ rsh:/# exit
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 43 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 44 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -134,10 +135,12 @@ rsh:/# exit
 | `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 29 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
-| Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 68 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 17 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
+| Other `src/*.rt` (33 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
+| Browser bundle: seatd, cage (wlroots), foot, mesa and the other Arch packages in `boot/browser/packages-m1.lock` | Outside Rattle, not proven. Jailed on tty3 (`rsh_jail_spawn`): own mount, PID, IPC and UTS namespaces (network shared); the squashfs as `/` by pivot_root; `nodev` `/dev` with only the device nodes PID 1 binds in; `/sys` = read-only `devices`, `class` and `dev` only; no_new_privs for all. cage and foot run as uid 1100. seatd runs as root with only `CAP_SYS_TTY_CONFIG` and `CAP_CHOWN` and a pid-only `/proc`. Checked in QEMU, not on the Surface. |
 <!-- proof-status:end -->
 
 Wycheproof test vectors: C2SP/wycheproof, Apache-2.0.
@@ -153,7 +156,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 68 C imports, as axioms
+src/sys.rt              the 76 C imports, as axioms
 src/login.rt            the login page: the code field, the messages, the picture (proven)
 src/login_io.rt         PID 1's side of the login page; the drawing process it shares with setup
 src/setup.rt            first-boot setup's screens, fields and checks, shared by both wizards (proven)
@@ -164,11 +167,14 @@ src/vt.rt               aisui's Terminal emulator (proven)
 src/files.rt            lock between shells, regular-file reads
 src/notes.rt            remember's notes
 src/records.rt          JSON/JSONL records to a table (partly proven)
+src/browser.rt          the browser's lock file, commands, restart policy, status (proven)
+src/browser_io.rt       PID 1's browser supervisor: install, squashfs mount, jail, seatd and cage on tty3
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
 boot/run-qemu.sh        boot kernel + initramfs on this terminal
-boot/make-usb-image.sh  one UEFI file (kernel + initramfs + cmdline) on a FAT disk image
+boot/make-usb-image.sh  one UEFI file (kernel + initramfs + cmdline) on a FAT disk image (RSH_SECTORS, default 137216)
+boot/build-browser.sh   the browser bundle: pinned Arch packages to a squashfs (--m1), or relock them
 boot/run-qemu-uefi.sh   boot that image in QEMU with OVMF, like a real PC
 boot/build-standin.sh   build rsh with rustc instead of Rattle, to test now
 boot/build-rattle.sh    build rsh with the real Rattle compiler (on the Rattle build box)

@@ -285,7 +285,7 @@ fn decode_keys() {
     one(b"\x1b[27;6;99~", "Ignore"); // copy: selecting has already copied
     // the station's keys with Shift too: the same key as without
     for (shift, plain) in [("\x1b[27;6;113~", "\x11"), ("\x1b[27;6;111~", "\x0f"), ("\x1b[27;6;119~", "\x17"), ("\x1b[27;6;112~", "\x10"),
-        ("\x1b[27;6;120~", "\x18"), ("\x1b[1;6A", "\x1b[1;5A"), ("\x1b[1;6B", "\x1b[1;5B"), ("\x1b[1;6C", "\x1b[1;5C"), ("\x1b[1;6D", "\x1b[1;5D")] {
+        ("\x1b[27;6;120~", "\x18"), ("\x1b[27;6;98~", "\x02"), ("\x1b[1;6A", "\x1b[1;5A"), ("\x1b[1;6B", "\x1b[1;5B"), ("\x1b[1;6C", "\x1b[1;5C"), ("\x1b[1;6D", "\x1b[1;5D")] {
         let key = dec(plain.as_bytes()).unwrap().0;
         assert_ne!(key, "Ignore");
         one(shift.as_bytes(), &key);
@@ -415,6 +415,7 @@ fn decode_station_keys() {
     one(&[0x17], "Ctrl(w)");
     one(&[0x10], "Ctrl(p)");
     one(&[0x18], "Ctrl(x)");
+    one(&[0x02], "Ctrl(b)");
     one(b"\x1b[1;5A", "Ctrl(↑)");
     one(b"\x1b[1;5B", "Ctrl(↓)");
     one(b"\x1b[1;5C", "Ctrl(→)");
