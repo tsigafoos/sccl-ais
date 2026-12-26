@@ -93,7 +93,7 @@ fn touch_tap_as_left_is_a_click() {
 fn quiet_frames_and_ignored_events() {
     let mut m = Mouse::new(80, 25);
     assert!(matches!(syn(&mut m), Action::None));
-    m.feed(ev(2, 8, 3)); // wheel
+    m.feed(ev(2, 6, 3)); // horizontal wheel
     assert!(matches!(syn(&mut m), Action::None));
     m.feed(ev(3, 0, 5)); // abs without a finger down
     assert!(matches!(syn(&mut m), Action::None));
@@ -266,4 +266,18 @@ fn syn_dropped_resets_buttons_drag_and_pending_abs() {
     // the stale two-finger flag no longer turns a click into a paste
     m.feed(ev(1, 0x110, 1));
     assert!(matches!(syn(&mut m), Action::Select { xs: 41, ys: 13, xe: 41, ye: 13 }));
+}
+
+#[test]
+fn wheel_notches_add_up_per_frame() {
+    let mut m = Mouse::new(80, 25);
+    m.feed(ev(2, 8, 1));
+    m.feed(ev(2, 8, 1));
+    assert!(matches!(syn(&mut m), Action::Wheel { x: 41, y: 13, n: 2 }));
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(2, 8, -1));
+    assert!(matches!(syn(&mut m), Action::Wheel { n: -1, .. }));
+    // A hi-res wheel event (REL_WHEEL_HI_RES, 11) is not counted twice.
+    m.feed(ev(2, 11, 120));
+    assert!(matches!(syn(&mut m), Action::None));
 }

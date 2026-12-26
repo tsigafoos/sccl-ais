@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // Host check of the request channel's fd passing (c/rsh_sys.c): rsh_req_send, rsh_req_recv, rsh_req_take.
 #include <assert.h>
 #include <stdint.h>
@@ -11,9 +12,20 @@ int32_t rsh_req_recv(int32_t fd, uint8_t *buf, size_t len, int32_t *out, size_t 
 int32_t rsh_req_take(void);
 int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t reply_fd);
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <stdlib.h>
+#include <termios.h>
 int main(int argc, char **argv) {
     // rsh_req_spawn runs this binary again (no /bin/aisui here) as the request's process: it prints a lot
     // to a window that is gone, then answers on fd 3. It must get to the answer.
+    // As "tty": its stdout must be a terminal the window's size, stdin not one.
+    if (argc == 3 && strcmp(argv[1], "--req") == 0 && strcmp(argv[2], "tty") == 0) {
+        struct winsize ws = {0};
+        if (!isatty(1) || !isatty(2) || isatty(0) || ioctl(1, TIOCGWINSZ, &ws) < 0) return 4;
+        printf("tty %dx%d\n", ws.ws_col, ws.ws_row);
+        fflush(stdout);
+        return write(3, "\0", 1) == 1 ? 0 : 3;
+    }
     if (argc == 3 && strcmp(argv[1], "--req") == 0) {
         char big[4096];
         memset(big, 'x', sizeof big);
@@ -80,6 +92,32 @@ int main(int argc, char **argv) {
     assert(read(rp[0], a, sizeof a) == 1 && a[0] == 0);
     int st = 0;
     assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // The request's output is a terminal the window's size (TIOCGWINSZ of the window), copied to the window.
+    int wm = posix_openpt(O_RDWR | O_NOCTTY);
+    assert(wm >= 0 && grantpt(wm) == 0 && unlockpt(wm) == 0);
+    int ws_fd = open(ptsname(wm), O_RDWR | O_NOCTTY);
+    assert(ws_fd >= 0);
+    struct winsize wsz = {.ws_row = 31, .ws_col = 101};
+    assert(ioctl(ws_fd, TIOCSWINSZ, &wsz) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, rp) == 0);
+    pid = rsh_req_spawn((const uint8_t *)"tty", 3, ws_fd, rp[1]);
+    assert(pid > 0);
+    close(ws_fd); close(rp[1]);
+    a[0] = 1;
+    ssize_t ra = read(rp[0], a, sizeof a);
+    assert(waitpid(pid, &st, 0) == pid);
+    if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) fprintf(stderr, "tty request: status %d\n", st);
+    assert(ra == 1 && a[0] == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    char seen[256] = {0};
+    size_t got = 0;
+    for (;;) {
+        ssize_t k2 = read(wm, seen + got, sizeof seen - 1 - got);
+        if (k2 <= 0) break;
+        got += (size_t)k2;
+        if (strstr(seen, "\n")) break;
+    }
+    assert(strstr(seen, "tty 101x31") != NULL);
+    close(wm); close(rp[0]);
     puts("req channel C checks: ok");
     return 0;
 }

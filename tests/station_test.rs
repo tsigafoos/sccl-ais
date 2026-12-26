@@ -96,6 +96,12 @@ fn scroll_wraps_long_lines() {
     assert_eq!(s.wrapped(10, 10), vec!["abcdefghij", "", "xy"]);
     assert_eq!(s.wrapped(4, 0), Vec::<String>::new());
     assert_eq!(s.wrapped(0, 5), Vec::<String>::new());
+    // Scrolled back: the page `back` rows up, `back` cut to the rows above the first page.
+    assert_eq!(s.wrapped_back(4, 3, 0), (vec!["ij".to_string(), "".to_string(), "xy".to_string()], 0));
+    assert_eq!(s.wrapped_back(4, 3, 1), (vec!["efgh".to_string(), "ij".to_string(), "".to_string()], 1));
+    assert_eq!(s.wrapped_back(4, 3, 9), (vec!["abcd".to_string(), "efgh".to_string(), "ij".to_string()], 2));
+    assert_eq!(s.wrapped_back(4, 10, 5), (s.wrapped(4, 10), 0));
+    assert_eq!(s.wrapped_back(0, 3, 2), (Vec::<String>::new(), 0));
     // Chars, not bytes: each row is at most `w` chars.
     let mut u = Scroll::new();
     u.push(&"é".repeat(9));

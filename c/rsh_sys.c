@@ -1549,10 +1549,15 @@ int32_t rsh_req_recv(int32_t fd, uint8_t *buf, size_t len, int32_t *out, size_t 
     return (int32_t)r;
 }
 
+static long pty_open(uint32_t cols, uint32_t rows, long flags, long *slave);
+
 // PID 1: starts `aisui --req NAME` in its own session to carry out a request: stdin /dev/null, fd 3
-// `reply_fd`, stdout and stderr a pipe that a relay process copies to `out_fd` (the window's terminal).
-// The relay drops what it cannot write, so a window closed meanwhile (EIO) never stops the request half
-// done. Gives the relay's pid, or -errno; rsh_reap collects it, and it collects the request's process.
+// `reply_fd`, stdout and stderr a pseudo-terminal the size of `out_fd` (the window's terminal; 80x24
+// if it has none), whose master a relay process copies to `out_fd`. A terminal, so tailscale draws
+// its compact QR code. The request's process gets no controlling tty: nothing it leaves running is
+// hung up when it ends. The relay drops what it cannot write, so a window closed meanwhile (EIO)
+// never stops the request half done. Gives the relay's pid, or -errno; rsh_reap collects it, and it
+// collects the request's process.
 int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t reply_fd) {
     char k[16];
     if (len == 0 || len >= sizeof k) return -22;
@@ -1562,8 +1567,11 @@ int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t r
     if (pid != 0) return (int32_t)pid;
     reset_signals();
     sc0(SYS_setsid);
-    int pp[2] = {-1, -1};
-    if (sc2(SYS_pipe2, pp, O_CLOEXEC) < 0) die(126);
+    struct { unsigned short rows, cols, xpixel, ypixel; } ws = {24, 80, 0, 0};
+    if (sc3(SYS_ioctl, out_fd, 0x5413 /* TIOCGWINSZ */, &ws) < 0 || ws.cols == 0 || ws.rows == 0) { ws.rows = 24; ws.cols = 80; }
+    long pp[2] = {-1, -1};  // master (the relay reads it), slave (the request's stdout and stderr)
+    pp[0] = pty_open(ws.cols, ws.rows, 0, &pp[1]);
+    if (pp[0] < 0) die(126);
     long work = sc0(SYS_fork);
     if (work < 0) die(126);
     if (work > 0) {
@@ -1577,7 +1585,7 @@ int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t r
         for (;;) {
             long n = sc3(SYS_read, pp[0], b, sizeof b);
             if (n == -EINTR) continue;
-            if (n <= 0) break;
+            if (n <= 0) break;  // EIO: every slave is closed
             for (long at = 0; ok && at < n;) {
                 long w = sc3(SYS_write, out_fd, b + at, n - at);
                 if (w == -EINTR) continue;
@@ -1589,6 +1597,7 @@ int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t r
         do r = sc4(SYS_wait4, work, &status, 0, 0); while (r == -EINTR);
         die(r < 0 ? 126 : ((status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)));
     }
+    sc1(SYS_close, pp[0]);
     long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
     if (null < 0 || sc2(SYS_dup2, null, 0) < 0 || sc2(SYS_dup2, pp[1], 1) < 0 || sc2(SYS_dup2, pp[1], 2) < 0) die(126);
     if (reply_fd == 3) sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0);
@@ -1660,13 +1669,14 @@ static const char *const PTY_ENVP[] = {"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HO
 // No file size limit here: the shell's own builtins copy and log (it limits the programs it runs,
 // rsh_child_fsize). out[0] gets the master (non-blocking, close-on-exec). Gives the
 // child's pid, or -errno. The caller reaps it (rsh_waitpid).
-int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len) {
-    if (out_len < 1) return -22;
-    long m = sc4(SYS_openat, AT_FDCWD, "/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK, 0);
-    if (m < 0) return (int32_t)m;
+// A new pseudo-terminal of `cols` x `rows`: gives the master (close-on-exec, plus `flags`) and puts
+// the slave (close-on-exec, not a controlling tty) in *slave; or -errno.
+static long pty_open(uint32_t cols, uint32_t rows, long flags, long *slave) {
+    long m = sc4(SYS_openat, AT_FDCWD, "/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC | flags, 0);
+    if (m < 0) return m;
     int unlock = 0;
     long r = sc3(SYS_ioctl, m, TIOCSPTLCK, &unlock);
-    if (r < 0) { sc1(SYS_close, m); return (int32_t)r; }
+    if (r < 0) { sc1(SYS_close, m); return r; }
     struct { unsigned short rows, cols, xpixel, ypixel; } ws = {(unsigned short)rows, (unsigned short)cols, 0, 0};
     sc3(SYS_ioctl, m, TIOCSWINSZ, &ws);
     // The slave without a path (Linux 4.13); else /dev/pts/N.
@@ -1674,7 +1684,7 @@ int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len
     if (s < 0) {
         uint32_t n = 0;
         r = sc3(SYS_ioctl, m, TIOCGPTN, &n);
-        if (r < 0) { sc1(SYS_close, m); return (int32_t)r; }
+        if (r < 0) { sc1(SYS_close, m); return r; }
         char path[24] = "/dev/pts/";
         char digits[12];
         int k = 0;
@@ -1683,8 +1693,17 @@ int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len
         while (k > 0) path[at++] = digits[--k];
         path[at] = 0;
         s = sc4(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
-        if (s < 0) { sc1(SYS_close, m); return (int32_t)s; }
+        if (s < 0) { sc1(SYS_close, m); return s; }
     }
+    *slave = s;
+    return m;
+}
+
+int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len) {
+    if (out_len < 1) return -22;
+    long s = -1;
+    long m = pty_open(cols, rows, O_NONBLOCK, &s);
+    if (m < 0) return (int32_t)m;
     long pid = sc0(SYS_fork);
     if (pid < 0) {
         sc1(SYS_close, s);
