@@ -39,6 +39,17 @@ impl Dir {
         matches!(self, Dir::Left | Dir::Right)
     }
 
+    /// The other way.
+    #[never_panics]
+    fn back(self) -> Dir {
+        match self {
+            Dir::Left => Dir::Right,
+            Dir::Right => Dir::Left,
+            Dir::Up => Dir::Down,
+            Dir::Down => Dir::Up,
+        }
+    }
+
     /// Right and Down come after.
     #[never_panics]
     fn after(self) -> bool {
@@ -669,17 +680,33 @@ impl Tree {
 
     /// Panel `id` grows by one step towards `dir` (Ctrl+arrow): the siblings on that side each give an
     /// equal part, one at its minimum gives nothing and the others more; the other side stays. An
-    /// edge that comes within a step of another one lands on it; the next step leaves it. Err: why
-    /// nothing changed.
+    /// edge that comes within a step of another one lands on it; the next step leaves it. With nothing
+    /// on that side the panel shrinks instead: its neighbour on the other side grows towards it. Err:
+    /// why nothing changed.
     #[never_panics]
     pub fn grow(&mut self, id: u16, dir: Dir, w: u16, h: u16) -> Result<(), &'static str> {
         if !self.fits(w, h) {
             return Err(CROWDED);
         }
-        let (p, kids, k) = match self.grows_in(id, dir) {
-            Some(x) => x,
-            None => return Err(NOTHING),
-        };
+        match self.grows_in(id, dir) {
+            Some((p, kids, k)) => self.grow_kid(p, kids, k, dir, w, h),
+            None => match self.grows_in(id, dir.back()) {
+                // Nothing on `dir`'s side at any level, so the panel's part is the edge one: only it gives.
+                Some((p, kids, k)) => {
+                    let n = if dir.after() { k.checked_sub(1) } else { k.checked_add(1) };
+                    match n {
+                        Some(n) => self.grow_kid(p, kids, n, dir, w, h),
+                        None => Err(NOTHING),
+                    }
+                }
+                None => Err(NOTHING),
+            },
+        }
+    }
+
+    /// Child `k` of node `p` (children `kids`) grows one step towards `dir`; see grow.
+    #[never_panics]
+    fn grow_kid(&mut self, p: usize, kids: Vec<usize>, k: usize, dir: Dir, w: u16, h: u16) -> Result<(), &'static str> {
         let areas = self.areas(w, h);
         let mins = self.mins_of(&kids, dir.wide());
         let mut sizes: Vec<u32> = Vec::new();

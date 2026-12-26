@@ -91,10 +91,19 @@ fn growing_takes_even_amounts_from_that_side_only() {
     let now: Vec<_> = (0..4).map(|i| at(&t, i)).collect();
     assert_eq!(now[3], was[3]);
     assert_eq!((now[0].2, now[1].2, now[2].2), (was[0].2 - 4, was[1].2 - 4, was[2].2 + 8));
-    // Nothing on that side: a note, no change.
+    // Tim: nothing on that side, the panel gets smaller; only its neighbour takes the space.
+    let was: Vec<_> = (0..4).map(|i| at(&t, i)).collect();
+    t.grow(3, Dir::Right, W, H).unwrap();
+    let now: Vec<_> = (0..4).map(|i| at(&t, i)).collect();
+    assert_eq!((now[0], now[1]), (was[0], was[1]));
+    assert!(now[3].2 < was[3].2 && now[3].0 > was[3].0 && now[2].2 > was[2].2);
+    assert_eq!(now[3].0 + now[3].2, was[3].0 + was[3].2, "its far edge stays");
+    let was0 = at(&t, 0);
+    t.grow(0, Dir::Left, W, H).unwrap();
+    assert!(at(&t, 0).2 < was0.2 && at(&t, 0).0 == was0.0);
+    // No split that way at all: a note, no change.
     let before = t.clone();
-    assert!(t.grow(3, Dir::Right, W, H).unwrap_err().contains("nothing on that side"));
-    assert!(t.grow(0, Dir::Left, W, H).is_err() && t.grow(0, Dir::Down, W, H).is_err());
+    assert!(t.grow(0, Dir::Down, W, H).unwrap_err().contains("nothing on that side"));
     assert_eq!(t, before);
 }
 
@@ -255,6 +264,11 @@ fn random_changes_keep_the_rules() {
                     grown += 1;
                     let me = a.iter().position(|(p, _)| *p == id).unwrap();
                     let (o, n) = (a[me].1, b[me].1);
+                    // Nothing on that side: it shrank instead, its edge on that side staying put.
+                    if n.w < o.w || n.h < o.h {
+                        match dir { Dir::Left => assert_eq!(n.x, o.x), Dir::Right => assert_eq!(n.x + n.w, o.x + o.w), Dir::Up => assert_eq!(n.y, o.y), Dir::Down => assert_eq!(n.y + n.h, o.y + o.h) }
+                        continue;
+                    }
                     let flat = |t: &Tree| t.text().matches(['r', 'c']).count() == 1;
                     // Nothing behind the panel changes (in a nested split its own column grows whole).
                     if flat(&was) { for ((p, x), (_, y)) in a.iter().zip(b.iter()) {
