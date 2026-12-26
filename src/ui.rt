@@ -1,4 +1,4 @@
-//! aisui's compositor: the station's panels (station::compose's input) painted as pixels. Pure:
+//! aisui's compositor: the station's panels (station::rects and their lines) painted as pixels. Pure:
 //! the caller copies the damage to the screen. Cells are a font glyph plus PAD pixels on each
 //! side, so panel borders sit in that padding and never cut a glyph; the cell grid is centred
 //! with at least MARGIN pixels around it.

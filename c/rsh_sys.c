@@ -357,6 +357,8 @@ int32_t rsh_disk(const uint8_t *path, size_t path_len, uint64_t *out, size_t out
 // The running aisui (rsh_ui_spawn, further down; 0 when none) and how it ended (-1 until read).
 static long ui_pid = 0;
 static int32_t ui_end = -1;
+// PID 1's end of aisui's request channel (rsh_ui_spawn; close-on-exec), or -1. Closed when aisui ends.
+static long ui_req = -1;
 
 // The console paste child still running (rsh_console_paste), or 0. Cleared when it is collected,
 // so rsh_paste_end never signals a pid that was reused.
@@ -371,6 +373,8 @@ void rsh_reap(void) {
         if (p == ui_pid) {
             ui_pid = 0;
             ui_end = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f);
+            if (ui_req >= 0) sc1(SYS_close, ui_req);
+            ui_req = -1;
         }
     }
 }
@@ -1310,17 +1314,31 @@ int32_t rsh_console_to(uint32_t n) {
     return (int32_t)sc3(SYS_ioctl, 0, TIOCSCTTY, 1);
 }
 
+#define SYS_socketpair 53
+#define SOCK_SEQPACKET 5
+
 // Starts this program again (/bin/aisui) as `aisui --ui` in its own session with /dev/tty1 as its terminal.
 // Gives the pid, or -errno. PID 1's rsh_reap notes when it ends (rsh_ui_ended).
 int32_t rsh_ui_spawn(uint32_t tty2) {
     if (ui_pid > 0) return -16;  // EBUSY
+    // The request channel (rsh_req_*): PID 1 keeps sv[0], aisui gets sv[1] as fd 3. Without one
+    // aisui still starts; its windows then cannot ask.
+    int sv[2] = {-1, -1};
+    if (sc4(SYS_socketpair, 1 /* AF_UNIX */, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) sv[0] = sv[1] = -1;
     long pid = sc0(SYS_fork);
-    if (pid < 0) return (int32_t)pid;
+    if (pid < 0) {
+        if (sv[0] >= 0) { sc1(SYS_close, sv[0]); sc1(SYS_close, sv[1]); }
+        return (int32_t)pid;
+    }
     if (pid > 0) {
         ui_pid = pid;
         ui_end = -1;
+        if (ui_req >= 0) sc1(SYS_close, ui_req);
+        ui_req = sv[0];
+        if (sv[1] >= 0) sc1(SYS_close, sv[1]);
         return (int32_t)pid;
     }
+    if (sv[0] >= 0) sc1(SYS_close, sv[0]);  // PID 1's end is PID 1's alone
     // The middle process: it waits for aisui and ends with aisui's status, so aisui is collected
     // the moment it ends even while PID 1 is busy. Until then the kernel would see a zombie still
     // owning tty1 (VT_PROCESS) and wait forever for it to allow a switch.
@@ -1336,6 +1354,7 @@ int32_t rsh_ui_spawn(uint32_t tty2) {
     long ui = sc0(SYS_fork);
     if (ui < 0) die(126);
     if (ui > 0) {
+        if (sv[1] >= 0) sc1(SYS_close, sv[1]);
         int status = 0;
         long r;
         do r = sc4(SYS_wait4, ui, &status, 0, 0); while (r == -EINTR);
@@ -1364,6 +1383,9 @@ int32_t rsh_ui_spawn(uint32_t tty2) {
     sc2(SYS_dup2, fd, 1);
     sc2(SYS_dup2, fd, 2);
     if (fd > 2) sc1(SYS_close, fd);
+    // The channel as fd 3, kept across execve; aisui makes it close-on-exec again (rsh_req_take).
+    if (sv[1] == 3) sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0);
+    else if (sv[1] >= 0) { sc2(SYS_dup2, sv[1], 3); sc1(SYS_close, sv[1]); }
     // --tty2: PID 1's prompt is on tty2, so aisui shows it when it is left (not on a serial console).
     char *argv[] = {"aisui", "--ui", tty2 ? "--tty2" : 0, 0};
     sc3(SYS_execve, "/bin/aisui", argv, ENVP);     // the initramfs's link to /init
@@ -1371,8 +1393,6 @@ int32_t rsh_ui_spawn(uint32_t tty2) {
     die(126);
 }
 
-#define SYS_socketpair 53
-#define SOCK_SEQPACKET 5
 
 // Starts this program again as `aisui --login`, the process that draws the login page: stdin is its end
 // of a socket pair, stdout and stderr are /dev/null, and it has no terminal. out[0] gets PID 1's end
@@ -1401,6 +1421,120 @@ int32_t rsh_login_spawn(int32_t *out, size_t out_len) {
     sc1(SYS_close, sv[1]);
     out[0] = sv[0];
     return (int32_t)pid;
+}
+
+// ---- the request channel: aisui's Terminal windows ask PID 1 (src/req.rt) ---------------------
+//
+// PID 1 makes a socket pair when it starts aisui (rsh_ui_spawn). aisui, and each window's shell
+// (rsh_pty_spawn), get it as fd 3 and move it to a close-on-exec fd (rsh_req_take), so no program they
+// run holds it. A request is one message carrying two descriptors: a reply socket of its own and the
+// window's terminal, which PID 1's child for the request writes to (rsh_req_spawn).
+
+#define SYS_sendmsg 46
+#define SYS_recvmsg 47
+#define MSG_DONTWAIT 0x40
+#define MSG_NOSIGNAL 0x4000
+#define MSG_CMSG_CLOEXEC 0x40000000
+#define SCM_RIGHTS 1
+
+struct req_iov { void *base; size_t len; };
+struct req_msg { void *name; uint32_t namelen; struct req_iov *iov; size_t iovlen; void *control; size_t controllen; int flags; };
+
+// This process's end of the channel once taken (aisui's, or a window shell's), or -1.
+static long req_fd = -1;
+
+// Takes fd 3 as the channel when it is a SOCK_SEQPACKET socket: moved to a close-on-exec fd (>= 10),
+// fd 3 closed. Gives that fd, or -1 when there is none.
+int32_t rsh_req_take(void) {
+    int type = 0;
+    uint32_t len = sizeof type;
+    if (sc5(SYS_getsockopt, 3, SOL_SOCKET, 3 /* SO_TYPE */, &type, &len) < 0 || type != SOCK_SEQPACKET) return -1;
+    long fd = sc3(SYS_fcntl, 3, F_DUPFD_CLOEXEC, 10);
+    sc1(SYS_close, 3);
+    if (fd < 0) return -1;
+    req_fd = fd;
+    return (int32_t)fd;
+}
+
+// PID 1: its end of the running aisui's channel, or -1.
+int32_t rsh_ui_req(void) { return (int32_t)ui_req; }
+
+// PID 1: closes the channel (it ended: every other end is closed).
+void rsh_ui_req_close(void) {
+    if (ui_req >= 0) sc1(SYS_close, ui_req);
+    ui_req = -1;
+}
+
+// Sends `msg` on channel `fd` with a new reply socket and `out_fd` (the terminal PID 1's child writes to).
+// Gives this side's end of the reply socket (close-on-exec), or -errno.
+int32_t rsh_req_send(int32_t fd, const uint8_t *msg, size_t len, int32_t out_fd) {
+    int sv[2] = {-1, -1};
+    long r = sc4(SYS_socketpair, 1 /* AF_UNIX */, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv);
+    if (r < 0) return (int32_t)r;
+    struct req_iov v = {(void *)msg, len};
+    union { char b[24]; uint64_t align; } c;
+    for (int i = 0; i < 24; i++) c.b[i] = 0;
+    *(uint64_t *)c.b = 16 + 2 * sizeof(int);  // cmsg_len
+    *(int *)(c.b + 8) = SOL_SOCKET;
+    *(int *)(c.b + 12) = SCM_RIGHTS;
+    *(int *)(c.b + 16) = sv[1];
+    *(int *)(c.b + 20) = out_fd;
+    struct req_msg h = {0, 0, &v, 1, c.b, 24, 0};
+    do r = sc3(SYS_sendmsg, fd, &h, MSG_NOSIGNAL); while (r == -EINTR);
+    sc1(SYS_close, sv[1]);
+    if (r < 0) { sc1(SYS_close, sv[0]); return (int32_t)r; }
+    return sv[0];
+}
+
+// PID 1: one waiting request on channel `fd`, without waiting. buf gets the message; out[0] the reply
+// socket and out[1] the terminal (close-on-exec; -1 when missing; any more are closed). Gives the
+// message's length (0: the channel ended), or -errno (-11: nothing waits).
+int32_t rsh_req_recv(int32_t fd, uint8_t *buf, size_t len, int32_t *out, size_t out_len) {
+    if (out_len < 2) return -22;
+    out[0] = out[1] = -1;
+    struct req_iov v = {buf, len};
+    union { char b[64]; uint64_t align; } c;
+    for (int i = 0; i < 64; i++) c.b[i] = 0;
+    struct req_msg h = {0, 0, &v, 1, c.b, sizeof c.b, 0};
+    long r;
+    do r = sc3(SYS_recvmsg, fd, &h, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); while (r == -EINTR);
+    if (r < 0) return (int32_t)r;
+    size_t at = 0;
+    int k = 0;
+    while (at + 16 <= h.controllen) {
+        uint64_t clen = *(uint64_t *)(c.b + at);
+        if (clen < 16 || clen > h.controllen - at) break;
+        if (*(int *)(c.b + at + 8) == SOL_SOCKET && *(int *)(c.b + at + 12) == SCM_RIGHTS) {
+            for (size_t i = 16; i + sizeof(int) <= clen; i += sizeof(int)) {
+                int f = *(int *)(c.b + at + i);
+                if (k < 2) out[k++] = f; else sc1(SYS_close, f);
+            }
+        }
+        at += (clen + 7) & ~(uint64_t)7;
+    }
+    return (int32_t)r;
+}
+
+// PID 1: starts `aisui --req NAME` in its own session to carry out a request: stdin /dev/null,
+// stdout and stderr `out_fd` (the window's terminal), fd 3 `reply_fd`. Gives the pid, or -errno;
+// rsh_reap collects it.
+int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t reply_fd) {
+    char k[16];
+    if (len == 0 || len >= sizeof k) return -22;
+    for (size_t i = 0; i < len; i++) k[i] = (char)name[i];
+    k[len] = 0;
+    long pid = sc0(SYS_fork);
+    if (pid != 0) return (int32_t)pid;
+    reset_signals();
+    sc0(SYS_setsid);
+    long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    if (null < 0 || sc2(SYS_dup2, null, 0) < 0 || sc2(SYS_dup2, out_fd, 1) < 0 || sc2(SYS_dup2, out_fd, 2) < 0) die(126);
+    if (reply_fd == 3) sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0);
+    else if (sc2(SYS_dup2, reply_fd, 3) < 0) die(126);
+    char *argv[] = {"aisui", "--req", k, 0};
+    sc3(SYS_execve, "/bin/aisui", argv, ENVP);
+    sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
+    die(126);
 }
 
 // KD_GRAPHICS (1) or KD_TEXT (0) on tty1, for the login page. The console stays in VT_AUTO mode, where
@@ -1503,6 +1637,8 @@ int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len
         sc2(SYS_dup2, s, 1);
         sc2(SYS_dup2, s, 2);
         if (s > 2) sc1(SYS_close, s);
+        // The window's shell may ask PID 1 (rsh_req_send): aisui's channel as its fd 3.
+        if (req_fd >= 0) sc2(SYS_dup2, req_fd, 3);
         char *argv[] = {"rsh", 0};
         sc3(SYS_execve, "/bin/rsh", argv, PTY_ENVP);  // the initramfs's link to /init (ps shows rsh)
         sc3(SYS_execve, "/proc/self/exe", argv, PTY_ENVP);

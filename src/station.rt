@@ -1,14 +1,14 @@
 //! The station: a full-screen workspace of panels in a split tree (tile.rt): Agent, Nano, Terminal, and
 //! instruments (instrument.rt), at most MAX_PANELS at once.
-//! Pure: the layout and its saved form, the station's keys, panel scrollback and the frame.
-//! The caller (`station` in main.rt) does all I/O. Rects are 0-based; the frame's cells are 1-based.
+//! Pure: the layout and its saved form, the station's keys, panel scrollback and status text; aisui
+//! paints it (ui.rt). The caller (`station_run` in main.rt) does all I/O. Rects are 0-based; cells are 1-based.
 
 use crate::editor::Key;
 use crate::instrument;
 use crate::tile;
 use crate::tile::{Dir, Tree, SHARE};
 
-/// The smallest screen the station draws on; smaller shows `screen too small`.
+/// The smallest screen the station draws on; smaller gets the "make the window bigger" notice.
 pub const MIN_COLS: u16 = 40;
 pub const MIN_ROWS: u16 = 12;
 
@@ -23,8 +23,6 @@ pub const MAX_LINES: usize = 2_000;
 pub const MAX_BYTES: usize = 1_048_576;
 /// The first line of a scrollback that has dropped its oldest lines.
 pub const DROPPED: &str = "(older lines dropped)";
-
-const TOO_SMALL: &str = "screen too small";
 
 /// The most panels open at once (PID 1 has 457 MiB; each panel keeps up to MAX_BYTES).
 pub const MAX_PANELS: usize = tile::MAX_TILES;
@@ -519,32 +517,18 @@ impl Layout {
         self.close(Slot::Inst((i & 0xff) as u8).id(), last.id());
     }
 
-    /// Fits a saved layout to who shows it. aisui (`ui`): the Terminal panel is a window. The console's
-    /// station: the first window is its one Terminal panel, the others are closed.
+    /// Fits a saved layout to aisui: an old layout's Terminal panel (the text station's) becomes a Terminal
+    /// window, or is closed when there are as many as there may be.
     #[never_panics]
-    pub fn fit_to(&mut self, ui: bool) {
+    pub fn fit_to(&mut self) {
         let panel = Slot::Terminal.id();
-        if ui {
-            if self.tree.has(panel) {
-                if self.terms < MAX_TERMS {
-                    self.renumber(panel, Slot::Term((self.terms & 0xff) as u8).id());
-                    self.terms = self.terms.saturating_add(1);
-                } else {
-                    self.close(panel, panel);
-                }
+        if self.tree.has(panel) {
+            if self.terms < MAX_TERMS {
+                self.renumber(panel, Slot::Term((self.terms & 0xff) as u8).id());
+                self.terms = self.terms.saturating_add(1);
+            } else {
+                self.close(panel, panel);
             }
-            return;
-        }
-        if self.terms > 0 && !self.tree.has(panel) {
-            self.renumber(TERM_ID, panel);
-            for i in 1..self.terms {
-                let from = TERM_ID.saturating_add((i & 0xff) as u16);
-                self.renumber(from, from.saturating_sub(1));
-            }
-            self.terms = self.terms.saturating_sub(1);
-        }
-        for _ in 0..self.terms {
-            self.remove_term(self.terms.saturating_sub(1));
         }
     }
 
@@ -1159,7 +1143,6 @@ pub fn refused(words: &[&str]) -> Option<&'static str> {
     }
     match (first, second) {
         ("edit", _) => Some("edit takes the whole screen: use the Nano panel, or leave the station (Ctrl+Q)"),
-        ("station", _) => Some("this is the station"),
         ("ais", "ask") => Some("ais ask runs in the Agent panel (Ctrl+O to focus it)"),
         ("exit", _) => Some("leave the station with Ctrl+Q first"),
         ("ui", _) => Some("ui starts aisui from the plain prompt (PID 1's console, Ctrl+Alt+F2)"),
@@ -1269,46 +1252,5 @@ pub fn status_keys(role: &str, agent: &str, focus: Slot, cols: u16, keys: &str) 
         s.push(' ');
     }
     s.push_str(&right);
-    s
-}
-
-/// The whole frame: per panel a title bar (the focused one in reverse video, the others dim) and its
-/// lines, clipped to the panel's rect and the screen; the status bar on the last row, one cell short
-/// of the edge so the screen never scrolls. Panels pass the lines to show, top first.
-#[never_panics]
-pub fn compose(panels: &[(Slot, Rect, String, Vec<String>, bool)], status: &str, cols: u16, rows: u16) -> String {
-    let mut s = String::from("\x1b[?25l\x1b[0m");
-    if cols < MIN_COLS || rows < MIN_ROWS {
-        s.push_str("\x1b[H\x1b[2J");
-        s.push_str(&cell_text(TOO_SMALL, (cols as usize).saturating_sub(1)));
-        return s;
-    }
-    let body = rows.saturating_sub(1);
-    for (_, r, title, lines, focused) in panels.iter() {
-        if r.x >= cols || r.y >= body || r.w == 0 || r.h == 0 {
-            continue;
-        }
-        let w = r.w.min(cols.saturating_sub(r.x)) as usize;
-        let h = r.h.min(body.saturating_sub(r.y)) as usize;
-        let x = r.x.saturating_add(1);
-        let y = (r.y as usize).saturating_add(1);
-        let sep = (r.x as usize).saturating_add(w) < cols as usize;
-        let tw = if sep { w.saturating_sub(1) } else { w };
-        let head = cell_text(&format!(" {title}"), w);
-        let style = if *focused { "\x1b[7m" } else { "\x1b[2;7m" };
-        s.push_str(&format!("\x1b[{y};{x}H{style}{head}\x1b[0m"));
-        for i in 1..h {
-            let text = match lines.get(i.saturating_sub(1)) {
-                Some(l) => l.as_str(),
-                None => "",
-            };
-            s.push_str(&format!("\x1b[{};{x}H{}", y.saturating_add(i), cell_text(text, tw)));
-            if sep {
-                s.push_str("\x1b[2m│\x1b[0m");
-            }
-        }
-    }
-    let st = cell_text(status, (cols as usize).saturating_sub(1));
-    s.push_str(&format!("\x1b[{rows};1H\x1b[7m{st}\x1b[0m"));
     s
 }

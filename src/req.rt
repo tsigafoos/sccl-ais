@@ -1,0 +1,156 @@
+//! What aisui's Terminal windows may ask PID 1 to do (spec section 1.5): a closed set. Pure.
+//! A request is one byte on the channel PID 1 gave aisui (c/rsh_sys.c, rsh_ui_spawn); anything else
+//! is refused. The answer is a status byte and a short text to show.
+
+/// The requests: nothing else exists.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Req {
+    Reboot,
+    PowerOff,
+    NetUp,
+    NetDown,
+    TailscaleUp,
+}
+
+pub const ALL: [Req; 5] = [Req::Reboot, Req::PowerOff, Req::NetUp, Req::NetDown, Req::TailscaleUp];
+
+/// Answers: carried out, tried and failed, or not taken.
+pub const DONE: u8 = 0;
+pub const FAILED: u8 = 1;
+pub const REFUSED: u8 = 2;
+
+/// The largest answer, status byte included.
+pub const MAX_REPLY: usize = 512;
+
+impl Req {
+    /// The line as Control types it.
+    #[never_panics]
+    pub fn words(self) -> &'static [&'static str] {
+        match self {
+            Req::Reboot => &["reboot"],
+            Req::PowerOff => &["poweroff"],
+            Req::NetUp => &["ais", "net", "up"],
+            Req::NetDown => &["ais", "net", "down"],
+            Req::TailscaleUp => &["ais", "net", "tailscale", "up"],
+        }
+    }
+
+    /// Its byte on the channel.
+    #[never_panics]
+    pub fn byte(self) -> u8 {
+        match self {
+            Req::Reboot => b'r',
+            Req::PowerOff => b'p',
+            Req::NetUp => b'u',
+            Req::NetDown => b'd',
+            Req::TailscaleUp => b't',
+        }
+    }
+
+    /// Its name for PID 1's child that carries it out (`aisui --req NAME`).
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self {
+            Req::Reboot => "reboot",
+            Req::PowerOff => "poweroff",
+            Req::NetUp => "net-up",
+            Req::NetDown => "net-down",
+            Req::TailscaleUp => "tailscale-up",
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same words.
+#[never_panics]
+fn same(a: &[&str], b: &[&str]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The request a typed line is, if it is exactly one.
+#[never_panics]
+pub fn parse(words: &[&str]) -> Option<Req> {
+    let mut i = 0;
+    while i < ALL.len() {
+        if let Some(r) = ALL.get(i) {
+            if same(words, r.words()) {
+                return Some(*r);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The request in a message: exactly one known byte.
+#[never_panics]
+pub fn decode(msg: &[u8]) -> Option<Req> {
+    if msg.len() != 1 {
+        return None;
+    }
+    let b = *msg.first()?;
+    let mut i = 0;
+    while i < ALL.len() {
+        if let Some(r) = ALL.get(i) {
+            if r.byte() == b {
+                return Some(*r);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The request named `name` (`Req::name`).
+#[never_panics]
+pub fn from_name(name: &str) -> Option<Req> {
+    let mut i = 0;
+    while i < ALL.len() {
+        if let Some(r) = ALL.get(i) {
+            if r.name() == name {
+                return Some(*r);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// An answer: `code`, then as much of `text` as fits in MAX_REPLY, cut at a character.
+#[never_panics]
+pub fn reply(code: u8, text: &str) -> Vec<u8> {
+    let mut m = Vec::new();
+    m.push(code);
+    for c in text.chars() {
+        let n = c.len_utf8();
+        if m.len().saturating_add(n) > MAX_REPLY {
+            break;
+        }
+        let mut b = [0u8; 4];
+        m.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+    }
+    m
+}
+
+/// An answer's status (FAILED for none or one not known) and its text to show: control characters
+/// become spaces, so an answer can never move the cursor or clear the screen.
+#[never_panics]
+pub fn read_reply(msg: &[u8]) -> (u8, String) {
+    let code = match msg.first() {
+        Some(&c) if c == DONE || c == REFUSED => c,
+        _ => FAILED,
+    };
+    let rest = msg.get(1..).unwrap_or(&[]);
+    let text: String = String::from_utf8_lossy(rest).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    (code, text)
+}

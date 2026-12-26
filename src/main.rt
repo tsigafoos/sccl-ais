@@ -56,6 +56,7 @@ mod query;
 mod query_out;
 mod records;
 mod report;
+mod req;
 mod rsa;
 mod seal;
 mod sha2;
@@ -468,7 +469,7 @@ fn health(args: &[&str]) -> Result<(), String> {
 // ---- schema ------------------------------------------------------------------
 
 /// Each builtin: name, usage, what it prints, and what it changes.
-const SCHEMA: [(&str, &str, &str, &str); 33] = [
+const SCHEMA: [(&str, &str, &str, &str); 34] = [
     ("hello", "hello", "text", "none"),
     ("echo", "echo WORD..", "text", "none"),
     ("ls", "ls [-1] [-c N] [--json] [DIR]", "text, or json [{name,path,type,size}]", "none"),
@@ -483,7 +484,6 @@ const SCHEMA: [(&str, &str, &str, &str); 33] = [
     ("mv", "mv FROM TO", "none", "renames FROM to TO, keeping a replaced TO for undo"),
     ("write", "write PATH TEXT..", "none", "replaces PATH with TEXT; undoable"),
     ("edit", "edit [--text] FILE", "text", "full-screen editor (a .csv opens as a table unless --text); ^S save (undo reverts), ^Q quit, Alt+W word wrap"),
-    ("station", "station [FILE]", "text", "full-screen workspace: Agent, Nano (FILE), Terminal and instrument panels (Ctrl+P opens one on any side, at most 9); the layout and open instruments are kept in /vault/station.conf"),
     ("plan", "plan [--json] CMD ARGS..", "text, or json [{op,path,..}]",
      "none: shows what mkdir, touch, cp or mv would change"),
     ("undo", "undo [--list]", "text", "reverts the last journaled change (the last 50 survive a reboot with the vault)"),
@@ -502,13 +502,15 @@ const SCHEMA: [(&str, &str, &str, &str); 33] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
-     "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/join/forget change the network, net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
+     "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/down/join/forget change the network (in a Terminal window, net up, net down and net tailscale up ask PID 1), net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("ui", "ui [off]", "none",
      "PID 1 only, at its prompt (Ctrl+Alt+F2): starts aisui, the pixel station, on tty1 (Ctrl+Alt+F1); ui off keeps it from starting at boot"),
     ("help", "help", "text", "none"),
     ("exit", "exit", "none", "powers the machine off when PID 1"),
+    ("reboot", "reboot", "none", "restarts the machine: PID 1, or a Terminal window asking PID 1"),
+    ("poweroff", "poweroff", "none", "powers the machine off: PID 1, or a Terminal window asking PID 1"),
     ("(program)", "NAME ARGS..", "whatever the program prints",
      "runs /bin/NAME (or /sbin, /usr/bin, /usr/sbin); effects unknown"),
     ("(status)", "", "the prompt shows [N] when the last command failed with status N", "none"),
@@ -1073,7 +1075,8 @@ fn journal_save(sh: &mut Shell, path: &str, text: &str) -> Result<String, String
 /// the Ctrl+P menu, with the names it lists.
 /// `Where`: which side of the active panel the panel of that name opens on.
 /// `CloseTerm`: Terminal window N, where something runs.
-enum Ask { Find, SaveAs(bool), Quit, Open(String), Where(String), Leave, CloseTerm(u8) }
+/// CloseTerm holds the window's shell pid, not its place: the windows may move (a mission switch) before the answer.
+enum Ask { Find, SaveAs(bool), Quit, Open(String), Where(String), Leave, CloseTerm(i32) }
 
 /// The station's panels and what is being typed into them.
 struct Station {
@@ -1084,8 +1087,6 @@ struct Station {
     ed: editor::Editor,
     agent: station::Scroll,
     agent_in: String,
-    term: station::Scroll,
-    term_in: String,
     /// A question on the status bar and the answer typed so far.
     ask: Option<(Ask, String)>,
     /// A message on the status bar until the next key.
@@ -1101,8 +1102,8 @@ struct Station {
     insts: Vec<Inst>,
     /// The Agent's role for the status bar ("" for none): it changes only at the prompt.
     agent_role: String,
-    /// aisui's screen; None for the station drawn as text on the console.
-    ui: Option<Ui>,
+    /// aisui's screen.
+    ui: Ui,
     /// aisui's Terminal windows, in the order of `layout.terms`.
     terms: Vec<Term>,
     /// Closed Terminal windows' shells not yet collected (waitpid WNOHANG on every frame).
@@ -1136,16 +1137,8 @@ fn term_out() -> String {
 /// The most an input line holds (a paste included).
 const INPUT_MAX: usize = 64 * 1024;
 
-/// `station [FILE]`: the Controller's full-screen workspace: Agent, Nano, Terminal and instrument panels.
-fn station_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
-    station_run(sh, args, None)
-}
-
-/// The station, as text on the console (`ui` None) or as aisui's pixels.
-fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), String> {
-    if args.len() > 1 {
-        return Err("usage: station [FILE]".to_string());
-    }
+/// The station in aisui's pixels: the Controller's workspace of Agent, Nano, Terminal and instrument panels.
+fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
     // The saved layout (the active mission's own, if it has one), else the minimal first run.
     let mission = missions::current(vault::ROOT);
     let mut layout = station_io::load(vault::ROOT);
@@ -1153,28 +1146,10 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         let dir = missions::folder(vault::ROOT, id);
         if station_io::saved(&dir) { layout = station::Layout { wrap: layout.wrap, ..station_io::load(&dir) }; }
     }
-    layout.fit_to(ui.is_some());
+    layout.fit_to();
     let mut msg = None;
-    // Plain `station` opens an empty scratch buffer (Tim, 2026-12-23); only `station FILE` opens a file.
-    let wanted = args.first().map(|p| p.to_string()).unwrap_or_default();
-    let (path, real, text) = if wanted.is_empty() {
-        (String::new(), String::new(), String::new())
-    } else {
-        // Absolute now, so a `cd` in the Terminal never moves where Nano saves.
-        let wanted = absolute(&wanted);
-        match open_text(&wanted, "") {
-            Ok((real, text)) => (wanted, real, text),
-            Err(e) if args.is_empty() => {
-                msg = Some(format!("Nano: {e}; a scratch buffer instead"));
-                (String::new(), String::new(), String::new())
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    if !args.is_empty() {
-        let (cols, rows) = (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(1, 0xffff) as u16);
-        layout.open(station::Slot::Nano, tile::Dir::Right, cols, rows)?;
-    }
+    // Nano starts as an empty scratch buffer (Tim, 2026-12-23).
+    let (path, real, text) = (String::new(), String::new(), String::new());
     layout.file = path.clone();
     // The saved instruments; one that is gone or broken now is not opened.
     let mut insts: Vec<Inst> = Vec::new();
@@ -1189,7 +1164,6 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
     if !sys::raw(true) {
         return Err("station needs the console".to_string());
     }
-    let plain = ui.is_none();
     let mut st = Station {
         layout,
         path,
@@ -1197,8 +1171,6 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         ed: editor::Editor::new(&text, 1, 1),
         agent: station::Scroll::new(),
         agent_in: String::new(),
-        term: station::Scroll::new(),
-        term_in: String::new(),
         ask: None,
         msg,
         working: None,
@@ -1220,9 +1192,8 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
     terms_fill(&mut st);
     let (cols, rows) = station_size(&st);
     let mut mice = Mice::new(cols, rows);
-    mice.ui = !plain;
+    mice.ui = true;
     mice.rescan();
-    if plain { out("\x1b[?1049h\x1b[2J"); }
     // Restored instruments fill now; on their own, so only Observe commands run.
     for i in 0..st.insts.len() {
         station_draw(&mut st, &mice);
@@ -1237,11 +1208,8 @@ fn station_run(sh: &mut Shell, args: &[&str], ui: Option<Ui>) -> Result<(), Stri
         if st.reap.is_empty() { break; }
         thread::sleep(Duration::from_millis(10));
     }
-    if plain { out("\x1b[0m\x1b[H\x1b[2J\x1b[?25h\x1b[?1049l"); }
     sys::raw(false);
-    if let Some(u) = &st.ui {
-        if !u.left { return Err("aisui: the keyboard closed".to_string()); }
-    }
+    if !st.ui.left { return Err("aisui: the keyboard closed".to_string()); }
     while !mice.fds.is_empty() { mice.close(0); }
     kept
 }
@@ -1288,7 +1256,7 @@ fn mission_check(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     st.failed = false;
     if !station_io::saved(&dir) { return; }
     let mut l = station_io::load(&dir);
-    l.fit_to(st.ui.is_some());
+    l.fit_to();
     l.wrap = st.layout.wrap;
     let (cols, rows) = station_size(st);
     let here = match st.layout.focus { station::Slot::Term(i) => Some(i as usize), _ => None };
@@ -1330,12 +1298,9 @@ fn mission_check(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     for i in fresh { inst_refresh(sh, st, m, i, true); }
 }
 
-/// The station's grid: aisui's cells, or the console's.
+/// The station's grid: aisui's cells.
 fn station_size(st: &Station) -> (u16, u16) {
-    match &st.ui {
-        Some(u) => ui::grid(u.canvas.w, u.canvas.h, &u.font),
-        None => (sys::columns().clamp(1, 0xffff) as u16, sys::rows().clamp(1, 0xffff) as u16),
-    }
+    ui::grid(st.ui.canvas.w, st.ui.canvas.h, &st.ui.font)
 }
 
 // ---- aisui: the station in pixels on /dev/fb0 (rsh --ui, started by PID 1 on tty1) -------------
@@ -1427,7 +1392,7 @@ fn ui_clock(tz: &str) -> String {
 /// Paints the station when it changed, moves the pointer, and copies the damage to the screen; only
 /// while tty1 is in front (after Ctrl+Alt+F1 everything is painted again).
 fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool, ask: Option<(u16, u16)>, cells: Cells) {
-    let Some(u) = st.ui.as_mut() else { return };
+    let u = &mut st.ui;
     if sys::vt_active() != 1 {
         u.last = None;
         u.ptr = None;
@@ -1497,7 +1462,7 @@ fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: O
 /// A drag that begins on a border between two panels moves it; `held`: the button is still down.
 fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16), held: bool) {
     let (cols, rows) = station_size(st);
-    let Some(u) = st.ui.as_mut() else { return };
+    let u = &mut st.ui;
     let (xs, ys, xe, ye) = sel;
     // The same start as before: the drag goes on.
     let going = matches!(st.drag, Some((_, from)) if from == (xs, ys));
@@ -1526,7 +1491,7 @@ fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16), held: bool) {
 /// Ctrl+Shift+C in aisui: the selected text to aisui's clipboard.
 fn ui_copy(st: &mut Station) {
     let (cols, rows) = station_size(st);
-    let Some(u) = st.ui.as_mut() else { return };
+    let u = &mut st.ui;
     let (Some(sel), Some(last)) = (u.sel, u.last.as_ref()) else {
         st.msg = Some("nothing selected: drag over text first".to_string());
         return;
@@ -1541,7 +1506,7 @@ fn ui_paste(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     if st.ask.is_some() || st.asking.is_some() {
         return;
     }
-    let clip = match &st.ui { Some(u) => u.clip.clone(), None => return };
+    let clip = st.ui.clip.clone();
     // A Terminal window: the text as it is, bracketed when its program asked (?2004).
     if let station::Slot::Term(i) = st.layout.focus {
         let Some(t) = st.terms.get(i as usize) else { return };
@@ -1551,7 +1516,7 @@ fn ui_paste(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         return;
     }
     let nano = matches!(st.layout.focus, station::Slot::Nano);
-    if !nano && !matches!(st.layout.focus, station::Slot::Agent | station::Slot::Terminal) {
+    if !nano && !matches!(st.layout.focus, station::Slot::Agent) {
         return;
     }
     for c in clip.chars().take(INPUT_MAX) {
@@ -1574,6 +1539,8 @@ const UI_CANNOT: i32 = 3;
 fn aisui() -> i32 {
     // Ctrl+C and Ctrl+\ are for the command the Terminal runs (it leads tty1's foreground group).
     sys::ui_signals();
+    // The channel to PID 1 (fd 3), close-on-exec at once: only the Terminal windows' shells get it.
+    sys::req_take();
     let mut u = match ui_open() {
         Ok(u) => u,
         Err(e) => { eprintln!("{e}"); return UI_CANNOT; }
@@ -1590,7 +1557,7 @@ fn aisui() -> i32 {
     };
     u.sel = None;
     sys::vt_graphics(true);
-    let r = station_run(&mut sh, &[], Some(u));
+    let r = station_run(&mut sh, u);
     sys::vt_graphics(false);
     match r {
         Ok(()) => {
@@ -1718,6 +1685,110 @@ fn ui_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     }
 }
 
+// ---- the request channel: a Terminal window asks PID 1 (req.rt, c/rsh_sys.c) -------------------
+
+/// A Terminal window's shell: asks PID 1 to carry out `r`, a line Control typed. What it prints shows
+/// in this window. Waits for the answer (tailscale up: up to its own 10 minutes). The exit status.
+fn req_ask(chan: i32, r: req::Req) -> i32 {
+    let line = r.words().join(" ");
+    if chan < 0 {
+        eprintln!("rsh: {line}: this shell has no channel to PID 1: type it at PID 1's prompt (Ctrl+Alt+F2)");
+        return 1;
+    }
+    let _ = io::stdout().flush();
+    let reply = match sys::req_send(chan, &[r.byte()], 1) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("rsh: {line}: PID 1 did not take it (error {e})");
+            return 1;
+        }
+    };
+    let got = sys::read_fd(reply, req::MAX_REPLY);
+    sys::close(reply);
+    let (code, text) = match got {
+        Ok(m) if !m.is_empty() => req::read_reply(&m),
+        _ => (req::FAILED, "PID 1 gave no answer".to_string()),
+    };
+    match code {
+        req::DONE => {
+            if !text.is_empty() { println!("{text}"); }
+            0
+        }
+        req::REFUSED => {
+            eprintln!("rsh: {line}: PID 1 refused: {text}");
+            1
+        }
+        _ => {
+            if !text.is_empty() { eprintln!("rsh: {line}: {text}"); }
+            1
+        }
+    }
+}
+
+/// PID 1, while its prompt waits: what aisui's Terminal windows ask (req.rt). Only Control's typed
+/// lines get here: the channel is held by aisui and its windows' shells alone, close-on-exec, and a
+/// shell sends only what was typed at its prompt, never `ais act`. Reboot and power off happen here;
+/// the network in a child of PID 1's own, whose output is the asking window.
+fn req_serve() {
+    let fd = sys::ui_req();
+    if fd < 0 { return; }
+    // A few per wake: a flood cannot hold PID 1's prompt.
+    for _ in 0..8 {
+        let (msg, reply, out) = match sys::req_recv(fd, 16) {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                sys::ui_req_close(); // every other end is gone
+                return;
+            }
+            Err(_) => return,
+        };
+        let answer = match req::decode(&msg) {
+            _ if reply < 0 || out < 0 => None, // nowhere to answer or show it: dropped
+            None => Some(req::reply(req::REFUSED, "not one of PID 1's requests")),
+            Some(r @ (req::Req::Reboot | req::Req::PowerOff)) => {
+                let reboot = r == req::Req::Reboot;
+                let said = if reboot { "PID 1: restarting" } else { "PID 1: powering off" };
+                let _ = sys::tcp_write(reply, &req::reply(req::DONE, said));
+                print!("\r\n{said} (asked from a Terminal window)\r\n");
+                let _ = io::stdout().flush();
+                sys::power_off(reboot);
+            }
+            Some(r) => match sys::req_spawn(r.name(), out, reply) {
+                pid if pid > 0 => None, // it answers when done
+                e => Some(req::reply(req::FAILED, &format!("PID 1 could not start it (error {e})"))),
+            },
+        };
+        if let Some(a) = answer { let _ = sys::tcp_write(reply, &a); }
+        if reply >= 0 { sys::close(reply); }
+        if out >= 0 { sys::close(out); }
+    }
+}
+
+/// `aisui --req NAME`: PID 1's child for a network request from a Terminal window. Its output is that
+/// window; fd 3 is where it answers (req.rt). The exit status.
+fn req_main() -> i32 {
+    let reply = sys::req_take();
+    let cmdline = fs::read("/proc/self/cmdline").unwrap_or_default();
+    let args: Vec<String> = cmdline.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+    let name = args.iter().position(|a| a == "--req").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+    let code = match req::from_name(&name) {
+        Some(r @ (req::Req::NetUp | req::Req::NetDown | req::Req::TailscaleUp)) => {
+            let words = r.words();
+            match ais::net_cmd(words.get(1..).unwrap_or(&[])) {
+                Ok(()) => req::DONE,
+                Err(e) => {
+                    eprintln!("rsh: {}: {e}", words.join(" "));
+                    req::FAILED
+                }
+            }
+        }
+        _ => req::REFUSED,
+    };
+    let _ = io::stdout().flush();
+    if reply >= 0 { let _ = sys::tcp_write(reply, &req::reply(code, "")); }
+    if code == req::DONE { 0 } else { 1 }
+}
+
 /// The station's keys: a question takes them first, then the station's own, then the focused panel.
 fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     let mut pend: Vec<u8> = Vec::new();
@@ -1752,7 +1823,7 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
             None => {
                 inst_due(sh, st, m);
                 // aisui is killed at power off: the layout is on disk by then.
-                if st.ui.is_some() && st.drag.is_none() && st.layout.to_conf() != st.saved {
+                if st.drag.is_none() && st.layout.to_conf() != st.saved {
                     if let Err(e) = layout_save(st) { st.msg = Some(e); }
                 }
                 continue;
@@ -1765,11 +1836,7 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
             continue;
         }
         match station::command(k) {
-            station::Cmd::Quit if st.ui.is_some() => st.ask = Some((Ask::Leave, String::new())),
-            station::Cmd::Quit => {
-                if !st.ed.dirty() { return; }
-                st.ask = Some((Ask::Quit, String::new()));
-            }
+            station::Cmd::Quit => st.ask = Some((Ask::Leave, String::new())),
             station::Cmd::Pass(k) => station_key(sh, st, m, k),
             station::Cmd::Open => {
                 // The menu: the fixed panels, then every instrument that loads.
@@ -1784,8 +1851,8 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
                     if (i as usize) < st.insts.len() { st.insts.remove(i as usize); }
                 }
                 if let (station::Cmd::Close, station::Slot::Term(i)) = (&c, st.layout.focus) {
-                    if st.terms.get(i as usize).map(term_busy).unwrap_or(false) {
-                        st.ask = Some((Ask::CloseTerm(i), String::new()));
+                    if let Some(t) = st.terms.get(i as usize).filter(|t| term_busy(t)) {
+                        st.ask = Some((Ask::CloseTerm(t.pid), String::new()));
                         continue;
                     }
                     term_drop(st, i as usize);
@@ -1836,13 +1903,8 @@ fn station_draw(st: &mut Station, m: &Mice) {
                 };
                 ("Agent".to_string(), l, (c.saturating_add(1), h))
             }
-            station::Slot::Terminal => {
-                let (l, c) = match &st.asking {
-                    Some((station::Slot::Terminal, q, a, head)) => scroll_lines(&st.term, &station::hang(head, w as usize, HANG), q, a, None, w, h),
-                    _ => scroll_lines(&st.term, &[], "> ", &st.term_in, None, w, h),
-                };
-                ("Terminal".to_string(), l, (c.saturating_add(1), h))
-            }
+            // An old layout's Terminal panel became a Terminal window (Layout::fit_to).
+            station::Slot::Terminal => (String::new(), Vec::new(), (1, 1)),
             station::Slot::Nano => {
                 let (l, c) = st.ed.lines(w, h);
                 let name = if st.path.is_empty() { "(scratch)" } else { st.path.as_str() };
@@ -1916,7 +1978,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
             Some(m) => format!(" {m}"),
             // aisui keeps the right end for the clock.
             None => {
-                let room = if st.ui.is_some() { cols.saturating_sub(CLOCK_ROOM) } else { cols };
+                let room = cols.saturating_sub(CLOCK_ROOM);
                 // A full-screen program in the focused Terminal window has the plain Ctrl keys.
                 let full = match st.layout.focus {
                     station::Slot::Term(i) => st.terms.get(i as usize).map(|t| t.vt.alt() && t.end.is_none()).unwrap_or(false),
@@ -1927,18 +1989,9 @@ fn station_draw(st: &mut Station, m: &Mice) {
             }
         },
     };
-    if st.ui.is_some() {
-        if panels.is_empty() { cursor = None; }
-        let first = st.agent.len() == 0 && st.talk.is_none();
-        ui_show(st, m, panels, status, cursor, first, ask_cell, cells);
-        return;
-    }
-    let mut frame = station::compose(&panels, &status, cols, rows);
     if panels.is_empty() { cursor = None; }
-    if let Some((x, y)) = cursor {
-        frame.push_str(&format!("\x1b[{y};{x}H\x1b[?25h"));
-    }
-    out(&frame);
+    let first = st.agent.len() == 0 && st.talk.is_none();
+    ui_show(st, m, panels, status, cursor, first, ask_cell, cells);
 }
 
 /// A key while a question is on the status bar. True: leave the station.
@@ -1962,18 +2015,20 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
         editor::Key::Char(c) => match ask {
             Ask::Leave => match c {
                 'y' | 'Y' => {
-                    if let Some(u) = st.ui.as_mut() { u.left = true; }
+                    st.ui.left = true;
                     if !st.ed.dirty() { return true; }
                     st.ask = Some((Ask::Quit, String::new()));
                 }
                 'n' | 'N' => {}
                 _ => st.ask = Some((ask, a)),
             },
-            Ask::CloseTerm(i) => match c {
+            Ask::CloseTerm(pid) => match c {
                 'y' | 'Y' => {
-                    // A click may have moved the focus since.
-                    term_drop(st, i as usize);
-                    st.layout.remove_term(i as usize);
+                    // That window wherever it is now (a click or a mission switch may have moved it); gone: nothing.
+                    if let Some(i) = st.terms.iter().position(|t| t.pid == pid) {
+                        term_drop(st, i);
+                        st.layout.remove_term(i);
+                    }
                 }
                 'n' | 'N' => {}
                 _ => st.ask = Some((ask, a)),
@@ -2001,7 +2056,7 @@ fn station_answer(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key
                 if a.is_empty() { return false; }
                 let a = absolute(&a);
                 match open_text(&a, "") {
-                    // Save as never overwrites: an existing file is opened with `station FILE`.
+                    // Save as never overwrites an existing file.
                     Ok((real, _)) if fs::symlink_metadata(&real).is_ok() => st.msg = Some(format!("{a} exists; not overwritten")),
                     Ok((real, _)) => {
                         st.path = a;
@@ -2034,11 +2089,7 @@ fn nano_save(sh: &mut Shell, st: &mut Station) -> String {
 /// A key for the focused panel.
 fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
     if matches!(k, editor::Key::Paste) {
-        if st.ui.is_some() {
-            ui_paste(sh, st, m);
-        } else {
-            let _ = sys::console_paste(); // the kernel types it back as keys
-        }
+        ui_paste(sh, st, m);
         return;
     }
     match st.layout.focus {
@@ -2062,17 +2113,8 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             editor::Key::Ctrl('n') => agent_new(st),
             _ => {}
         },
-        station::Slot::Terminal => match k {
-            editor::Key::Char(c) => { if st.term_in.len() < INPUT_MAX { st.term_in.push(c); } }
-            editor::Key::Backspace => { st.term_in.pop(); }
-            editor::Key::Enter => {
-                let line = std::mem::take(&mut st.term_in);
-                terminal_run(sh, st, m, line.trim());
-                // A command may have changed the Agent's role (ais mission resume, say).
-                st.agent_role = ais::role_name();
-            }
-            _ => {}
-        },
+        // An old layout's Terminal panel is a Terminal window in aisui (Layout::fit_to): never here.
+        station::Slot::Terminal => {}
         station::Slot::Inst(i) => inst_key(sh, st, m, i as usize, k),
         station::Slot::Term(i) => {
             let i = i as usize;
@@ -2157,7 +2199,7 @@ fn term_back(st: &mut Station, i: usize, up: bool) {
 
 /// The focused Terminal window's key mode, while its keys go to it: (full-screen program, ESC O arrows).
 fn term_keys(st: &Station) -> Option<(bool, bool)> {
-    if st.ui.is_none() || st.ask.is_some() || st.asking.is_some() { return None; }
+    if st.ask.is_some() || st.asking.is_some() { return None; }
     let station::Slot::Term(i) = st.layout.focus else { return None };
     let t = st.terms.get(i as usize)?;
     if t.end.is_some() { return None; }
@@ -2250,52 +2292,6 @@ fn agent_new(st: &mut Station) {
         Some(t) => st.agent.push(&format!("(new conversation; the last one: {})", t.usage_line())),
         None => st.agent.push("(new conversation)"),
     }
-}
-
-/// The Terminal panel runs `line` as the prompt would, its output captured and shown under `> line`.
-/// `ais act` asks `Approve?` in the panel. Commands that need the console are refused; nothing run
-/// can read the console's keys.
-fn terminal_run(sh: &mut Shell, st: &mut Station, m: &mut Mice, line: &str) {
-    if line.is_empty() { return; }
-    st.term.push(&format!("> {line}"));
-    let raw: Vec<&str> = line.split_whitespace().collect();
-    let (text, status) = match parse_line(line) {
-        Line::Bad(e) => (format!("rsh: {e}"), 1),
-        // A pipe captures each stage itself (captures do not nest); its stages are `ais` data commands.
-        Line::Pipe(stages) => {
-            let (o, status) = match pipeline(sh, &stages) {
-                Ok((o, n)) => (format!("{o}{n}"), 0),
-                Err((o, e)) => (format!("{o}rsh: {e}"), 1),
-            };
-            (station::shown_output(o.as_bytes(), o.len() as u64), status)
-        }
-        Line::Words(lexed) => {
-            let words: Vec<&str> = lexed.iter().map(|w| w.as_str()).collect();
-            if words.iter().all(|w| w.is_empty()) { return; }
-            if words.get(..2) == Some(&["ais", "act"][..]) {
-                // As at the prompt: act writes its own Agent entry, so no Controller one here.
-                let rest = words.get(2..).unwrap_or(&[]);
-                let r = act(sh, rest, &mut Say::Panel(st, m, station::Slot::Terminal));
-                if let Err(e) = r {
-                    st.term.push(&format!("rsh: {e}"));
-                    // The command's own status when it ran; 1 when it did not.
-                    let status = e.strip_prefix("finished with status ").and_then(|n| n.parse::<i32>().ok()).unwrap_or(1);
-                    st.term.push(&format!("[status {status}]"));
-                }
-                return;
-            }
-            match station::refused(&words) {
-                Some(why) => {
-                    st.term.push(&format!("rsh: {why}"));
-                    return;
-                }
-                None => terminal_capture(sh, &words),
-            }
-        }
-    };
-    if !text.is_empty() { st.term.push(&text); }
-    if status != 0 { st.term.push(&format!("[status {status}]")); }
-    if sh.ais.agent.is_some() { ais::log("controller", &raw, "", &status.to_string()); }
 }
 
 /// The most a program the Terminal runs may write to its capture file (on /tmp, in RAM); 1 MiB is shown.
@@ -2586,7 +2582,7 @@ fn station_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, answer: &str) {
     let there = match name {
         "agent" => true,
         "nano" => st.layout.is_open(station::Slot::Nano),
-        "terminal" => st.ui.is_none() && st.layout.is_open(station::Slot::Terminal),
+        "terminal" => false,
         _ => match inst_load(name) {
             Ok(_) => false,
             Err(e) => { st.msg = Some(e); return; }
@@ -2606,8 +2602,8 @@ fn panel_open(sh: &mut Shell, st: &mut Station, m: &mut Mice, name: &str, dir: t
         "agent" => st.layout.open(station::Slot::Agent, dir, cols, rows).map_err(|e| e.to_string()),
         "nano" => st.layout.open(station::Slot::Nano, dir, cols, rows).map_err(|e| e.to_string()),
         // aisui: a new Terminal window each time; the console's station has its one Terminal panel.
-        "terminal" if st.ui.is_some() => term_open(st, dir),
-        "terminal" => st.layout.open(station::Slot::Terminal, dir, cols, rows).map_err(|e| e.to_string()),
+        // A new Terminal window each time.
+        "terminal" => term_open(st, dir),
         _ => inst_load(name).and_then(|x| {
             st.layout.open_inst(name, dir, cols, rows)?;
             st.insts.push(x);
@@ -3059,9 +3055,9 @@ fn gate(d: policy::Disposition, words: &[&str], report: &str, say: &mut Say, act
     }
 }
 
-/// `edit` and `station` take the console's keys, and the Agent cannot type: they are the Controller's alone.
+/// `edit` takes the console's keys, and the Agent cannot type: it is the Controller's alone.
 fn interactive(words: &[&str]) -> bool {
-    matches!(words.first(), Some(&"edit") | Some(&"station")) || mail_asks(words)
+    words.first() == Some(&"edit") || mail_asks(words)
 }
 
 /// `ais mail setup` (asks for the password) and `ais mail send` without --body (asks for the
@@ -3071,12 +3067,11 @@ fn mail_asks(words: &[&str]) -> bool {
 }
 
 const NO_EDIT: &str = "edit is the Controller's interactive editor; the Agent cannot type into it";
-const NO_STATION: &str = "station is the Controller's full-screen workspace; the Agent cannot type into it";
 const NO_MAIL: &str = "ais mail setup is the Controller's alone, and ais mail send asks at the console unless you give --subject TEXT --body TEXT";
 
 /// Why the Agent may not run an interactive command.
 fn no_edit(words: &[&str]) -> &'static str {
-    if mail_asks(words) { NO_MAIL } else if words.first() == Some(&"station") { NO_STATION } else { NO_EDIT }
+    if mail_asks(words) { NO_MAIL } else { NO_EDIT }
 }
 
 /// This process's own capture file (several shells run at once); whoever makes it removes it.
@@ -3391,10 +3386,9 @@ impl Say<'_> {
     }
 }
 
-/// The scrollback of the panel `slot`: the Terminal's, an instrument's, else the Agent's.
+/// The scrollback of the panel `slot`: an instrument's, else the Agent's.
 fn scroll_of<'a>(st: &'a mut Station, slot: station::Slot) -> &'a mut station::Scroll {
     match slot {
-        station::Slot::Terminal => &mut st.term,
         station::Slot::Inst(i) if (i as usize) < st.insts.len() => &mut st.insts[i as usize].out,
         _ => &mut st.agent,
     }
@@ -3545,13 +3539,18 @@ fn talk_turns(sh: &mut Shell, t: &mut Talk, say: &mut Say) -> Result<bool, Strin
 /// Runs one line. Gives its status.
 fn run(sh: &mut Shell, words: &[&str]) -> i32 {
     let args = &words[1..];
+    // A Terminal window's shell sends these to PID 1 only as typed at its prompt: `ais act` never does.
+    if !sh.pid1 && env::var_os("AIS_PTY").is_some() && req::parse(words).is_some() {
+        eprintln!("rsh: {}: PID 1 does this, for Control only: type it at the prompt", words.join(" "));
+        return 1;
+    }
     let done = match words[0] {
         "help" => {
             println!("rsh, a shell written in Rattle");
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
             println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
-            println!("station:  station [FILE]  (Agent, Nano, Terminal and instrument panels: ^P opens one, ^O focus, ^W closes, ^Q leaves)");
-            println!("screen:   ui [off]  (aisui, the station in pixels on tty1; Ctrl+Alt+F2 is this console)   ais theme [NAME]  (teal, amber, mono)");
+            println!("screen:   ui [off]  (aisui on tty1: Agent, Nano, Terminal and instrument panels; Ctrl+Alt+F2 is this console)   ais theme [NAME]  (teal, amber, mono)");
+            println!("power:    reboot  poweroff  (PID 1; in a Terminal window they ask PID 1, as do ais net up, down and tailscale up)");
             println!("system:   uptime mem ps [-a] [--json] health [--json]   kill [-9] PID");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");
             println!("history:  why [PATH] [--json]   watch COND -> CMD   watch --list|--stop N");
@@ -3573,7 +3572,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          pipes: ais query FILE --where EXPR | ais query --select A,B | ais inspect  (only query feeds a pipe; later stages read --stdin)");
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
-            println!("network:  ais net [status] | up [IF] | time | resolve HOST | get URL | scan | join | forget NAME | tailscale [status|up|..]");
+            println!("network:  ais net [status] | up [IF] | down | time | resolve HOST | get URL | scan | join | forget NAME | tailscale [status|up|..]");
             println!("mail:     ais mail (newest 20) | mail setup | mail read N | mail save N K [PATH] [--replace] | mail send TO  (IMAP and SMTP over TLS)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
@@ -3601,8 +3600,13 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "mkdir" | "touch" | "cp" | "mv" => write_cmd(sh, words),
         "write" => write_text(sh, words),
         "edit" => edit(sh, args),
-        "station" => station_cmd(sh, args),
         "ui" => ui_cmd(sh, args),
+        "reboot" | "poweroff" if sh.pid1 && args.is_empty() => {
+            let _ = io::stdout().flush();
+            sys::power_off(words[0] == "reboot")
+        }
+        "reboot" | "poweroff" if sh.pid1 => Err(format!("usage: {}", words[0])),
+        "reboot" | "poweroff" => Err("PID 1 does this: type it in a Terminal window, or at PID 1's prompt (Ctrl+Alt+F2)".to_string()),
         "cat" => cat(args),
         "plan" => plan(args),
         "undo" => undo(sh, args),
@@ -3687,6 +3691,9 @@ fn main() {
     if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--login")).unwrap_or(false) {
         std::process::exit(login_main());
     }
+    if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--req")).unwrap_or(false) {
+        std::process::exit(req_main());
+    }
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.
     if std::process::id() != 1 && env::args().next().map(|a| a.rsplit('/').next() == Some("sleep")).unwrap_or(false) {
         std::process::exit(sleep_main());
@@ -3695,6 +3702,8 @@ fn main() {
     // A Terminal window's rsh (aisui started it on a pseudo-terminal): Ctrl+C and Ctrl+\ are for
     // the command it runs (its own children reset them), and what Tim types is logged as the Controller.
     let pty = !pid1 && env::var_os("AIS_PTY").is_some();
+    // Its channel to PID 1 (fd 3 from aisui), before anything else opens a file.
+    let chan = if pty { sys::req_take() } else { -1 };
     if pty {
         sys::ui_signals();
         // The programs it runs, not itself (a big cp, the papertrail) and not daemons (sys::spawn).
@@ -3811,7 +3820,11 @@ fn main() {
             Line::Words(lexed) => {
                 let words: Vec<&str> = lexed.iter().map(|w| w.as_str()).collect();
                 if words.iter().any(|w| !w.is_empty()) {
-                    status = run(&mut sh, &words);
+                    // In a Terminal window, PID 1's requests go to PID 1 (only as typed here).
+                    status = match req::parse(&words) {
+                        Some(r) if pty => req_ask(chan, r),
+                        _ => run(&mut sh, &words),
+                    };
                     // `ais act` writes its own entry as the Agent.
                     if sh.ais.agent.is_some() && !(words[0] == "ais" && words.get(1) == Some(&"act")) {
                         ais::log("controller", &raw, "", &status.to_string());
@@ -3913,9 +3926,15 @@ fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
                 if ui_watch(s) { return Some(0x0c); }
             }
         }
-        match input(m, m.scan.saturating_duration_since(now).as_millis() as u32 + 1) {
+        // PID 1 also waits on aisui's request channel (Mice::ptys is empty at its prompt).
+        let chan = if sup.is_some() { sys::ui_req() } else { -1 };
+        if chan >= 0 { m.ptys = vec![chan]; }
+        let got = input(m, m.scan.saturating_duration_since(now).as_millis() as u32 + 1);
+        if chan >= 0 { m.ptys.clear(); }
+        match got {
             Input::Byte(b) => return Some(b),
             Input::End => return None,
+            Input::Pty if chan >= 0 => req_serve(),
             Input::Timeout | Input::Mouse | Input::Select(..) | Input::Pty => {}
         }
     }

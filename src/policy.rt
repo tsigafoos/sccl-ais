@@ -65,7 +65,7 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
         }
         "undo" => Class::Reversible,
         "remember" => Class::Reversible,
-        "forget" | "exit" => Class::Irreversible,
+        "forget" | "exit" | "reboot" | "poweroff" => Class::Irreversible,
         "ais" => match args.first().copied() {
             None => Class::Observe,
             // `ais transform .. --out PATH` writes a file: new is reversible, replacing one is an overwrite.
