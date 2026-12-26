@@ -124,6 +124,10 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             // aisui's theme: looking is fine; changing it is Control's.
             Some("theme") if args.get(1).is_none() => Class::Observe,
             Some("theme") => Class::Unknown,
+            // The browser: its status is fine to look at; showing, hiding (Control's screen) and
+            // installing are Control's keys only (browser spec section 6).
+            Some("browser") if args.len() == 1 || (args.len() == 2 && args.get(1) == Some(&"status")) => Class::Observe,
+            Some("browser") => Class::Unknown,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,
             Some("act") => Class::Unknown, // no nesting
             Some(_) => Class::Irreversible, // reset, standdown, resume-ops, forget

@@ -613,6 +613,8 @@ pub enum Cmd {
     /// Alt+Shift+arrow: change places with it.
     Swap(Dir),
     Quit,
+    /// Ctrl+B: show the browser (tty3; spec decision D1).
+    Browser,
     Pass(Key),
 }
 
@@ -637,6 +639,7 @@ pub fn command(k: Key) -> Cmd {
         Key::AltShift('↓') => Cmd::Swap(Dir::Down),
         Key::AltShift('↑') => Cmd::Swap(Dir::Up),
         Key::Quit => Cmd::Quit,
+        Key::Ctrl('b') => Cmd::Browser,
         other => Cmd::Pass(other),
     }
 }
@@ -724,6 +727,7 @@ fn station_byte(b: u8) -> Option<Key> {
         0x10 => Some(Key::Ctrl('p')),
         0x18 => Some(Key::Ctrl('x')),
         0x11 => Some(Key::Quit),
+        0x02 => Some(Key::Ctrl('b')),
         _ => None,
     }
 }
@@ -811,6 +815,7 @@ fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
                 (b'~', [27, 6, 119]) => Some((TermKey::Station(Key::Ctrl('w')), i)),
                 (b'~', [27, 6, 112]) => Some((TermKey::Station(Key::Ctrl('p')), i)),
                 (b'~', [27, 6, 120]) => Some((TermKey::Station(Key::Ctrl('x')), i)),
+                (b'~', [27, 6, 98]) => Some((TermKey::Station(Key::Ctrl('b')), i)),
                 (b'~', [27, 6, 99]) => Some((TermKey::Station(Key::Ignore), i)),
                 (b'~', [1]) | (b'~', [7]) => send(if app { b"\x1bOH" } else { b"\x1b[H" }, i),
                 (b'~', [4]) | (b'~', [8]) => send(if app { b"\x1bOF" } else { b"\x1b[F" }, i),
@@ -846,7 +851,7 @@ pub fn apply(l: &mut Layout, c: &Cmd, cols: u16, rows: u16) -> Option<&'static s
         Cmd::Maximize => {
             l.max = if l.max.is_some() { None } else { Some(l.focus) };
         }
-        Cmd::Open | Cmd::Quit | Cmd::Pass(_) => {}
+        Cmd::Open | Cmd::Quit | Cmd::Browser | Cmd::Pass(_) => {}
     }
     None
 }

@@ -1094,6 +1094,7 @@ int32_t rsh_console_keys(void) {
     if (r >= 0) r = bind_key(1 | 4, 17, 241, "\x1b[27;6;119~");
     if (r >= 0) r = bind_key(1 | 4, 25, 242, "\x1b[27;6;112~");
     if (r >= 0) r = bind_key(1 | 4, 45, 243, "\x1b[27;6;120~");
+    if (r >= 0) r = bind_key(1 | 4, 48, 230, "\x1b[27;6;98~");  // Ctrl+Shift+B: the browser
     if (r >= 0) r = bind_key(1 | 4, 103, 244, "\x1b[1;6A");
     if (r >= 0) r = bind_key(1 | 4, 108, 245, "\x1b[1;6B");
     if (r >= 0) r = bind_key(1 | 4, 106, 246, "\x1b[1;6C");

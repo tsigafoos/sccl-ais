@@ -10,9 +10,14 @@ pub enum Req {
     NetUp,
     NetDown,
     TailscaleUp,
+    /// The browser to the front on tty3, started first if it is not running (also aisui's Ctrl+B).
+    BrowserShow,
+    /// aisui (tty1) to the front; the browser keeps running.
+    BrowserHide,
 }
 
-pub const ALL: [Req; 5] = [Req::Reboot, Req::PowerOff, Req::NetUp, Req::NetDown, Req::TailscaleUp];
+pub const ALL: [Req; 7] =
+    [Req::Reboot, Req::PowerOff, Req::NetUp, Req::NetDown, Req::TailscaleUp, Req::BrowserShow, Req::BrowserHide];
 
 /// Answers: carried out, tried and failed, or not taken.
 pub const DONE: u8 = 0;
@@ -32,6 +37,8 @@ impl Req {
             Req::NetUp => &["ais", "net", "up"],
             Req::NetDown => &["ais", "net", "down"],
             Req::TailscaleUp => &["ais", "net", "tailscale", "up"],
+            Req::BrowserShow => &["ais", "browser", "show"],
+            Req::BrowserHide => &["ais", "browser", "hide"],
         }
     }
 
@@ -44,6 +51,8 @@ impl Req {
             Req::NetUp => b'u',
             Req::NetDown => b'd',
             Req::TailscaleUp => b't',
+            Req::BrowserShow => b'b',
+            Req::BrowserHide => b'h',
         }
     }
 
@@ -56,6 +65,8 @@ impl Req {
             Req::NetUp => "net-up",
             Req::NetDown => "net-down",
             Req::TailscaleUp => "tailscale-up",
+            Req::BrowserShow => "browser-show",
+            Req::BrowserHide => "browser-hide",
         }
     }
 }
