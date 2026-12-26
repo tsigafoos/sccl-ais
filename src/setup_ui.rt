@@ -1,0 +1,870 @@
+//! First-boot setup in aisui: Guided (the wizard's screens one at a time, Back and Next) or Form
+//! (every field on one page). Pure. PID 1 keeps this state and every answer (setup_io.rt); the
+//! drawing process (`aisui --setup`) is sent only the View: lines of text, each secret as dots.
+//! The screens, fields and checks are setup.rt's, the text wizard's own.
+
+use crate::editor::Key;
+use crate::fb::{Canvas, Rect as Px};
+use crate::psf::Font;
+use crate::setup::{self, Field, Screen, SCREENS};
+use crate::theme::Theme;
+use crate::ui::{cell_px, grid, pitch, text};
+
+/// The largest message `encode` makes.
+pub const MAX_MSG: usize = 16_384;
+/// The longest typed answer kept (as the kernel's line input).
+const MAX_TYPED: usize = 4_095;
+/// The most dots a secret shows.
+const MAX_DOTS: usize = 64;
+/// Fixed labels of rows that are not a field's own.
+const CONFIRM: &str = "Confirm access code";
+const HEAD: &str = "AIS · First Boot · Initial Configuration";
+const HEAD2: &str = "AIS · Phase II · Operational Onboarding";
+
+/// A View line's look.
+pub const S_HEAD: u8 = 0;
+pub const S_TITLE: u8 = 1;
+pub const S_BODY: u8 = 2;
+pub const S_ASIDE: u8 = 3;
+pub const S_FIELD: u8 = 4;
+pub const S_FOCUS: u8 = 5;
+pub const S_ERROR: u8 = 6;
+pub const S_HINT: u8 = 7;
+/// Under the focused row: what Left/Right offer, or what empty means.
+pub const S_NOTE: u8 = 8;
+const STYLES: u8 = 9;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    /// The first page: Guided or Form.
+    Choose,
+    Guided,
+    Form,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Text,
+    Secret,
+    Choice,
+}
+
+/// One field on a page: what it is, the answer's key, its label.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Row {
+    pub kind: Kind,
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// All PID 1 knows of setup: where the Controller is, and every answer as typed (choices as ids).
+#[derive(Drop)]
+pub struct Setup {
+    pub mode: Mode,
+    /// On the choose page: 0 Guided, 1 Form.
+    pub choose: usize,
+    /// Guided: the SCREENS index shown.
+    pub screen: usize,
+    /// The focused row; in Form, rows' length is Done.
+    pub focus: usize,
+    vals: Vec<(&'static str, String)>,
+    pub error: String,
+    skip: &'static [&'static str],
+    key_file: bool,
+    seed: u64,
+    /// Screen 07's "Good morning": set by PID 1 from the clock and the zone answered.
+    pub greeting: &'static str,
+}
+
+/// All the drawing process knows: the theme (setup::THEMES index) and lines of text.
+#[derive(Clone, PartialEq, Debug)]
+#[derive(Drop)]
+pub struct View {
+    pub theme: u8,
+    pub lines: Vec<(u8, String)>,
+}
+
+#[never_panics]
+fn val_of<'a>(vals: &'a [(&'static str, String)], key: &str) -> &'a str {
+    for (k, v) in vals.iter() {
+        if *k == key {
+            return v.as_str();
+        }
+    }
+    ""
+}
+
+/// The Choice field `key` of SCREENS: options, locked ids, the option Enter means.
+#[never_panics]
+fn choice_field(key: &str) -> Option<(&'static [(&'static str, &'static str)], &'static [&'static str], Option<usize>)> {
+    for s in SCREENS.iter() {
+        for f in s.fields.iter() {
+            if let Field::Choice { key: k, options, locked, enter, .. } = f {
+                if *k == key {
+                    return Some((*options, *locked, *enter));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The suggestions of the Pick field `key` of SCREENS.
+#[never_panics]
+fn pick_field(key: &str) -> &'static [&'static str] {
+    for s in SCREENS.iter() {
+        for f in s.fields.iter() {
+            if let Field::Pick { key: k, suggestions, .. } = f {
+                if *k == key {
+                    return *suggestions;
+                }
+            }
+        }
+    }
+    &[]
+}
+
+/// The default of the Text field `key` of SCREENS.
+#[never_panics]
+fn text_default(key: &str) -> Option<&'static str> {
+    for s in SCREENS.iter() {
+        for f in s.fields.iter() {
+            if let Field::Text { key: k, default, .. } = f {
+                if *k == key {
+                    return *default;
+                }
+            }
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn region_of(name: &str) -> &'static [&'static str] {
+    for r in setup::REGIONS.iter() {
+        if r.0 == name {
+            return r.1;
+        }
+    }
+    match setup::REGIONS.first() {
+        Some(r) => r.1,
+        None => &[],
+    }
+}
+
+#[never_panics]
+fn index_of(ids: &[&str], v: &str) -> Option<usize> {
+    let mut i = 0usize;
+    for id in ids.iter() {
+        if *id == v {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// A field's label without the text wizard's "(Enter = ...)": Enter moves on here.
+#[never_panics]
+fn plain(label: &'static str) -> &'static str {
+    match label.find(" (Enter") {
+        Some(i) => label.get(..i).unwrap_or(label),
+        None => label,
+    }
+}
+
+/// Moves `i` one step in a list of `n`, round the ends.
+#[never_panics]
+fn step(i: usize, n: usize, forward: bool) -> usize {
+    if n == 0 {
+        0
+    } else if forward {
+        i.saturating_add(1).checked_rem(n).unwrap_or(0)
+    } else if i == 0 || i >= n {
+        n.saturating_sub(1)
+    } else {
+        i.saturating_sub(1)
+    }
+}
+
+impl Setup {
+    /// A fresh setup: every choice on the option Enter means (else the first). `skip` as the wizard's.
+    #[never_panics]
+    pub fn new(skip: &'static [&'static str], key_file: bool, seed: u64) -> Setup {
+        let mut vals: Vec<(&'static str, String)> = Vec::new();
+        for s in SCREENS.iter() {
+            for f in s.fields.iter() {
+                if let Field::Choice { key, options, enter, .. } = f {
+                    let at = match enter { Some(i) => *i, None => 0 };
+                    let id = match options.get(at) { Some(o) => o.0, None => "" };
+                    vals.push((*key, id.to_string()));
+                }
+            }
+        }
+        let region = match setup::REGIONS.first() { Some(r) => r.0, None => "" };
+        vals.push(("region", region.to_string()));
+        let zone = match region_of(region).first() { Some(z) => *z, None => "" };
+        vals.push(("timezone", zone.to_string()));
+        Setup { mode: Mode::Choose, choose: 0, screen: 0, focus: 0, vals, error: String::new(), skip, key_file, seed, greeting: "day" }
+    }
+
+    /// An answer as typed (a choice's id); empty when unanswered.
+    #[never_panics]
+    pub fn val(&self, key: &str) -> &str {
+        val_of(&self.vals, key)
+    }
+
+    #[never_panics]
+    fn set(&mut self, key: &'static str, v: &str) {
+        for (k, old) in self.vals.iter_mut() {
+            if *k == key {
+                old.clear();
+                old.push_str(v);
+                return;
+            }
+        }
+        self.vals.push((key, v.to_string()));
+    }
+
+    #[never_panics]
+    fn skipped(&self, s: &Screen) -> bool {
+        self.skip.iter().any(|n| *n == s.number)
+    }
+
+    /// The rows screen `s` shows now (the model, key and endpoint depend on the provider, the
+    /// offset on the zone).
+    #[never_panics]
+    pub fn rows_of(&self, s: &Screen) -> Vec<Row> {
+        let mut out = Vec::new();
+        let provider = self.val("provider");
+        for f in s.fields.iter() {
+            match f {
+                Field::Text { label, key, .. } | Field::Pick { label, key, .. } => out.push(Row { kind: Kind::Text, key: *key, label: *label }),
+                Field::Secret { label, key } => {
+                    out.push(Row { kind: Kind::Secret, key: *key, label: *label });
+                    out.push(Row { kind: Kind::Secret, key: "confirm", label: CONFIRM });
+                }
+                Field::Zone => {
+                    out.push(Row { kind: Kind::Choice, key: "region", label: "Region" });
+                    out.push(Row { kind: Kind::Choice, key: "timezone", label: "Time zone" });
+                    if self.val("timezone") == "other" {
+                        out.push(Row { kind: Kind::Text, key: "utc_offset", label: "UTC offset in whole hours (e.g. -8)" });
+                    }
+                }
+                Field::Model => {
+                    if provider != "none" && !provider.is_empty() {
+                        out.push(Row { kind: Kind::Text, key: "model", label: "Model" });
+                    }
+                }
+                Field::ApiKey => {
+                    if setup::key_asked(provider, self.key_file).is_some() {
+                        out.push(Row { kind: Kind::Secret, key: "api_key", label: "API key (Enter = later, with ais link setup)" });
+                    }
+                }
+                Field::Endpoint => {
+                    if setup::endpoint_asked(provider) {
+                        let label = match provider {
+                            "ollama" => "Address of the machine running Ollama (e.g. its Tailscale IP; empty = later)",
+                            "custom" => "Server address, e.g. http://192.168.1.20:1234/v1 (empty = later)",
+                            _ => "Endpoint",
+                        };
+                        out.push(Row { kind: Kind::Text, key: "endpoint", label });
+                    }
+                }
+                Field::Choice { label, key, .. } => out.push(Row { kind: Kind::Choice, key: *key, label: plain(label) }),
+            }
+        }
+        out
+    }
+
+    /// The rows on the page shown: a guided screen's, or every screen's in Form.
+    #[never_panics]
+    pub fn rows(&self) -> Vec<Row> {
+        match self.mode {
+            Mode::Choose => Vec::new(),
+            Mode::Guided => match SCREENS.get(self.screen) {
+                Some(s) => self.rows_of(s),
+                None => Vec::new(),
+            },
+            Mode::Form => {
+                let mut all = Vec::new();
+                for s in SCREENS.iter() {
+                    if !self.skipped(s) {
+                        all.extend(self.rows_of(s));
+                    }
+                }
+                all
+            }
+        }
+    }
+
+    /// A Choice row's options (id, label) and locked ids.
+    #[never_panics]
+    pub fn options(&self, key: &str) -> (Vec<(&'static str, &'static str)>, &'static [&'static str]) {
+        match key {
+            "region" => (setup::REGIONS.iter().map(|r| (r.0, r.0)).collect(), &[]),
+            "timezone" => (region_of(self.val("region")).iter().map(|z| (*z, setup::zone_label(z))).collect(), &[]),
+            _ => match choice_field(key) {
+                Some((o, l, _)) => (o.to_vec(), l),
+                None => (Vec::new(), &[]),
+            },
+        }
+    }
+
+    /// A Text row's suggestions (Left and Right step through them).
+    #[never_panics]
+    pub fn suggestions(&self, key: &str) -> &'static [&'static str] {
+        match key {
+            "model" => setup::models(self.val("provider")),
+            _ => pick_field(key),
+        }
+    }
+
+    /// The theme selected (setup::THEMES index); the screen takes its colours at once.
+    #[never_panics]
+    pub fn theme(&self) -> u8 {
+        let mut i = 0u8;
+        for t in setup::THEMES.iter() {
+            if t.0 == self.val("theme") {
+                return i;
+            }
+            i = i.saturating_add(1);
+        }
+        0
+    }
+
+    /// Row `r`'s answer as saved, checked as the text wizard checks it: Ok(None) when it saves
+    /// nothing of its own (the region; the confirmation, checked with the code; a key left for later).
+    #[never_panics]
+    fn answer(&self, r: &Row) -> Result<Option<(&'static str, String)>, String> {
+        let v = self.val(r.key);
+        let provider = self.val("provider");
+        match r.key {
+            "region" | "confirm" => Ok(None),
+            "code" => match setup::code_check(v, self.val("confirm")) {
+                Ok(()) => Ok(Some(("code", v.to_string()))),
+                Err(e) => Err(e.to_string()),
+            },
+            "utc_offset" => {
+                if setup::offset_ok(v) { Ok(Some(("utc_offset", v.to_string()))) } else { Err(setup::BAD_OFFSET.to_string()) }
+            }
+            "model" => match setup::model_answer(v, setup::models(provider)) {
+                Ok(m) => Ok(Some(("model", m))),
+                Err(e) => Err(e),
+            },
+            "api_key" => match setup::key_asked(provider, self.key_file) {
+                Some(p) if !v.is_empty() => match setup::key_check(p, v) {
+                    Ok(()) => Ok(Some(("api_key", v.to_string()))),
+                    Err(e) => Err(e),
+                },
+                _ => Ok(None),
+            },
+            "endpoint" => Ok(Some(("endpoint", setup::endpoint_answer(provider, v)))),
+            _ => match r.kind {
+                Kind::Choice => {
+                    let (opts, locked) = self.options(r.key);
+                    let ids: Vec<&str> = opts.iter().map(|o| o.0).collect();
+                    let i = index_of(&ids, v).unwrap_or(0);
+                    match setup::choice_at(i, &opts, locked) {
+                        Ok(id) => Ok(Some((r.key, id.to_string()))),
+                        Err(e) => Err(e),
+                    }
+                }
+                Kind::Text => {
+                    let sug = pick_field(r.key);
+                    let checked = if sug.is_empty() { setup::text_answer(v, text_default(r.key)) } else { setup::pick_answer(v, sug, self.seed) };
+                    match checked {
+                        Ok(a) => Ok(Some((r.key, a))),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Kind::Secret => Ok(Some((r.key, v.to_string()))),
+            },
+        }
+    }
+
+    /// The first of `rows` whose answer is refused, and why.
+    #[never_panics]
+    fn check(&self, rows: &[Row]) -> Option<(usize, String)> {
+        let mut i = 0usize;
+        for r in rows.iter() {
+            if let Err(e) = self.answer(r) {
+                return Some((i, e));
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    /// Every answer, as the text wizard gives them (the raw access code under "code", the API key
+    /// under "api_key"); call once `key` has said setup is done.
+    #[never_panics]
+    pub fn answers(&self) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        for s in SCREENS.iter() {
+            if self.skipped(s) {
+                continue;
+            }
+            for r in self.rows_of(s).iter() {
+                if let Ok(Some(a)) = self.answer(r) {
+                    out.push(a);
+                }
+            }
+        }
+        // As the wizard: no model or endpoint asked still saves them empty.
+        for k in ["model", "endpoint"] {
+            if !out.iter().any(|a| a.0 == k) {
+                out.push((k, String::new()));
+            }
+        }
+        out
+    }
+
+    /// The first screen not skipped from `i` on, going forward or back; None past either end.
+    #[never_panics]
+    fn next_screen(&self, i: usize, forward: bool) -> Option<usize> {
+        let mut i = i;
+        loop {
+            let s = SCREENS.get(i)?;
+            if !self.skipped(s) {
+                return Some(i);
+            }
+            i = if forward { i.checked_add(1)? } else { i.checked_sub(1)? };
+        }
+    }
+
+    /// Checks every screen; on a refusal, shows it there. True when all is answered.
+    #[never_panics]
+    fn finish(&mut self) -> bool {
+        let mut at = 0usize; // the row's index on the Form page
+        let mut i = 0usize;
+        for s in SCREENS.iter() {
+            if !self.skipped(s) {
+                let rows = self.rows_of(s);
+                if let Some((k, e)) = self.check(&rows) {
+                    self.error.clear();
+                    self.error.push_str(&e);
+                    if matches!(self.mode, Mode::Guided) {
+                        self.screen = i;
+                        self.focus = k;
+                    } else {
+                        self.focus = at.saturating_add(k);
+                    }
+                    return false;
+                }
+                at = at.saturating_add(rows.len());
+            }
+            i = i.saturating_add(1);
+        }
+        true
+    }
+
+    /// One key. True when setup is done: every answer checked, `answers` gives them.
+    #[never_panics]
+    pub fn key(&mut self, k: Key) -> bool {
+        self.error.clear();
+        if matches!(self.mode, Mode::Choose) {
+            match k {
+                Key::Up | Key::Down | Key::Left | Key::Right | Key::Tab | Key::BackTab => self.choose = if self.choose == 0 { 1 } else { 0 },
+                Key::Char('g') | Key::Char('G') => self.choose = 0,
+                Key::Char('f') | Key::Char('F') => self.choose = 1,
+                Key::Enter => {
+                    self.focus = 0;
+                    if self.choose == 1 {
+                        self.mode = Mode::Form;
+                    } else {
+                        self.mode = Mode::Guided;
+                        self.screen = self.next_screen(0, true).unwrap_or(0);
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        let rows = self.rows();
+        // Form has one more row: Done.
+        let last = if matches!(self.mode, Mode::Form) { rows.len() } else { rows.len().saturating_sub(1) };
+        if self.focus > last {
+            self.focus = last;
+        }
+        let row = rows.get(self.focus).copied();
+        match k {
+            Key::Tab | Key::Down => self.focus = self.focus.saturating_add(1).min(last),
+            Key::BackTab | Key::Up => self.focus = self.focus.saturating_sub(1),
+            Key::Left | Key::Right => {
+                if let Some(r) = row {
+                    self.change(&r, matches!(k, Key::Right));
+                }
+            }
+            Key::Char(c) => {
+                if let Some(r) = row {
+                    let old = self.val(r.key);
+                    if !matches!(r.kind, Kind::Choice) && old.len() < MAX_TYPED {
+                        let mut v = String::with_capacity(MAX_TYPED.saturating_add(4));
+                        v.push_str(old);
+                        v.push(c);
+                        self.set(r.key, &v);
+                    }
+                }
+            }
+            Key::Backspace => {
+                if let Some(r) = row {
+                    if !matches!(r.kind, Kind::Choice) {
+                        let mut v = self.val(r.key).to_string();
+                        v.pop();
+                        self.set(r.key, &v);
+                    }
+                }
+            }
+            Key::Esc => self.back(),
+            Key::Enter => {
+                if self.focus < last {
+                    self.focus = self.focus.saturating_add(1);
+                } else if matches!(self.mode, Mode::Form) {
+                    return self.finish();
+                } else {
+                    return self.next();
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Guided Next: this screen's answers checked, then the next screen; past the last, done.
+    #[never_panics]
+    fn next(&mut self) -> bool {
+        let rows = self.rows();
+        if let Some((k, e)) = self.check(&rows) {
+            self.focus = k;
+            self.error.clear();
+            self.error.push_str(&e);
+            return false;
+        }
+        let after = match self.screen.checked_add(1) {
+            Some(i) => self.next_screen(i, true),
+            None => None,
+        };
+        match after {
+            Some(i) => {
+                self.screen = i;
+                self.focus = 0;
+                false
+            }
+            None => self.finish(),
+        }
+    }
+
+    /// Esc: the screen before, or the choose page from the first screen or the Form.
+    #[never_panics]
+    fn back(&mut self) {
+        let before = match self.screen.checked_sub(1) {
+            Some(i) if matches!(self.mode, Mode::Guided) => self.next_screen(i, false),
+            _ => None,
+        };
+        match before {
+            Some(i) => self.screen = i,
+            None => self.mode = Mode::Choose,
+        }
+        self.focus = 0;
+    }
+
+    /// Left or Right on row `r`: the next option, or the next suggestion.
+    #[never_panics]
+    fn change(&mut self, r: &Row, forward: bool) {
+        match r.kind {
+            Kind::Choice => {
+                let (opts, _) = self.options(r.key);
+                let ids: Vec<&'static str> = opts.iter().map(|o| o.0).collect();
+                let i = match index_of(&ids, self.val(r.key)) {
+                    Some(i) => step(i, ids.len(), forward),
+                    None => 0,
+                };
+                if let Some(id) = ids.get(i) {
+                    self.set(r.key, id);
+                }
+                if r.key == "region" {
+                    let first = match region_of(self.val("region")).first() { Some(z) => *z, None => "" };
+                    self.set("timezone", first);
+                }
+            }
+            Kind::Text => {
+                let sug = self.suggestions(r.key);
+                let i = match index_of(sug, self.val(r.key)) {
+                    Some(i) => step(i, sug.len(), forward),
+                    None if forward => 0,
+                    None => sug.len().saturating_sub(1),
+                };
+                if let Some(v) = sug.get(i) {
+                    self.set(r.key, v);
+                }
+            }
+            Kind::Secret => {}
+        }
+    }
+
+    /// Row `r` as one line: label and answer, a secret as dots, a choice as `< option >`.
+    #[never_panics]
+    fn row_line(&self, r: &Row, focused: bool) -> String {
+        let v = self.val(r.key);
+        let mut line = String::from("  ");
+        line.push_str(r.label);
+        line.push_str(": ");
+        match r.kind {
+            Kind::Secret => {
+                let n = v.chars().count().min(MAX_DOTS);
+                let mut k = 0usize;
+                while k < n {
+                    line.push('\u{2022}');
+                    k = k.saturating_add(1);
+                }
+            }
+            Kind::Text => line.push_str(v),
+            Kind::Choice => {
+                let (opts, locked) = self.options(r.key);
+                let mut label = "";
+                for o in opts.iter() {
+                    if o.0 == v {
+                        label = o.1;
+                    }
+                }
+                line.push_str("< ");
+                line.push_str(label);
+                line.push_str(" >");
+                for l in locked.iter() {
+                    if *l == v {
+                        line.push_str("  [future deployment]");
+                    }
+                }
+            }
+        }
+        if focused && !matches!(r.kind, Kind::Choice) {
+            line.push('_');
+        }
+        line
+    }
+
+    /// Under the focused row: what Left/Right offer, or what an empty answer means.
+    #[never_panics]
+    fn row_hint(&self, r: &Row) -> String {
+        let sug = self.suggestions(r.key);
+        if matches!(r.kind, Kind::Text) && !sug.is_empty() {
+            let mut s = String::from("    Left/Right: ");
+            let mut first = true;
+            for x in sug.iter() {
+                if !first {
+                    s.push_str(", ");
+                }
+                s.push_str(x);
+                first = false;
+            }
+            if !pick_field(r.key).is_empty() {
+                s.push_str(". ? lets the Agent choose.");
+            }
+            return s;
+        }
+        if r.key == "endpoint" && !setup::asks_address(self.val("provider")) {
+            let mut s = String::from("    Empty = ");
+            s.push_str(setup::default_endpoint(self.val("provider")));
+            return s;
+        }
+        String::new()
+    }
+
+    #[never_panics]
+    fn push_rows(&self, lines: &mut Vec<(u8, String)>, rows: &[Row], first: usize) {
+        let mut i = first;
+        for r in rows.iter() {
+            let focused = i == self.focus;
+            lines.push((if focused { S_FOCUS } else { S_FIELD }, self.row_line(r, focused)));
+            if focused {
+                let h = self.row_hint(r);
+                if !h.is_empty() {
+                    lines.push((S_NOTE, h));
+                }
+                if !self.error.is_empty() {
+                    let mut e = String::from("    ");
+                    e.push_str(&self.error);
+                    lines.push((S_ERROR, e));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// What the drawing process shows now.
+    #[never_panics]
+    pub fn view(&self) -> View {
+        let mut lines: Vec<(u8, String)> = Vec::new();
+        match self.mode {
+            Mode::Choose => {
+                lines.push((S_HEAD, HEAD.to_string()));
+                lines.push((S_TITLE, "Setup".to_string()));
+                lines.push((S_BODY, "Before operations can commence, certain arrangements must be made. Choose how to make them.".to_string()));
+                let g = "  Guided: one step at a time, with Back and Next. Recommended.";
+                let f = "  Form: every question on one page.";
+                lines.push((if self.choose == 0 { S_FOCUS } else { S_FIELD }, g.to_string()));
+                lines.push((if self.choose == 1 { S_FOCUS } else { S_FIELD }, f.to_string()));
+                lines.push((S_HINT, "Up/Down: choose   Enter: begin (Guided unless Form is chosen)".to_string()));
+            }
+            Mode::Guided => {
+                let Some(s) = SCREENS.get(self.screen) else { return View { theme: self.theme(), lines } };
+                lines.push((S_HEAD, (if s.number == "08" { HEAD2 } else { HEAD }).to_string()));
+                let mut t = String::from(s.number);
+                t.push_str(" / ");
+                t.push_str(s.title);
+                lines.push((S_TITLE, t));
+                for p in s.body.iter() {
+                    lines.push((S_BODY, p.to_string()));
+                }
+                if s.number == "07" {
+                    lines.push((S_BODY, "AIS // INITIALIZATION".to_string()));
+                    for (k, v) in [("Controller", "RECOGNIZED"), ("Clearance", "ESTABLISHED"), ("Sphere", "ESTABLISHED"), ("Shell", "ONLINE"), ("Agent", "ACTIVE")] {
+                        lines.push((S_FIELD, format!("  {k:<17}: {v}")));
+                    }
+                    lines.push((S_BODY, format!("Agent: Good {}, Control. I've taken the liberty of familiarizing myself with our surroundings. I believe we're going to get along rather well.", self.greeting)));
+                }
+                if s.number == "10" {
+                    for (name, cmds, issued) in setup::ARMOURY.iter() {
+                        let st = if *issued { "ISSUED" } else { "NOT YET ISSUED" };
+                        lines.push((S_FIELD, format!("  * {name:<34} {st}")));
+                        if *issued {
+                            lines.push((S_ASIDE, format!("      {cmds}")));
+                        }
+                    }
+                }
+                let a = setup::aside(s.number);
+                if !a.is_empty() {
+                    lines.push((S_ASIDE, a.to_string()));
+                }
+                let rows = self.rows_of(s);
+                self.push_rows(&mut lines, &rows, 0);
+                if rows.is_empty() && !self.error.is_empty() {
+                    lines.push((S_ERROR, self.error.clone()));
+                }
+                lines.push((S_HINT, format!("Esc: Back   Tab, Up/Down: move   Left/Right: change   Enter: {}", s.button)));
+            }
+            Mode::Form => {
+                lines.push((S_HEAD, HEAD.to_string()));
+                lines.push((S_TITLE, "Setup: every question on one page".to_string()));
+                let mut at = 0usize;
+                for s in SCREENS.iter() {
+                    if self.skipped(s) {
+                        continue;
+                    }
+                    let rows = self.rows_of(s);
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    lines.push((S_ASIDE, format!("{} / {}", s.number, s.title)));
+                    self.push_rows(&mut lines, &rows, at);
+                    at = at.saturating_add(rows.len());
+                }
+                let done = self.focus >= at;
+                lines.push((if done { S_FOCUS } else { S_FIELD }, "  [ Done ]".to_string()));
+                if done && !self.error.is_empty() {
+                    lines.push((S_ERROR, self.error.clone()));
+                }
+                lines.push((S_HINT, "Tab, Shift+Tab, Up/Down: move   Left/Right: change   Enter on Done: check and save   Esc: back".to_string()));
+            }
+        }
+        View { theme: self.theme(), lines }
+    }
+}
+
+/// The View as one message: the theme, then each line as its style and text, ended by a newline.
+/// Control characters go as spaces; lines that would pass MAX_MSG are left out.
+#[never_panics]
+pub fn encode(v: &View) -> Vec<u8> {
+    let mut out = vec![v.theme];
+    for (style, s) in v.lines.iter() {
+        let mut line = vec![*style];
+        for c in s.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            let mut b = [0u8; 4];
+            line.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        }
+        line.push(b'\n');
+        if out.len().saturating_add(line.len()) > MAX_MSG {
+            break;
+        }
+        out.extend_from_slice(&line);
+    }
+    out
+}
+
+#[never_panics]
+pub fn decode(m: &[u8]) -> Option<View> {
+    let theme = *m.first()?;
+    if theme as usize >= setup::THEMES.len() {
+        return None;
+    }
+    let mut v = View { theme, lines: Vec::new() };
+    let mut at = 1usize;
+    while at < m.len() {
+        let style = *m.get(at)?;
+        if style >= STYLES {
+            return None;
+        }
+        let from = at.saturating_add(1);
+        let mut end = from;
+        while *m.get(end)? != b'\n' {
+            end = end.saturating_add(1);
+        }
+        v.lines.push((style, std::str::from_utf8(m.get(from..end)?).ok()?.to_string()));
+        at = end.saturating_add(1);
+    }
+    Some(v)
+}
+
+/// Paints the whole page: lines wrapped to the screen, scrolled so the focused line shows.
+#[never_panics]
+pub fn paint(c: &mut Canvas, f: &Font, th: &Theme, v: &View) {
+    let (w, h) = (c.w, c.h);
+    c.fill(Px::new(0, 0, w, h), th.bg);
+    let (cols, rows) = grid(w, h, f);
+    let (cw, ch) = pitch(f);
+    if cols < 8 || rows == 0 {
+        return;
+    }
+    let width = cols.saturating_sub(4).min(100);
+    let left = cols.saturating_sub(width) / 2;
+    let mut wrapped: Vec<(u8, String)> = Vec::new();
+    let mut focus: Option<usize> = None;
+    for (style, s) in v.lines.iter() {
+        // A gap before each title, paragraph and section.
+        if matches!(*style, S_TITLE | S_BODY | S_ASIDE | S_HINT) && !wrapped.is_empty() {
+            wrapped.push((S_BODY, String::new()));
+        }
+        if *style == S_FOCUS && focus.is_none() {
+            focus = Some(wrapped.len());
+        }
+        for l in setup::wrap(s, width as usize).into_iter() {
+            wrapped.push((*style, l));
+        }
+    }
+    let room = rows.saturating_sub(2) as usize;
+    // The focused line and the three under it (its hint, an error) stay on the screen.
+    let top = focus.unwrap_or(0).saturating_add(4).saturating_sub(room);
+    let mut row = 1u16;
+    for (style, s) in wrapped.iter().skip(top) {
+        if row >= rows {
+            break;
+        }
+        let (fg, bg) = match *style {
+            S_HEAD => (th.dim, th.bg),
+            S_TITLE => (th.accent, th.bg),
+            S_ASIDE | S_HINT | S_NOTE => (th.dim, th.bg),
+            S_FOCUS => (th.title_text, th.title),
+            S_ERROR => (th.approve, th.bg),
+            _ => (th.text, th.bg),
+        };
+        if *style == S_FOCUS {
+            // The whole row in the focus colour, the cells' padding too.
+            let (x, y) = cell_px(w, h, f, left, row);
+            c.fill(Px::new(x, y, (width as u32).saturating_mul(cw), ch), bg);
+        }
+        text(c, f, left, row, s, width as usize, fg, bg);
+        row = row.saturating_add(1);
+    }
+}
