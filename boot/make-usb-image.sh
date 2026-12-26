@@ -2,6 +2,7 @@
 # Builds a UEFI-bootable disk image that boots straight into rsh.
 #
 #   boot/make-usb-image.sh [--keep-vault OLD.img] KERNEL INITRAMFS [OUT]
+#   RSH_SECTORS=N   size of partition 1 in 512-byte sectors (default 137216, see below)
 #
 # Partition 2 is the AIS vault: 32 MiB of ext4 labelled AIS-VAULT, where the first-boot
 # wizard saves its config. It starts empty (so the wizard runs), unless --keep-vault
@@ -33,14 +34,23 @@ trap 'rm -rf "$work"' EXIT
 ukify build --linux "$kernel" --initrd "$initrd" --cmdline "$cmdline" \
   --output "$work/BOOTX64.EFI" >/dev/null
 
-# Partition size: the EFI file plus 16 MiB, at least 64 MiB.
-need=$(( $(stat -c %s "$work/BOOTX64.EFI") / 1048576 + 16 ))
-(( need < 64 )) && need=64
+# The RSH partition has a fixed size, RSH_SECTORS (512-byte sectors), whatever the EFI file's size:
+# write-stick.sh --keep-vault rewrites only this partition and needs the stick's to be exactly as big.
+# 137216 (67 MiB) is the size of the sticks written so far. FAT32's tables, the folders and the key
+# file take under 2 MiB of it.
+rsh_sectors=${RSH_SECTORS:-137216}
+efi=$(stat -c %s "$work/BOOTX64.EFI")
+if (( efi / 512 + 4096 > rsh_sectors )); then
+  echo "the EFI file ($(( efi / 1048576 )) MiB) does not fit the RSH partition (RSH_SECTORS=$rsh_sectors, $(( rsh_sectors / 2048 )) MiB, about 2 MiB of it for FAT)." >&2
+  echo "A bigger RSH_SECTORS makes an image that write-stick.sh --keep-vault cannot write onto existing sticks." >&2
+  exit 1
+fi
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
 vault_mb=32
-truncate -s $(( need + vault_mb + 2 ))M "$out"
-sgdisk --clear -n 1:2048:+${need}M -t 1:ef00 -c 1:RSH \
+# 2048 sectors before the RSH partition, and 1 MiB at the end for the backup GPT.
+truncate -s $(( (2048 + rsh_sectors) * 512 + (vault_mb + 1) * 1048576 )) "$out"
+sgdisk --clear -n 1:2048:$(( 2048 + rsh_sectors - 1 )) -t 1:ef00 -c 1:RSH \
   -n 2:0:0 -t 2:8300 -c 2:AIS-VAULT "$out" >/dev/null
 vault_start=$(sgdisk -i 2 "$out" | awk '/^First sector/ {print $3}')
 vault_sectors=$(( $(sgdisk -i 2 "$out" | awk '/^Last sector/ {print $3}') - vault_start + 1 ))
@@ -60,7 +70,7 @@ fi
 part="$out@@1M"
 # -T: the partition's own size. Without it mformat takes the rest of the image, vault included.
 # -c 1: enough clusters for FAT32 at the smallest size (64 MiB).
-mformat -i "$part" -F -T $(( need * 2048 )) -c 1 -v RSH ::
+mformat -i "$part" -F -T "$rsh_sectors" -c 1 -v RSH ::
 mmd -i "$part" ::/EFI ::/EFI/BOOT
 mcopy -i "$part" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 # A blank key file (same text as src/provider.rt KEY_TEMPLATE): fill in a line on any computer.
