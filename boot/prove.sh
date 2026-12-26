@@ -18,7 +18,8 @@ export PATH="${RATTLE_PATH:-$HOME/Work/rattle_sample/gnubin:$HOME/.local/bin}:$P
 dest="$tree/samples/ais_prove"
 rm -rf "$dest"
 mkdir -p "$dest/src" "$dest/proofs"
-printf 'load("@rattle//bazel:rules.bzl", "rattle_binary")\n\nrattle_binary(\n    name = "ais_prove",\n    deps = ["@rattle//library/std"],\n)\n' > "$dest/BUILD.bazel"
+# const_eval as in BUILD.bazel: setup.rt's screens are a `pub const` table of &str.
+printf 'load("@rattle//bazel:rules.bzl", "rattle_binary")\n\nrattle_binary(\n    name = "ais_prove",\n    const_eval = True,\n    deps = ["@rattle//library/std"],\n)\n' > "$dest/BUILD.bazel"
 echo 'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic' > "$dest/proofs/Lib.antt"
 : > "$dest/src/main.rt"
 # Each module brings the modules it names with `use crate::X`, and theirs in turn (ui needs station,

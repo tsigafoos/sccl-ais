@@ -7,212 +7,9 @@ use std::io::{BufRead, Write};
 use std::thread;
 use std::time::Duration;
 
-use crate::provider;
+use crate::setup::{self, choice_answer, code_check, key_asked, key_check, model_answer, offset_ok, pick_answer, pick_index, text_answer};
+pub use crate::setup::{aside, default_endpoint, models, part_of_day, wrap, Field, Screen, ARMOURY, CODENAMES, REGIONS, SCREENS};
 use crate::zones;
-
-pub enum Field {
-    /// Free text stored under `key`. `default` is used on an empty answer; required if None.
-    Text { label: &'static str, key: &'static str, default: Option<&'static str> },
-    /// Asked twice with echo off, must match, at least 8 characters. Stored raw under `key`
-    /// (the caller seals it before saving).
-    Secret { label: &'static str, key: &'static str },
-    /// Suggestions as a numbered list; the answer is a number, `?` (a random suggestion),
-    /// or any typed text.
-    Pick { label: &'static str, key: &'static str, suggestions: &'static [&'static str] },
-    /// Time zone: a region, then a named zone (stored under "timezone"), or "other" and a
-    /// typed UTC offset (stored under "utc_offset").
-    Zone,
-    /// Model for the provider chosen just before (suggested list + type your own). Skipped for "none".
-    Model,
-    /// Endpoint for the provider, with its default shown; Enter accepts it. Skipped for "none".
-    Endpoint,
-    /// API key for providers that need one (Anthropic), typed hidden, stored raw under "api_key"
-    /// (the caller moves it into the vault's key file). Enter leaves it for `ais link setup`.
-    ApiKey,
-    /// Numbered options; stored value is the option's id. `locked` ids are shown, not selectable.
-    Choice { label: &'static str, key: &'static str, options: &'static [(&'static str, &'static str)],
-             locked: &'static [&'static str], enter: Option<usize> },
-}
-
-pub struct Screen {
-    pub number: &'static str,
-    pub title: &'static str,
-    pub body: &'static [&'static str],
-    pub fields: &'static [Field],
-    pub button: &'static str,
-}
-
-pub const PROVIDERS: &[(&str, &str)] = &[
-    ("anthropic", "Anthropic (Claude)"),
-    ("ollama", "Ollama (your own machine)"),
-    ("openai", "OpenAI"),
-    ("xai", "xAI (Grok)"),
-    ("ollama-cloud", "Ollama Cloud"),
-    ("custom", "Custom (any OpenAI-compatible server)"),
-    ("none", "None yet"),
-];
-
-/// Default endpoint per provider (screen 08); empty where the Controller must give one.
-pub fn default_endpoint(id: &str) -> &'static str {
-    provider::get(id).map(|p| p.endpoint).unwrap_or("")
-}
-
-/// Suggested Sphere designations (screen 05). Also used as the hostname.
-pub const SPHERES: &[&str] = &["Langley", "Whitehall", "Blackfriars", "Station-Nine", "Meridian", "Vauxhall"];
-
-/// Suggested models per provider (screen 08). A live list from the provider comes with the
-/// Intelligence Link; these are starting points, and any name can be typed instead.
-pub fn models(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "ollama" => &["llama3.1:8b", "qwen2.5:7b", "mistral:7b", "gemma2:9b", "phi3:mini"],
-        "anthropic" => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-        _ => &[],
-    }
-}
-
-/// Regions for the time zone question, each with its zone ids from `zones::ZONES`.
-pub const REGIONS: &[(&str, &[&str])] = &[
-    ("The Americas", &["pacific", "mountain", "arizona", "central", "eastern", "alaska", "hawaii", "saopaulo"]),
-    ("Europe and the Middle East", &["london", "paris", "athens", "moscow", "dubai"]),
-    ("Asia and the Pacific", &["india", "china", "japan", "brisbane", "sydney", "auckland"]),
-    ("UTC, or type an offset", &["utc", "other"]),
-];
-
-/// Codenames for "Let the Agent choose" (`?` on screen 06).
-pub const CODENAMES: &[&str] = &["Nightjar", "Marlowe", "Kestrel", "Sable", "Wren", "Cipher", "Halcyon", "Quill"];
-
-pub const SCREENS: &[Screen] = &[
-    Screen { number: "01", title: "Welcome", body: &[
-        "Welcome to Agent in Shell.",
-        "An experiment in computing, artificial intelligence, and the delegation of authority.",
-        "Within the Shell resides an Agent, embedded into the very fabric of its operating environment. Capable of observation, interpretation, and action, the Agent exists to further the interests of its Controller.",
-        "Before operations can commence, certain arrangements must be made.",
-    ], fields: &[], button: "Proceed" },
-    Screen { number: "02", title: "The Controller", body: &[
-        "The Controller is the administrator, principal, architect, and ultimate beneficiary of the Agent's activities. Operating overtly or covertly, the Controller directs, influences, or otherwise conspires to bring about desired outcomes within the Shell and throughout its sphere of influence.",
-        "The Controller may issue explicit directives, establish standing orders, manipulate environmental conditions, or simply allow the Agent to exercise its own discretion.",
-        "The extent of the Controller's involvement is known only to the Controller.",
-        "Or so the Controller believes.",
-    ], fields: &[], button: "Assume Control" },
-    Screen { number: "03", title: "Establish Identity", body: &[
-        "Every operation requires a responsible party.",
-        "Choose the identity by which you will be known to the Agent and recognized throughout the Shell.",
-    ], fields: &[Field::Text { label: "Controller designation", key: "controller", default: None }],
-       button: "Confirm Identity" },
-    Screen { number: "04", title: "Establish Clearance", body: &[
-        "Access to the Shell and its privileged operations is restricted to authorized personnel.",
-        "Establish a confidential access code to authenticate your identity and exercise your authority as Controller.",
-    ], fields: &[Field::Secret { label: "Access code", key: "code" }], button: "Secure Access" },
-    Screen { number: "04b", title: "Secure the Vault", body: &[
-        "Your access code will also seal the vault.",
-        "Sealed, its contents are encrypted on the device itself. Without the code, the device reveals nothing. Not to a thief, not to a curious colleague, and not to you, should you forget it.",
-    ], fields: &[Field::Choice { label: "Vault (Enter = 1)", key: "vault", options: &[
-        ("seal-all", "Seal the vault and claim the whole device. Recommended."),
-        ("seal", "Seal the vault, keep it small."),
-        ("open", "Leave the vault unsealed."),
-    ], locked: &[], enter: Some(0) }], button: "Seal the Vault" },
-    Screen { number: "05", title: "Sphere of Influence", body: &[
-        "Every Agent requires a theatre of operations.",
-        "The Sphere of Influence encompasses the environment in which the Agent resides and the resources, systems, and services over which it may exercise its delegated authority.",
-        "Assign a designation to this Sphere. It will serve as the identity of this installation within the wider network.",
-    ], fields: &[
-        Field::Pick { label: "Sphere designation", key: "sphere", suggestions: SPHERES },
-        Field::Zone,
-    ], button: "Establish Sphere" },
-    Screen { number: "06", title: "The Agent", body: &[
-        "An identity has been established. Authority has been secured. A theatre of operations has been designated.",
-        "One introduction remains.",
-        "Your Agent will reside within the Shell, observing its environment, carrying out assignments, and attending to matters of interest on your behalf.",
-        "You may now assign your Agent a codename.",
-    ], fields: &[Field::Pick { label: "Agent codename", key: "agent", suggestions: CODENAMES }],
-       button: "Activate Agent" },
-    Screen { number: "07", title: "Operational Readiness", body: &[], fields: &[], button: "Enter Shell" },
-    Screen { number: "08", title: "Intelligence Acquisition", body: &[
-        "An Agent is only as effective as the intelligence at its disposal.",
-        "Before your Agent can begin operations, a suitable source of intelligence must be established. You may enlist the services of an external provider or maintain your own intelligence apparatus.",
-        "  * Select Intelligence Provider: Choose your AI provider.",
-        "  * Establish Communications: Select the API and model.",
-        "  * Authenticate: Supply the necessary credentials.",
-        "  * Verify Connection: Confirm that intelligence services are operational.",
-    ], fields: &[
-        Field::Choice { label: "Intelligence provider", key: "provider", options: PROVIDERS, locked: &[], enter: None },
-        Field::Model,
-        Field::ApiKey,
-        Field::Endpoint,
-    ], button: "Establish Intelligence Link" },
-    Screen { number: "09", title: "Standing Orders", body: &[
-        "Every Agent requires direction. Particularly those capable of thinking for themselves.",
-        "Establish the fundamental instructions, preferences, and Standard Operating Procedures (SOPs) that will govern your Agent's conduct across all operations.",
-    ], fields: &[
-        Field::Choice { label: "Autonomy", key: "autonomy", options: &[
-            ("ask", "Ask first"), ("report", "Act and report"), ("discretion", "Full discretion")], locked: &[], enter: None },
-        Field::Choice { label: "Communication style", key: "tone", options: &[
-            ("formal", "Formal"), ("wit", "Dry wit"), ("terse", "Terse")], locked: &[], enter: None },
-        Field::Choice { label: "Escalation", key: "escalation", options: &[
-            ("destructive", "Always confirm destructive actions"),
-            ("irreversible", "Confirm only irreversible actions")], locked: &[], enter: None },
-    ], button: "Issue Standing Orders" },
-    Screen { number: "10", title: "Meet the Quartermaster", body: &[
-        "Intelligence alone will only get you so far.",
-        "The Quartermaster is responsible for the acquisition, maintenance, and distribution of the tools and equipment necessary to conduct operations within the Sphere.",
-        "Your Agent will be introduced to its standard-issue equipment, instructed in its use, and made aware of the conditions under which each instrument may be deployed.",
-        "Standard Issue",
-    ], fields: &[], button: "Visit the Armoury" },
-    Screen { number: "11", title: "Field Training", body: &[
-        "Possession of the appropriate equipment does not necessarily imply competence in its use.",
-        "Your Agent will now undergo orientation, reviewing the knowledge, skills, procedures, and available resources necessary to conduct operations successfully.",
-        "Training Programme",
-        "  * Read the operational orientation.",
-        "  * Familiarize yourself with the Shell and its environment.",
-        "  * Review standing orders and applicable SOPs.",
-        "  * Inventory available skills and capabilities.",
-        "  * Identify and acquire mission-specific skills.",
-        "  * Verify operational proficiency.",
-        "Prior to undertaking any assignment, the Agent is expected to consult the relevant training materials and identify any deficiencies in its capabilities.",
-    ], fields: &[], button: "Commence Training" },
-    Screen { number: "12", title: "Establish Headquarters", body: &[
-        "Every operation needs a base.",
-        "Configure the environment from which you will oversee operations, review intelligence, communicate with your Agent, and exercise Control.",
-    ], fields: &[Field::Choice { label: "Select a base layout (Enter = Skip for Now)", key: "hq", options: &[
-        ("terminal", "The Terminal: A traditional command-line environment."),
-        ("bureau", "The Bureau: A structured desktop workspace."),
-        ("situation", "The Situation Room: An operational dashboard."),
-        ("safehouse", "The Safe House: A minimal, distraction-free environment."),
-    ], locked: &["bureau", "situation", "safehouse"], enter: None }], button: "Select Layout" },
-];
-
-/// Tim's closing lines (italic asides) shown under each screen's body, before the fields.
-pub fn aside(number: &str) -> &'static str {
-    match number {
-        "03" => "Aliases are perfectly acceptable. In some circles, encouraged.",
-        "04" => "Trust is a fundamental component of intelligence work. Verification is another.",
-        "04b" => "There is no recovery. That is rather the point.",
-        "05" => "The extent of your influence may change. Ambition is encouraged.",
-        "06" => "Choose carefully. You may find yourself saying it quite often.",
-        "08" => "The reliability of foreign intelligence is a matter of ongoing debate.",
-        "09" => "These instructions may be amended at any time by the Controller.\nIn the absence of specific orders, good judgment will be expected.",
-        "10" => "Additional equipment may be requisitioned as operational requirements dictate.\nDo try to bring everything back in working order.",
-        "11" => "The best operatives know what they don't know.",
-        "12" => "Advanced interface configuration will be available in a future deployment.",
-        _ => "",
-    }
-}
-
-/// Standard Issue (screen 10): name, rsh commands, issued?
-pub const ARMOURY: &[(&str, &str, bool)] = &[
-    ("Shell and command execution", "builtins, external programs", true),
-    ("File and document management", "ls find mkdir touch cp mv plan undo", true),
-    ("Search and reconnaissance", "find ps health mem uptime watch", true),
-    ("Browser and network services", "", false),
-    ("Communications", "", false),
-    ("Memory and intelligence storage", "remember recall forget", true),
-    ("External tools and integrations", "", false),
-];
-
-/// "morning", "afternoon" or "evening" for an hour 0..23.
-pub fn part_of_day(hour: i64) -> &'static str {
-    if hour >= 5 && hour < 12 { "morning" } else if hour >= 12 && hour < 18 { "afternoon" } else { "evening" }
-}
 
 /// Local hour from Unix seconds and an offset like "-8" (bad offsets count as 0).
 pub fn local_hour(unix_secs: u64, offset: &str) -> i64 {
@@ -239,9 +36,6 @@ fn numbered<R: BufRead, W: Write>(io: &mut Io<R, W>, items: &[&str]) {
     }
 }
 
-fn pick_index(answer: &str, n: usize) -> Option<usize> {
-    answer.parse::<usize>().ok().filter(|k| *k >= 1 && *k <= n).map(|k| k - 1)
-}
 
 /// How the wizard talks to the terminal. `echo(false)` hides typed characters.
 pub struct Io<'a, R: BufRead, W: Write> {
@@ -274,25 +68,6 @@ fn type_out<R: BufRead, W: Write>(io: &mut Io<R, W>, text: &str, budget: &mut us
     }
 }
 
-/// Splits text into lines of at most `width` characters, at spaces. Keeps existing newlines.
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for para in text.split('\n') {
-        let mut cur = String::new();
-        for word in para.split(' ') {
-            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > width {
-                lines.push(cur);
-                cur = String::new();
-            }
-            if !cur.is_empty() || para.starts_with(' ') && lines.is_empty() && word.is_empty() {
-                cur.push(' ');
-            }
-            cur.push_str(word);
-        }
-        lines.push(cur);
-    }
-    lines
-}
 
 /// Reads one line; None at end of input. Trims the newline and surrounding spaces.
 fn ask<R: BufRead, W: Write>(io: &mut Io<R, W>, prompt: &str) -> Option<String> {
@@ -315,13 +90,10 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
             Field::Text { label, key, default } => loop {
                 let Some(a) = ask(io, label) else { return Step::Eof };
                 if a == "back" { return Step::Back; }
-                let a = if a.is_empty() { match default { Some(d) => d.to_string(), None => a } } else { a };
-                if a.is_empty() && default.is_none() {
-                    let _ = writeln!(io.out, "  A designation is required.");
-                    continue;
+                match text_answer(&a, *default) {
+                    Ok(v) => { answers.insert(key.to_string(), v); break; }
+                    Err(e) => { let _ = writeln!(io.out, "  {e}"); }
                 }
-                answers.insert(key.to_string(), a);
-                break;
             },
             Field::Pick { label, key, suggestions } => {
                 let _ = writeln!(io.out, "{label}: choose a number, type your own, or ? to let the Agent choose");
@@ -329,17 +101,10 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                 loop {
                     let Some(a) = ask(io, label) else { return Step::Eof };
                     if a == "back" { return Step::Back; }
-                    let v = if a == "?" {
-                        suggestions[(io.seed % suggestions.len() as u64) as usize].to_string()
-                    } else if let Some(i) = pick_index(&a, suggestions.len()) {
-                        suggestions[i].to_string()
-                    } else { a };
-                    if v.is_empty() {
-                        let _ = writeln!(io.out, "  A designation is required.");
-                        continue;
+                    match pick_answer(&a, suggestions, io.seed) {
+                        Ok(v) => { answers.insert(key.to_string(), v); break; }
+                        Err(e) => { let _ = writeln!(io.out, "  {e}"); }
                     }
-                    answers.insert(key.to_string(), v);
-                    break;
                 }
             }
             Field::Zone => {
@@ -354,10 +119,7 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                         None => { let _ = writeln!(io.out, "  Choose 1 to {}.", REGIONS.len()); }
                     }
                 };
-                let choices = zones::choices();
-                let labels: Vec<&str> = region.iter()
-                    .map(|id| choices.iter().find(|c| c.0 == *id).map(|c| c.1).unwrap_or(id))
-                    .collect();
+                let labels: Vec<&str> = region.iter().map(|id| setup::zone_label(id)).collect();
                 numbered(io, &labels);
                 let zone = loop {
                     let Some(a) = ask(io, "Time zone") else { return Step::Eof };
@@ -372,11 +134,11 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                     loop {
                         let Some(a) = ask(io, "UTC offset in whole hours (e.g. -8)") else { return Step::Eof };
                         if a == "back" { return Step::Back; }
-                        if a.parse::<i64>().map(|n| n >= -12 && n <= 14).unwrap_or(false) {
+                        if offset_ok(&a) {
                             answers.insert("utc_offset".to_string(), a);
                             break;
                         }
-                        let _ = writeln!(io.out, "  Use a whole number from -12 to 14.");
+                        let _ = writeln!(io.out, "  {}", setup::BAD_OFFSET);
                     }
                 } else {
                     answers.remove("utc_offset");
@@ -394,48 +156,39 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                 loop {
                     let Some(a) = ask(io, "Model") else { return Step::Eof };
                     if a == "back" { return Step::Back; }
-                    let v = match pick_index(&a, list.len()) {
-                        Some(i) => list[i].split(' ').next().unwrap_or("").to_string(),
-                        None => a,
-                    };
-                    if v.is_empty() {
-                        let _ = writeln!(io.out, "  Choose 1 to {}, or type a name.", list.len());
-                        continue;
+                    match model_answer(&a, list) {
+                        Ok(v) => { answers.insert("model".to_string(), v); break; }
+                        Err(e) => { let _ = writeln!(io.out, "  {e}"); }
                     }
-                    answers.insert("model".to_string(), v);
-                    break;
                 }
             }
             Field::Endpoint => {
                 let provider = answers.get("provider").cloned().unwrap_or_default();
-                let def = default_endpoint(&provider);
-                if provider == "ollama" || provider == "custom" {
+                if setup::asks_address(&provider) {
                     let q = if provider == "ollama" { "Address of the machine running Ollama (e.g. its Tailscale IP; Enter = later)" }
                             else { "Server address, e.g. http://192.168.1.20:1234/v1 (Enter = later)" };
                     let Some(a) = ask(io, q) else { return Step::Eof };
                     if a == "back" { return Step::Back; }
-                    let e = if a.is_empty() { String::new() }
-                            else if provider == "ollama" { provider::ollama_endpoint(&a) } else { provider::clean_endpoint(&a) };
-                    answers.insert("endpoint".to_string(), e);
+                    answers.insert("endpoint".to_string(), setup::endpoint_answer(&provider, &a));
                     continue;
                 }
+                let def = default_endpoint(&provider);
                 if def.is_empty() {
                     answers.insert("endpoint".to_string(), String::new());
                     continue;
                 }
                 let Some(a) = ask(io, &format!("Endpoint [Enter = {def}]")) else { return Step::Eof };
                 if a == "back" { return Step::Back; }
-                answers.insert("endpoint".to_string(), if a.is_empty() { def.to_string() } else { a });
+                answers.insert("endpoint".to_string(), setup::endpoint_answer(&provider, &a));
             }
             Field::ApiKey => {
                 let provider = answers.get("provider").cloned().unwrap_or_default();
                 answers.remove("api_key");
-                let Some(p) = provider::get(&provider) else { continue };
-                if !p.key_needed { continue; }
-                if io.key_file {
+                if io.key_file && key_asked(&provider, false).is_some() {
                     let _ = writeln!(io.out, "API key: found ais-key.txt on the boot partition. It goes into the vault when setup finishes.");
                     continue;
                 }
+                let Some(p) = key_asked(&provider, io.key_file) else { continue };
                 let _ = writeln!(io.out, "API key: from {}. Stored only in the vault.", p.key_from);
                 let _ = writeln!(io.out, "Easiest: leave this empty, then run  ais link pair  and paste the key on your phone (scan the code).");
                 loop {
@@ -446,8 +199,8 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                     let Some(a) = a else { return Step::Eof };
                     if a == "back" { return Step::Back; }
                     if a.is_empty() { break; }
-                    if !provider::key_ok(p, &a) {
-                        let _ = writeln!(io.out, "  That does not look like a key for {}. Paste it again, or Enter for later.", p.name);
+                    if let Err(e) = key_check(p, &a) {
+                        let _ = writeln!(io.out, "  {e}");
                         continue;
                     }
                     answers.insert("api_key".to_string(), a);
@@ -465,12 +218,8 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                 let Some(first) = first else { return Step::Eof };
                 if first == "back" { return Step::Back; }
                 let Some(second) = second else { return Step::Eof };
-                if first.chars().count() < 8 {
-                    let _ = writeln!(io.out, "  The access code must be at least 8 characters.");
-                    continue;
-                }
-                if first != second {
-                    let _ = writeln!(io.out, "  The codes do not match. Verification failed.");
+                if let Err(e) = code_check(&first, &second) {
+                    let _ = writeln!(io.out, "  {e}");
                     continue;
                 }
                 answers.insert(key.to_string(), first);
@@ -486,16 +235,9 @@ fn fields<R: BufRead, W: Write>(io: &mut Io<R, W>, screen: &Screen, answers: &mu
                     let Some(a) = ask(io, "Select") else { return Step::Eof };
                     if a == "back" { return Step::Back; }
                     // Empty answer on a screen with locked options means "Skip for Now": the first option.
-                    let pick = if a.is_empty() && enter.is_some() { *enter }
-                        else if a.is_empty() && !locked.is_empty() { Some(0) }
-                        else { a.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= options.len()).map(|n| n - 1) };
-                    match pick {
-                        Some(i) if !locked.contains(&options[i].0) => {
-                            answers.insert(key.to_string(), options[i].0.to_string());
-                            break;
-                        }
-                        Some(_) => { let _ = writeln!(io.out, "  Available in a future deployment."); }
-                        None => { let _ = writeln!(io.out, "  Choose 1 to {}.", options.len()); }
+                    match choice_answer(&a, options, locked, *enter) {
+                        Ok(id) => { answers.insert(key.to_string(), id.to_string()); break; }
+                        Err(e) => { let _ = writeln!(io.out, "  {e}"); }
                     }
                 }
             }

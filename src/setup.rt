@@ -1,0 +1,447 @@
+//! First-boot setup's screens and fields, and every answer's check: shared by the text wizard
+//! (wizard.rt) and aisui's setup pages (setup_ui.rt), so both ask the same and accept the same. Pure.
+
+use crate::provider;
+
+pub enum Field {
+    /// Free text stored under `key`. `default` is used on an empty answer; required if None.
+    Text { label: &'static str, key: &'static str, default: Option<&'static str> },
+    /// Asked twice with echo off, must match, at least 8 characters. Stored raw under `key`
+    /// (the caller seals it before saving).
+    Secret { label: &'static str, key: &'static str },
+    /// Suggestions as a numbered list; the answer is a number, `?` (a random suggestion),
+    /// or any typed text.
+    Pick { label: &'static str, key: &'static str, suggestions: &'static [&'static str] },
+    /// Time zone: a region, then a named zone (stored under "timezone"), or "other" and a
+    /// typed UTC offset (stored under "utc_offset").
+    Zone,
+    /// Model for the provider chosen just before (suggested list + type your own). Skipped for "none".
+    Model,
+    /// Endpoint for the provider, with its default shown; Enter accepts it. Skipped for "none".
+    Endpoint,
+    /// API key for providers that need one (Anthropic), typed hidden, stored raw under "api_key"
+    /// (the caller moves it into the vault's key file). Enter leaves it for `ais link setup`.
+    ApiKey,
+    /// Numbered options; stored value is the option's id. `locked` ids are shown, not selectable.
+    Choice { label: &'static str, key: &'static str, options: &'static [(&'static str, &'static str)],
+             locked: &'static [&'static str], enter: Option<usize> },
+}
+
+pub struct Screen {
+    pub number: &'static str,
+    pub title: &'static str,
+    pub body: &'static [&'static str],
+    pub fields: &'static [Field],
+    pub button: &'static str,
+}
+
+pub const PROVIDERS: &[(&str, &str)] = &[
+    ("anthropic", "Anthropic (Claude)"),
+    ("ollama", "Ollama (your own machine)"),
+    ("openai", "OpenAI"),
+    ("xai", "xAI (Grok)"),
+    ("ollama-cloud", "Ollama Cloud"),
+    ("custom", "Custom (any OpenAI-compatible server)"),
+    ("none", "None yet"),
+];
+
+/// Default endpoint per provider (screen 08); empty where the Controller must give one.
+#[never_panics]
+pub fn default_endpoint(id: &str) -> &'static str {
+    match provider::get(id) {
+        Some(p) => p.endpoint,
+        None => "",
+    }
+}
+
+/// Suggested Sphere designations (screen 05). Also used as the hostname.
+pub const SPHERES: &[&str] = &["Langley", "Whitehall", "Blackfriars", "Station-Nine", "Meridian", "Vauxhall"];
+
+/// Suggested models per provider (screen 08). A live list from the provider comes with the
+/// Intelligence Link; these are starting points, and any name can be typed instead.
+#[never_panics]
+pub fn models(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "ollama" => &["llama3.1:8b", "qwen2.5:7b", "mistral:7b", "gemma2:9b", "phi3:mini"],
+        "anthropic" => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        _ => &[],
+    }
+}
+
+/// Named time zones for the wizard (zones.rt applies their daylight saving rules).
+/// Daylight saving rule.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dst { No, Us, Eu, Au, Nz }
+
+/// (id, label shown in the wizard, standard offset in minutes, DST rule).
+pub const ZONES: &[(&str, &str, i64, Dst)] = &[
+    ("pacific", "Pacific: Los Angeles, Seattle, Vancouver", -480, Dst::Us),
+    ("mountain", "Mountain: Denver, Salt Lake City, Calgary", -420, Dst::Us),
+    ("arizona", "Arizona: Phoenix (no daylight saving)", -420, Dst::No),
+    ("central", "Central: Chicago, Dallas, Winnipeg", -360, Dst::Us),
+    ("eastern", "Eastern: New York, Toronto, Miami", -300, Dst::Us),
+    ("alaska", "Alaska: Anchorage", -540, Dst::Us),
+    ("hawaii", "Hawaii: Honolulu", -600, Dst::No),
+    ("saopaulo", "Brazil: Sao Paulo, Rio de Janeiro", -180, Dst::No),
+    ("utc", "UTC / GMT (no daylight saving)", 0, Dst::No),
+    ("london", "UK and Ireland: London, Dublin, Lisbon", 0, Dst::Eu),
+    ("paris", "Central Europe: Paris, Berlin, Madrid, Rome", 60, Dst::Eu),
+    ("athens", "Eastern Europe: Athens, Helsinki, Kyiv", 120, Dst::Eu),
+    ("moscow", "Moscow, Istanbul", 180, Dst::No),
+    ("dubai", "Gulf: Dubai, Abu Dhabi", 240, Dst::No),
+    ("india", "India: Mumbai, Delhi, Bengaluru", 330, Dst::No),
+    ("china", "China, Singapore, Perth", 480, Dst::No),
+    ("japan", "Japan, Korea: Tokyo, Seoul", 540, Dst::No),
+    ("brisbane", "Queensland: Brisbane", 600, Dst::No),
+    ("sydney", "East Australia: Sydney, Melbourne", 600, Dst::Au),
+    ("auckland", "New Zealand: Auckland", 720, Dst::Nz),
+];
+
+/// Regions for the time zone question, each with its zone ids from `ZONES`.
+pub const REGIONS: &[(&str, &[&str])] = &[
+    ("The Americas", &["pacific", "mountain", "arizona", "central", "eastern", "alaska", "hawaii", "saopaulo"]),
+    ("Europe and the Middle East", &["london", "paris", "athens", "moscow", "dubai"]),
+    ("Asia and the Pacific", &["india", "china", "japan", "brisbane", "sydney", "auckland"]),
+    ("UTC, or type an offset", &["utc", "other"]),
+];
+
+/// Codenames for "Let the Agent choose" (`?` on screen 06).
+pub const CODENAMES: &[&str] = &["Nightjar", "Marlowe", "Kestrel", "Sable", "Wren", "Cipher", "Halcyon", "Quill"];
+
+/// aisui's themes (theme::NAMES, in order), for screen 01. Saved as `theme=` in ais.conf, as `ais theme` sets it.
+pub const THEMES: &[(&str, &str)] = &[
+    ("teal", "Teal, the default"),
+    ("amber", "Amber on black, like an old terminal"),
+    ("mono", "Mono, grey shades only"),
+];
+
+pub const SCREENS: &[Screen] = &[
+    Screen { number: "01", title: "Welcome", body: &[
+        "Welcome to Agent in Shell.",
+        "An experiment in computing, artificial intelligence, and the delegation of authority.",
+        "Within the Shell resides an Agent, embedded into the very fabric of its operating environment. Capable of observation, interpretation, and action, the Agent exists to further the interests of its Controller.",
+        "Before operations can commence, certain arrangements must be made.",
+    ], fields: &[Field::Choice { label: "Theme (Enter = 1)", key: "theme", options: THEMES, locked: &[], enter: Some(0) }],
+       button: "Proceed" },
+    Screen { number: "02", title: "The Controller", body: &[
+        "The Controller is the administrator, principal, architect, and ultimate beneficiary of the Agent's activities. Operating overtly or covertly, the Controller directs, influences, or otherwise conspires to bring about desired outcomes within the Shell and throughout its sphere of influence.",
+        "The Controller may issue explicit directives, establish standing orders, manipulate environmental conditions, or simply allow the Agent to exercise its own discretion.",
+        "The extent of the Controller's involvement is known only to the Controller.",
+        "Or so the Controller believes.",
+    ], fields: &[], button: "Assume Control" },
+    Screen { number: "03", title: "Establish Identity", body: &[
+        "Every operation requires a responsible party.",
+        "Choose the identity by which you will be known to the Agent and recognized throughout the Shell.",
+    ], fields: &[Field::Text { label: "Controller designation", key: "controller", default: None }],
+       button: "Confirm Identity" },
+    Screen { number: "04", title: "Establish Clearance", body: &[
+        "Access to the Shell and its privileged operations is restricted to authorized personnel.",
+        "Establish a confidential access code to authenticate your identity and exercise your authority as Controller.",
+    ], fields: &[Field::Secret { label: "Access code", key: "code" }], button: "Secure Access" },
+    Screen { number: "04b", title: "Secure the Vault", body: &[
+        "Your access code will also seal the vault.",
+        "Sealed, its contents are encrypted on the device itself. Without the code, the device reveals nothing. Not to a thief, not to a curious colleague, and not to you, should you forget it.",
+    ], fields: &[Field::Choice { label: "Vault (Enter = 1)", key: "vault", options: &[
+        ("seal-all", "Seal the vault and claim the whole device. Recommended."),
+        ("seal", "Seal the vault, keep it small."),
+        ("open", "Leave the vault unsealed."),
+    ], locked: &[], enter: Some(0) }], button: "Seal the Vault" },
+    Screen { number: "05", title: "Sphere of Influence", body: &[
+        "Every Agent requires a theatre of operations.",
+        "The Sphere of Influence encompasses the environment in which the Agent resides and the resources, systems, and services over which it may exercise its delegated authority.",
+        "Assign a designation to this Sphere. It will serve as the identity of this installation within the wider network.",
+    ], fields: &[
+        Field::Pick { label: "Sphere designation", key: "sphere", suggestions: SPHERES },
+        Field::Zone,
+    ], button: "Establish Sphere" },
+    Screen { number: "06", title: "The Agent", body: &[
+        "An identity has been established. Authority has been secured. A theatre of operations has been designated.",
+        "One introduction remains.",
+        "Your Agent will reside within the Shell, observing its environment, carrying out assignments, and attending to matters of interest on your behalf.",
+        "You may now assign your Agent a codename.",
+    ], fields: &[Field::Pick { label: "Agent codename", key: "agent", suggestions: CODENAMES }],
+       button: "Activate Agent" },
+    Screen { number: "07", title: "Operational Readiness", body: &[], fields: &[], button: "Enter Shell" },
+    Screen { number: "08", title: "Intelligence Acquisition", body: &[
+        "An Agent is only as effective as the intelligence at its disposal.",
+        "Before your Agent can begin operations, a suitable source of intelligence must be established. You may enlist the services of an external provider or maintain your own intelligence apparatus.",
+        "  * Select Intelligence Provider: Choose your AI provider.",
+        "  * Establish Communications: Select the API and model.",
+        "  * Authenticate: Supply the necessary credentials.",
+        "  * Verify Connection: Confirm that intelligence services are operational.",
+    ], fields: &[
+        Field::Choice { label: "Intelligence provider", key: "provider", options: PROVIDERS, locked: &[], enter: None },
+        Field::Model,
+        Field::ApiKey,
+        Field::Endpoint,
+    ], button: "Establish Intelligence Link" },
+    Screen { number: "09", title: "Standing Orders", body: &[
+        "Every Agent requires direction. Particularly those capable of thinking for themselves.",
+        "Establish the fundamental instructions, preferences, and Standard Operating Procedures (SOPs) that will govern your Agent's conduct across all operations.",
+    ], fields: &[
+        Field::Choice { label: "Autonomy", key: "autonomy", options: &[
+            ("ask", "Ask first"), ("report", "Act and report"), ("discretion", "Full discretion")], locked: &[], enter: None },
+        Field::Choice { label: "Communication style", key: "tone", options: &[
+            ("formal", "Formal"), ("wit", "Dry wit"), ("terse", "Terse")], locked: &[], enter: None },
+        Field::Choice { label: "Escalation", key: "escalation", options: &[
+            ("destructive", "Always confirm destructive actions"),
+            ("irreversible", "Confirm only irreversible actions")], locked: &[], enter: None },
+    ], button: "Issue Standing Orders" },
+    Screen { number: "10", title: "Meet the Quartermaster", body: &[
+        "Intelligence alone will only get you so far.",
+        "The Quartermaster is responsible for the acquisition, maintenance, and distribution of the tools and equipment necessary to conduct operations within the Sphere.",
+        "Your Agent will be introduced to its standard-issue equipment, instructed in its use, and made aware of the conditions under which each instrument may be deployed.",
+        "Standard Issue",
+    ], fields: &[], button: "Visit the Armoury" },
+    Screen { number: "11", title: "Field Training", body: &[
+        "Possession of the appropriate equipment does not necessarily imply competence in its use.",
+        "Your Agent will now undergo orientation, reviewing the knowledge, skills, procedures, and available resources necessary to conduct operations successfully.",
+        "Training Programme",
+        "  * Read the operational orientation.",
+        "  * Familiarize yourself with the Shell and its environment.",
+        "  * Review standing orders and applicable SOPs.",
+        "  * Inventory available skills and capabilities.",
+        "  * Identify and acquire mission-specific skills.",
+        "  * Verify operational proficiency.",
+        "Prior to undertaking any assignment, the Agent is expected to consult the relevant training materials and identify any deficiencies in its capabilities.",
+    ], fields: &[], button: "Commence Training" },
+    Screen { number: "12", title: "Establish Headquarters", body: &[
+        "Every operation needs a base.",
+        "Configure the environment from which you will oversee operations, review intelligence, communicate with your Agent, and exercise Control.",
+    ], fields: &[Field::Choice { label: "Select a base layout (Enter = Skip for Now)", key: "hq", options: &[
+        ("terminal", "The Terminal: A traditional command-line environment."),
+        ("bureau", "The Bureau: A structured desktop workspace."),
+        ("situation", "The Situation Room: An operational dashboard."),
+        ("safehouse", "The Safe House: A minimal, distraction-free environment."),
+    ], locked: &["bureau", "situation", "safehouse"], enter: None }], button: "Select Layout" },
+];
+
+/// Tim's closing lines (italic asides) shown under each screen's body, before the fields.
+#[never_panics]
+pub fn aside(number: &str) -> &'static str {
+    match number {
+        "03" => "Aliases are perfectly acceptable. In some circles, encouraged.",
+        "04" => "Trust is a fundamental component of intelligence work. Verification is another.",
+        "04b" => "There is no recovery. That is rather the point.",
+        "05" => "The extent of your influence may change. Ambition is encouraged.",
+        "06" => "Choose carefully. You may find yourself saying it quite often.",
+        "08" => "The reliability of foreign intelligence is a matter of ongoing debate.",
+        "09" => "These instructions may be amended at any time by the Controller.\nIn the absence of specific orders, good judgment will be expected.",
+        "10" => "Additional equipment may be requisitioned as operational requirements dictate.\nDo try to bring everything back in working order.",
+        "11" => "The best operatives know what they don't know.",
+        "12" => "Advanced interface configuration will be available in a future deployment.",
+        _ => "",
+    }
+}
+
+/// Standard Issue (screen 10): name, rsh commands, issued?
+pub const ARMOURY: &[(&str, &str, bool)] = &[
+    ("Shell and command execution", "builtins, external programs", true),
+    ("File and document management", "ls find mkdir touch cp mv plan undo", true),
+    ("Search and reconnaissance", "find ps health mem uptime watch", true),
+    ("Browser and network services", "", false),
+    ("Communications", "", false),
+    ("Memory and intelligence storage", "remember recall forget", true),
+    ("External tools and integrations", "", false),
+];
+
+/// "morning", "afternoon" or "evening" for an hour 0..23.
+#[never_panics]
+pub fn part_of_day(hour: i64) -> &'static str {
+    if hour >= 5 && hour < 12 { "morning" } else if hour >= 12 && hour < 18 { "afternoon" } else { "evening" }
+}
+
+/// Splits text into lines of at most `width` characters, at spaces. Keeps existing newlines.
+#[never_panics]
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut cur = String::new();
+        let mut n = 0usize;
+        for word in para.split(' ') {
+            let w = word.chars().count();
+            if !cur.is_empty() && n.saturating_add(1).saturating_add(w) > width {
+                lines.push(cur);
+                cur = String::new();
+                n = 0;
+            }
+            if !cur.is_empty() || para.starts_with(' ') && lines.is_empty() && word.is_empty() {
+                cur.push(' ');
+                n = n.saturating_add(1);
+            }
+            cur.push_str(word);
+            n = n.saturating_add(w);
+        }
+        lines.push(cur);
+    }
+    lines
+}
+
+/// A number from 1..=n as an index, or None for anything else.
+#[never_panics]
+pub fn pick_index(answer: &str, n: usize) -> Option<usize> {
+    match answer.parse::<usize>() {
+        Ok(k) if k >= 1 && k <= n => k.checked_sub(1),
+        _ => None,
+    }
+}
+
+pub const REQUIRED: &str = "A designation is required.";
+pub const SHORT_CODE: &str = "The access code must be at least 8 characters.";
+pub const CODE_MISMATCH: &str = "The codes do not match. Verification failed.";
+pub const LOCKED: &str = "Available in a future deployment.";
+pub const BAD_OFFSET: &str = "Use a whole number from -12 to 14.";
+/// The "other" zone's label (zones::choices).
+pub const OTHER_ZONE: &str = "Other: type a UTC offset in hours";
+
+/// A Text field: the answer, else the default; with no default an empty answer is refused.
+#[never_panics]
+pub fn text_answer(a: &str, default: Option<&str>) -> Result<String, &'static str> {
+    if !a.is_empty() {
+        return Ok(a.to_string());
+    }
+    match default {
+        Some(d) => Ok(d.to_string()),
+        None => Err(REQUIRED),
+    }
+}
+
+/// A Pick field: a suggestion's number, `?` (a suggestion chosen by `seed`), or the typed text.
+#[never_panics]
+pub fn pick_answer(a: &str, suggestions: &[&str], seed: u64) -> Result<String, &'static str> {
+    let v = if a == "?" {
+        match seed.checked_rem(suggestions.len() as u64) {
+            Some(i) => suggestions.get(i as usize).copied().unwrap_or(""),
+            None => "",
+        }
+    } else {
+        match pick_index(a, suggestions.len()) {
+            Some(i) => suggestions.get(i).copied().unwrap_or(""),
+            None => a,
+        }
+    };
+    if v.is_empty() { Err(REQUIRED) } else { Ok(v.to_string()) }
+}
+
+/// A typed UTC offset: whole hours from -12 to 14.
+#[never_panics]
+pub fn offset_ok(a: &str) -> bool {
+    match a.parse::<i64>() {
+        Ok(n) => n >= -12 && n <= 14,
+        Err(_) => false,
+    }
+}
+
+/// The model: a suggestion's number (its first word) or the typed name; empty is refused.
+#[never_panics]
+pub fn model_answer(a: &str, list: &[&str]) -> Result<String, String> {
+    let v = match pick_index(a, list.len()) {
+        Some(i) => list.get(i).and_then(|m| m.split(' ').next()).unwrap_or(""),
+        None => a,
+    };
+    if v.is_empty() { Err(format!("Choose 1 to {}, or type a name.", list.len())) } else { Ok(v.to_string()) }
+}
+
+/// Whether the provider's endpoint is an address the Controller types (Enter = later).
+#[never_panics]
+pub fn asks_address(provider: &str) -> bool {
+    provider == "ollama" || provider == "custom"
+}
+
+/// Whether the endpoint is asked at all: an address, or a default to accept or change.
+#[never_panics]
+pub fn endpoint_asked(provider: &str) -> bool {
+    asks_address(provider) || !default_endpoint(provider).is_empty()
+}
+
+/// The endpoint saved for answer `a`: a typed address made whole (empty: later), else the
+/// provider's default on an empty answer.
+#[never_panics]
+pub fn endpoint_answer(provider: &str, a: &str) -> String {
+    if asks_address(provider) {
+        if a.is_empty() {
+            String::new()
+        } else if provider == "ollama" {
+            provider::ollama_endpoint(a)
+        } else {
+            provider::clean_endpoint(a)
+        }
+    } else if a.is_empty() {
+        default_endpoint(provider).to_string()
+    } else {
+        a.to_string()
+    }
+}
+
+/// The provider whose API key is asked: one that needs a key, when no key file waits on the stick.
+#[never_panics]
+pub fn key_asked(provider: &str, key_file: bool) -> Option<&'static provider::Provider> {
+    match provider::get(provider) {
+        Some(p) if p.key_needed && !key_file => Some(p),
+        _ => None,
+    }
+}
+
+/// A typed API key for `p` (an empty one is "later" and never checked).
+#[never_panics]
+pub fn key_check(p: &provider::Provider, key: &str) -> Result<(), String> {
+    if provider::key_ok(p, key) {
+        Ok(())
+    } else {
+        Err(format!("That does not look like a key for {}. Paste it again, or Enter for later.", p.name))
+    }
+}
+
+/// The access code and its confirmation.
+#[never_panics]
+pub fn code_check(first: &str, second: &str) -> Result<(), &'static str> {
+    if first.chars().count() < 8 {
+        Err(SHORT_CODE)
+    } else if first != second {
+        Err(CODE_MISMATCH)
+    } else {
+        Ok(())
+    }
+}
+
+/// Option `i` of a Choice: its id, unless it is locked (shown, not selectable).
+#[never_panics]
+pub fn choice_at(i: usize, options: &[(&'static str, &'static str)], locked: &[&str]) -> Result<&'static str, String> {
+    match options.get(i) {
+        Some((id, _)) if locked.iter().any(|l| *l == *id) => Err(LOCKED.to_string()),
+        Some((id, _)) => Ok(*id),
+        None => Err(format!("Choose 1 to {}.", options.len())),
+    }
+}
+
+/// A Choice's typed answer: a number; empty is `enter`, or the first option when some are locked
+/// ("Skip for Now").
+#[never_panics]
+pub fn choice_answer(a: &str, options: &[(&'static str, &'static str)], locked: &[&str], enter: Option<usize>)
+    -> Result<&'static str, String> {
+    let pick = if a.is_empty() && enter.is_some() {
+        enter
+    } else if a.is_empty() && !locked.is_empty() {
+        Some(0)
+    } else {
+        pick_index(a, options.len())
+    };
+    match pick {
+        Some(i) => choice_at(i, options, locked),
+        None => Err(format!("Choose 1 to {}.", options.len())),
+    }
+}
+
+/// A zone id's label (ZONES), or OTHER_ZONE for "other".
+#[never_panics]
+pub fn zone_label(id: &str) -> &'static str {
+    if id == "other" {
+        return OTHER_ZONE;
+    }
+    for z in ZONES.iter() {
+        if z.0 == id {
+            return z.1;
+        }
+    }
+    ""
+}

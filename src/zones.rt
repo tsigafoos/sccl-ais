@@ -1,33 +1,7 @@
 //! Named time zones for the wizard, with daylight saving rules. No tz database:
 //! a short list of common zones and the four DST rules they use.
 
-/// Daylight saving rule.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Dst { No, Us, Eu, Au, Nz }
-
-/// (id, label shown in the wizard, standard offset in minutes, DST rule).
-pub const ZONES: &[(&str, &str, i64, Dst)] = &[
-    ("pacific", "Pacific: Los Angeles, Seattle, Vancouver", -480, Dst::Us),
-    ("mountain", "Mountain: Denver, Salt Lake City, Calgary", -420, Dst::Us),
-    ("arizona", "Arizona: Phoenix (no daylight saving)", -420, Dst::No),
-    ("central", "Central: Chicago, Dallas, Winnipeg", -360, Dst::Us),
-    ("eastern", "Eastern: New York, Toronto, Miami", -300, Dst::Us),
-    ("alaska", "Alaska: Anchorage", -540, Dst::Us),
-    ("hawaii", "Hawaii: Honolulu", -600, Dst::No),
-    ("saopaulo", "Brazil: Sao Paulo, Rio de Janeiro", -180, Dst::No),
-    ("utc", "UTC / GMT (no daylight saving)", 0, Dst::No),
-    ("london", "UK and Ireland: London, Dublin, Lisbon", 0, Dst::Eu),
-    ("paris", "Central Europe: Paris, Berlin, Madrid, Rome", 60, Dst::Eu),
-    ("athens", "Eastern Europe: Athens, Helsinki, Kyiv", 120, Dst::Eu),
-    ("moscow", "Moscow, Istanbul", 180, Dst::No),
-    ("dubai", "Gulf: Dubai, Abu Dhabi", 240, Dst::No),
-    ("india", "India: Mumbai, Delhi, Bengaluru", 330, Dst::No),
-    ("china", "China, Singapore, Perth", 480, Dst::No),
-    ("japan", "Japan, Korea: Tokyo, Seoul", 540, Dst::No),
-    ("brisbane", "Queensland: Brisbane", 600, Dst::No),
-    ("sydney", "East Australia: Sydney, Melbourne", 600, Dst::Au),
-    ("auckland", "New Zealand: Auckland", 720, Dst::Nz),
-];
+pub use crate::setup::{Dst, ZONES};
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
