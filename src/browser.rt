@@ -161,11 +161,11 @@ pub enum Cmd {
     Status,
     Show,
     Hide,
-    /// The squashfs's path (on a USB stick: decision D13).
-    Install(String),
+    /// The squashfs's path; None: look for it on a USB stick (decision D13).
+    Install(Option<String>),
 }
 
-pub const USAGE: &str = "usage: ais browser [status | show | hide | install FILE]";
+pub const USAGE: &str = "usage: ais browser [status | show | hide | install [FILE]]";
 
 /// The words after `ais browser`.
 #[never_panics]
@@ -174,8 +174,9 @@ pub fn parse(args: &[&str]) -> Result<Cmd, String> {
         (None, _) | (Some("status"), 1) => Ok(Cmd::Status),
         (Some("show"), 1) => Ok(Cmd::Show),
         (Some("hide"), 1) => Ok(Cmd::Hide),
+        (Some("install"), 1) => Ok(Cmd::Install(None)),
         (Some("install"), 2) => match args.get(1) {
-            Some(p) => Ok(Cmd::Install(p.to_string())),
+            Some(p) => Ok(Cmd::Install(Some(p.to_string()))),
             None => Err(USAGE.to_string()),
         },
         _ => Err(USAGE.to_string()),
@@ -390,7 +391,7 @@ pub fn status_text(lock: Option<&Lock>, installed: bool, running: bool, kms: boo
     }
     if !installed {
         return format!(
-            "browser: {what} is not installed. Control: ais browser install FILE ({}.sqfs from a USB stick, {} bytes)",
+            "browser: {what} is not installed. Control: put {}.sqfs ({} bytes) on a USB stick, plug it in, then ais browser install",
             l.name, l.size
         );
     }

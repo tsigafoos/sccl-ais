@@ -15,6 +15,8 @@ mod aesgcm;
 mod agent;
 mod ais;
 mod bignum;
+mod browser;
+mod browser_io;
 mod chacha;
 mod conf;
 mod decimal;
@@ -1399,6 +1401,12 @@ fn ui_clock(tz: &str) -> String {
 /// while tty1 is in front (after Ctrl+Alt+F1 everything is painted again).
 fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: Option<(u16, u16)>, first: bool, ask: Option<(u16, u16)>, cells: Cells) {
     let u = &mut st.ui;
+    // Back from another console (the browser's KMS may have drawn over the screen): paint it all;
+    // the flush pans, which puts the fbdev framebuffer back on the display.
+    if sys::vt_back() {
+        u.last = None;
+        u.ptr = None;
+    }
     if sys::vt_active() != 1 {
         u.last = None;
         u.ptr = None;
@@ -1559,7 +1567,7 @@ fn aisui() -> i32 {
         events: Vec::new(),
         watches: Vec::new(),
         next_watch: 0,
-        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
     };
     u.sel = None;
     sys::vt_graphics(true);
@@ -1628,7 +1636,7 @@ fn setup_main() -> i32 {
 
 /// PID 1's watch over aisui: crash times (unix seconds) in the last minute, whether PID 1's prompt
 /// has moved to tty2, and whether it stays where it is (a serial console: not a VT).
-struct Sup { crashes: Vec<u64>, on_tty2: bool, serial: bool }
+struct Sup { crashes: Vec<u64>, on_tty2: bool, serial: bool, browser: browser_io::State }
 
 /// Whether PID 1 starts aisui at boot: a framebuffer, and ais.conf `ui` not `off`.
 fn ui_wanted() -> bool {
@@ -1667,7 +1675,12 @@ fn ui_start(sup: &mut Sup) -> Result<(), String> {
 /// the screen as it is: aisui paints once tty1 is in front. True when it printed a message.
 fn ui_watch(sup: &mut Sup) -> bool {
     sys::reap();
-    let Some(code) = sys::ui_ended() else { return false };
+    // The browser's jail processes are reaped here too.
+    let said = match browser_io::watch(&mut sup.browser) {
+        Some(m) => { print!("\r\n{m}\r\n"); let _ = io::stdout().flush(); true }
+        None => false,
+    };
+    let Some(code) = sys::ui_ended() else { return said };
     if code == UI_CANNOT {
         // No text station replaces it (Tim's ruling, M4): this prompt and edit are all there is.
         print!("\r\naisui cannot start on this screen (Ctrl+Alt+F1 shows why): there is no station without it, only this prompt and edit; type ui to try again\r\n");
@@ -1687,6 +1700,23 @@ fn ui_watch(sup: &mut Sup) -> bool {
     let _ = io::stdout().flush();
     if sup.on_tty2 { sys::vt_activate(2); }
     true
+}
+
+/// `ais browser [status | show | hide | install [FILE]]` (browser.rt). Show and hide are PID 1's: a
+/// Terminal window sends them on its channel (req.rt), aisui on Ctrl+B.
+fn browser_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
+    let text = match browser::parse(args)? {
+        browser::Cmd::Status if sh.pid1 => browser_io::status(&sh.sup.browser),
+        browser::Cmd::Status => browser_io::status_elsewhere(),
+        browser::Cmd::Show if sh.pid1 => browser_io::show(&mut sh.sup.browser)?,
+        browser::Cmd::Hide if sh.pid1 => browser_io::hide()?,
+        browser::Cmd::Show | browser::Cmd::Hide => {
+            return Err("browser: PID 1 does this: Ctrl+B in aisui, or type it in a Terminal window".to_string());
+        }
+        browser::Cmd::Install(f) => browser_io::install(f.as_deref())?,
+    };
+    println!("{text}");
+    Ok(())
 }
 
 /// `ui [off]`: starts aisui (PID 1 only); `ui off` keeps it from starting at boot.
@@ -1752,11 +1782,28 @@ fn req_ask(chan: i32, r: req::Req) -> i32 {
     }
 }
 
+/// aisui itself asks PID 1 on its own end of the channel (aisui's keys, such as Ctrl+B): the answer.
+fn ui_req(r: req::Req) -> (u8, String) {
+    let chan = sys::req_fd();
+    if chan < 0 { return (req::FAILED, "no channel to PID 1".to_string()); }
+    // PID 1 writes nothing to `out` for aisui's own requests; aisui's stdout will do.
+    let reply = match sys::req_send(chan, &[r.byte()], 1) {
+        Ok(fd) => fd,
+        Err(e) => return (req::FAILED, format!("PID 1 did not take it (error {e})")),
+    };
+    let got = sys::read_fd(reply, req::MAX_REPLY);
+    sys::close(reply);
+    match got {
+        Ok(m) if !m.is_empty() => req::read_reply(&m),
+        _ => (req::FAILED, "PID 1 gave no answer".to_string()),
+    }
+}
+
 /// PID 1, while its prompt waits: what aisui's Terminal windows ask (req.rt). Only Control's typed
 /// lines get here: the channel is held by aisui and its windows' shells alone, close-on-exec, and a
 /// shell sends only what was typed at its prompt, never `ais act`. Reboot and power off happen here;
 /// the network in a child of PID 1's own, whose output is the asking window.
-fn req_serve() {
+fn req_serve(mut sup: Option<&mut Sup>) {
     let fd = sys::ui_req();
     if fd < 0 { return; }
     // A few per wake: a flood cannot hold PID 1's prompt.
@@ -1780,6 +1827,18 @@ fn req_serve() {
                 print!("\r\n{said} (asked from a Terminal window)\r\n");
                 let _ = io::stdout().flush();
                 sys::power_off(reboot);
+            }
+            // The browser: PID 1's own work (browser_io.rt), answered with what happened.
+            Some(r @ (req::Req::BrowserShow | req::Req::BrowserHide)) => {
+                let done = match (r, sup.as_deref_mut()) {
+                    (req::Req::BrowserShow, Some(s)) => browser_io::show(&mut s.browser),
+                    (_, Some(_)) => browser_io::hide(),
+                    (_, None) => Err("PID 1 is not supervising".to_string()),
+                };
+                Some(match done {
+                    Ok(t) => req::reply(req::DONE, &t),
+                    Err(e) => req::reply(req::FAILED, &e),
+                })
             }
             Some(r) => match sys::req_spawn(r.name(), out, reply) {
                 pid if pid > 0 => None, // it answers when done
@@ -1865,6 +1924,12 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         }
         match station::command(k) {
             station::Cmd::Quit => st.ask = Some((Ask::Leave, String::new())),
+            // Ctrl+B: PID 1 starts the browser if needed and brings tty3 to the front (aisui lets go
+            // of tty1 as for Ctrl+Alt+F3). Only a failure shows here.
+            station::Cmd::Browser => {
+                let (code, text) = ui_req(req::Req::BrowserShow);
+                if code != req::DONE { st.msg = Some(text); }
+            }
             station::Cmd::Pass(k) => station_key(sh, st, m, k),
             station::Cmd::Open => {
                 // The menu: the fixed panels, then every instrument that loads.
@@ -3651,6 +3716,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "write" => write_text(sh, words),
         "edit" => edit(sh, args),
         "ui" => ui_cmd(sh, args),
+        "ais" if args.first() == Some(&"browser") => browser_cmd(sh, args.get(1..).unwrap_or(&[])),
         "reboot" | "poweroff" if sh.pid1 && args.is_empty() => {
             let _ = io::stdout().flush();
             sys::power_off(words[0] == "reboot")
@@ -3782,7 +3848,7 @@ fn main() {
         events: Vec::new(),
         watches: Vec::new(),
         next_watch: 0,
-        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false },
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
     };
     if pid1 {
         sh.journal.clean();
@@ -3986,7 +4052,7 @@ fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
         match got {
             Input::Byte(b) => return Some(b),
             Input::End => return None,
-            Input::Pty if chan >= 0 => req_serve(),
+            Input::Pty if chan >= 0 => req_serve(sup.as_deref_mut()),
             Input::Timeout | Input::Mouse | Input::Select(..) | Input::Pty => {}
         }
     }
@@ -4002,6 +4068,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
     if r == 0 {
         return Input::Timeout;
     }
+    // 4: a Terminal window's output; 8: aisui's console came back (ui_show repaints). The caller draws.
     if r > 0 && r & 3 == 0 {
         return Input::Pty;
     }

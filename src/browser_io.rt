@@ -1,0 +1,332 @@
+//! The browser's I/O (docs/superpowers/specs/2026-12-26-browser-design.md, milestone 1): PID 1 mounts
+//! the squashfs, makes the jail's /run, the `browser` cgroup and the udev entries, starts seatd and
+//! cage in the jail (c/rsh_sys.c rsh_jail_spawn) on tty3, and restarts or stops them by browser.rt's
+//! rules. Any root shell installs the squashfs from a USB stick. Not proven (I/O); the decisions are
+//! browser.rt's.
+
+use crate::browser::{self, Level, Next};
+use crate::link;
+use crate::sha2;
+use crate::sys;
+use crate::vault;
+use std::fs;
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+/// The AIS lock in the initramfs (build-initramfs.sh --browser-lock).
+pub const LOCK: &str = "/etc/ais/browser.lock";
+/// The squashfs, mounted read-only: the jail's root (c/rsh_sys.c names it too).
+const MNT: &str = "/run/ais/browser";
+/// The jail's /run: seatd's socket, /run/web (XDG_RUNTIME_DIR) and the udev entries.
+const RUN: &str = "/run/ais/web";
+/// What PID 1 last knew, for `ais browser status` in other shells (and the Agent).
+const STATUS: &str = "/run/ais/browser.status";
+/// seatd's and cage's output.
+pub const LOG: &str = "/run/ais/browser.log";
+const CGROUP: &str = "/sys/fs/cgroup";
+const USB_MNT: &str = "/run/ais-usb";
+/// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
+const WEB: u32 = 1100;
+const RENDER: u32 = 1101;
+/// rsh_jail_spawn's slots.
+const SEAT: u32 = 0;
+const CAGE: u32 = 1;
+/// The browser's virtual terminal.
+const TTY: u32 = 3;
+
+/// PID 1's browser state.
+pub struct State {
+    pub sup: browser::Sup,
+    /// The monotonic clock's zero for browser.rt's milliseconds.
+    t0: Instant,
+}
+
+impl State {
+    pub fn new() -> State {
+        State { sup: browser::Sup::new(), t0: Instant::now() }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+}
+
+/// The lock in this image, if any.
+pub fn lock() -> Result<browser::Lock, String> {
+    let text = fs::read_to_string(LOCK).map_err(|_| "this image has no browser lock (build-initramfs.sh --browser-lock)".to_string())?;
+    browser::parse_lock(&text)
+}
+
+/// A KMS device: /dev/dri/card*.
+fn kms() -> bool {
+    fs::read_dir("/dev/dri").map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("card"))).unwrap_or(false)
+}
+
+fn running() -> bool {
+    sys::jail_pid(CAGE) > 0
+}
+
+/// `ais browser` / `status` in PID 1.
+pub fn status(st: &State) -> String {
+    let l = lock().ok();
+    let installed = l.as_ref().map(|l| fs::metadata(l.file()).is_ok()).unwrap_or(false);
+    browser::status_text(l.as_ref(), installed, running(), kms(), &st.sup)
+}
+
+/// `ais browser` / `status` anywhere else: what PID 1 last wrote, or what the image and vault say.
+pub fn status_elsewhere() -> String {
+    if let Ok(s) = fs::read_to_string(STATUS) {
+        return s.trim_end().to_string();
+    }
+    let l = lock().ok();
+    let installed = l.as_ref().map(|l| fs::metadata(l.file()).is_ok()).unwrap_or(false);
+    browser::status_text(l.as_ref(), installed, false, kms(), &browser::Sup::new())
+}
+
+fn save_status(st: &State) {
+    let _ = fs::write(STATUS, format!("{}\n", status(st)));
+}
+
+/// Waits up to `ms` for `ok`, checking every 50 ms.
+fn wait_for(ms: u64, ok: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if ok() { return true; }
+        if Instant::now() >= end { return false; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `ais browser show` (and aisui's Ctrl+B): starts the browser if it is not running, then brings tty3
+/// to the front. Gives the text to show.
+pub fn show(st: &mut State) -> Result<String, String> {
+    let l = lock()?;
+    if !kms() {
+        return Err(browser::NO_KMS.to_string());
+    }
+    st.sup.show();
+    if !running() {
+        start(st, &l)?;
+    } else if sys::vt_activate(TTY) != 0 {
+        return Err("could not switch to tty3".to_string());
+    }
+    save_status(st);
+    Ok(format!("browser on tty3 ({}); Ctrl+Alt+F1 comes back", st.sup.level.name()))
+}
+
+/// `ais browser hide`: aisui (tty1) to the front; the browser keeps running.
+pub fn hide() -> Result<String, String> {
+    if sys::vt_activate(1) != 0 {
+        return Err("could not switch to tty1".to_string());
+    }
+    Ok("aisui on tty1; the browser keeps running (Ctrl+B shows it)".to_string())
+}
+
+/// Mounts the cgroup tree, the squashfs and the jail's /run; gives DRM render nodes to `render`; writes
+/// the udev entries. Each step is skipped when already done.
+fn prepare(l: &browser::Lock) -> Result<(), String> {
+    if fs::metadata(format!("{CGROUP}/cgroup.controllers")).is_err() {
+        let r = sys::mount("cgroup2", CGROUP, "cgroup2");
+        if r != 0 { return Err(format!("could not mount cgroup2 at {CGROUP} (error {r})")); }
+        // Memory and process limits for the cgroup come with Chromium (milestone 2).
+        let _ = fs::write(format!("{CGROUP}/cgroup.subtree_control"), "+memory +pids");
+    }
+    fs::create_dir_all(format!("{CGROUP}/browser")).map_err(|e| format!("cgroup browser: {e}"))?;
+    if fs::metadata(format!("{MNT}/usr")).is_err() {
+        fs::create_dir_all(MNT).map_err(|e| format!("{MNT}: {e}"))?;
+        let r = sys::loop_mount(&l.file(), MNT);
+        if r != 0 { return Err(format!("could not mount {} (error {r})", l.file())); }
+    }
+    if fs::metadata(format!("{RUN}/web")).is_err() {
+        fs::create_dir_all(RUN).map_err(|e| format!("{RUN}: {e}"))?;
+        let r = sys::mount("tmpfs", RUN, "tmpfs");
+        if r != 0 { return Err(format!("could not mount {RUN} (error {r})")); }
+        let _ = sys::chown(RUN, 0, 0, 0o755);
+        fs::create_dir_all(format!("{RUN}/web")).map_err(|e| format!("{RUN}/web: {e}"))?;
+        let r = sys::chown(&format!("{RUN}/web"), WEB, WEB, 0o700);
+        if r != 0 { return Err(format!("{RUN}/web: error {r}")); }
+    }
+    if let Ok(d) = fs::read_dir("/dev/dri") {
+        for e in d.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("renderD") { let _ = sys::chown(&format!("/dev/dri/{n}"), 0, RENDER, 0o660); }
+        }
+    }
+    udev_entries()
+}
+
+/// /run/udev/data in the jail (RUN/udev/data): an entry per input device, tagged as udev's input_id
+/// would (browser::udev_entry), and an empty one per DRM card. AIS runs no udevd, and libinput uses
+/// only devices with an entry. shortcut: written at each start, so a keyboard plugged in while the
+/// browser runs is not seen until it restarts.
+fn udev_entries() -> Result<(), String> {
+    let dir = format!("{RUN}/udev/data");
+    fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    let read = |p: String| fs::read_to_string(p).unwrap_or_default();
+    if let Ok(d) = fs::read_dir("/sys/class/input") {
+        for e in d.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with("event") { continue; }
+            let caps = format!("/sys/class/input/{n}/device/capabilities");
+            let dev = read(format!("/sys/class/input/{n}/dev"));
+            let entry = browser::udev_entry(&read(format!("{caps}/ev")), &read(format!("{caps}/key")), &read(format!("{caps}/rel")), &read(format!("{caps}/abs")));
+            if let Some(t) = entry {
+                let _ = fs::write(format!("{dir}/c{}", dev.trim()), t);
+            }
+        }
+    }
+    if let Ok(d) = fs::read_dir("/sys/class/drm") {
+        for e in d.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let dev = read(format!("/sys/class/drm/{n}/dev"));
+            if !dev.trim().is_empty() { let _ = fs::write(format!("{dir}/c{}", dev.trim()), "I:1\n"); }
+        }
+    }
+    Ok(())
+}
+
+/// Brings tty3 to the front, then starts seatd (if needed) and cage with the test client at the
+/// current level. seatd binds a client to the virtual terminal in front when it connects, so tty3 must
+/// be in front first.
+fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
+    let installed = fs::metadata(l.file()).is_ok();
+    if !installed {
+        return Err(browser::status_text(Some(l), false, false, true, &st.sup));
+    }
+    prepare(l)?;
+    let _ = fs::write(LOG, "");
+    if sys::vt_activate(TTY) != 0 || !wait_for(3000, || sys::vt_active() == TTY as i32) {
+        return Err("tty3 did not come to the front".to_string());
+    }
+    if sys::jail_pid(SEAT) <= 0 {
+        let _ = fs::remove_file(format!("{RUN}/seatd.sock"));
+        let pid = sys::jail_spawn(&["/usr/bin/seatd", "-u", "web", "-g", "web", "-l", "info"], &[], 0, true, LOG, SEAT);
+        if pid <= 0 { return Err(format!("could not start seatd (error {pid})")); }
+        if !wait_for(3000, || fs::metadata(format!("{RUN}/seatd.sock")).is_ok()) {
+            return Err(format!("seatd did not start (see {LOG})"));
+        }
+    }
+    let env = [
+        "PATH=/usr/bin".to_string(),
+        "HOME=/home/web".to_string(),
+        "XDG_RUNTIME_DIR=/run/web".to_string(),
+        "LIBSEAT_BACKEND=seatd".to_string(),
+        "SEATD_SOCK=/run/seatd.sock".to_string(),
+        format!("WLR_RENDERER={}", st.sup.level.renderer()),
+        "LANG=C.UTF-8".to_string(),
+    ];
+    // -s: cage passes Ctrl+Alt+Fn (XF86Switch_VT_n) to seatd, so Ctrl+Alt+F1 and F2 leave the browser.
+    let argv = ["/usr/bin/cage", "-s", "--", "/usr/bin/foot", "--hold", "/usr/share/ais/m1-client"];
+    let pid = sys::jail_spawn(&argv, &env, WEB, false, LOG, CAGE);
+    if pid <= 0 { return Err(format!("could not start cage (error {pid})")); }
+    Ok(())
+}
+
+/// PID 1, after sys::reap: notices the browser ending. A crash restarts it by browser.rt's rules, but
+/// only while tty3 is in front (seatd would bind a new cage to whatever console is in front); else it
+/// starts again at the next `ais browser show`. Gives a line to print, if something happened.
+pub fn watch(st: &mut State) -> Option<String> {
+    let seat_end = sys::jail_ended(SEAT);
+    if seat_end.is_some() && running() {
+        let _ = sys::kill(sys::jail_pid(CAGE), 15); // no seat: cage cannot go on
+    }
+    let Some(code) = sys::jail_ended(CAGE) else {
+        if let Some(c) = seat_end {
+            save_status(st);
+            return Some(format!("browser: seatd stopped (status {c})"));
+        }
+        return None;
+    };
+    let before = st.sup.level;
+    let next = st.sup.exited(st.now_ms());
+    let mut msg = format!("browser: cage stopped (status {code}; {LOG})");
+    if st.sup.level != before {
+        msg.push_str(&format!("; now rendering {}", st.sup.level.name()));
+    }
+    if next == Next::Restart && sys::vt_active() == TTY as i32 {
+        match lock().and_then(|l| start(st, &l)) {
+            Ok(()) => msg.push_str("; restarted"),
+            Err(e) => msg.push_str(&format!("; not restarted: {e}")),
+        }
+    } else if next == Next::Stop {
+        msg.push_str("; 3 crashes within a minute: stopped until ais browser show");
+    }
+    save_status(st);
+    Some(msg)
+}
+
+/// `ais browser install [FILE]` (Control only; any root shell with the vault open): copies FILE, or
+/// LOCKNAME.sqfs from the top folder of a USB stick (read-only), to the vault while hashing it, and
+/// renames it into place only if its size and sha256 are the lock's (decision D4).
+pub fn install(file: Option<&str>) -> Result<String, String> {
+    let l = lock()?;
+    if fs::metadata(format!("{}/ais.conf", vault::ROOT)).is_err() {
+        return Err("the vault is not open".to_string());
+    }
+    if let Some(f) = file {
+        return install_from(&l, f);
+    }
+    let want = format!("{}.sqfs", l.name);
+    let _ = fs::create_dir_all(USB_MNT);
+    for dev in usb_partitions() {
+        let ok = ["vfat", "ext4"].iter().any(|t| sys::mount_ro(&dev, USB_MNT, t) == 0);
+        if !ok { continue; }
+        let path = format!("{USB_MNT}/{want}");
+        let r = if fs::metadata(&path).is_ok() { Some(install_from(&l, &path)) } else { None };
+        let _ = sys::umount(USB_MNT);
+        if let Some(r) = r { return r.map(|s| format!("{s} (from {dev})")); }
+    }
+    Err(format!("no USB stick with {want} in its top folder (FAT or ext4); or give its path: ais browser install FILE"))
+}
+
+/// Partitions of removable disks other than the AIS stick itself.
+fn usb_partitions() -> Vec<String> {
+    let own = match vault::find() {
+        vault::Found::Plain(d) | vault::Found::Sealed(d) => link::disk_prefix(&d).to_string(),
+        vault::Found::Missing => String::new(),
+    };
+    vault::partitions().into_iter().filter(|p| {
+        let disk = link::disk_prefix(p).trim_start_matches("/dev/").trim_end_matches('p').to_string();
+        let removable = fs::read_to_string(format!("/sys/class/block/{disk}/removable")).map(|s| s.trim() == "1").unwrap_or(false);
+        removable && (own.is_empty() || !p.starts_with(&own))
+    }).collect()
+}
+
+fn install_from(l: &browser::Lock, src: &str) -> Result<String, String> {
+    let size = fs::metadata(src).map_err(|e| format!("{src}: {e}"))?.len();
+    if size != l.size {
+        return Err(format!("{src} is {size} bytes; this image's browser lock says {}", l.size));
+    }
+    let dir = browser::APPS;
+    fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let tmp = format!("{dir}/.incoming");
+    let r = copy_hash(src, &tmp);
+    let sum = match r {
+        Ok(s) => s,
+        Err(e) => { let _ = fs::remove_file(&tmp); return Err(e); }
+    };
+    if sum != l.sha256 {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{src}: sha256 {sum} is not the lock's {}: not installed", l.sha256));
+    }
+    fs::rename(&tmp, l.file()).map_err(|e| format!("{}: {e}", l.file()))?;
+    Ok(format!("installed {} ({} bytes, sha256 checked); ais browser show starts it", l.file(), size))
+}
+
+/// Copies `src` to `dst` (created 0600) in 1 MiB pieces and gives the sha256 of what was copied, in hex.
+fn copy_hash(src: &str, dst: &str) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut i = fs::File::open(src).map_err(|e| format!("{src}: {e}"))?;
+    let mut o = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dst).map_err(|e| format!("{dst}: {e}"))?;
+    let mut h = sha2::Sha256::default();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = i.read(&mut buf).map_err(|e| format!("{src}: {e}"))?;
+        if n == 0 { break; }
+        let part = &buf[..n];
+        h.update(part);
+        o.write_all(part).map_err(|e| format!("{dst}: {e}"))?;
+    }
+    o.sync_all().map_err(|e| format!("{dst}: {e}"))?;
+    Ok(h.finish().iter().map(|b| format!("{b:02x}")).collect())
+}

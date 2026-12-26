@@ -57,8 +57,9 @@ fn the_commands() {
     assert_eq!(parse(&["status"]), Ok(Cmd::Status));
     assert_eq!(parse(&["show"]), Ok(Cmd::Show));
     assert_eq!(parse(&["hide"]), Ok(Cmd::Hide));
-    assert_eq!(parse(&["install", "/media/b.sqfs"]), Ok(Cmd::Install("/media/b.sqfs".to_string())));
-    for w in [&["install"][..], &["install", "a", "b"], &["show", "x"], &["open", "x"], &["Show"], &["status", "x"]] {
+    assert_eq!(parse(&["install", "/media/b.sqfs"]), Ok(Cmd::Install(Some("/media/b.sqfs".to_string()))));
+    assert_eq!(parse(&["install"]), Ok(Cmd::Install(None)));
+    for w in [&["install", "a", "b"][..], &["show", "x"], &["open", "x"], &["Show"], &["status", "x"]] {
         assert!(parse(w).is_err(), "{w:?}");
     }
 }

@@ -325,7 +325,7 @@ New **browser profile** (Surface Pro 7, about 3.5 GiB usable, from Tim's figure;
 
 | Milestone | Options |
 |---|---|
-| M1 | `MEMCG`, `SECURITY_YAMA`, `SQUASHFS`, `SQUASHFS_ZSTD`, `SQUASHFS_FILE_DIRECT`, `SQUASHFS_DECOMP_MULTI_PERCPU`. Initramfs firmware `i915/icl_dmc_ver1_09.bin` (**UNVERIFIED** name). |
+| M1 | `MEMCG`, `SECURITY_YAMA`, `SQUASHFS`, `SQUASHFS_ZSTD`, `SQUASHFS_FILE_DIRECT`, `SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU`. Initramfs firmware `i915/icl_dmc_ver1_09.bin` (**UNVERIFIED** name). |
 | M2 | `USER_NS` (decision D2). `DM_VERITY` only if D4 = yes. |
 | M3 | `SND_SOC`, `SND_SOC_SOF_TOPLEVEL`, `SND_SOC_SOF_PCI`, `SND_SOC_SOF_INTEL_TOPLEVEL`, `SND_SOC_SOF_ICELAKE`, `SND_SOC_SOF_HDA_LINK`, `SND_SOC_SOF_HDA_AUDIO_CODEC`, `SND_SOC_INTEL_SKL_HDA_DSP_GENERIC_MACH`, `SND_HDA_CODEC_HDMI`, `SND_HDA_GENERIC` (QEMU `hda-duplex`), and the Surface's analog codec driver (**UNVERIFIED** which: read `/proc/asound/card*/codec#*` on the device; Realtek is likely). Initramfs firmware `intel/sof/sof-icl.ri` and the topology the driver asks for (likely `intel/sof-tplg/sof-hda-generic-2ch.tplg` or `-4ch`). **UNVERIFIED:** names and whether 6.18 loads them from `intel/sof-ipc4/…` instead. |
 
