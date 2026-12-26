@@ -559,7 +559,7 @@ pub fn req_send(fd: i32, msg: &[u8], out_fd: i32) -> Result<i32, i32> {
 }
 
 /// PID 1: one request waiting on channel `fd`, without waiting: (message, reply socket, terminal),
-/// each -1 when missing. Ok(None): the channel ended. Err(-11): nothing waits.
+/// each -1 when missing. Ok(None): the channel ended. Err(-11): nothing waits. Err(-74): an empty message.
 pub fn req_recv(fd: i32, max: usize) -> Result<Option<(Vec<u8>, i32, i32)>, i32> {
     let mut buf = vec![0u8; max];
     let mut fds = [-1i32; 2];

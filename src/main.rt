@@ -1612,7 +1612,7 @@ fn ui_wanted() -> bool {
 /// Starts aisui on tty1 (PID 1's prompt moves to tty2 first) and brings tty1 to the front.
 fn ui_start(sup: &mut Sup) -> Result<(), String> {
     if fs::metadata("/dev/fb0").is_err() {
-        return Err("no /dev/fb0: aisui needs a framebuffer".to_string());
+        return Err("no /dev/fb0: aisui needs a framebuffer; there is no station without it, only this prompt and edit".to_string());
     }
     if sys::ui_running() {
         sys::vt_activate(1);
@@ -1643,7 +1643,8 @@ fn ui_watch(sup: &mut Sup) -> bool {
     sys::reap();
     let Some(code) = sys::ui_ended() else { return false };
     if code == UI_CANNOT {
-        print!("\r\naisui cannot start on this screen (Ctrl+Alt+F1 shows why); type ui to try again\r\n");
+        // No text station replaces it (Tim's ruling, M4): this prompt and edit are all there is.
+        print!("\r\naisui cannot start on this screen (Ctrl+Alt+F1 shows why): there is no station without it, only this prompt and edit; type ui to try again\r\n");
     } else {
         if code != 0 {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -1740,6 +1741,7 @@ fn req_serve() {
                 sys::ui_req_close(); // every other end is gone
                 return;
             }
+            Err(-74) => continue, // an empty message: not a request (its descriptors are closed)
             Err(_) => return,
         };
         let answer = match req::decode(&msg) {
@@ -1770,7 +1772,7 @@ fn req_main() -> i32 {
     let reply = sys::req_take();
     let cmdline = fs::read("/proc/self/cmdline").unwrap_or_default();
     let args: Vec<String> = cmdline.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
-    let name = args.iter().position(|a| a == "--req").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+    let name = args.get(2).cloned().unwrap_or_default(); // aisui --req NAME
     let code = match req::from_name(&name) {
         Some(r @ (req::Req::NetUp | req::Req::NetDown | req::Req::TailscaleUp)) => {
             let words = r.words();
@@ -3685,14 +3687,15 @@ fn sleep_main() -> i32 {
 fn main() {
     // aisui is this program started again by PID 1 as `aisui --ui` (/proc/self/cmdline); never
     // as PID 1 itself (a kernel command line with --ui must not lose the shell).
-    if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--ui")).unwrap_or(false) {
-        std::process::exit(aisui());
-    }
-    if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--login")).unwrap_or(false) {
-        std::process::exit(login_main());
-    }
-    if std::process::id() != 1 && fs::read("/proc/self/cmdline").map(|c| c.split(|b| *b == 0).any(|a| a == b"--req")).unwrap_or(false) {
-        std::process::exit(req_main());
+    // Only as the first argument: `sleep --req ..` or `rsh FILE --ui` must stay what they are.
+    let mode = if std::process::id() == 1 { Vec::new() } else {
+        fs::read("/proc/self/cmdline").ok().and_then(|c| c.split(|b| *b == 0).nth(1).map(|a| a.to_vec())).unwrap_or_default()
+    };
+    match mode.as_slice() {
+        b"--ui" => std::process::exit(aisui()),
+        b"--login" => std::process::exit(login_main()),
+        b"--req" => std::process::exit(req_main()),
+        _ => {}
     }
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.
     if std::process::id() != 1 && env::args().next().map(|a| a.rsplit('/').next() == Some("sleep")).unwrap_or(false) {

@@ -24,7 +24,7 @@ What makes it different:
 
 **Status: compiled with Rattle; 41 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout and frame, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -133,7 +133,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | Other `src/*.rt` (32 modules): the shell, AIS, network, vault | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 62 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 68 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 <!-- proof-status:end -->
@@ -692,15 +692,20 @@ aisui's last frame. The middle ignores SIGTERM, SIGINT and SIGHUP, and aisui is 
 | `ais theme` / `ais theme NAME` | show the theme / switch to `teal`, `amber` or `mono` (at a prompt) |
 | `reboot`, `poweroff`, `ais net up`, `ais net down`, `ais net tailscale up` | typed in a Terminal window: PID 1 does it (below) |
 
-- **Requests to PID 1:** a Terminal window's shell cannot reboot, power off or change the network itself; it asks
-  PID 1 over a socket pair PID 1 made when it started aisui. Only those five lines exist, exactly as typed; any other
-  message is refused. Only a line Control types at the window's prompt is sent: `ais act ...` (the Agent's way to
-  act) is refused for them in a window, aisui never sends, and no program run by aisui or a window holds the socket
-  (close-on-exec). The Agent still needs Control's approval for `reboot` and `poweroff` (Irreversible) at PID 1's
-  prompt, as for `exit`. PID 1 answers while its prompt waits: it reboots or powers off itself, and runs the
-  network ones in a child of its own whose output is the asking window, so the lease and Tailscale's sign-in link and
-  QR code show there. `ais net down` takes every hardware interface down; `ais net up` (or `ais net join`) brings one
-  back. A request is not answered while PID 1's own prompt is running a command.
+- **Requests to PID 1:** these five lines, typed exactly so in a Terminal window, are routed to PID 1 over a socket
+  pair PID 1 made when it started aisui, so what they start (the lease, tailscaled's sign-in) belongs to PID 1, not to
+  the window. This is routing, not a security boundary: the window's shell runs as root, and other network commands
+  typed there (`ais net up IF`, `join`, `forget`, `tailscale down`) still run in the window's shell itself. Only those
+  five messages exist on the channel; any other is refused. Only a line Control types at the window's prompt is sent:
+  `ais act ...` (the Agent's way to act) is refused for them in a window, aisui never sends, and no program run by
+  aisui or a window holds the socket (close-on-exec). The Agent still needs Control's approval for `reboot` and
+  `poweroff` (Irreversible) at PID 1's prompt, as for `exit`. PID 1 answers while its prompt waits: it reboots or
+  powers off itself, and runs the network ones in a child of its own whose output is relayed to the asking window, so
+  the lease and Tailscale's sign-in link and QR code show there (closing the window does not stop the child).
+  `ais net down` takes every hardware interface down; `ais net up` (or `ais net join`) brings one back. A request is
+  not answered while PID 1's own prompt is running a command.
+- **No framebuffer, no station:** on a machine where aisui cannot start (no `/dev/fb0`, or not 32 bits per pixel),
+  there is no full-screen station: the text-mode `station` is gone. PID 1's plain prompt and `edit` are all there is.
 - **Keys:** as in the station (Ctrl+P open, Alt+arrows and Ctrl+O focus, Alt+Shift+arrows swap, Ctrl+W close, Ctrl+X max, Ctrl+arrows size). Ctrl+Q asks
   "Leave the UI? (y/n)", and says so when windows are running something; y ends aisui and shows tty2 (unless PID 1 is on a serial console). Ctrl+Alt+F2 shows PID 1's prompt, Ctrl+Alt+F1 goes back
   (aisui wakes every quarter second while idle, also while a panel asks `Approve?`, and repaints then). Ctrl+C

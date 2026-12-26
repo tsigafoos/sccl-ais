@@ -1488,7 +1488,8 @@ int32_t rsh_req_send(int32_t fd, const uint8_t *msg, size_t len, int32_t out_fd)
 
 // PID 1: one waiting request on channel `fd`, without waiting. buf gets the message; out[0] the reply
 // socket and out[1] the terminal (close-on-exec; -1 when missing; any more are closed). Gives the
-// message's length (0: the channel ended), or -errno (-11: nothing waits).
+// message's length (0: the channel ended), or -errno (-11: nothing waits; -74: an empty message, its
+// descriptors closed: SEQPACKET reads one as 0 too, so only a hung-up socket counts as the end).
 int32_t rsh_req_recv(int32_t fd, uint8_t *buf, size_t len, int32_t *out, size_t out_len) {
     if (out_len < 2) return -22;
     out[0] = out[1] = -1;
@@ -1512,12 +1513,20 @@ int32_t rsh_req_recv(int32_t fd, uint8_t *buf, size_t len, int32_t *out, size_t 
         }
         at += (clen + 7) & ~(uint64_t)7;
     }
+    if (r == 0) {
+        struct { int32_t fd; int16_t events, revents; } p = {fd, 1 /* POLLIN */, 0};
+        long q = sc3(SYS_poll, &p, 1, 0);
+        if (k == 0 && q > 0 && (p.revents & 0x10 /* POLLHUP */)) return 0;
+        for (int i = 0; i < k; i++) { sc1(SYS_close, out[i]); out[i] = -1; }
+        return -74;  // EBADMSG
+    }
     return (int32_t)r;
 }
 
-// PID 1: starts `aisui --req NAME` in its own session to carry out a request: stdin /dev/null,
-// stdout and stderr `out_fd` (the window's terminal), fd 3 `reply_fd`. Gives the pid, or -errno;
-// rsh_reap collects it.
+// PID 1: starts `aisui --req NAME` in its own session to carry out a request: stdin /dev/null, fd 3
+// `reply_fd`, stdout and stderr a pipe that a relay process copies to `out_fd` (the window's terminal).
+// The relay drops what it cannot write, so a window closed meanwhile (EIO) never stops the request half
+// done. Gives the relay's pid, or -errno; rsh_reap collects it, and it collects the request's process.
 int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t reply_fd) {
     char k[16];
     if (len == 0 || len >= sizeof k) return -22;
@@ -1527,8 +1536,35 @@ int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t r
     if (pid != 0) return (int32_t)pid;
     reset_signals();
     sc0(SYS_setsid);
+    int pp[2] = {-1, -1};
+    if (sc2(SYS_pipe2, pp, O_CLOEXEC) < 0) die(126);
+    long work = sc0(SYS_fork);
+    if (work < 0) die(126);
+    if (work > 0) {
+        // The relay: until every writer is gone, copy what comes; once the window fails, drop it.
+        struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } ign = {(void *)1, 0, 0, 0};
+        sc4(SYS_rt_sigaction, 13 /* SIGPIPE */, &ign, 0, 8);
+        sc1(SYS_close, pp[1]);
+        sc1(SYS_close, reply_fd);
+        char b[4096];
+        int ok = 1;
+        for (;;) {
+            long n = sc3(SYS_read, pp[0], b, sizeof b);
+            if (n == -EINTR) continue;
+            if (n <= 0) break;
+            for (long at = 0; ok && at < n;) {
+                long w = sc3(SYS_write, out_fd, b + at, n - at);
+                if (w == -EINTR) continue;
+                if (w <= 0) ok = 0; else at += w;
+            }
+        }
+        int status = 0;
+        long r;
+        do r = sc4(SYS_wait4, work, &status, 0, 0); while (r == -EINTR);
+        die(r < 0 ? 126 : ((status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)));
+    }
     long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
-    if (null < 0 || sc2(SYS_dup2, null, 0) < 0 || sc2(SYS_dup2, out_fd, 1) < 0 || sc2(SYS_dup2, out_fd, 2) < 0) die(126);
+    if (null < 0 || sc2(SYS_dup2, null, 0) < 0 || sc2(SYS_dup2, pp[1], 1) < 0 || sc2(SYS_dup2, pp[1], 2) < 0) die(126);
     if (reply_fd == 3) sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0);
     else if (sc2(SYS_dup2, reply_fd, 3) < 0) die(126);
     char *argv[] = {"aisui", "--req", k, 0};
