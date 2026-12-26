@@ -23,6 +23,8 @@ const RUN: &str = "/run/ais/web";
 const STATUS: &str = "/run/ais/browser.status";
 /// seatd's and cage's output.
 pub const LOG: &str = "/run/ais/browser.log";
+/// The log is cut back to empty past this size (checked at each wake of PID 1).
+const LOG_MAX: u64 = 1 << 20;
 const CGROUP: &str = "/sys/fs/cgroup";
 const USB_MNT: &str = "/run/ais-usb";
 /// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
@@ -227,6 +229,10 @@ fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
 /// only while tty3 is in front (seatd would bind a new cage to whatever console is in front); else it
 /// starts again at the next `ais browser show`. Gives a line to print, if something happened.
 pub fn watch(st: &mut State) -> Option<String> {
+    // seatd and cage append (O_APPEND), so cutting the file under them is safe.
+    if fs::metadata(LOG).map(|m| m.len() > LOG_MAX).unwrap_or(false) {
+        let _ = fs::write(LOG, "[browser log cut at 1 MiB]\n");
+    }
     let seat_end = sys::jail_ended(SEAT);
     if seat_end.is_some() && running() {
         let _ = sys::kill(sys::jail_pid(CAGE), 15); // no seat: cage cannot go on

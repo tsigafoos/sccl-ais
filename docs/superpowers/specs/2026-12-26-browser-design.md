@@ -120,18 +120,21 @@ The crash rule follows the TUI spec: after 3 browser crashes within a minute, PI
 
 ### The jail (`rsh_jail_spawn`, one C function, used for seatd, cage and Chromium)
 1. New mount, PID, IPC and UTS namespaces. The network namespace is shared: Chromium needs the network (see Risks).
-2. The mount tree is built from nothing, then `pivot_root`:
+2. The mount tree is built from nothing, then `pivot_root`. (As built in M1: `pivot_root` refuses while `/` is the initramfs's rootfs, so the child first moves a 4 KiB tmpfs over `/`, chroots into it with the squashfs tree bound at `/root`, then does `pivot_root(".", ".")` from `/root` and detaches the old root. Checked in QEMU.)
    - `/` = `browser.sqfs`, read-only, `nodev`.
    - `/home/web` = bind of `/vault/browser/profile` (read-write, owner 1100, mode 0700). This is the only vault path in the jail.
    - `/home/web/Downloads` = bind of `/vault/downloads` (read-write, owner 1100).
    - `/tmp` = tmpfs, 64 MiB. `/dev/shm` = tmpfs, 512 MiB.
    - `/run/web` = tmpfs, owner 1100, mode 0700: `XDG_RUNTIME_DIR`, the Wayland socket and `seatd.sock`. It is shared by seatd, cage and Chromium, and by nothing else.
-   - `/dev`: only `null`, `zero`, `full`, `random`, `urandom`, `tty3` (seatd only), `dri/`, `snd/`, `input/` (seatd only).
-   - `/proc`: a new procfs for the new PID namespace. `/sys`: read-only, only what mesa and ALSA need (`/sys/dev/char`, `/sys/devices/pci*`). **Not done in M1:** M1 binds the whole of `/sys` read-only. The subset is still to be found (M2/M3, `strace -f -e trace=file`).
+   - `/dev`: only `null`, `zero`, `full`, `random`, `urandom`, `tty3` (seatd only), `dri/`, `snd/`, `input/` (seatd only). The `/dev` tmpfs is `nosuid,nodev,noexec`: PID 1 makes each node in `/run/ais/jaildev` (on the rootfs) and binds that one node into the jail, so a node made inside the jail cannot be opened. (M1 also has `tty`, `tty0` for seatd and `pts`; no `snd` until M3.)
+   - `/proc`: a new procfs for the new PID namespace. `/sys`: read-only, only what mesa and ALSA need (`/sys/dev/char`, `/sys/devices/pci*`). **As built in M1:** a read-only tmpfs holding read-only binds of `/sys/devices`, `/sys/class` and `/sys/dev` only (libudev enumerates through `/sys/class`, follows links into `/sys/devices`; mesa reads `/sys/dev/char`). Not in the jail: `/sys/firmware` (EFI variables, ACPI tables), `/sys/kernel`, `/sys/fs` (cgroups), `/sys/module`, `/sys/power`, `/sys/bus`, `/sys/block`. Narrowing `/sys/devices` itself (it still shows DMI names, M3 in the review) needs a trace on the device.
    - `/etc/resolv.conf`: a read-only bind of a directory PID 1 owns (`/run/ais/net/`), because DHCP rewrites the file by rename and a bind of the file would go stale.
    - Not in the jail: `/vault` (except the two binds), `/tmp/.ais-key`, `/run/ais/browser.sock`, `/etc/ais`, the initramfs.
 3. Cgroup: the process joins `/sys/fs/cgroup/browser` (cgroup v2; PID 1 mounts it at boot). Memory and PID limits are in section 8.
-4. `setgroups`, `setresgid`, `setresuid` to 1100 (seatd stays root, but in its own jail without the profile binds).
+4. `setgroups`, `setresgid`, `setresuid` to 1100 (seatd stays root, but in its own jail without the profile binds). Every jailed process gets `no_new_privs`.
+   - **seatd's capabilities (M1, checked in QEMU: `CapEff 0000000004000001`, `NoNewPrivs 1`):** the bounding set is cut to `CAP_SYS_TTY_CONFIG` and `CAP_CHOWN`; root's exec then leaves exactly those two. `CAP_SYS_TTY_CONFIG`: the VT ioctls (`KDSETMODE`, `VT_SETMODE`, `KDSKBMODE`) on tty3, which is not seatd's controlling tty (seatd opens it `O_NOCTTY`). `CAP_CHOWN`: seatd gives `/run/seatd.sock` to group `web` (`-g web`). Not needed, so gone: `CAP_SYS_ADMIN` (seatd opens each card fd itself, so DRM master is taken on first open and re-taken by the same opener; checked over 20+ VT round trips and cage restarts), `CAP_MKNOD`, `CAP_SYS_CHROOT`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_PTRACE`, `CAP_DAC_OVERRIDE`, `CAP_NET_*`. Device opens need none: card0, tty3 and the event nodes are root-owned, and seatd is root.
+   - seatd's `/proc` is mounted `subset=pid`: root may write `/proc/sysrq-trigger` and many `/proc/sys` files with no capability, so seatd does not see them.
+   - With no `CAP_SYS_CHROOT` or `CAP_SYS_ADMIN` in any jailed process, the rootfs left above the pivoted root (the namespace's own root mount) cannot be reached.
 5. All fds closed except stdio and the ones named in the spawn spec (the CDP pipe ends for Chromium).
 6. `execve`.
 

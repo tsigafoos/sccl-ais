@@ -1098,6 +1098,9 @@ struct Station {
     ask: Option<(Ask, String)>,
     /// A message on the status bar until the next key.
     msg: Option<String>,
+    /// Ctrl+B sent: PID 1's reply descriptor and when it was sent. The loop polls it, so aisui keeps
+    /// drawing while PID 1 starts the browser.
+    browser: Option<(i32, Instant)>,
     /// Shown in place of the Agent's input line while a turn runs.
     working: Option<String>,
     /// The Agent panel's conversation, between turns.
@@ -1181,6 +1184,7 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
         agent_cur: 0,
         ask: None,
         msg,
+        browser: None,
         working: None,
         talk: None,
         asking: None,
@@ -1783,20 +1787,36 @@ fn req_ask(chan: i32, r: req::Req) -> i32 {
 }
 
 /// aisui itself asks PID 1 on its own end of the channel (aisui's keys, such as Ctrl+B): the answer.
-fn ui_req(r: req::Req) -> (u8, String) {
+/// Sends aisui's own request `r` to PID 1. Gives the reply descriptor, to poll (`ui_reply`).
+fn ui_req(r: req::Req) -> Result<i32, String> {
     let chan = sys::req_fd();
-    if chan < 0 { return (req::FAILED, "no channel to PID 1".to_string()); }
+    if chan < 0 { return Err("no channel to PID 1".to_string()); }
     // PID 1 writes nothing to `out` for aisui's own requests; aisui's stdout will do.
-    let reply = match sys::req_send(chan, &[r.byte()], 1) {
-        Ok(fd) => fd,
-        Err(e) => return (req::FAILED, format!("PID 1 did not take it (error {e})")),
-    };
-    let got = sys::read_fd(reply, req::MAX_REPLY);
-    sys::close(reply);
-    match got {
+    sys::req_send(chan, &[r.byte()], 1).map_err(|e| format!("PID 1 did not take it (error {e})"))
+}
+
+/// PID 1 gets this long to start the browser before aisui stops waiting for the answer.
+const BROWSER_WAIT: Duration = Duration::from_secs(30);
+
+/// Checks, without waiting, for PID 1's answer to Ctrl+B. Sets the status bar from it.
+fn ui_reply(st: &mut Station) {
+    let Some((fd, sent)) = st.browser else { return };
+    if sys::wait2(fd, &[], 0) != 1 {
+        if sent.elapsed() >= BROWSER_WAIT {
+            sys::close(fd);
+            st.browser = None;
+            st.msg = Some("browser: PID 1 gave no answer in 30 s (ais browser shows its state)".to_string());
+        }
+        return;
+    }
+    let got = sys::read_fd(fd, req::MAX_REPLY);
+    sys::close(fd);
+    st.browser = None;
+    let (code, text) = match got {
         Ok(m) if !m.is_empty() => req::read_reply(&m),
         _ => (req::FAILED, "PID 1 gave no answer".to_string()),
-    }
+    };
+    st.msg = if code == req::DONE { None } else { Some(text) };
 }
 
 /// PID 1, while its prompt waits: what aisui's Terminal windows ask (req.rt). Only Control's typed
@@ -1881,10 +1901,11 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     let mut pend: Vec<u8> = Vec::new();
     loop {
         mission_check(sh, st, m);
+        ui_reply(st);
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
         station_draw(st, m);
         // Ticks only while an instrument waits to refresh on its own.
-        let tick = st.insts.iter().any(|x| x.due != 0);
+        let tick = st.insts.iter().any(|x| x.due != 0) || st.browser.is_some();
         // Terminal windows' output wakes the loop; the focused one's keys are read as a terminal's.
         m.ptys = st.terms.iter().filter(|t| t.fd >= 0).map(|t| t.fd).take(station::MAX_TERMS).collect();
         m.term = term_keys(st);
@@ -1925,11 +1946,15 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         match station::command(k) {
             station::Cmd::Quit => st.ask = Some((Ask::Leave, String::new())),
             // Ctrl+B: PID 1 starts the browser if needed and brings tty3 to the front (aisui lets go
-            // of tty1 as for Ctrl+Alt+F3). Only a failure shows here.
-            station::Cmd::Browser => {
-                let (code, text) = ui_req(req::Req::BrowserShow);
-                if code != req::DONE { st.msg = Some(text); }
-            }
+            // of tty1 as for Ctrl+Alt+F3). The answer is polled by the loop; only a failure stays.
+            station::Cmd::Browser if st.browser.is_some() => st.msg = Some("browser: still starting".to_string()),
+            station::Cmd::Browser => match ui_req(req::Req::BrowserShow) {
+                Ok(fd) => {
+                    st.browser = Some((fd, Instant::now()));
+                    st.msg = Some("browser: starting (Ctrl+Alt+F1 comes back here)".to_string());
+                }
+                Err(e) => st.msg = Some(e),
+            },
             station::Cmd::Pass(k) => station_key(sh, st, m, k),
             station::Cmd::Open => {
                 // The menu: the fixed panels, then every instrument that loads.

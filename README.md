@@ -140,7 +140,7 @@ rsh:/# exit
 | `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
-| Browser bundle: seatd, cage (wlroots), foot, mesa and the other Arch packages in `boot/browser/packages-m1.lock` | Outside Rattle, not proven. Runs in a jail (own namespaces, uid 1100, no_new_privs) on tty3. |
+| Browser bundle: seatd, cage (wlroots), foot, mesa and the other Arch packages in `boot/browser/packages-m1.lock` | Outside Rattle, not proven. Jailed on tty3 (`rsh_jail_spawn`): own mount, PID, IPC and UTS namespaces (network shared); the squashfs as `/` by pivot_root; `nodev` `/dev` with only the device nodes PID 1 binds in; `/sys` = read-only `devices`, `class` and `dev` only; no_new_privs for all. cage and foot run as uid 1100. seatd runs as root with only `CAP_SYS_TTY_CONFIG` and `CAP_CHOWN` and a pid-only `/proc`. Checked in QEMU, not on the Surface. |
 <!-- proof-status:end -->
 
 Wycheproof test vectors: C2SP/wycheproof, Apache-2.0.

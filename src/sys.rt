@@ -213,7 +213,8 @@ pub fn power_off(reboot: bool) -> ! {
     rsh_poweroff(if reboot { 1 } else { 0 })
 }
 
-/// Mounts `source` at `target` as `fstype` (noatime). Gives 0, or -errno.
+/// Mounts `source` at `target` as `fstype` (noatime). A tmpfs is capped at 16 MiB, nosuid and nodev
+/// (PID 1's only tmpfs is the browser's /run). Gives 0, or -errno.
 pub fn mount(source: &str, target: &str, fstype: &str) -> i32 {
     rsh_mount(source.as_bytes(), target.as_bytes(), fstype.as_bytes())
 }

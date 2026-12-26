@@ -409,7 +409,10 @@ int32_t rsh_mount(const uint8_t *source, size_t source_len, const uint8_t *targe
     if (!to_path(s, source, source_len) || !to_path(t, target, target_len) ||
         !to_path(f, fstype, fstype_len))
         return -22;  // EINVAL
-    return (int32_t)sc5(SYS_mount, s, t, f, MS_NOATIME, 0);
+    // The one tmpfs PID 1 mounts this way (the browser's /run/ais/web) gets a size cap.
+    int tmpfs = f[0] == 't' && f[1] == 'm' && f[2] == 'p' && f[3] == 'f' && f[4] == 's' && f[5] == 0;
+    return (int32_t)sc5(SYS_mount, s, t, f, MS_NOATIME | (tmpfs ? 6 /* MS_NOSUID | MS_NODEV */ : 0),
+                        tmpfs ? "size=16m,mode=0755" : 0);
 }
 
 #define SYS_umount2 166
@@ -1783,6 +1786,11 @@ int32_t rsh_wait3(int32_t fd_a, const int32_t *mice, size_t n, const int32_t *pt
 #define SYS_fchmodat 268
 #define SYS_close_range 436
 #define SYS_clone 56
+#define SYS_pivot_root 155
+#define MNT_DETACH 2
+#define PR_CAPBSET_DROP 24
+#define CAP_CHOWN 0
+#define CAP_SYS_TTY_CONFIG 26
 #define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV 4
@@ -1888,10 +1896,28 @@ static void jail_mount(const char *root, const char *src, const char *rel, const
     if (r < 0) jail_fail(rel, r);
 }
 
+// The jail's /dev is nodev: PID 1 makes each device node in /run/ais/jaildev (on the rootfs, where
+// nodes work) and binds that one node over an empty file in the jail's /dev.
 static void jail_node(const char *root, const char *rel, unsigned mode, unsigned major, unsigned minor) {
+    char src[PATH_MAX_LEN], p[PATH_MAX_LEN];
+    sc3(SYS_mkdirat, AT_FDCWD, "/run/ais/jaildev", 0700);
+    jail_path(src, "/run/ais/jaildev", rel + 4);  // rel is "/dev/NAME"
+    long r = sc4(SYS_mknodat, AT_FDCWD, src, 0020000 /* S_IFCHR */ | mode, (major << 8) | (minor & 0xff) | ((minor & ~0xffu) << 12));
+    if (r < 0 && r != -17) jail_fail(rel, r);  // EEXIST: made by an earlier start
+    jail_path(p, root, rel);
+    long f = sc4(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (f < 0) jail_fail(rel, f);
+    sc1(SYS_close, f);
+    if ((r = sc5(SYS_mount, src, p, 0, MS_BIND, 0)) < 0) jail_fail(rel, r);
+}
+
+// Binds the host's /sys/NAME read-only into the jail's /sys.
+static void jail_sys(const char *root, const char *rel) {
     char p[PATH_MAX_LEN];
     jail_path(p, root, rel);
-    long r = sc4(SYS_mknodat, AT_FDCWD, p, 0020000 /* S_IFCHR */ | mode, (major << 8) | (minor & 0xff) | ((minor & ~0xffu) << 12));
+    sc3(SYS_mkdirat, AT_FDCWD, p, 0755);
+    long r = sc5(SYS_mount, rel, p, 0, MS_BIND | MS_REC, 0);
+    if (r >= 0) r = sc5(SYS_mount, 0, p, 0, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
     if (r < 0) jail_fail(rel, r);
 }
 
@@ -1919,13 +1945,17 @@ static int split_words(const uint8_t *w, size_t len, char **list, int max) {
 }
 
 // Starts `argv` (absolute path in the squashfs) in a jail (spec section 3): new mount, PID, IPC and UTS
-// namespaces (the network is shared); root = the squashfs mounted at /run/ais/browser; /run = PID 1's
-// /run/ais/web; a new /dev with only null, zero, full, random, urandom, tty, pts and dri (and with
-// `seat`, tty0, tty3 and input, for seatd); a new /proc and a read-only /sys; tmpfs /tmp (64 MiB) and
-// /dev/shm (512 MiB). It joins the cgroup /sys/fs/cgroup/browser, then, for uid != 0, takes uid and gid
-// `uid` with the one supplementary group 1101 (render) and no_new_privs. Every other descriptor is
-// closed; stdout and stderr go to `log` (appended). `env`: NUL-separated, like argv. Recorded in `slot`.
-// Gives the pid, or -errno.
+// namespaces (the network is shared); root = the squashfs mounted at /run/ais/browser, by pivot_root;
+// /run = PID 1's /run/ais/web; a new nodev /dev with only null, zero, full, random, urandom, tty, pts
+// and dri (and with `seat`, tty0, tty3 and input, for seatd); a new /proc (only its pid entries for
+// seatd); /sys = read-only binds of
+// /sys/devices, /sys/class and /sys/dev only (what libudev, libinput and mesa read); tmpfs /tmp (64 MiB)
+// and /dev/shm (512 MiB). It joins the cgroup /sys/fs/cgroup/browser. For uid != 0 it takes uid and gid
+// `uid` with the one supplementary group 1101 (render). For uid 0 (seatd) it keeps root but drops every
+// capability from the bounding set except CAP_SYS_TTY_CONFIG (VT ioctls on tty3) and CAP_CHOWN (seatd
+// gives its socket to group web). Both get no_new_privs. Every other descriptor is closed; stdout and
+// stderr go to `log` (appended). `env`: NUL-separated, like argv. Recorded in `slot`. Gives the pid, or
+// -errno.
 int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *env, size_t env_len,
                        uint32_t uid, uint32_t seat, const uint8_t *log, size_t log_len, uint32_t slot) {
     char *argv[MAX_ARGS + 1], *envp[MAX_ARGS + 1];
@@ -1956,7 +1986,7 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     long r = sc5(SYS_mount, 0, "/", 0, MS_REC | MS_PRIVATE, 0);
     if (r < 0) jail_fail("private mounts", r);
     jail_mount(R, "tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777");
-    jail_mount(R, "tmpfs", "/dev", "tmpfs", MS_NOSUID | MS_NOEXEC, "size=64k,mode=0755");
+    jail_mount(R, "tmpfs", "/dev", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=64k,mode=0755");
     jail_node(R, "/dev/null", 0666, 1, 3);
     jail_node(R, "/dev/zero", 0666, 1, 5);
     jail_node(R, "/dev/full", 0666, 1, 7);
@@ -1980,13 +2010,30 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
         jail_dir(R, "/dev/input", 0755);
         jail_mount(R, "/dev/input", "/dev/input", 0, MS_BIND, 0);
     }
-    jail_mount(R, "proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
-    jail_mount(R, "sysfs", "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
+    // seatd is root: subset=pid hides /proc/sys, /proc/sysrq-trigger and the like, which root may
+    // write with no capability at all.
+    jail_mount(R, "proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, seat ? "subset=pid" : 0);
+    jail_mount(R, "tmpfs", "/sys", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=16k,mode=0755");
+    jail_sys(R, "/sys/devices");
+    jail_sys(R, "/sys/class");
+    jail_sys(R, "/sys/dev");
+    jail_mount(R, 0, "/sys", 0, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
     jail_mount(R, "/run/ais/web", "/run", 0, MS_BIND, 0);
-    // The squashfs becomes / (pivot_root cannot leave the initramfs's rootfs; this is switch_root's way).
-    if ((r = sc1(SYS_chdir, R)) < 0) jail_fail("chdir", r);
-    if ((r = sc5(SYS_mount, R, "/", 0, MS_MOVE, 0)) < 0) jail_fail("move root", r);
+    // The squashfs becomes / by pivot_root. pivot_root refuses while / is the initramfs's rootfs (it has
+    // no parent mount), so first a small tmpfs is moved over / and chrooted into, with the squashfs (and
+    // everything mounted in it) bound at /root; then pivot_root(".", ".") from /root and a detach of the
+    // old root leave the squashfs as / with nothing else above it.
+    const char *T = "/run/ais/jail";
+    sc3(SYS_mkdirat, AT_FDCWD, T, 0700);
+    jail_mount(T, "tmpfs", "", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,mode=0700");
+    jail_dir(T, "/root", 0755);
+    jail_mount(T, R, "/root", 0, MS_BIND | MS_REC, 0);
+    if ((r = sc1(SYS_chdir, T)) < 0) jail_fail("chdir", r);
+    if ((r = sc5(SYS_mount, T, "/", 0, MS_MOVE, 0)) < 0) jail_fail("move root", r);
     if ((r = sc1(SYS_chroot, ".")) < 0) jail_fail("chroot", r);
+    if ((r = sc1(SYS_chdir, "/root")) < 0) jail_fail("chdir", r);
+    if ((r = sc2(SYS_pivot_root, ".", ".")) < 0) jail_fail("pivot_root", r);
+    if ((r = sc2(SYS_umount2, ".", MNT_DETACH)) < 0) jail_fail("detach old root", r);
     sc1(SYS_chdir, "/");
     if (uid != 0) {
         uint32_t groups[1] = {1101};
@@ -1995,7 +2042,14 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
         if ((r = sc3(SYS_setresuid, uid, uid, uid)) < 0) jail_fail("setresuid", r);
         if ((r = sc5(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) < 0) jail_fail("no_new_privs", r);
     } else {
-        sc2(SYS_setgroups, 0, 0);
+        if ((r = sc2(SYS_setgroups, 0, 0)) < 0) jail_fail("setgroups", r);
+        for (long c = 0; c < 64; c++) {
+            if (c == CAP_CHOWN || c == CAP_SYS_TTY_CONFIG) continue;
+            r = sc5(SYS_prctl, PR_CAPBSET_DROP, c, 0, 0, 0);
+            if (r == -22) break;  // past the kernel's last capability
+            if (r < 0) jail_fail("drop capabilities", r);
+        }
+        if ((r = sc5(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) < 0) jail_fail("no_new_privs", r);
     }
     sc3(SYS_close_range, 3, ~0u, 0);
     r = sc3(SYS_execve, argv[0], argv, envp);
