@@ -1,6 +1,6 @@
 # AIS browser: design
 
-Date: 2026-12-26. Status: design only, nothing built. Scope approved by Tim in chat; the open decisions at the end still need his answer.
+Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); M2–M4 design only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
 
 AIS gets a real web browser: Chromium, fullscreen under `cage` (a Wayland kiosk compositor), on its own virtual terminal. Chromium is not Rattle and is not proven. It is a large C++ program taken from Arch Linux packages, and it runs as an unprivileged user in a jail that cannot see the vault's secrets.
 
@@ -19,6 +19,19 @@ Items marked **UNVERIFIED** were not checked against a running system or upstrea
 | Page content | Untrusted data for the Agent, like mail. |
 | README | Stays truthful: Chromium is not Rattle and not proven. |
 | Milestones | 1 graphics stack and handoff key; 2 Chromium and vault profile; 3 audio and video; 4 Agent browser tool and policy. |
+| D1 Handoff key | Ctrl+Alt+F3 to the browser, Ctrl+Alt+F1 back, plus Ctrl+B in `aisui`. Revisit after device use. |
+| D2 Chromium sandbox | `CONFIG_USER_NS=y` (in M2, with Chromium). No setuid helper. |
+| D3 Squashfs location | A file in the vault (`/vault/apps`). No partition change. |
+| D4 Integrity | sha256 once, at install. dm-verity later, with the signed manifest. |
+| D5 Saved passwords | Off. |
+| D6 Extensions | All blocked. |
+| D7 Broker check | A gate-issued, single-use approval token for every non-Observe action. |
+| D8 Languages | `en-US` only. |
+| D9 Updates | Pinned hash in the initramfs for M2–M4; signed manifest as the first follow-up. |
+| D10 Stale browser | Warn at 30 days; refuse Agent control at 60 days. |
+| D11 Network reach | LAN and tailnet reachable, for now. |
+| D12 Agent navigation | Every `open` and `click` asks Control, even under `discretion`. |
+| D13 Install source | A second USB stick only (no download code) until D9's manifest. |
 
 ## What the repo has today (grounding)
 
@@ -286,7 +299,7 @@ Tim's brief said 300–400 MB. That is the right order for Chromium alone; the f
   - The old file is deleted after the new one has started once without a crash. That is rollback.
   - The vault needs room for both during an update (about 600 MB).
 - **Later (after M4; decision D9):** a signed manifest (version, URL, sha256), verified with a P-256 key whose public half is in the initramfs (`p256.rt` already verifies ECDSA). This would allow Chromium security updates on the device without a host rewrite.
-- **Staleness:** `ais browser status` shows the Chromium version and its age (from the lock's snapshot date). At 30 days or more, the browser VT's first tab and `aisui`'s status bar say `browser N days old: security updates pending`. Nothing is blocked (decision D10).
+- **Staleness:** `ais browser status` shows the Chromium version and its age (from the lock's snapshot date). At 30 days or more, the browser VT's first tab and `aisui`'s status bar say `browser N days old: security updates pending`. Control is never blocked; at 60 days or more the Agent's browser commands are refused (decision D10).
 
 ## 9. Memory budget (revision of the TUI spec's section)
 
@@ -439,20 +452,20 @@ Stays off: `INPUT_UINPUT` (see Security), `FANOTIFY`, `UDMABUF`.
 - On-device signed updates (planned after M4, decision D9). A screen lock (AIS has none).
 - Hotplugged USB audio or a second display.
 
-## 17. Open decisions for Tim
+## 17. Decisions (were open; all decided 2026-12-26)
 
-Each has a recommendation.
+Tim approved every recommendation below. They are binding; the table at the top repeats them.
 
-- **D1 Handoff key.** Is Ctrl+Alt+F3 to the browser and Ctrl+Alt+F1 back (plus Ctrl+B in `aisui`) enough? A single key that toggles in both directions needs a cage patch or an evdev hotkey watcher in PID 1. *Recommend: yes, F1/F3 plus Ctrl+B for M1. Revisit after device use.*
-- **D2 Chromium sandbox.** Turn on `CONFIG_USER_NS` for Chromium's namespace sandbox, or use the setuid `chrome-sandbox` helper with user namespaces off? *Recommend: `USER_NS=y`. It is Chromium's main path, and the jail is already in place. Setuid helpers are their own risk.*
-- **D3 Where the squashfs lives.** As a file in the vault (`/vault/apps`, no layout change, existing sticks keep their vault), or a new `AIS-APPS` partition (needs a fresh stick and the wizard again)? *Recommend: a file in the vault.*
-- **D4 Block-level integrity.** Check the squashfs with dm-verity on every read, or sha256 once at install? *Recommend: sha256 at install for M2. Add dm-verity with the signed manifest (D9).*
-- **D5 Saved passwords.** May Chromium's password manager save passwords in the profile? *Recommend: off. Logins stay via cookies, and passwords stay in Tim's own manager.*
-- **D6 Extensions.** Block all extensions? *Recommend: block all for now. Allow a named list later if one is needed (for example a password manager's extension).*
-- **D7 Broker second check.** Should the broker demand a gate-issued, single-use approval token for every non-Observe action, so that a root shell in a Terminal window cannot drive the browser without the gate? *Recommend: yes. It is cheap, and it keeps "every Agent action is gated" true even if a future path bypasses `agent_act`.*
-- **D8 Languages.** Keep only `en-US` Chromium locales (about 40 MB smaller)? *Recommend: yes, unless Tim needs another UI language.*
-- **D9 Updates.** Pinned hash in the initramfs (a host rewrite per Chromium update), or a signed online manifest (updates on the device; needs key management)? *Recommend: pinned hash for M2–M4, signed manifest as the first follow-up. Chromium ships security fixes about weekly.*
-- **D10 Stale browser.** Warn only, or also refuse Agent browser control when Chromium is older than N days? *Recommend: warn at 30 days. Refuse Agent control at 60 days.*
-- **D11 Network reach.** Should the browser be able to reach the LAN and the tailnet? *Recommend: accept for now (out of scope). Revisit with a separate network namespace if Tailscale services matter.*
-- **D12 Agent navigation.** Every `open` and `click` asks Control, even under `discretion`. Is that acceptable, or should Control be able to grant an origin for a time? *Recommend: ship strict in M4. Design grants only after real use shows the cost.*
-- **D13 Download hosting.** Where does `ais browser install URL` fetch from (a GitHub release on `tsigafoos/sccl-ais`, which may be private, or a second USB stick only)? *Recommend: second USB stick only for M2, with no hosting and no streaming download code. Add a URL with D9.*
+- **D1 Handoff key.** Is Ctrl+Alt+F3 to the browser and Ctrl+Alt+F1 back (plus Ctrl+B in `aisui`) enough? A single key that toggles in both directions needs a cage patch or an evdev hotkey watcher in PID 1. *Recommend: yes, F1/F3 plus Ctrl+B for M1. Revisit after device use.* **Decided: yes.**
+- **D2 Chromium sandbox.** Turn on `CONFIG_USER_NS` for Chromium's namespace sandbox, or use the setuid `chrome-sandbox` helper with user namespaces off? *Recommend: `USER_NS=y`. It is Chromium's main path, and the jail is already in place. Setuid helpers are their own risk.* **Decided: `USER_NS=y`.**
+- **D3 Where the squashfs lives.** As a file in the vault (`/vault/apps`, no layout change, existing sticks keep their vault), or a new `AIS-APPS` partition (needs a fresh stick and the wizard again)? *Recommend: a file in the vault.* **Decided: a file in the vault.**
+- **D4 Block-level integrity.** Check the squashfs with dm-verity on every read, or sha256 once at install? *Recommend: sha256 at install for M2. Add dm-verity with the signed manifest (D9).* **Decided: sha256 at install.**
+- **D5 Saved passwords.** May Chromium's password manager save passwords in the profile? *Recommend: off. Logins stay via cookies, and passwords stay in Tim's own manager.* **Decided: off.**
+- **D6 Extensions.** Block all extensions? *Recommend: block all for now. Allow a named list later if one is needed (for example a password manager's extension).* **Decided: block all.**
+- **D7 Broker second check.** Should the broker demand a gate-issued, single-use approval token for every non-Observe action, so that a root shell in a Terminal window cannot drive the browser without the gate? *Recommend: yes. It is cheap, and it keeps "every Agent action is gated" true even if a future path bypasses `agent_act`.* **Decided: yes, single-use token.**
+- **D8 Languages.** Keep only `en-US` Chromium locales (about 40 MB smaller)? *Recommend: yes, unless Tim needs another UI language.* **Decided: `en-US` only.**
+- **D9 Updates.** Pinned hash in the initramfs (a host rewrite per Chromium update), or a signed online manifest (updates on the device; needs key management)? *Recommend: pinned hash for M2–M4, signed manifest as the first follow-up. Chromium ships security fixes about weekly.* **Decided: pinned hash first.**
+- **D10 Stale browser.** Warn only, or also refuse Agent browser control when Chromium is older than N days? *Recommend: warn at 30 days. Refuse Agent control at 60 days.* **Decided: warn 30, refuse Agent 60.**
+- **D11 Network reach.** Should the browser be able to reach the LAN and the tailnet? *Recommend: accept for now (out of scope). Revisit with a separate network namespace if Tailscale services matter.* **Decided: allowed for now.**
+- **D12 Agent navigation.** Every `open` and `click` asks Control, even under `discretion`. Is that acceptable, or should Control be able to grant an origin for a time? *Recommend: ship strict in M4. Design grants only after real use shows the cost.* **Decided: every navigation and click asks.**
+- **D13 Download hosting.** Where does `ais browser install URL` fetch from (a GitHub release on `tsigafoos/sccl-ais`, which may be private, or a second USB stick only)? *Recommend: second USB stick only for M2, with no hosting and no streaming download code. Add a URL with D9.* **Decided: USB stick only.**
