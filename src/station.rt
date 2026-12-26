@@ -984,6 +984,17 @@ impl Scroll {
         rows.iter().rev().cloned().collect()
     }
 
+    /// As `wrapped`, but the `h` rows that end `back` rows above the newest (the panel scrolled
+    /// back), with the `back` that there is room for: at most the rows above the first page.
+    #[never_panics]
+    pub fn wrapped_back(&self, w: usize, h: usize, back: usize) -> (Vec<String>, usize) {
+        let rows = self.wrapped(w, h.saturating_add(back));
+        let back = back.min(rows.len().saturating_sub(h));
+        let keep = rows.len().saturating_sub(back);
+        let from = keep.saturating_sub(h);
+        (rows.iter().skip(from).take(keep.saturating_sub(from)).cloned().collect(), back)
+    }
+
     /// The last `h` lines.
     #[never_panics]
     pub fn tail(&self, h: usize) -> Vec<String> {

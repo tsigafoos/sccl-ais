@@ -852,7 +852,8 @@ fn out(s: &str) {
 /// A decoded key, a mouse selection (single cell: a click), or the end of input. In aisui also: the
 /// pointer moved, and Ctrl+Shift+C (copy the selection).
 /// In a focused aisui Terminal window also: bytes for its program, and Shift+PgUp/PgDn (true: back).
-enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy, Send(Vec<u8>), Back(bool) }
+/// In aisui also: the mouse wheel turned at a cell (notches, up positive).
+enum Ev { Key(editor::Key), Select(u16, u16, u16, u16), End, Pointer, Copy, Send(Vec<u8>), Back(bool), Wheel(u16, u16, i32) }
 
 /// Ctrl+Shift+C as rsh's console keymap sends it (sys::console_keys).
 const COPY_KEY: &[u8] = b"\x1b[27;6;99~";
@@ -908,6 +909,7 @@ fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
                 m.esc = Instant::now() + Duration::from_millis(50);
             }
             Input::Select(xs, ys, xe, ye) => return Some(Ev::Select(xs, ys, xe, ye)),
+            Input::Wheel(x, y, n) => return Some(Ev::Wheel(x, y, n)),
             Input::Mouse if m.paste => {
                 m.paste = false;
                 return Some(Ev::Key(editor::Key::Paste));
@@ -985,7 +987,7 @@ fn edit_loop(sh: &mut Shell, path: &str, real: &str, ed: &mut editor::Editor, m:
                 hold = true; // redrawing would clear the kernel's highlight
                 continue;
             }
-            Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
+            Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) | Ev::Wheel(..) => continue,
             Ev::End => return,
         };
         if matches!(k, editor::Key::Paste) {
@@ -1031,7 +1033,7 @@ fn compose() -> Option<String> {
         let k = match next_ev(&mut m, &mut pend) {
             Ev::Key(k) => k,
             Ev::Select(xs, ys, _, _) => { ed.click(xs, ys); continue; }
-            Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
+            Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) | Ev::Wheel(..) => continue,
             Ev::End => break None,
         };
         if matches!(k, editor::Key::Paste) {
@@ -1094,6 +1096,8 @@ struct Station {
     agent_in: String,
     /// Where the cursor is in agent_in, in characters.
     agent_cur: usize,
+    /// How many rows the Agent panel is scrolled back from its newest (0: at the bottom).
+    agent_back: usize,
     /// A question on the status bar and the answer typed so far.
     ask: Option<(Ask, String)>,
     /// A message on the status bar until the next key.
@@ -1182,6 +1186,7 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
         agent: station::Scroll::new(),
         agent_in: String::new(),
         agent_cur: 0,
+        agent_back: 0,
         ask: None,
         msg,
         browser: None,
@@ -1503,6 +1508,26 @@ fn ui_select(st: &mut Station, sel: (u16, u16, u16, u16), held: bool) {
         }
     } else {
         u.sel = Some(sel);
+    }
+}
+
+/// Rows the mouse wheel scrolls per notch.
+const WHEEL_ROWS: usize = 3;
+
+/// aisui: the wheel turned `n` notches (up positive) at cell (x, y): the Agent panel or a Terminal
+/// window under it scrolls back or forward, as PgUp/PgDn and Shift+PgUp/PgDn do.
+fn ui_wheel(st: &mut Station, x: u16, y: u16, n: i32) {
+    let (cols, rows) = station_size(st);
+    let rows_n = (n.unsigned_abs() as usize).saturating_mul(WHEEL_ROWS);
+    let Some((slot, _)) = station::rects(&st.layout, cols, rows).into_iter()
+        .find(|(_, r)| x > r.x && x - r.x <= r.w && y > r.y && y - r.y <= r.h) else { return };
+    match slot {
+        // Cut to what there is when drawn (scroll_lines).
+        station::Slot::Agent => st.agent_back = if n > 0 { st.agent_back.saturating_add(rows_n) } else { st.agent_back.saturating_sub(rows_n) },
+        station::Slot::Term(i) => if let Some(t) = st.terms.get_mut(i as usize) {
+            t.scroll = if n > 0 { t.scroll.saturating_add(rows_n).min(t.vt.back_len()) } else { t.scroll.saturating_sub(rows_n) };
+        },
+        _ => {}
     }
 }
 
@@ -1926,6 +1951,7 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
             // aisui: a drag selects, a click focuses the panel under it; Ctrl+Shift+C copies.
             Some(Ev::Select(xs, ys, xe, ye)) => { ui_select(st, (xs, ys, xe, ye), m.pointer.held()); continue; }
             Some(Ev::Copy) => { ui_copy(st); continue; }
+            Some(Ev::Wheel(x, y, n)) => { ui_wheel(st, x, y, n); continue; }
             Some(Ev::Pointer) => continue,
             Some(Ev::End) => return,
             None => {
@@ -1982,11 +2008,12 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     }
 }
 
-/// A Scroll panel's lines: its newest lines wrapped to the panel's width, the `pinned` rows, then the
-/// input line (or a question asked there) at the bottom; and the cursor column.
-fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &str, cur: usize, working: Option<&str>, w: u16, h: u16) -> (Vec<String>, u16) {
+/// A Scroll panel's lines: its lines wrapped to the panel's width (the newest, or those `back` rows
+/// up), the `pinned` rows, then the input line (or a question asked there) at the bottom; the cursor
+/// column, and the `back` there was room for.
+fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &str, cur: usize, working: Option<&str>, w: u16, h: u16, back: usize) -> (Vec<String>, u16, usize) {
     let above = (h as usize).saturating_sub(1).saturating_sub(pinned.len());
-    let mut lines = sc.wrapped(w as usize, above);
+    let (mut lines, back) = sc.wrapped_back(w as usize, above, back);
     while lines.len() < above { lines.insert(0, String::new()); }
     lines.extend(pinned.iter().cloned());
     let (line, col) = match working {
@@ -1994,7 +2021,7 @@ fn scroll_lines(sc: &station::Scroll, pinned: &[String], prompt: &str, input: &s
         None => station::input_at(prompt, input, cur, w),
     };
     lines.push(line);
-    (lines, col)
+    (lines, col, back)
 }
 
 fn station_draw(st: &mut Station, m: &Mice) {
@@ -2015,11 +2042,14 @@ fn station_draw(st: &mut Station, m: &Mice) {
         let mut hide = false;
         let (title, lines, (cx, cy)) = match slot {
             station::Slot::Agent => {
-                let (l, c) = match &st.asking {
-                    Some((station::Slot::Agent, q, a, head)) => scroll_lines(&st.agent, &station::hang(head, w as usize, HANG), q, a, a.chars().count(), None, w, h),
-                    _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.agent_cur, st.working.as_deref(), w, h),
+                // A question asked in the panel shows at the bottom: the panel goes back down for it.
+                let (l, c, back) = match &st.asking {
+                    Some((station::Slot::Agent, q, a, head)) => scroll_lines(&st.agent, &station::hang(head, w as usize, HANG), q, a, a.chars().count(), None, w, h, 0),
+                    _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.agent_cur, st.working.as_deref(), w, h, st.agent_back),
                 };
-                ("Agent".to_string(), l, (c.saturating_add(1), h))
+                st.agent_back = back;
+                let title = if back > 0 { format!("Agent  [{back} rows back, more below: PgDn]") } else { "Agent".to_string() };
+                (title, l, (c.saturating_add(1), h))
             }
             // An old layout's Terminal panel became a Terminal window (Layout::fit_to).
             station::Slot::Terminal => (String::new(), Vec::new(), (1, 1)),
@@ -2033,7 +2063,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
             station::Slot::Inst(i) => match st.insts.get(i as usize) {
                 Some(x) => {
                     let (l, c) = match &st.asking {
-                        Some((s, q, a, head)) if *s == slot => scroll_lines(&x.out, &station::hang(head, w as usize, HANG), q, a, a.chars().count(), None, w, h),
+                        Some((s, q, a, head)) if *s == slot => { let (l, c, _) = scroll_lines(&x.out, &station::hang(head, w as usize, HANG), q, a, a.chars().count(), None, w, h, 0); (l, c) }
                         _ => (station::picked(&x.out, x.sel, w as usize, h as usize), 0),
                     };
                     (inst_title(x), l, (c.saturating_add(1), h))
@@ -2103,7 +2133,15 @@ fn station_draw(st: &mut Station, m: &Mice) {
                     _ => false,
                 };
                 let keys = if full { station::ALT_HINTS } else { station::hints(room) };
-                station::status_keys("Controller", &st.agent_role, st.layout.focus, room, keys)
+                // The focused panel's scroll keys, when there is room for them.
+                let scroll = match st.layout.focus {
+                    station::Slot::Agent => "  PgUp/PgDn scroll",
+                    station::Slot::Term(_) if !full => "  Shift+PgUp/PgDn scroll",
+                    _ => "",
+                };
+                let more = format!("{keys}{scroll}");
+                let bar = station::status_keys("Controller", &st.agent_role, st.layout.focus, room, &more);
+                if bar.ends_with(&format!("{more} ")) { bar } else { station::status_keys("Controller", &st.agent_role, st.layout.focus, room, keys) }
             }
         },
     };
@@ -2227,6 +2265,20 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
             },
         },
         station::Slot::Agent => match k {
+            // PgUp/PgDn (with Shift too, as in a Terminal window) scroll a page; the arrows and
+            // Home stay the input line's; End and any edit go back to the bottom.
+            editor::Key::PgUp | editor::Key::PgDn => {
+                let page = (panel_size(st, station::Slot::Agent).1 as usize).saturating_sub(2).max(1);
+                // Cut to what there is when drawn (scroll_lines).
+                st.agent_back = if matches!(k, editor::Key::PgUp) { st.agent_back.saturating_add(page) } else { st.agent_back.saturating_sub(page) };
+            }
+            editor::Key::Left => st.agent_cur = st.agent_cur.saturating_sub(1),
+            editor::Key::Right => st.agent_cur = st.agent_cur.saturating_add(1).min(st.agent_in.chars().count()),
+            editor::Key::Home => st.agent_cur = 0,
+            editor::Key::Char(_) | editor::Key::Backspace | editor::Key::Delete | editor::Key::End | editor::Key::Enter | editor::Key::Ctrl('n') if st.agent_back > 0 => {
+                st.agent_back = 0;
+                station_key(sh, st, m, k);
+            }
             editor::Key::Char(c) => if st.agent_in.len() < INPUT_MAX {
                 let b = byte_at(&st.agent_in, st.agent_cur);
                 st.agent_in.insert(b, c);
@@ -2241,9 +2293,6 @@ fn station_key(sh: &mut Shell, st: &mut Station, m: &mut Mice, k: editor::Key) {
                 let b = byte_at(&st.agent_in, st.agent_cur);
                 st.agent_in.remove(b);
             },
-            editor::Key::Left => st.agent_cur = st.agent_cur.saturating_sub(1),
-            editor::Key::Right => st.agent_cur = st.agent_cur.saturating_add(1).min(st.agent_in.chars().count()),
-            editor::Key::Home => st.agent_cur = 0,
             editor::Key::End => st.agent_cur = st.agent_in.chars().count(),
             editor::Key::Enter => {
                 st.agent_cur = 0;
@@ -2774,7 +2823,7 @@ fn grid_loop(sh: &mut Shell, real: &str, shape: (char, bool, bool), g: &mut grid
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
             // shortcut: the mouse does nothing in the table; add click-to-cell if asked.
-            Ev::Select(..) | Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
+            Ev::Select(..) | Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) | Ev::Wheel(..) => continue,
             Ev::End => return,
         };
         if matches!(k, editor::Key::Paste) {
@@ -3582,7 +3631,7 @@ fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head:
         station_draw(st, m);
         let k = match next_ev(m, &mut pend) {
             Ev::Key(k) => k,
-            Ev::Select(..) | Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) => continue,
+            Ev::Select(..) | Ev::Pointer | Ev::Copy | Ev::Send(_) | Ev::Back(_) | Ev::Wheel(..) => continue,
             Ev::End => editor::Key::Quit,
         };
         let a = match st.asking.as_mut() { Some((_, _, a, _)) => a, None => break };
@@ -4079,14 +4128,15 @@ fn key_or_mouse(m: &mut Mice, mut sup: Option<&mut Sup>) -> Option<u8> {
             Input::Byte(b) => return Some(b),
             Input::End => return None,
             Input::Pty if chan >= 0 => req_serve(sup.as_deref_mut()),
-            Input::Timeout | Input::Mouse | Input::Select(..) | Input::Pty => {}
+            Input::Timeout | Input::Mouse | Input::Select(..) | Input::Wheel(..) | Input::Pty => {}
         }
     }
 }
 
-/// What one wait gave: a key byte, mouse frames already served (with the last Select, if any), nothing in `ms`, or the end of input.
+/// What one wait gave: a key byte, mouse frames already served (with the last Select, if any, else the
+/// wheel turned in them, in aisui), nothing in `ms`, or the end of input.
 /// `Pty`: only a Terminal window's master (Mice::ptys) is readable.
-enum Input { Byte(u8), Mouse, Select(u16, u16, u16, u16), Timeout, End, Pty }
+enum Input { Byte(u8), Mouse, Select(u16, u16, u16, u16), Wheel(u16, u16, i32), Timeout, End, Pty }
 
 /// Waits up to `ms` for a key byte or the mouse; draws the pointer, selects and pastes as the mouse asks.
 fn input(m: &mut Mice, ms: u32) -> Input {
@@ -4103,6 +4153,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
         return match sys::read_fd(0, 1) { Ok(b) if b.len() == 1 => Input::Byte(b[0]), _ => Input::End };
     }
     let mut sel = None;
+    let mut wheel: Option<(u16, u16, i32)> = None;
     // aisui is not on screen (Ctrl+Alt+F2): its mouse events are read and dropped.
     let away = m.ui && sys::vt_active() != 1;
     let mut i = 0;
@@ -4124,6 +4175,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                         match act {
                             mouse::Action::Select { xs, ys, xe, ye } => sel = Some((xs, ys, xe, ye)),
                             mouse::Action::Paste if !m.no_paste => m.paste = true,
+                            mouse::Action::Wheel { x, y, n } => wheel = Some((x, y, wheel.map_or(0, |w| w.2).saturating_add(n))),
                             _ => {}
                         }
                         at += 24;
@@ -4138,6 +4190,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                         }
                         mouse::Action::Paste if m.no_paste => true,
                         mouse::Action::Paste => sys::console_paste() >= 0,
+                        mouse::Action::Wheel { .. } => true, // the console has no scrollback to turn
                     };
                     if !ok {
                         // The console refused: the mouse is off for the session.
@@ -4153,7 +4206,11 @@ fn input(m: &mut Mice, ms: u32) -> Input {
             Err(_) => m.close(i), // unplugged
         }
     }
-    match sel { Some((xs, ys, xe, ye)) => Input::Select(xs, ys, xe, ye), None => Input::Mouse }
+    match (sel, wheel) {
+        (Some((xs, ys, xe, ye)), _) => Input::Select(xs, ys, xe, ye),
+        (None, Some((x, y, n))) => Input::Wheel(x, y, n),
+        (None, None) => Input::Mouse,
+    }
 }
 
 /// The little-endian number in `n` bytes of `b` at `at` (missing bytes count as 0).

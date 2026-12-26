@@ -96,7 +96,7 @@ rsh:/# exit
 | `src/json.rt`: JSON for the Intelligence Link | **Proven memory safe; 13 of 17 functions proven never to panic.** Every index is in bounds and nothing overflows; the other 4 have no no-panic contract yet. Check it: `boot/prove.sh json`. |
 | `src/editor.rt`: Full-screen editor: text buffer, cursor, scroll, selection, word wrap, find and key decoding | **Proven never to panic**: all 53 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh editor`. |
 | `src/grid.rt`: Table editor for `edit FILE.csv`: cells, cursor, scroll, row and column insert/delete, rename, render | **Proven never to panic**: all 23 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh grid` (it brings `editor.rt` for the key type). |
-| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and status text | **Proven never to panic**: all 61 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type, `tile.rt` for the tiling and `instrument.rt` for instrument names). |
+| `src/station.rt`: The station's layout, keys (a Terminal window's too), scrollback and status text | **Proven never to panic**: all 63 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh station` (it brings `editor.rt` for the key type, `tile.rt` for the tiling and `instrument.rt` for instrument names). |
 | `src/tile.rt`: The tiling: a tree of rows and columns with shares; split, close, resize, swap, neighbours, borders and its text form | **Proven never to panic**: all 41 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh tile`. |
 | `src/instrument.rt`: Instruments | **Proven never to panic**: all 9 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh instrument`. |
 | `src/role.rt`: Agent roles | **Proven never to panic**: all 27 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh role verdict`. |
@@ -106,7 +106,7 @@ rsh:/# exit
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection and paste | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
@@ -413,7 +413,7 @@ and dongle support is there but not yet tested on the device): the kernel draws 
 on the screen, and a right or middle click (or a two-finger click on a touchpad) pastes it into the line. A pasted text with several lines runs each line,
 as on any Linux console. rsh reads the pointer devices (evdev) and tells the console where (`TIOCLINUX`, as gpm
 does). The mouse works only while rsh waits at the prompt, not while a program runs; what it sends meanwhile is thrown
-away. A mouse plugged in later is found within about 2 s at the prompt. No wheel scrollback (Linux has none on the console).
+away. A mouse plugged in later is found within about 2 s at the prompt. No wheel scrollback at the prompt (Linux has none on the console); in aisui the wheel scrolls the Agent panel and Terminal windows.
 
 Ctrl+Shift+V pastes; selecting copies (Ctrl+Shift+C also works). Plain Ctrl+C is unchanged: it drops the line at
 the prompt and interrupts a running command. rsh binds the two keys in the console keymap at start; while a program
@@ -492,6 +492,8 @@ others, each on the side of the active panel that you choose. At most 9 panels a
 | Ctrl+Right / Ctrl+Left | the focused panel grows to that side by 5% of the screen, taking the same amount from each column there |
 | Ctrl+Up / Ctrl+Down | the same with rows, only among the rows that the focused panel is one of |
 | Ctrl+Q | leave the UI (it asks first); with unsaved changes in Nano it then asks "Save Nano's changes? (y/n/Esc)" |
+| PgUp / PgDn (Shift too), mouse wheel | Agent panel: scroll back / forward a page (the wheel: 3 rows, over the panel); the title says `[N rows back, more below: PgDn]` meanwhile. Left/Right/Home stay the input line's; End, typing, Backspace, Delete and Enter go back to the bottom |
+| Shift+PgUp / Shift+PgDn, mouse wheel | Terminal window: scroll back / forward (plain PgUp/PgDn go to the program) |
 
 A panel is at least 16 columns by 3 rows inside. One at that size gives no more, and when nothing can be given the
 status bar says so. An edge that comes within one step of another edge of the layout (a column border in another row,
@@ -702,6 +704,7 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
 | Alt+arrows | focus the panel on that side (Ctrl+O cycles) |
 | Alt+Shift+arrows | swap the active panel with the one on that side |
 | Alt+W | word wrap on or off in Nano and in `edit` |
+| PgUp/PgDn, wheel | scroll the Agent panel back (End or typing returns to the bottom); Shift+PgUp/PgDn or the wheel in a Terminal window |
 | Ctrl+Alt+F2 | the rescue console: PID 1's own prompt on tty2 (Ctrl+Alt+F1 goes back) |
 | `ui` / `ui off` | at PID 1's prompt: start aisui / keep it from starting at boot |
 | `ais theme` / `ais theme NAME` | show the theme / switch to `teal`, `amber` or `mono` (at a prompt) |
@@ -716,7 +719,9 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
   aisui or a window holds the socket (close-on-exec). The Agent still needs Control's approval for `reboot` and
   `poweroff` (Irreversible) at PID 1's prompt, as for `exit`. PID 1 answers while its prompt waits: it reboots or
   powers off itself, and runs the network ones in a child of its own whose output is relayed to the asking window, so
-  the lease and Tailscale's sign-in link and QR code show there (closing the window does not stop the child).
+  the lease and Tailscale's sign-in link and QR code show there (closing the window does not stop the child). The
+  child writes to a pseudo-terminal the asking window's size (80x24 if that is unknown), so `tailscale up` draws its
+  compact QR code; it has no controlling terminal, so nothing it leaves running is hung up when it ends.
   `ais net down` takes every hardware interface down; `ais net up` (or `ais net join`) brings one back. A request is
   not answered while PID 1's own prompt is running a command.
 - **No framebuffer, no station:** on a machine where aisui cannot start (no `/dev/fb0`, or not 32 bits per pixel),

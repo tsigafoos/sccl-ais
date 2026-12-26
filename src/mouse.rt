@@ -5,6 +5,7 @@ const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const REL_WHEEL: u16 = 8;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 const BTN_LEFT: u16 = 0x110;
@@ -29,6 +30,8 @@ pub enum Action {
     Pointer { x: u16, y: u16 },
     Select { xs: u16, ys: u16, xe: u16, ye: u16 },
     Paste,
+    /// The wheel turned `n` notches at the pointer's cell: up (away from you) is positive.
+    Wheel { x: u16, y: u16, n: i32 },
 }
 
 /// Pointer state. Positions are in sixteenths of a cell, 0-based.
@@ -52,6 +55,7 @@ pub struct Mouse {
     click_new: bool,
     swallow: bool,
     touching: bool,
+    wheel: i32,
     // After SYN_DROPPED the kernel lost events: skip the rest up to the next SYN_REPORT.
     dropped: bool,
     prev_x: Option<i32>,
@@ -83,7 +87,7 @@ impl Mouse {
             cols: c, rows: r, px, py,
             last_x: cell(px), last_y: cell(py),
             left: false, start_x: 1, start_y: 1,
-            paste: false, left_changed: false, tool2: false, tool3: false, tool4: false, click_new: false, swallow: false, touching: false, dropped: false,
+            paste: false, left_changed: false, tool2: false, tool3: false, tool4: false, click_new: false, swallow: false, touching: false, wheel: 0, dropped: false,
             prev_x: None, prev_y: None, rem_x: 0, rem_y: 0, pend_x: None, pend_y: None,
             x_min: 0, x_max: 1, y_min: 0, y_max: 1,
         }
@@ -131,6 +135,7 @@ impl Mouse {
         self.rem_y = 0;
         self.pend_x = None;
         self.pend_y = None;
+        self.wheel = 0;
     }
 
     #[never_panics]
@@ -156,7 +161,7 @@ impl Mouse {
     }
 
     /// Takes one event. Only SYN_REPORT returns an action: at most one per frame, in the order
-    /// Paste, Select, Pointer (when the cell changed), None.
+    /// Paste, Select, Wheel, Pointer (when the cell changed), None.
     #[never_panics]
     pub fn feed(&mut self, e: Event) -> Action {
         let v = e.value;
@@ -172,7 +177,7 @@ impl Mouse {
         if e.kind == EV_REL {
             // 8 counts per cell = 2 sixteenths per count.
             let d = (v as i64) * 2;
-            if e.code == 0 { self.shift(d, 0); } else if e.code == 1 { self.shift(0, d); }
+            if e.code == 0 { self.shift(d, 0); } else if e.code == 1 { self.shift(0, d); } else if e.code == REL_WHEEL { self.wheel = self.wheel.saturating_add(v); }
         } else if e.kind == EV_ABS {
             // Applied at SYN, so the order of ABS and BTN_TOUCH within a frame does not matter.
             if e.code == 0 { self.pend_x = Some(v); } else if e.code == 1 { self.pend_y = Some(v); }
@@ -232,6 +237,8 @@ impl Mouse {
         let moved = x != self.last_x || y != self.last_y;
         let changed = self.left_changed;
         let paste = self.paste;
+        let wheel = self.wheel;
+        self.wheel = 0;
         self.last_x = x;
         self.last_y = y;
         self.left_changed = false;
@@ -241,6 +248,8 @@ impl Mouse {
             Action::Paste
         } else if changed || (self.left && moved) {
             Action::Select { xs: self.start_x, ys: self.start_y, xe: x, ye: y }
+        } else if wheel != 0 {
+            Action::Wheel { x, y, n: wheel }
         } else if moved {
             Action::Pointer { x, y }
         } else {
