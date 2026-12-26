@@ -1,6 +1,6 @@
 # AIS browser: design
 
-Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); M2–M4 design only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
+Date: 2026-12-26. Status: milestone 1 built (branch `feat/browser-m1`); M2–M4 design only; M5 (app mode) added 2026-12-26, spec only. Scope approved by Tim in chat; decisions D1–D13 (section 17) approved by Tim on 2026-12-26, all as recommended.
 
 AIS gets a real web browser: Chromium, fullscreen under `cage` (a Wayland kiosk compositor), on its own virtual terminal. Chromium is not Rattle and is not proven. It is a large C++ program taken from Arch Linux packages, and it runs as an unprivileged user in a jail that cannot see the vault's secrets.
 
@@ -18,7 +18,7 @@ Items marked **UNVERIFIED** were not checked against a running system or upstrea
 | Privilege | Chromium runs as an unprivileged user. It has no access to `/vault` secrets or API keys, only its profile folder. |
 | Page content | Untrusted data for the Agent, like mail. |
 | README | Stays truthful: Chromium is not Rattle and not proven. |
-| Milestones | 1 graphics stack and handoff key; 2 Chromium and vault profile; 3 audio and video; 4 Agent browser tool and policy. |
+| Milestones | 1 graphics stack and handoff key; 2 Chromium and vault profile; 3 audio and video; 4 Agent browser tool and policy; 5 app mode (Chromium as the place for all GUI; approved by Tim 2026-12-26, spec only). |
 | D1 Handoff key | Ctrl+Alt+F3 to the browser, Ctrl+Alt+F1 back, plus Ctrl+B in `aisui`. Revisit after device use. |
 | D2 Chromium sandbox | `CONFIG_USER_NS=y` (in M2, with Chromium). No setuid helper. |
 | D3 Squashfs location | **Revised 2026-12-27 (one stick):** on the RSH boot partition, now 1 GiB, checked against the sha256 lock in the initramfs before use; a copy in the vault (`/vault/apps`, `ais browser install`) as a fallback; new bundles come with a new image. |
@@ -440,6 +440,23 @@ Stays off: `INPUT_UINPUT` (see Security), `FANOTIFY`, `UDMABUF`.
   2. The QEMU M4 checks pass.
   3. Tim completes one real task (for example "find X on site Y and fill the form; stop before submit") on the device, approving each step.
   4. The papertrail shows every browser action with its origin.
+
+### M5: App mode (Chromium as the place for all GUI)
+Approved by Tim on 2026-12-26 as the direction for every graphical screen AIS gets. This milestone is spec only; nothing here is built yet, and each point below is a requirement on the later design and code.
+
+- **What it is.** An app is one of AIS's own screens (for example the papertrail, a mission board, the vault's file list, settings) shown in a frameless Chromium window started with `--app=URL`. There is no address bar, no tabs and no way to type a URL. The page is HTML, CSS and JSON served by a Rattle service.
+- **A separate instance that never browses the web.** App windows run in their own Chromium instance with its own profile (`/vault/browser/apps`, not the web profile), its own jail and its own CDP pipe. That instance can open only AIS's app origin: managed policy `URLBlocklist: ["*"]` with `URLAllowlist` naming only the app origin, no network namespace route except the app socket (it gets a network namespace of its own with only loopback, unlike the web instance, decision D11), and navigation away from the app origin is cancelled. The web profile never opens app URLs. Cookies, storage and caches are never shared between the two.
+- **The UI never holds more power than the shell.** A Rattle service behind an app screen answers only what the same request typed at `rsh` would give: it runs the request through `policy::classify` and the gate with the caller's role, and through `undo::secret_path` and `control_only`. A button in an app is a request, not a capability. Anything Irreversible still raises Control's approval in `aisui`'s pinned overlay, never in a page the app itself draws (a page can fake a dialog; `aisui` cannot be drawn over).
+- **Websites must never reach local apps.** The app service is not a TCP port on localhost or any address: any page in the web instance could send it requests (CSRF), and DNS rebinding can turn a public name into 127.0.0.1. Instead it is one of:
+  - a private scheme (`ais-app://NAME/`) registered only in the app instance (a small handler in the squashfs; the web instance does not know the scheme, so links to it do nothing), or
+  - a Unix socket bound inside the app instance's jail only (for example `/run/app/ais.sock`, owner of the app uid, mode 0600), which the web instance's jail does not mount and cannot name. No abstract sockets (they are per network namespace, section 3).
+  Either way the service also checks the `Host` and `Origin` of every request against the exact app origin and refuses anything else, so a rebinding or a confused-deputy request fails even if it got through.
+- **Per-app capability tokens.** Each app window is started with a fresh random token for that app and that window only (passed in the start URL's fragment, never in a cookie, so it is not sent automatically). Every request carries it; the service maps it to the app's fixed set of request kinds (the papertrail app may read the papertrail and nothing else). Tokens end when the window closes or the vault locks. A token never grants more than the role that opened the window.
+- **The Agent uses app screens through the same gate.** The Agent may drive an app window over that instance's CDP pipe, held by the broker as in section 4, with the same CDP subset (no `Runtime.evaluate`, no `Network.*`). Every click and typed value is classed by what the resulting service request does, through the same `classify` and `decide`, so going through a screen is never a way around the gate. App pages are AIS's own, but text in them can come from untrusted data (mail, pages, notes), so CDP replies are wrapped as untrusted like web pages.
+- **`aisui` stays the core.** The text UI on tty1 remains the always-working way to do everything: every app screen has a text equivalent in `rsh` and `aisui`, and nothing is only reachable through Chromium. If Chromium is missing, stale past D10's limit, out of memory or crashing, AIS loses nothing but the pictures.
+- **Windows.** `cage` shows one window, fullscreen. App mode needs several windows at once (the web browser plus one or more apps), and native Wayland apps later. That needs a tiling compositor instead of `cage`: sway or labwc, jailed the same way (seatd, uid `web`, no `CAP_SYS_ADMIN`). The compositor change is its own step before or inside M5, with its own QEMU and device checks; until then one app or the browser shows at a time.
+- **Memory.** About 100 MB per app window (a renderer plus its share of the GPU process; **UNVERIFIED**, measure as M2 did). The app instance gets its own cgroup (`/sys/fs/cgroup/apps`) with its own `memory.max`, so a heavy app cannot push the web browser out and the reverse. On a 3.5 GiB machine that leaves room for a few app windows beside the browser, not many.
+- **Accepted when (draft):** one app screen (the papertrail, read only) shows in an app window served over the private scheme or socket; the web instance cannot fetch it (tested from a host page with `fetch`, a link, an iframe and a DNS-rebinding name); a request with no token, a stale token or another app's token is refused; the Agent reading it through CDP gets wrapped output and an Irreversible action from a screen raises `aisui`'s overlay; `aisui` still does the same task with Chromium stopped.
 
 ## 15. Security notes and risks
 
