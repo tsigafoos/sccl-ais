@@ -8,9 +8,34 @@
 # --fresh writes the image with an empty vault, so the first-boot wizard runs on the stick;
 # without it, the image's vault (your settings and access code) goes onto the stick.
 # --keep-vault rewrites only the RSH (boot) partition and keeps the stick's own vault: no wizard.
-#   The stick must already hold an AIS stick with the same RSH partition size.
+#   The stick must already hold an AIS stick with the same RSH partition size; if not, it refuses.
+# --check-keep-vault STICK.img IMAGE: the --keep-vault size check alone, between two image files
+#   (for tests). Reads only; writes nothing and touches no device.
 # The image file itself is never changed. Needs: lsblk, sudo, dd, sgdisk; --fresh also mkfs.ext4.
 set -euo pipefail
+
+# The RSH partition (1) of image file $1: "START SECTORS".
+rsh_of() {
+  local start
+  start=$(sgdisk -i 1 "$1" | awk '/^First sector/ {print $3}')
+  echo "$start $(( $(sgdisk -i 1 "$1" | awk '/^Last sector/ {print $3}') - start + 1 ))"
+}
+# Refuses --keep-vault unless the stick's RSH partition ($1 bytes) is the image's ($2 sectors).
+keep_check() {
+  (( $1 == $2 * 512 )) && return 0
+  echo "refusing --keep-vault: the stick's RSH partition is $(( $1 / 1048576 )) MiB, this image's is $(( $2 / 2048 )) MiB." >&2
+  echo "Write the whole image once without --keep-vault (or with --fresh). That ERASES the stick's vault:" >&2
+  echo "settings, access code and keys. After that, --keep-vault works for later updates." >&2
+  exit 1
+}
+if [[ ${1:-} == --check-keep-vault ]]; then
+  stick=${2:?--check-keep-vault STICK.img IMAGE} img=${3:?--check-keep-vault STICK.img IMAGE}
+  read -r _ stick_sectors < <(rsh_of "$stick")
+  read -r _ sectors < <(rsh_of "$img")
+  keep_check $(( stick_sectors * 512 )) "$sectors"
+  echo "keep-vault: RSH partitions match ($sectors sectors)"
+  exit 0
+fi
 fresh=0 keep=0
 if [[ ${1:-} == --fresh ]]; then fresh=1; shift; fi
 if [[ ${1:-} == --keep-vault ]]; then keep=1; shift; fi
@@ -40,9 +65,8 @@ fi
 if (( keep )); then
   part=$(lsblk -nlpo NAME,PARTLABEL "$dev" | awk '$2=="RSH" {print $1}')
   [[ -n $part ]] && lsblk -nlo PARTLABEL "$dev" | grep -qx AIS-VAULT || { echo "$dev has no RSH + AIS-VAULT; write it once without --keep-vault" >&2; exit 1; }
-  start=$(sgdisk -i 1 "$img" | awk '/^First sector/ {print $3}')
-  sectors=$(( $(sgdisk -i 1 "$img" | awk '/^Last sector/ {print $3}') - start + 1 ))
-  (( $(lsblk -bdno SIZE "$part") == sectors * 512 )) || { echo "RSH partition size differs from $img; write it once without --keep-vault" >&2; exit 1; }
+  read -r start sectors < <(rsh_of "$img")
+  keep_check "$(lsblk -bdno SIZE "$part")" "$sectors"
   echo
   echo "This rewrites only $part (RSH) on $dev. The stick's vault is kept."
   read -rp "Type the device name to confirm ($dev): " typed

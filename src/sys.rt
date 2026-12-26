@@ -134,7 +134,7 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_req_fd() -> i32;
     #[unconfined]
-    safe fn rsh_mount_ro(source: &[u8], target: &[u8], fstype: &[u8]) -> i32;
+    safe fn rsh_mount_ro(source: &[u8], target: &[u8], fstype: &[u8], shared: u32) -> i32;
     #[unconfined]
     safe fn rsh_loop_mount(file: &[u8], target: &[u8]) -> i32;
     #[unconfined]
@@ -648,9 +648,10 @@ pub fn loop_mount(file: &str, target: &str) -> i32 {
     rsh_loop_mount(file.as_bytes(), target.as_bytes())
 }
 
-/// Mounts `source` at `target` read-only (nosuid, nodev, noexec). 0 or -errno.
-pub fn mount_ro(source: &str, target: &str, fstype: &str) -> i32 {
-    rsh_mount_ro(source.as_bytes(), target.as_bytes(), fstype.as_bytes())
+/// Mounts `source` at `target` read-only (nosuid, nodev, noexec). With `shared`, only this mount is
+/// read-only: the filesystem stays writable for another mount of it. 0 or -errno.
+pub fn mount_ro(source: &str, target: &str, fstype: &str, shared: bool) -> i32 {
+    rsh_mount_ro(source.as_bytes(), target.as_bytes(), fstype.as_bytes(), if shared { 1 } else { 0 })
 }
 
 /// chown and chmod one path. 0 or -errno.
