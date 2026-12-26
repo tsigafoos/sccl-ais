@@ -1215,17 +1215,24 @@ fn cell_text(s: &str, n: usize) -> String {
 /// 0-based column in it.
 #[never_panics]
 pub fn input_line(prompt: &str, text: &str, w: u16) -> (String, u16) {
+    input_at(prompt, text, text.chars().count(), w)
+}
+
+/// As input_line, with the cursor before character `cur` of `text`: the view scrolls to keep it on screen.
+#[never_panics]
+pub fn input_at(prompt: &str, text: &str, cur: usize, w: u16) -> (String, u16) {
     let w = w as usize;
     let p = prompt.chars().count();
     let t = text.chars().count();
+    let cur = cur.min(t);
     // Room for the text and the cursor cell after it.
     let room = w.saturating_sub(p).saturating_sub(1);
-    let skip = t.saturating_sub(room);
+    let skip = cur.saturating_sub(room);
     let mut s = String::from(prompt);
     for c in text.chars().skip(skip) {
         s.push(c);
     }
-    let col = p.saturating_add(t.saturating_sub(skip)).min(w.saturating_sub(1));
+    let col = p.saturating_add(cur.saturating_sub(skip)).min(w.saturating_sub(1));
     (cell_text(&s, w), (col & 0xffff) as u16)
 }
 

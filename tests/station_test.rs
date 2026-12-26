@@ -545,3 +545,13 @@ fn command_mapping() {
     assert!(matches!(command(Key::Ctrl('n')), Cmd::Pass(Key::Ctrl('n'))));
     assert!(matches!(command(Key::Left), Cmd::Pass(Key::Left)));
 }
+
+#[test]
+fn input_at_keeps_the_cursor_in_view() {
+    assert_eq!(input_at("> ", "hello", 1, 20).1, 3);
+    assert_eq!(input_at("> ", "hello", 99, 20).1, 7);
+    // 2 prompt + 5 room + cursor cell: moving left inside a long line shows that part.
+    let (s, c) = input_at("> ", "abcdefghijkl", 3, 8);
+    assert_eq!((s.as_str(), c), ("> abcdef", 5));
+    assert_eq!(input_at("> ", "abcdefghijkl", 12, 8), input_line("> ", "abcdefghijkl", 8));
+}
