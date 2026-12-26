@@ -151,6 +151,12 @@ pub fn secret_path(path: &str) -> bool {
         || under(VAULT_DIR) || under(TMP_DIR) || r.starts_with(BOOT_MNT) || under(BROWSER_PROFILE)
 }
 
+/// The first word after the command (`ls`, `cp`..) that names a secret, if any: no `ais act`, typed by
+/// Control or asked for by the model, may name one.
+pub fn secret_word<'a>(words: &[&'a str]) -> Option<&'a str> {
+    words.iter().skip(1).find(|w| secret_path(w)).copied()
+}
+
 /// The browser's profile (cookies, local storage, history): a cookie database is a login (browser
 /// spec section 5). /vault/downloads stays the Agent's to read: downloads are ordinary data.
 const BROWSER_PROFILE: &str = "/vault/browser";

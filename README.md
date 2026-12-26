@@ -1018,12 +1018,14 @@ neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, 
   (`out/browser-m2.sqfs`, 361.5 MiB; 1.03 GB unpacked) and a lock (name, version, snapshot date, size, sha256)
   that goes into the initramfs. PID 1 refuses a squashfs whose sha256 differs.
 - **Profile:** `/vault/browser/profile` (inside the vault, so encrypted at rest when sealed), seen by Chromium as
-  `/home/web`; downloads go to `/vault/downloads`. The profile counts as a secret: `cat` refuses it and no Agent
-  action may name it. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed.
+  `/home/web`; downloads go to `/vault/downloads`. The profile counts as a secret: `cat` refuses it, and
+  `ais act` refuses any command that names it (typed by Control or asked for by the model), as for
+  `/vault/secrets`. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed.
 - **Limits:** it needs 2.5 GiB of memory and 256 MiB free in the vault, or it does not start and says why. Its
   cgroup has `memory.max` 2 GiB. The kernel needs `CONFIG_USER_NS=y` for Chromium's sandbox.
 - **Shutdown:** `poweroff` and `reboot` ask Chromium to close (`Browser.close` on its debugging pipe; there is
-  no TCP debugging port), wait up to 5 s, then stop it, and only then close the vault.
+  no TCP debugging port), wait up to 5 s, then stop it, and only then sync the disks and power off. The vault is not unmounted or
+  locked: its data is synced like the rest.
 - **Age:** 30 days after the snapshot date, `ais browser status` and Ctrl+B say `browser N days old: security
   updates pending`, and Chromium opens a warning page first.
 - **Updating:** `boot/build-browser.sh --relock-m2 YYYY-MM-DD` writes a new lock from that day's archive, then

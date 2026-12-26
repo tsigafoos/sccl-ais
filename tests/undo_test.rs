@@ -748,3 +748,15 @@ fn recovery_deletes_no_file_that_differs() {
     assert_eq!((read(&from).as_deref(), read(&format!("{from}.kept")).as_deref()), (Some("aaaa"), Some("aaab")));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn an_act_naming_a_secret_is_refused() {
+    assert_eq!(undo::secret_word(&["ls", "/vault/browser/profile"]), Some("/vault/browser/profile"));
+    assert_eq!(undo::secret_word(&["ls", "-1", "/vault/secrets"]), Some("/vault/secrets"));
+    assert_eq!(undo::secret_word(&["cp", "/vault/x/../browser/profile/Default/Cookies", "/tmp/c"]),
+               Some("/vault/x/../browser/profile/Default/Cookies"));
+    assert_eq!(undo::secret_word(&["ls", "/vault/downloads"]), None);
+    assert_eq!(undo::secret_word(&["ls"]), None);
+    // The command word itself is not checked: it is a program name, not a path.
+    assert_eq!(undo::secret_word(&["/vault/browser"]), None);
+}

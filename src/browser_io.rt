@@ -412,7 +412,7 @@ pub fn stop() -> Option<String> {
     let _ = wait_for(2000, || { sys::reap(); sys::jail_pid(SEAT) <= 0 && !running() });
     sys::cdp_close();
     let _ = sys::umount_detach(MNT);
-    Some(format!("browser: Chromium {how} ({} ms); the vault closes next", t0.elapsed().as_millis()))
+    Some(format!("browser: Chromium {how} ({} ms); PID 1 syncs and powers off next", t0.elapsed().as_millis()))
 }
 
 /// Whether the `browser` cgroup holds nothing but seatd.

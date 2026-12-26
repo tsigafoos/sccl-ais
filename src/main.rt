@@ -3179,6 +3179,11 @@ fn act(sh: &mut Shell, words: &[&str], say: &mut Say) -> Result<(), String> {
     if words.is_empty() {
         return Err("usage: ais act CMD ARGS..".to_string());
     }
+    // Secrets are refused here too, not only for the model: `ais act ls /vault/browser/profile` lists nothing.
+    if let Some(w) = undo::secret_word(words) {
+        ais::log("agent", words, "REFUSED-SECRET", "-");
+        return Err(format!("not carried out: {w} is a secret"));
+    }
     if interactive(words) {
         ais::log("agent", words, "REFUSED-INTERACTIVE", "-");
         return Err(no_edit(words).to_string());
@@ -3335,7 +3340,7 @@ fn run_pipe(sh: &mut Shell, stages: &[Vec<String>]) -> i32 {
 /// (and shown). Gives what the model is told, and whether it failed.
 fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     // Secrets are the Controller's alone: no Agent action may name one (copying, moving, reading).
-    if let Some(w) = words.iter().skip(1).find(|w| secret_path(w)) {
+    if let Some(w) = undo::secret_word(words) {
         say.line(&format!("Not carried out: {w} is a secret."));
         ais::log("agent", words, "REFUSED-SECRET", "-");
         return (format!("{w} is one of the Controller's secrets. Secrets are never yours to read, copy or move. Do not try another way; report back."), true);
