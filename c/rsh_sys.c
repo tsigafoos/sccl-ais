@@ -1394,11 +1394,13 @@ int32_t rsh_ui_spawn(uint32_t tty2) {
 }
 
 
-// Starts this program again as `aisui --login`, the process that draws the login page: stdin is its end
-// of a socket pair, stdout and stderr are /dev/null, and it has no terminal. out[0] gets PID 1's end
-// (close-on-exec). Gives the pid, or -errno; the caller collects it (rsh_waitpid).
+// Starts this program again as `aisui --login`, the process that draws the login page, or with out[0]
+// 1 on entry as `aisui --setup`, first-boot setup's: stdin is its end of a socket pair, stdout and
+// stderr are /dev/null, and it has no terminal. out[0] gets PID 1's end (close-on-exec). Gives the
+// pid, or -errno; the caller collects it (rsh_waitpid).
 int32_t rsh_login_spawn(int32_t *out, size_t out_len) {
     if (out_len < 1) return -22;
+    char *mode = out[0] == 1 ? "--setup" : "--login";
     int sv[2] = {-1, -1};
     long r = sc4(SYS_socketpair, 1 /* AF_UNIX */, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv);
     if (r < 0) return (int32_t)r;
@@ -1413,7 +1415,7 @@ int32_t rsh_login_spawn(int32_t *out, size_t out_len) {
         sc0(SYS_setsid);
         long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_WRONLY | O_CLOEXEC, 0);
         if (null < 0 || sc2(SYS_dup2, sv[1], 0) < 0 || sc2(SYS_dup2, null, 1) < 0 || sc2(SYS_dup2, null, 2) < 0) die(126);
-        char *argv[] = {"aisui", "--login", 0};
+        char *argv[] = {"aisui", mode, 0};
         sc3(SYS_execve, "/bin/aisui", argv, ENVP);
         sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
         die(126);

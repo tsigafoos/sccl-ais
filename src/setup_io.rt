@@ -1,0 +1,65 @@
+//! PID 1's side of first-boot setup in aisui (setup_ui.rt), as login_io.rt is the login page's: PID 1
+//! reads the keys and keeps every answer, the access code and the API key included; `aisui --setup`
+//! draws only the View it is sent (secrets as dots), answering each within 3 s or it is killed.
+
+use std::collections::BTreeMap;
+
+use crate::editor::{self, Key};
+use crate::login_io::Drawer;
+use crate::setup_ui::{encode, Setup};
+use crate::sys;
+use crate::wizard;
+
+/// How often the page is sent again while nothing is typed: whether the drawing process still answers.
+const IDLE_MS: u32 = 5_000;
+/// A lone ESC is Esc (Back) when nothing follows it within this long.
+const ESC_MS: u32 = 50;
+
+/// Setup in aisui. The answers, as `wizard::run` gives them; None when the page cannot come up (no
+/// framebuffer, not tty1) or goes away (the drawing process ended or stopped answering, or input
+/// ended): tty1 is text again and the caller asks with the text wizard. Nothing is saved here.
+pub fn run(skip: &'static [&'static str], key_file: bool, seed: u64, now: fn() -> u64) -> Option<BTreeMap<String, String>> {
+    let mut st = Setup::new(skip, key_file, seed);
+    let mut d = Drawer::open(true, &encode(&st.view()))?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let fd = d.fd()?;
+        match sys::wait2(0, &[fd], IDLE_MS) {
+            0 => {}
+            1 => {
+                // All the keys that wait, then one paint.
+                loop {
+                    match sys::read_fd(0, 64) {
+                        Ok(b) if !b.is_empty() => buf.extend_from_slice(&b),
+                        _ => { d.end(true); return None; }
+                    }
+                    if sys::wait2(0, &[], 0) != 1 { break; }
+                }
+                if buf == [0x1b] && sys::wait2(0, &[], ESC_MS) == 0 {
+                    buf.clear();
+                    st.key(Key::Esc);
+                }
+                while let Some((k, n)) = editor::decode(&buf) {
+                    buf.drain(..n.min(buf.len()));
+                    if st.key(k) {
+                        d.end(true);
+                        return Some(st.answers().into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+                    }
+                }
+                // An escape sequence never finished: dropped, as the editor bounds its buffer.
+                if buf.len() > 32 { buf.clear(); }
+            }
+            // Only the drawing process: it ended.
+            _ => { d.end(true); return None; }
+        }
+        // Screen 07's greeting, from the zone answered so far.
+        let mut z = BTreeMap::new();
+        for k in ["timezone", "utc_offset"] {
+            z.insert(k.to_string(), st.val(k).to_string());
+        }
+        st.greeting = wizard::part_of_day(wizard::local_hour_for(now(), &z));
+        if !d.send(&encode(&st.view())) {
+            return None;
+        }
+    }
+}

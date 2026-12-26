@@ -1,5 +1,6 @@
-//! PID 1's side of the login page (login.rt). PID 1 reads the keys and keeps the code; a short-lived
-//! process draws, and is told only what to show. It must answer every message within ANSWER_MS, else
+//! PID 1's side of the login page (login.rt), and the drawing process it and first-boot setup
+//! (setup_io.rt) share. PID 1 reads the keys and keeps the code; a short-lived process draws, and is
+//! told only what to show. It must answer every message within ANSWER_MS, else
 //! it is killed and tty1 goes back to text. All of this does nothing while no page is up.
 
 use std::fs;
@@ -15,45 +16,45 @@ const ANSWER_MS: u32 = 3_000;
 /// process still answers.
 const IDLE_MS: u32 = 5_000;
 
-pub struct Login {
-    /// (PID 1's end of the socket pair, the drawing process) while the page is up.
+/// The process that draws a page PID 1 puts up on tty1 (the login page, or first-boot setup), while it
+/// is up: PID 1's end of the socket pair, and its pid.
+pub struct Drawer {
     link: Option<(i32, i32)>,
-    page: Page,
 }
 
-impl Login {
-    pub fn new() -> Login {
-        Login { link: None, page: Page::new() }
-    }
-
-    pub fn shown(&self) -> bool {
-        self.link.is_some()
-    }
-
-    /// Puts the page up when PID 1's console is tty1, in front, and there is a framebuffer. Keys typed
-    /// ahead stay with the terminal, for whichever prompt comes.
-    pub fn open(&mut self) {
+impl Drawer {
+    /// Puts a page up, `first` its first message, when PID 1's console is tty1, in front, and there is
+    /// a framebuffer. None when it does not come up: tty1 is text again. Keys typed ahead stay with
+    /// the terminal, for whichever prompt comes.
+    pub fn open(setup: bool, first: &[u8]) -> Option<Drawer> {
         if !sys::stdin_vt() || sys::vt_active() != 1 || fs::metadata("/dev/fb0").is_err() || !sys::raw(true) {
-            return;
+            return None;
         }
         if sys::tty1_graphics(true) == 0 {
-            self.link = sys::login_spawn().ok();
-            if self.sync() {
+            let mut d = Drawer { link: sys::login_spawn(setup).ok() };
+            if d.send(first) {
                 // Keys typed ahead were echoed on the console under the page: take them off it.
                 print!("\x1b[2J\x1b[H");
                 let _ = io::stdout().flush();
-                return;
+                return Some(d);
             }
         }
-        // Never came up. `sync` already cleaned up if it had started.
+        // Never came up. `send` already cleaned up if it had started.
         sys::raw(false);
         sys::tty1_graphics(false);
+        None
     }
 
-    /// Sends the page and waits until it is drawn. False when no page is up (any more).
-    fn sync(&mut self) -> bool {
+    /// PID 1's end of the socket pair; readable only when the drawing process has ended.
+    pub fn fd(&self) -> Option<i32> {
+        self.link.map(|l| l.0)
+    }
+
+    /// Sends a message and waits until it is drawn. False when the page is not up (any more): then it
+    /// is taken down, and tty1 is text again.
+    pub fn send(&mut self, msg: &[u8]) -> bool {
         let Some((fd, _)) = self.link else { return false };
-        if sys::tcp_write(fd, &encode(&self.page)) == 0 && !sys::tcp_read(fd, ANSWER_MS).is_empty() {
+        if sys::tcp_write(fd, msg) == 0 && !sys::tcp_read(fd, ANSWER_MS).is_empty() {
             return true;
         }
         self.end(true);
@@ -74,6 +75,45 @@ impl Login {
         sys::raw(false);
         if text { sys::tty1_graphics(false); }
     }
+}
+
+pub struct Login {
+    /// The drawing process while the page is up.
+    d: Option<Drawer>,
+    page: Page,
+}
+
+impl Login {
+    pub fn new() -> Login {
+        Login { d: None, page: Page::new() }
+    }
+
+    pub fn shown(&self) -> bool {
+        self.d.is_some()
+    }
+
+    /// Puts the page up when PID 1's console is tty1, in front, and there is a framebuffer.
+    pub fn open(&mut self) {
+        self.d = Drawer::open(false, &encode(&self.page));
+    }
+
+    /// Sends the page and waits until it is drawn. False when no page is up (any more).
+    fn sync(&mut self) -> bool {
+        let Some(d) = self.d.as_mut() else { return false };
+        if d.send(&encode(&self.page)) {
+            return true;
+        }
+        self.d = None;
+        false
+    }
+
+    /// Takes the drawing process away. With `text`, tty1 is a text console again; else the last
+    /// picture stays (aisui comes next).
+    pub fn end(&mut self, text: bool) {
+        if let Some(mut d) = self.d.take() {
+            d.end(text);
+        }
+    }
 
     pub fn say(&mut self, phase: Phase) {
         self.page.phase = phase;
@@ -93,7 +133,7 @@ impl Login {
         loop {
             self.page.dots = field.count().min(0xffff) as u16;
             let up = self.sync();
-            let Some((fd, _)) = self.link.filter(|_| up) else { break };
+            let Some(fd) = self.d.as_ref().and_then(|d| d.fd()).filter(|_| up) else { break };
             match sys::wait2(0, &[fd], IDLE_MS) {
                 0 => continue,
                 1 => {}
