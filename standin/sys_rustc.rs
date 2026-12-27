@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn rsh_wait_any(f: *const i32, n: usize, ms: u32) -> i32;
     fn rsh_peer_cred(fd: i32, c: *mut u32, cl: usize) -> i32;
     fn rsh_spawn_fd(w: *const u8, wl: usize, l: *const u8, ll: usize, fd: i32) -> i32;
+    fn rsh_cloexec(fd: i32) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -106,7 +107,8 @@ pub fn paste_end() {}
 pub fn listen_fd() -> Option<i32> {
     let pid = std::env::var("LISTEN_PID").ok()?.parse::<u32>().ok()?;
     let n = std::env::var("LISTEN_FDS").ok()?.parse::<u32>().ok()?;
-    if pid == std::process::id() && n >= 1 { Some(3) } else { None }
+    if pid != std::process::id() || n < 1 || unsafe { rsh_cloexec(3) } < 0 { return None; }
+    Some(3)
 }
 pub fn unix_listen(p: &str, mode: u32) -> i32 { unsafe { rsh_unix_listen(p.as_ptr(), p.len(), mode) } }
 pub fn unix_accept(fd: i32, ms: u32) -> Option<(i32, u32, i32)> { let mut c = [0u32; 2]; let a = unsafe { rsh_unix_accept(fd, ms, c.as_mut_ptr(), 2) }; if a < 0 { None } else { Some((a, c[0], c[1] as i32)) } }

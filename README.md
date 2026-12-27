@@ -35,7 +35,7 @@ on a real machine. Everything else on this page describes the USB image.
 
 What is not Rattle: two small C files, compiled into every rsh: `c/rsh_sys.c` for the system calls Rattle leaves
 out on purpose (fork, execve, mount, sockets), and `c/ais_wl.c`, aisui's Wayland client on the installed base (it
-parses what the compositor sends: configure, keys, pointer); the verdict lists their 94 imports as axioms; the Linux kernel; and the outside tools the image
+parses what the compositor sends: configure, keys, pointer); the verdict lists their 95 imports as axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). The browser (Chromium, cage, seatd, mesa and their Arch
 libraries, in a squashfs on the boot partition) is not Rattle and is not proven. A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
@@ -161,7 +161,7 @@ All of this passes its tests in QEMU. It has not been installed on a real machin
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 31 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the renderer line, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
 | Other `src/*.rt` (35 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 94 C imports | **Axioms.** The verdict prints them as assumptions. |
+| `src/sys.rt`: 95 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | `c/ais_wl.c`: aisui's Wayland client (raw wire protocol, no libwayland): it parses the compositor's messages (configure, keys, pointer, globals), so a compositor bug or a hostile compositor reaches C here; event sizes and strings are bounds-checked | **Trusted, not proved.** Compiled into every rsh; used only under a Wayland compositor (the installed base's niri). Host tests: `tests/wl/run.sh` (a fake compositor). |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
@@ -181,7 +181,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 94 C imports, as axioms
+src/sys.rt              the 95 C imports, as axioms
 src/login.rt            the login page: the code field, the messages, the picture (proven)
 src/login_io.rt         PID 1's side of the login page; the drawing process it shares with setup
 src/setup.rt            first-boot setup's screens, fields and checks, shared by both wizards (proven)

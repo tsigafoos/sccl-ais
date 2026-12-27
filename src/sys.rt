@@ -197,6 +197,8 @@ unsafe extern "C" {
     safe fn rsh_peer_cred(fd: i32, cred: &mut [u32]) -> i32;
     #[unconfined]
     safe fn rsh_spawn_fd(words: &[u8], log: &[u8], fd: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_cloexec(fd: i32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -569,6 +571,8 @@ pub fn set_env(vars: &[(String, String)]) -> i32 {
     let mut block: Vec<u8> = Vec::new();
     for (k, v) in vars {
         if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') || k == "AIS_PTY" { continue; }
+        // systemd's socket-activation variables are this process's, never its programs'.
+        if k == "LISTEN_PID" || k == "LISTEN_FDS" || k == "LISTEN_FDNAMES" { continue; }
         block.extend_from_slice(k.as_bytes());
         block.push(b'=');
         block.extend_from_slice(v.as_bytes());
@@ -797,14 +801,19 @@ pub fn jail_ended(slot: u32) -> Option<i32> {
 }
 
 /// The socket systemd passed this process (socket activation): fd 3 if `LISTEN_PID` is our pid
-/// and `LISTEN_FDS` is at least 1.
+/// and `LISTEN_FDS` is at least 1. Made close-on-exec, so no program we start inherits it
+/// (`set_env` also leaves the LISTEN_ variables out of their environment).
 pub fn listen_fd() -> Option<i32> {
     let pid = std::env::var("LISTEN_PID").ok()?.parse::<u32>().ok()?;
     let n = std::env::var("LISTEN_FDS").ok()?.parse::<u32>().ok()?;
-    if pid == std::process::id() && n >= 1 { Some(3) } else { None }
+    if pid != std::process::id() || n < 1 || rsh_cloexec(3) < 0 {
+        return None;
+    }
+    Some(3)
 }
 
 /// A listening Unix SEQPACKET socket at `path` with mode `mode` (a stale one is replaced). The fd, or -errno.
+/// Only in a folder no other user can write: whatever is at `path` is replaced, and chmod follows links.
 pub fn unix_listen(path: &str, mode: u32) -> i32 {
     rsh_unix_listen(path.as_bytes(), mode)
 }
@@ -829,7 +838,8 @@ pub fn msg_send(fd: i32, msg: &[u8]) -> i32 {
     rsh_msg_send(fd, msg)
 }
 
-/// One record of at most `max` bytes within `ms`. Ok(empty): the peer closed.
+/// One record of at most `max` bytes within `ms`. Ok(empty): the peer closed (or sent an empty
+/// record; wire messages always have a tag byte, so callers read it as closed).
 /// Err(-110): timeout; Err(-90): longer than `max` (dropped); else Err(-errno).
 pub fn msg_recv(fd: i32, max: usize, ms: u32) -> Result<Vec<u8>, i32> {
     let mut buf = vec![0u8; max];

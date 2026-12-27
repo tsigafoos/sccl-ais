@@ -45,6 +45,7 @@
 #define SYS_finit_module 313
 #define SYS_statfs 137
 #define SYS_clock_settime 227
+#define SYS_close_range 436
 
 static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     long ret;
@@ -147,6 +148,14 @@ static void reset_signals(void) {
     }
     unsigned long none = 0;
     sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &none, 0, 8);
+}
+
+// In the child: closes every fd from `first` up, so a program gets only what it was given
+// (systemd's fd 3 is not close-on-exec). close_range is Linux 5.9; before that, a loop.
+static void close_from(long first) {
+    if (sc3(SYS_close_range, first, ~0u, 0) == 0) return;
+    // shortcut: the fallback stops at fd 4095, enough for rsh; raise it if RLIMIT_NOFILE grows.
+    for (long fd = first; fd < 4096; fd++) sc1(SYS_close, fd);
 }
 
 // In the child: try argv[0] as given, or along SEARCH. Never returns.
@@ -264,6 +273,7 @@ int32_t rsh_run(const uint8_t *words, size_t words_len, const uint8_t *input, si
                 if (append & 2) sc2(SYS_dup2, fd, 2);  // bit 2: stderr goes there too
             }
             // dup2 clears O_CLOEXEC on 0 and 1; every other pipe end closes at exec.
+            close_from(3);
             exec_stage(argv[s]);
         }
         if (prev_read >= 0) sc1(SYS_close, prev_read);
@@ -573,8 +583,8 @@ static long mono_ms(void) {
 
 // poll(2) for up to `ms`, going on after a signal (EINTR) with the time that is left.
 static long poll_ms(void *p, long n, uint32_t ms) {
-    long end = mono_ms() + (long)ms;
-    long left = (long)ms;
+    long left = ms > 0x7fffffffu ? 0x7fffffffL : (long)ms;  // poll takes an int; negative waits forever
+    long end = mono_ms() + left;
     for (;;) {
         long r = sc3(SYS_poll, p, n, left);
         if (r != -EINTR) return r;
@@ -837,6 +847,7 @@ static int32_t spawn_with(const uint8_t *words, size_t words_len, const uint8_t 
         sc2(SYS_dup2, fd, 1);
         sc2(SYS_dup2, fd, 2);
     }
+    close_from(keep >= 0 ? 4 : 3);
     exec_stage(argv);
 }
 
@@ -2322,10 +2333,12 @@ static int poll1(int fd, uint32_t ms) {
     long r = poll_ms(&p, 1, ms);
     return r < 0 ? (int)r : r == 0 ? -110 : 0;
 }
+// Only in a folder no other user can write: it replaces whatever is at `path`, and chmod follows links.
+// Non-blocking, so accept after poll can't hang on a connection that went away.
 int32_t rsh_unix_listen(const uint8_t *path, size_t len, uint32_t mode) {
     struct sun_ a; int r = sun_fill(&a, path, len);
     if (r < 0) return r;
-    long s = sc3(SYS_socket, AF_UNIX_, SOCK_SEQPACKET_ | SOCK_CLOEXEC, 0);
+    long s = sc3(SYS_socket, AF_UNIX_, SOCK_SEQPACKET_ | SOCK_CLOEXEC | 04000 /* SOCK_NONBLOCK */, 0);
     if (s < 0) return (int32_t)s;
     sc1(SYS_unlink, a.path);  // a stale socket from a crash
     long old = sc1(SYS_umask, 0777);  // born with no access: no one connects before the chmod
@@ -2382,4 +2395,10 @@ int32_t rsh_wait_any(const int32_t *fds, size_t n, uint32_t ms) {
     if (r == 0) return -110;
     for (size_t i = 0; i < n; i++) if (p[i].rev) return (int32_t)i;
     return -110;
+}
+
+// Marks `fd` close-on-exec (systemd's passed fd 3 is not). 0, or -errno.
+int32_t rsh_cloexec(int32_t fd) {
+    long r = sc3(SYS_fcntl, fd, 2 /* F_SETFD */, 1 /* FD_CLOEXEC */);
+    return r < 0 ? (int32_t)r : 0;
 }
