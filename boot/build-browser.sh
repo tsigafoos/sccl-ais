@@ -10,7 +10,8 @@
 #       OUT_DIR/browser-m2.lock. The second is the AIS lock (name, version, snapshot, size, sha256 of
 #       the squashfs): give it to build-initramfs.sh --browser-lock and make-usb-image.sh --browser
 #       takes only the file it names.
-#       Needs: curl, tar with zstd, mksquashfs (squashfs-tools), sha256sum. Any Linux host.
+#       Needs: curl, tar with zstd, mksquashfs (squashfs-tools), sha256sum, glib-compile-schemas,
+#       update-mime-database and gtk-update-icon-cache. Any Linux host.
 #
 #   boot/build-browser.sh --m1 [OUT_DIR]
 #       Milestone 1's bundle (seatd, cage, a test client; no Chromium), from packages-m1.lock.
@@ -35,8 +36,8 @@ esac
 lock=$here/boot/browser/packages-$m.lock
 # M1: the seat daemon, the kiosk compositor, a Wayland terminal as the test client, a font.
 # M2: Chromium (it brings mesa, gtk3's libraries, nss, alsa-lib, fontconfig), cage, seatd, fonts
-# (Noto basic and DejaVu; no CJK). Audio and VA-API drivers come in milestone 3.
-if [[ $m == m1 ]]; then want=(seatd cage foot ttf-dejavu); else want=(chromium cage seatd ttf-dejavu noto-fonts); fi
+# (Noto basic and DejaVu; no CJK), wlr-randr (sets cage's output scale, fix3). Audio and VA-API drivers come in milestone 3.
+if [[ $m == m1 ]]; then want=(seatd cage foot ttf-dejavu); else want=(chromium cage seatd ttf-dejavu noto-fonts wlr-randr); fi
 
 if [[ $mode == --relock-* ]]; then
   t=$(mktemp -d)
@@ -130,12 +131,22 @@ else
   [[ -x $root/usr/lib/chromium/chromium ]] || { echo "the unpacked tree has no /usr/lib/chromium/chromium" >&2; exit 1; }
   # Decision D8: en-US only.
   find "$root/usr/lib/chromium/locales" -type f ! -name 'en-US.pak' -delete
-  # Nothing in the jail runs them: every program but cage, seatd and a shell (Chromium runs from
+  # Nothing in the jail runs them: every program but cage, seatd, a shell, bwrap and wlr-randr (Chromium runs from
   # /usr/lib/chromium), WebDriver, introspection data, systemd's and udev's own files (no init, no
-  # udevd here), Python, and dbus's setuid helper (the squashfs is nosuid anyway).
-  find "$root/usr/bin" -mindepth 1 ! -name cage ! -name seatd ! -name bash ! -name sh -delete
+  # udevd here), Python, and dbus's setuid helper (the squashfs is nosuid anyway). bwrap stays: GTK's
+  # icons (the file chooser's) load through glycin, which decodes images in a bwrap sandbox and
+  # aborts GTK when bwrap is missing (fix3).
+  find "$root/usr/bin" -mindepth 1 ! -name cage ! -name seatd ! -name bash ! -name sh ! -name bwrap ! -name wlr-randr -delete
   rm -rf "$root"/usr/share/gir-1.0 "$root"/usr/lib/girepository-1.0 "$root"/usr/lib/systemd "$root"/usr/lib/udev \
     "$root"/usr/lib/python3* "$root"/usr/lib/dbus-daemon-launch-helper
+  # What pacman's hooks would have made, and GTK's file chooser (an upload's "Choose file") needs:
+  # without compiled GSettings schemas GLib aborts and takes Chromium with it (fix3). The MIME and
+  # icon caches let the dialog name and draw files. Made with this host's glib, shared-mime-info and
+  # gtk tools (stable file formats).
+  glib-compile-schemas "$root/usr/share/glib-2.0/schemas"
+  update-mime-database "$root/usr/share/mime" >/dev/null
+  for t in "$root"/usr/share/icons/*/index.theme; do gtk-update-icon-cache -q -f -t "$(dirname "$t")"; done
+  [[ -s $root/usr/share/glib-2.0/schemas/gschemas.compiled ]] || { echo "glib-compile-schemas made nothing" >&2; exit 1; }
   # The jail binds the host's /etc/resolv.conf (net.rt rewrites it in place) over this empty file.
   rm -f "$root/etc/resolv.conf"; : > "$root/etc/resolv.conf"
   # Chromium's managed policy (spec section 3; decisions D5 and D6). file:// is blocked: the jail has
@@ -153,7 +164,10 @@ else
   "VideoCaptureAllowed": false,
   "DownloadDirectory": "/home/web/Downloads",
   "PromptForDownloadLocation": false,
-  "URLBlocklist": ["file://*"]
+  "URLBlocklist": ["file://*"],
+  "ProfilePickerOnStartupAvailability": 1,
+  "BrowserAddPersonEnabled": false,
+  "BrowserGuestModeEnabled": false
 }
 JSON
   version=$(sed -n 's/^chromium \([^ ]*\) .*/\1/p' "$lock")

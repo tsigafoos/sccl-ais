@@ -223,7 +223,11 @@ fn captured_output_is_cut_at_1_mib() {
 // ---- aisui's Terminal windows ------------------------------------------------------------------
 
 fn tk(b: &[u8], alt: bool, app: bool) -> (String, usize) {
-    match term_key(b, alt, app) {
+    tkp(b, alt, app, false)
+}
+
+fn tkp(b: &[u8], alt: bool, app: bool, prompt: bool) -> (String, usize) {
+    match term_key(b, alt, app, prompt) {
         None => ("incomplete".to_string(), 0),
         Some((TermKey::Send(v), n)) => (format!("send {:?}", String::from_utf8_lossy(&v)), n),
         Some((TermKey::Back(up), n)) => (format!("back {up}"), n),
@@ -274,8 +278,15 @@ fn terminal_keys() {
     assert_eq!(tk(b"\x1b[[E", false, false), s("\x1b[15~", 4));
     assert_eq!(tk(b"\x1b[24~", false, false), s("\x1b[24~", 5));
     assert_eq!(tk(b"\x1b[3~", false, false), s("\x1b[3~", 4));
+    // Plain PgUp/PgDn: the scrollback at the shell's prompt only; any program (more, a readline
+    // program, a full-screen one) gets them.
+    assert_eq!(tkp(b"\x1b[5~", false, false, true), ("back true".to_string(), 4));
+    assert_eq!(tkp(b"\x1b[6~", false, false, true), ("back false".to_string(), 4));
     assert_eq!(tk(b"\x1b[5~", false, false), s("\x1b[5~", 4));
-    // Shift+PgUp/PgDn: the scrollback.
+    assert_eq!(tk(b"\x1b[6~", false, false), s("\x1b[6~", 4));
+    assert_eq!(tkp(b"\x1b[5~", true, false, true), s("\x1b[5~", 4));
+    assert_eq!(tk(b"\x1b[6~", true, true), s("\x1b[6~", 4));
+    // Shift+PgUp/PgDn: the scrollback, always.
     assert_eq!(tk(b"\x1b[5;2~", false, false), ("back true".to_string(), 6));
     assert_eq!(tk(b"\x1b[6;2~", true, false), ("back false".to_string(), 6));
     // Alt is an ESC prefix; a lone ESC and cut sequences wait.

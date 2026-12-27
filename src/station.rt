@@ -651,7 +651,7 @@ pub enum TermKey {
     Send(Vec<u8>),
     /// A station key (as `command` reads it), or Paste.
     Station(Key),
-    /// Shift+PgUp (true) or Shift+PgDn: the window's scrollback.
+    /// Shift+PgUp (true) or Shift+PgDn, and plain PgUp/PgDn outside full-screen programs: the scrollback.
     Back(bool),
 }
 
@@ -693,13 +693,15 @@ const MAX_KEY_SEQ: usize = 32;
 /// Terminal window, and how many bytes it used; None: incomplete (a lone ESC too: the caller sends it
 /// after a short wait). Ctrl+Shift+O, W, P, X, Q and Ctrl+Shift+arrows are always the station's;
 /// plain Ctrl+O, W, P, X, Q and Ctrl+arrows are too, unless `alt` (a full-screen program runs, and
-/// they are its own). Alt+arrows and Alt+Shift+arrows are always the station's. `app`: the program asked for ESC O arrows (?1). Other keys are xterm's:
-/// Alt is an ESC prefix, Ctrl+letters are control bytes.
+/// they are its own). Alt+arrows and Alt+Shift+arrows are always the station's. Plain PgUp/PgDn scroll
+/// the window back only at the shell's prompt (`prompt`, rsh's OSC 133 marks, and not `alt`), else they
+/// are the program's; Shift+PgUp/PgDn always scroll. `app`: the program asked for ESC O arrows (?1).
+/// Other keys are xterm's: Alt is an ESC prefix, Ctrl+letters are control bytes.
 #[never_panics]
-pub fn term_key(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
+pub fn term_key(bytes: &[u8], alt: bool, app: bool, prompt: bool) -> Option<(TermKey, usize)> {
     let b = *bytes.first()?;
     if b == 0x1b {
-        return term_escape(bytes, alt, app);
+        return term_escape(bytes, alt, app, prompt && !alt);
     }
     if !alt {
         if let Some(k) = station_byte(b) {
@@ -748,7 +750,7 @@ fn send(v: &[u8], n: usize) -> Option<(TermKey, usize)> {
 }
 
 #[never_panics]
-fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
+fn term_escape(bytes: &[u8], alt: bool, app: bool, prompt: bool) -> Option<(TermKey, usize)> {
     let k = *bytes.get(1)?;
     if k != b'[' && k != b'O' {
         // Alt+key: ESC and the key in one write, so the program never takes the ESC for the Esc key.
@@ -809,6 +811,9 @@ fn term_escape(bytes: &[u8], alt: bool, app: bool) -> Option<(TermKey, usize)> {
                 (b'A'..=b'D', [1, 4]) => Some((TermKey::Station(Key::AltShift(arrow(c))), i)),
                 (b'~', [5, 2]) => Some((TermKey::Back(true), i)),
                 (b'~', [6, 2]) => Some((TermKey::Back(false), i)),
+                // Plain PgUp/PgDn scroll back too, but only at the shell's prompt: a program gets them.
+                (b'~', [5]) if prompt => Some((TermKey::Back(true), i)),
+                (b'~', [6]) if prompt => Some((TermKey::Back(false), i)),
                 (b'~', [27, 6, 118]) => Some((TermKey::Station(Key::Paste), i)),
                 (b'~', [27, 6, 113]) => Some((TermKey::Station(Key::Quit), i)),
                 (b'~', [27, 6, 111]) => Some((TermKey::Station(Key::Ctrl('o')), i)),

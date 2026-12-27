@@ -1828,6 +1828,8 @@ int32_t rsh_wait3(int32_t fd_a, const int32_t *mice, size_t n, const int32_t *pt
 #define SYS_mknodat 259
 #define SYS_fchownat 260
 #define SYS_fchmodat 268
+#define SYS_fchmodat2 452
+#define AT_SYMLINK_NOFOLLOW 0x100
 #define SYS_close_range 436
 #define SYS_clone 56
 #define SYS_pivot_root 155
@@ -1889,8 +1891,10 @@ int32_t rsh_loop_mount(const uint8_t *file, size_t file_len, const uint8_t *targ
 int32_t rsh_chown(const uint8_t *path, size_t path_len, uint32_t uid, uint32_t gid, uint32_t mode) {
     char p[PATH_MAX_LEN];
     if (!to_path(p, path, path_len)) return -22;
-    long r = sc5(SYS_fchownat, AT_FDCWD, p, uid, gid, 0);
-    if (r == 0) r = sc4(SYS_fchmodat, AT_FDCWD, p, mode, 0);
+    // Never through a symbolic link (fix3 review M1): the web user owns the profile, and could leave a
+    // link where a folder was for PID 1 to hand the target over. On a link: lchown, then EOPNOTSUPP.
+    long r = sc5(SYS_fchownat, AT_FDCWD, p, uid, gid, AT_SYMLINK_NOFOLLOW);
+    if (r == 0) r = sc4(SYS_fchmodat2, AT_FDCWD, p, mode, AT_SYMLINK_NOFOLLOW);
     return (int32_t)r;
 }
 
@@ -2009,6 +2013,7 @@ static int split_words(const uint8_t *w, size_t len, char **list, int max) {
 // The browser's own vault folders, bound into the web jail (spec section 5).
 #define WEB_PROFILE "/vault/browser/profile"
 #define WEB_DOWNLOADS "/vault/downloads"
+#define WEB_UPLOADS "/vault/uploads"
 
 // Binds `src` over `rel` in the jail, then remounts the bind with `fl` (nosuid, nodev, ...).
 static void jail_bind(const char *root, const char *src, const char *rel, unsigned long fl) {
@@ -2017,6 +2022,40 @@ static void jail_bind(const char *root, const char *src, const char *rel, unsign
     long r = sc5(SYS_mount, src, p, 0, MS_BIND, 0);
     if (r >= 0) r = sc5(SYS_mount, 0, p, 0, MS_REMOUNT | MS_BIND | fl, 0);
     if (r < 0) jail_fail(rel, r);
+}
+
+#define SYS_rt_sigtimedwait 128
+
+// The jail's PID 1 stays a tiny init (fix3): cage reaps only its own child, so whatever else ends
+// in the namespace (Chromium's double-forked helpers) would stay a zombie under it. This forks; the
+// child returns (and execs the program), and the parent never does: it reaps every process that
+// ends in the namespace, passes SIGTERM, SIGINT and SIGHUP from PID 1 on to the program (a
+// namespace's init gets signals from outside only while it waits for them, as here) and ends with
+// the program's status (128 + signal for a signal), which ends the namespace too.
+void rsh_jail_init(void) {
+    unsigned long set = (1UL << (1 - 1)) | (1UL << (2 - 1)) | (1UL << (15 - 1)) | (1UL << (17 - 1));
+    sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &set, 0, 8);
+    long child = sc5(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+    if (child < 0) jail_fail("jail init", child);
+    if (child == 0) {
+        unsigned long none = 0;
+        sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &none, 0, 8);
+        return;
+    }
+    sc3(SYS_close_range, 3, ~0u, 0);  // the CDP pipe is the program's alone
+    for (;;) {
+        uint8_t info[128];
+        long sig = sc4(SYS_rt_sigtimedwait, &set, info, 0, 8);
+        if (sig == 17) {
+            int status = 0;
+            long p;
+            while ((p = sc4(SYS_wait4, -1, &status, 1 /* WNOHANG */, 0)) > 0) {
+                if (p == child) die((status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f));
+            }
+        } else if (sig > 0) {
+            sc2(SYS_kill, child, sig);
+        }
+    }
 }
 
 // Starts `argv` (absolute path in the squashfs) in a jail (spec section 3): new mount, PID, IPC and UTS
@@ -2029,7 +2068,8 @@ static void jail_bind(const char *root, const char *src, const char *rel, unsign
 // `uid` with the one supplementary group 1101 (render). For uid 0 (seatd) it keeps root but drops every
 // capability from the bounding set except CAP_SYS_TTY_CONFIG (VT ioctls on tty3) and CAP_CHOWN (seatd
 // gives its socket to group web). Both get no_new_privs. For uid != 0 (cage and Chromium, milestone 2)
-// the jail also has /home/web = /vault/browser/profile and /home/web/Downloads = /vault/downloads
+// the jail also has /home/web = /vault/browser/profile, /home/web/Downloads = /vault/downloads and
+// /home/web/Uploads = /vault/uploads (read-only)
 // (read-write, nosuid, nodev), /etc/resolv.conf = the host's (read-only), and a fresh CDP pipe on fds 3
 // (Chromium reads) and 4 (Chromium writes), whose other ends PID 1 keeps (rsh_cdp_send). seatd's
 // /dev/input is read-only (it opens nodes, it must not chown them). Every other descriptor is closed;
@@ -2086,7 +2126,8 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     const char *R = "/run/ais/browser";
     long r = sc5(SYS_mount, 0, "/", 0, MS_REC | MS_PRIVATE, 0);
     if (r < 0) jail_fail("private mounts", r);
-    jail_mount(R, "tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777");
+    // 256m: Chromium's HTTP cache (160 MB) lives here (fix3).
+    jail_mount(R, "tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777");
     jail_mount(R, "tmpfs", "/dev", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=64k,mode=0755");
     jail_node(R, "/dev/null", 0666, 1, 3);
     jail_node(R, "/dev/zero", 0666, 1, 5);
@@ -2113,6 +2154,8 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     } else {
         jail_bind(R, WEB_PROFILE, "/home/web", MS_NOSUID | MS_NODEV);
         jail_bind(R, WEB_DOWNLOADS, "/home/web/Downloads", MS_NOSUID | MS_NODEV);
+        // Files to attach in a web page (fix3): Chromium may read them, never change them.
+        jail_bind(R, WEB_UPLOADS, "/home/web/Uploads", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
         jail_bind(R, "/etc/resolv.conf", "/etc/resolv.conf", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
     }
     // seatd is root: subset=pid hides /proc/sys, /proc/sysrq-trigger and the like, which root may
@@ -2165,6 +2208,7 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     } else {
         sc3(SYS_close_range, 3, ~0u, 0);
     }
+    rsh_jail_init();
     r = sc3(SYS_execve, argv[0], argv, envp);
     jail_fail(argv[0], r);
 }

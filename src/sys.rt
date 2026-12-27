@@ -680,7 +680,7 @@ pub fn mount_ro(source: &str, target: &str, fstype: &str, shared: bool) -> i32 {
     rsh_mount_ro(source.as_bytes(), target.as_bytes(), fstype.as_bytes(), if shared { 1 } else { 0 })
 }
 
-/// chown and chmod one path. 0 or -errno.
+/// chown and chmod one path, never through a symbolic link (a link gives an error). 0 or -errno.
 pub fn chown(path: &str, uid: u32, gid: u32, mode: u32) -> i32 {
     rsh_chown(path.as_bytes(), uid, gid, mode)
 }

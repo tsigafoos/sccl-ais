@@ -48,7 +48,9 @@ fi
 # The last console= is /dev/console, where rsh talks: the screen. ttyS0 also gets
 # kernel messages, which helps in QEMU and on machines with a serial port.
 # fbcon=font:TER16x32: the big Terminus font, built into Ubuntu kernels (CONFIG_FONT_TER16x32).
-cmdline=${CMDLINE:-"console=ttyS0,115200 console=tty0 fbcon=font:TER16x32 rdinit=/init panic=-1 quiet"}
+# iwlmvm.power_scheme=1: the Wi-Fi card stays awake (no power-save naps between packets), which costs
+# battery but not page-load latency (fix3).
+cmdline=${CMDLINE:-"console=ttyS0,115200 console=tty0 fbcon=font:TER16x32 rdinit=/init panic=-1 quiet iwlmvm.power_scheme=1"}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

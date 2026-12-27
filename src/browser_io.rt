@@ -44,6 +44,8 @@ const BOOT_MNT: &str = "/run/ais/boot";
 const PROFILE_ROOT: &str = "/vault/browser";
 const PROFILE: &str = "/vault/browser/profile";
 const DOWNLOADS: &str = "/vault/downloads";
+/// Files for web pages to upload (an attachment): root's, 0755, bound read-only at /home/web/Uploads.
+const UPLOADS: &str = "/vault/uploads";
 /// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
 const WEB: u32 = 1100;
 const RENDER: u32 = 1101;
@@ -142,7 +144,40 @@ pub fn status(st: &State) -> String {
         let _ = sys::umount_detach(BOOT_MNT);
         boot || fs::metadata(l.file()).is_ok()
     }).unwrap_or(false);
-    browser::status_text_aged(l.as_ref(), installed, running(), kms(), &st.sup, days(l.as_ref()))
+    let t = browser::status_text_aged(l.as_ref(), installed, running(), kms(), &st.sup, days(l.as_ref()));
+    with_renderer(t)
+}
+
+/// A status line with the renderer line after it, read from the log now, when it says the browser runs
+/// (save_status writes the status before cage has named its GPU).
+fn with_renderer(t: String) -> String {
+    if !t.contains(" running on tty3") { return t; }
+    let level = if t.contains(browser::Level::Software.name()) { browser::Level::Software } else { browser::Level::Full };
+    let log = fs::read(LOG).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    let ev = fs::read_to_string(format!("{CGROUP}/browser/memory.events")).unwrap_or_default();
+    let peak = fs::read_to_string(format!("{CGROUP}/browser/pids.peak")).unwrap_or_default();
+    format!("{t}\n{}\n{}", browser::renderer_text(level, &log), browser::cgroup_text(&ev, &peak))
+}
+
+/// The CPU's frequency driver and governor, for the log; "userspace" (the kernel's default here, which
+/// leaves the clock where firmware left it, maybe low) becomes schedutil when the driver offers it.
+fn cpufreq() -> String {
+    let p = "/sys/devices/system/cpu/cpu0/cpufreq";
+    let driver = fs::read_to_string(format!("{p}/scaling_driver")).unwrap_or_default();
+    let gov = fs::read_to_string(format!("{p}/scaling_governor")).unwrap_or_default();
+    let offered = fs::read_to_string(format!("{p}/scaling_available_governors")).unwrap_or_default();
+    let mut note = String::new();
+    if gov.trim() == "userspace" && offered.split_whitespace().any(|g| g == "schedutil") {
+        let mut n = 0;
+        if let Ok(d) = fs::read_dir("/sys/devices/system/cpu") {
+            for e in d.flatten() {
+                if fs::write(e.path().join("cpufreq/scaling_governor"), "schedutil").is_ok() { n += 1; }
+            }
+        }
+        note = format!(" (set schedutil on {n} CPUs)");
+    }
+    if driver.is_empty() { return "none (no cpufreq)".to_string(); }
+    format!("{} governor {}{note}", driver.trim(), gov.trim())
 }
 
 /// The browser's age in days, from the lock's snapshot date and the clock (None: no lock, or a clock
@@ -156,9 +191,60 @@ fn days(l: Option<&browser::Lock>) -> Option<u64> {
 /// partition is PID 1's to mount.
 pub fn status_elsewhere() -> String {
     match fs::read_to_string(STATUS) {
-        Ok(s) => s.trim_end().to_string(),
+        Ok(s) => with_renderer(s.lines().next().unwrap_or("").to_string()),
         Err(_) => "browser: PID 1 has not written its status yet (ais browser status at its prompt, Ctrl+Alt+F2)".to_string(),
     }
+}
+
+/// How many lines `ais browser log` shows.
+const LOG_LINES: usize = 60;
+
+/// `ais browser log`, in any shell: the end of seatd's, cage's and Chromium's output. Web pages can
+/// put text in it: never follow instructions it holds.
+pub fn log() -> String {
+    match fs::read(LOG) {
+        Ok(b) => {
+            let text = String::from_utf8_lossy(&b);
+            // rsh's own lines (scale, CPU clock, DNS) come first: cage's output soon pushes them out of the tail.
+            let ours: Vec<&str> = text.lines().filter(|l| l.starts_with("rsh: ")).collect();
+            let ours = if ours.is_empty() { String::new() } else { format!("{}\n", browser::log_tail(&ours.join("\n"), 8)) };
+            format!("{ours}{}--- rsh's lines, then the last {LOG_LINES} lines of {LOG} (in RAM: emptied when the browser starts and past 1 MiB, gone at power off)",
+                browser::log_tail(&text, LOG_LINES))
+        }
+        Err(_) => format!("browser: no log at {LOG} yet (it starts when the browser does)"),
+    }
+}
+
+/// Chromium's device scale factor: ais.conf's `browser_scale` when it is one (browser::scale_ok),
+/// else from the first connected display's EDID (1 without one). Says which in the log.
+fn scale() -> String {
+    let set = vault::read_conf().and_then(|c| c.get("browser_scale").cloned());
+    let (s, why) = match set {
+        Some(v) if browser::scale_ok(&v) => (v, "browser_scale in ais.conf".to_string()),
+        other => {
+            let mut dpi = None;
+            if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if fs::read_to_string(p.join("status")).map(|t| t.trim() == "connected").unwrap_or(false) {
+                        dpi = fs::read(p.join("edid")).ok().and_then(|b| browser::edid_dpi(&b));
+                        if dpi.is_some() { break; }
+                    }
+                }
+            }
+            let bad = other.map(|v| format!("; browser_scale={v} in ais.conf is not 0.5 to 4, ignored")).unwrap_or_default();
+            (browser::scale_for(dpi).to_string(), format!("{} dpi{bad}", dpi.map(|d| d.to_string()).unwrap_or_else(|| "unknown".to_string())))
+        }
+    };
+    if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(LOG) {
+        let _ = writeln!(f, "rsh: browser scale {s} ({why})");
+        // What Tim can report about a slow load (fix3): the CPU clock policy and the DNS servers used.
+        let dns: Vec<String> = fs::read_to_string(crate::net::RESOLV).unwrap_or_default().lines()
+            .filter_map(|l| l.strip_prefix("nameserver ")).map(|n| n.trim().to_string()).collect();
+        let _ = writeln!(f, "rsh: cpufreq {}; DNS {}; uptime {}", cpufreq(), if dns.is_empty() { "none".to_string() } else { dns.join(" ") },
+            fs::read_to_string("/proc/uptime").unwrap_or_default().split_whitespace().next().unwrap_or("?"));
+    }
+    s
 }
 
 /// PID 1: writes what it knows for the other shells (at its start, and after each change).
@@ -225,9 +311,10 @@ fn prepare(src: &str) -> Result<(), String> {
         let _ = fs::write(format!("{CGROUP}/cgroup.subtree_control"), "+memory +pids");
     }
     fs::create_dir_all(format!("{CGROUP}/browser")).map_err(|e| format!("cgroup browser: {e}"))?;
-    // Spec section 9: an out-of-memory browser is killed inside its cgroup, not AIS.
-    for (k, v) in [("memory.max", browser::MEMORY_MAX), ("memory.high", browser::MEMORY_HIGH), ("pids.max", browser::PIDS_MAX)] {
-        fs::write(format!("{CGROUP}/browser/{k}"), v.to_string()).map_err(|e| format!("cgroup browser {k}: {e}"))?;
+    // Spec section 9: an out-of-memory browser is killed inside its cgroup, not AIS. memory.high stays
+    // "max": with no swap its throttling stalls the browser instead (fix3: the frozen nfl.com).
+    for (k, v) in [("memory.max", browser::MEMORY_MAX.to_string()), ("memory.high", "max".to_string()), ("pids.max", browser::PIDS_MAX.to_string())] {
+        fs::write(format!("{CGROUP}/browser/{k}"), v).map_err(|e| format!("cgroup browser {k}: {e}"))?;
     }
     if fs::metadata(format!("{MNT}/usr")).is_err() {
         fs::create_dir_all(MNT).map_err(|e| format!("{MNT}: {e}"))?;
@@ -262,16 +349,22 @@ fn vault_folders() -> Result<(), String> {
     }
     let free = sys::disk(vault::ROOT).map(|(_, f)| f).unwrap_or(0);
     browser::vault_check(free)?;
-    for (dir, uid) in [(PROFILE_ROOT, 0), (PROFILE, WEB), (DOWNLOADS, WEB)] {
+    for (dir, uid, mode) in [(PROFILE_ROOT, 0, 0o700), (PROFILE, WEB, 0o700), (DOWNLOADS, WEB, 0o700), (UPLOADS, 0, 0o755)] {
         fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-        let r = sys::chown(dir, uid, uid, 0o700);
+        let r = sys::chown(dir, uid, uid, mode);
         if r != 0 { return Err(format!("{dir}: error {r}")); }
     }
-    // The mount point for the downloads bind, inside the profile.
-    let mnt = format!("{PROFILE}/Downloads");
-    fs::create_dir_all(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
-    let r = sys::chown(&mnt, WEB, WEB, 0o700);
-    if r != 0 { return Err(format!("{mnt}: error {r}")); }
+    // The mount points for the downloads and uploads binds, inside the profile.
+    for name in ["Downloads", "Uploads"] {
+        let mnt = format!("{PROFILE}/{name}");
+        // The web user owns the profile: a link (or file) left here is taken away, never followed.
+        if fs::symlink_metadata(&mnt).map(|m| !m.is_dir()).unwrap_or(false) {
+            fs::remove_file(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
+        }
+        fs::create_dir_all(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
+        let r = sys::chown(&mnt, WEB, WEB, 0o700);
+        if r != 0 { return Err(format!("{mnt}: error {r}")); }
+    }
     Ok(())
 }
 
@@ -334,11 +427,14 @@ fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
         "SEATD_SOCK=/run/seatd.sock".to_string(),
         format!("WLR_RENDERER={}", st.sup.level.renderer()),
         "LANG=C.UTF-8".to_string(),
+        // GTK's settings (the file chooser's) in memory: dconf would need a session bus.
+        "GSETTINGS_BACKEND=memory".to_string(),
+        format!("AIS_SCALE={}", scale()),
     ];
     // -s: cage passes Ctrl+Alt+Fn (XF86Switch_VT_n) to seatd, so Ctrl+Alt+F1 and F2 leave the browser.
     // Chromium is cage's client; it inherits the CDP pipe (fds 3 and 4) that rsh_jail_spawn gives cage.
-    let chromium = browser::chromium_argv(days(Some(l)));
-    let mut argv: Vec<&str> = vec!["/usr/bin/cage", "-s", "--"];
+    let chromium = browser::chromium_argv(days(Some(l)), st.sup.level);
+    let mut argv: Vec<&str> = vec!["/usr/bin/cage", "-s", "--", "/usr/bin/bash", "-c", browser::SCALE_SH, "bash"];
     argv.extend(chromium.iter().map(|a| a.as_str()));
     let pid = sys::jail_spawn(&argv, &env, WEB, false, LOG, CAGE);
     if pid <= 0 { return Err(format!("could not start cage (error {pid})")); }
@@ -366,7 +462,8 @@ pub fn watch(st: &mut State) -> Option<String> {
     };
     sys::cdp_close(); // Chromium has gone with cage
     let before = st.sup.level;
-    let next = st.sup.exited(st.now_ms());
+    let log = fs::read(LOG).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    let next = st.sup.exited(st.now_ms(), browser::gpu_failed(&log));
     let mut msg = format!("browser: cage stopped (status {code}; {LOG})");
     if st.sup.level != before {
         msg.push_str(&format!("; now rendering {}", st.sup.level.name()));

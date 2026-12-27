@@ -82,3 +82,17 @@ fn a_theme_that_hides_text_is_refused() {
     let e = parse(&FULL.replace("accent=#7fd1b9", "accent=#1f2a2c")).unwrap_err();
     assert!(e.contains("bg on accent"), "{e}");
 }
+
+#[test]
+fn boot_file_names_a_built_in_or_teal() {
+    assert_eq!(BOOT_FILE, "ais-theme.txt");
+    assert_eq!(boot_name("amber\n"), "amber");
+    assert_eq!(boot_name("  mono "), "mono");
+    assert_eq!(boot_name("teal"), "teal");
+    for bad in ["", "Amber", "amber mono", "red", "\u{0}", "amberamber"] {
+        assert_eq!(boot_name(bad), "teal", "{bad:?}");
+    }
+    for n in NAMES {
+        assert!(builtin(boot_name(n)).is_some());
+    }
+}
