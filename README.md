@@ -66,7 +66,6 @@ rsh:/# exit
 [   24.57] reboot: Power down
 ```
 
-
 ## The installed base (not shipped, tested in QEMU only)
 
 T1 and T2 of the installed-base work (spec `docs/superpowers/specs/2026-12-27-traditional-base-design.md`) give an
@@ -75,7 +74,7 @@ Arch Linux system on the disk instead of the USB image:
 - `ais install` (from the installer ISO): partitions the disk, LUKS2 + btrfs, installs the packages.
 - Snapshots with boot entries (`ais snapboot`, Limine) and `ais drift`, which reports packages and units that differ from what is declared.
 - A session: greetd starts niri, which runs `aisui` as a Wayland client (`ais session`, `ais ui`).
-- A crash fallback: if the session keeps dying, the base stops restarting it and falls back (`src/session.rt`).
+- A crash fallback: after aisui crashes 3 times in a minute, a Terminal window (rsh) opens instead; Super+A tries aisui again (`src/session.rt`).
 - A lock, and a `rsh` rescue console on tty2 (Ctrl+Alt+F2).
 
 All of this passes its tests in QEMU. It has not been installed on a real machine, and the agent daemon, approvals
@@ -126,7 +125,7 @@ All of this passes its tests in QEMU. It has not been installed on a real machin
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 8 functions are `#[never_panics]` (with the boot partition's theme name). Check it: `boot/prove.sh theme`. |
@@ -135,7 +134,7 @@ All of this passes its tests in QEMU. It has not been installed on a real machin
 | `src/setup.rt`: first-boot setup's screens and fields and every answer's check, shared by the text wizard and aisui's setup pages | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh setup` (it brings provider). |
 | `src/setup_ui.rt`: aisui's setup pages: Guided and Form, keys, PID 1's messages to the drawing process (secrets as dots), the picture | **Proven never to panic**: all 32 functions are `#[never_panics]`. Check it: `boot/prove.sh setup_ui` (it brings setup, editor, ui and what ui uses). |
 | `src/req.rt`: what a Terminal window may ask PID 1 (reboot, power off, network up/down, Tailscale up) | **Proven never to panic**: all 9 functions are `#[never_panics]`. Check it: `boot/prove.sh req`. |
-| `src/install.rt`: the installed base's `ais install` plan (not shipped): disk checks, serial confirmation, the steps | **Proven never to panic**: all 25 functions are `#[never_panics]`. Check it: `boot/prove.sh install`. |
+| `src/install.rt`: the installed base's `ais install` plan (not shipped): disk checks, serial confirmation, the steps | **Proven never to panic**: all 26 functions are `#[never_panics]`. Check it: `boot/prove.sh install`. |
 | `src/drift.rt`: `ais drift` on the installed base (not shipped): declared packages and units against the system | **Proven never to panic**: all 6 functions are `#[never_panics]`. Check it: `boot/prove.sh drift`. |
 | `src/snapboot.rt`: Limine boot entries for snapper snapshots on the installed base (not shipped) | **Proven never to panic**: all 11 functions are `#[never_panics]`. Check it: `boot/prove.sh snapboot`. |
 | `src/session.rt`: the installed base's session restart and crash-fallback policy and the base command list (not shipped) | **Proven never to panic**: all 2 functions are `#[never_panics]`. Check it: `boot/prove.sh session`. |
@@ -160,7 +159,7 @@ All of this passes its tests in QEMU. It has not been installed on a real machin
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 31 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the renderer line, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
-| Other `src/*.rt` (34 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| Other `src/*.rt` (35 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |

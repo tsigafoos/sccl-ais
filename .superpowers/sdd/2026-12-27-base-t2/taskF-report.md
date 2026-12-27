@@ -6,3 +6,6 @@
 - README: hand count from the proof table: 50 module rows, minus json, records, query (partial) = 47; plus session.rt (2 of 2 functions never_panics, proven by the run above) = 48. "Other" modules 33 -> 34 (base_io is the new one; session left it). Status lines now say 48. New row for session.rt; new section "The installed base (not shipped, tested in QEMU only)".
 - Spec: `niri --config` -> `NIRI_CONFIG` environment variable (Task D M3).
 - Not run: boot/proof-status.sh (as told).
+
+## Fix round 1
+README: other modules 34 -> 35 (87 files = 48 proven + 3 partial + sys + 35, counted); mouse 12 -> 14 and install 25 -> 26 functions (grep never_panics); crash fallback wording; double blank line removed.
