@@ -1,0 +1,102 @@
+//! `ais drift` (traditional-base spec 8.2): how the installed system differs from what the repo
+//! declares. Pure: base_io.rt runs pacman and systemctl and hands their output here. Four checks:
+//! explicit packages vs `pkg/ais.packages`; installed versions vs the pinned archive date (from
+//! `pacman -Sl`, whose sync database is the pinned one); `pacman -Qkk ais` (files AIS owns that
+//! changed); enabled units vs `pkg/ais.units`. Drift is reported, never fixed here.
+
+/// What `ais drift` collected.
+#[derive(Debug, Drop)]
+pub struct Seen {
+    pub declared: Vec<String>,
+    /// `pacman -Qqe`.
+    pub explicit: Vec<String>,
+    /// `pacman -Sl`.
+    pub sl: String,
+    /// `pacman -Qkk ais`.
+    pub qkk: String,
+    pub units_declared: Vec<String>,
+    pub units_enabled: Vec<String>,
+}
+
+/// A declared list (`pkg/ais.packages`, `pkg/ais.units`): one name per line; `#` starts a comment.
+#[never_panics]
+pub fn list(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let name = line.split('#').next().unwrap_or("").trim();
+        if !name.is_empty() {
+            v.push(name.to_string());
+        }
+    }
+    v
+}
+
+/// Names in `actual` but not `declared` (extra), and the other way round (missing), in input order.
+#[never_panics]
+pub fn sets(declared: &[String], actual: &[String]) -> (Vec<String>, Vec<String>) {
+    let extra: Vec<String> = actual.iter().filter(|a| !declared.contains(a)).cloned().collect();
+    let missing: Vec<String> = declared.iter().filter(|d| !actual.contains(d)).cloned().collect();
+    (extra, missing)
+}
+
+/// From `pacman -Sl`: installed packages whose version is not the pinned one
+/// (`repo NAME PINNED [installed: VERSION]`).
+#[never_panics]
+pub fn versions(sl: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for line in sl.lines() {
+        let Some((head, rest)) = line.split_once(" [installed: ") else { continue };
+        let Some(installed) = rest.strip_suffix(']') else { continue };
+        let w: Vec<&str> = head.split_whitespace().collect();
+        if let (Some(name), Some(pinned)) = (w.get(1), w.get(2)) {
+            v.push(format!("{name} {installed} installed, {pinned} pinned"));
+        }
+    }
+    v
+}
+
+/// From `pacman -Qkk`: the files that differ from the package (warnings and changed backup files).
+#[never_panics]
+pub fn changed(qkk: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for line in qkk.lines() {
+        let rest = line.strip_prefix("warning: ").or_else(|| line.strip_prefix("backup file: ")).or_else(|| line.strip_prefix("error: "));
+        if let Some(r) = rest {
+            v.push(r.trim().to_string());
+        }
+    }
+    v
+}
+
+/// From `systemctl list-unit-files --state=enabled --no-legend`: the unit names.
+#[never_panics]
+pub fn units(out: &str) -> Vec<String> {
+    out.lines().filter_map(|l| l.split_whitespace().next()).map(|s| s.to_string()).collect()
+}
+
+/// Every difference, one line each; empty when the system is as declared.
+#[never_panics]
+pub fn report(s: &Seen) -> Vec<String> {
+    let mut r: Vec<String> = Vec::new();
+    let (extra, missing) = sets(&s.declared, &s.explicit);
+    for p in extra {
+        r.push(format!("extra package: {p}"));
+    }
+    for p in missing {
+        r.push(format!("missing package: {p}"));
+    }
+    for v in versions(&s.sl) {
+        r.push(format!("version: {v}"));
+    }
+    for c in changed(&s.qkk) {
+        r.push(format!("changed file: {c}"));
+    }
+    let (extra, missing) = sets(&s.units_declared, &s.units_enabled);
+    for u in extra {
+        r.push(format!("extra unit: {u}"));
+    }
+    for u in missing {
+        r.push(format!("missing unit: {u}"));
+    }
+    r
+}

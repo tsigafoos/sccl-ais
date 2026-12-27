@@ -1,0 +1,208 @@
+#[path = "../src/install.rt"]
+mod install;
+use install::*;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+fn disk(path: &str, gib: u64, model: &str) -> Disk {
+    Disk { path: path.to_string(), bytes: gib * GIB, model: model.to_string() }
+}
+
+fn answers() -> Answers {
+    Answers {
+        controller: "tim".to_string(),
+        hostname: "ais".to_string(),
+        date: "2026-12-20".to_string(),
+        packages: vec!["base".to_string(), "linux".to_string(), "ais".to_string()],
+        units: vec!["iwd.service".to_string(), "snapper-cleanup.timer".to_string()],
+        ais_pkg: "/usr/share/ais-install/ais-1-1-x86_64.pkg.tar.zst".to_string(),
+        serial: false,
+        seed: (0u8..36).collect(),
+    }
+}
+
+fn runs(steps: &[Step]) -> Vec<String> {
+    steps.iter().filter_map(|s| match s { Step::Run { argv, .. } => Some(argv.join(" ")), _ => None }).collect()
+}
+
+fn writes(steps: &[Step]) -> Vec<(String, String)> {
+    steps.iter().filter_map(|s| match s { Step::Write { path, text } => Some((path.clone(), text.clone())), _ => None }).collect()
+}
+
+fn text(steps: &[Step], path: &str) -> String {
+    writes(steps).into_iter().find(|(p, _)| p == path).map(|(_, t)| t).unwrap_or_else(|| panic!("no write to {path}"))
+}
+
+#[test]
+fn refuses_the_boot_disk_small_disks_and_disks_without_a_model() {
+    let ok = disk("/dev/nvme0n1", 64, "QEMU NVMe Ctrl");
+    assert_eq!(check(&ok, "/dev/sr0"), Ok(()));
+    let e = check(&ok, "/dev/nvme0n1").unwrap_err();
+    assert!(e.contains("started from"), "{e}");
+    let e = check(&ok, "").unwrap_err();
+    assert!(e.contains("could not tell"), "{e}");
+    let e = check(&disk("/dev/vdb", 63, "X"), "/dev/sr0").unwrap_err();
+    assert!(e.contains("63 GiB") && e.contains("64 GiB"), "{e}");
+    let e = check(&disk("/dev/vda", 100, "  "), "/dev/sr0").unwrap_err();
+    assert!(e.contains("no model"), "{e}");
+    for bad in ["/dev/nvme0n1p1", "/dev/sda1", "nvme0n1", "/dev/../sda", "/dev/sda x", "/dev/mapper/root", "/dev/"] {
+        assert!(check(&disk(bad, 100, "X"), "/dev/sr0").is_err(), "{bad}");
+    }
+    assert_eq!(check(&disk("/dev/sda", 100, "X"), "/dev/sdb"), Ok(()));
+}
+
+#[test]
+fn only_the_exact_model_name_confirms() {
+    assert!(confirmed("QEMU NVMe Ctrl", "QEMU NVMe Ctrl"));
+    assert!(confirmed("  QEMU NVMe Ctrl \n", "QEMU NVMe Ctrl  "));
+    for typed in ["", "yes", "y", "qemu nvme ctrl", "QEMU NVMe", "QEMU NVMe Ctrl x", "/dev/nvme0n1"] {
+        assert!(!confirmed(typed, "QEMU NVMe Ctrl"), "{typed:?}");
+    }
+    assert!(!confirmed("", ""));
+    assert!(!confirmed("  ", " "));
+}
+
+#[test]
+fn partitions_are_named_as_the_kernel_names_them() {
+    assert_eq!(part("/dev/nvme0n1", 1), "/dev/nvme0n1p1");
+    assert_eq!(part("/dev/mmcblk0", 2), "/dev/mmcblk0p2");
+    assert_eq!(part("/dev/sda", 2), "/dev/sda2");
+    assert_eq!(part("/dev/vdb", 1), "/dev/vdb1");
+}
+
+#[test]
+fn answers_are_checked() {
+    let d = disk("/dev/nvme0n1", 64, "M");
+    assert!(plan(&answers(), &d).is_ok());
+    for name in ["", "root", "agent", "aisgate", "web", "app", "Tim", "1tim", "t m", "a234567890123456789012345678901234"] {
+        let mut a = answers();
+        a.controller = name.to_string();
+        assert!(plan(&a, &d).is_err(), "{name:?}");
+    }
+    for host in ["", "-ais", "ais.local", "a b", "AIS!"] {
+        let mut a = answers();
+        a.hostname = host.to_string();
+        assert!(plan(&a, &d).is_err(), "{host:?}");
+    }
+    for date in ["", "2026-13-01", "2026-12-32", "2026-1-01", "26-12-20", "2026/12/20", "2026-12-20x"] {
+        let mut a = answers();
+        a.date = date.to_string();
+        assert!(plan(&a, &d).is_err(), "{date:?}");
+    }
+    let mut a = answers();
+    a.packages = vec!["base".to_string(), "x; rm -rf /".to_string()];
+    assert!(plan(&a, &d).is_err());
+    let mut a = answers();
+    a.packages.clear();
+    assert!(plan(&a, &d).is_err());
+    let mut a = answers();
+    a.units = vec!["../x.service".to_string()];
+    assert!(plan(&a, &d).is_err());
+    let mut a = answers();
+    a.seed.truncate(35);
+    assert!(plan(&a, &d).is_err());
+}
+
+#[test]
+fn the_plan_erases_partitions_encrypts_and_installs_in_order() {
+    let steps = plan(&answers(), &disk("/dev/nvme0n1", 64, "M")).unwrap();
+    let r = runs(&steps);
+    let pos = |s: &str| r.iter().position(|x| x.starts_with(s)).unwrap_or_else(|| panic!("no step {s}\n{r:#?}"));
+    assert_eq!(r.first().unwrap(), "sgdisk --zap-all /dev/nvme0n1");
+    assert!(r.contains(&"sgdisk -n 1:0:+2G -t 1:ef00 -c 1:AIS-ESP -n 2:0:0 -t 2:8309 -c 2:AIS-ROOT /dev/nvme0n1".to_string()));
+    let luks = r.iter().find(|x| x.starts_with("cryptsetup luksFormat")).unwrap();
+    for w in ["--type luks2", "--cipher aes-xts-plain64", "--pbkdf argon2id", "--label AIS-ROOT", "--key-file /run/ais-install/key", "/dev/nvme0n1p2"] {
+        assert!(luks.contains(w), "{w}: {luks}");
+    }
+    assert!(pos("sgdisk --zap-all") < pos("cryptsetup luksFormat"));
+    assert!(pos("cryptsetup luksFormat") < pos("cryptsetup open"));
+    assert!(pos("cryptsetup open") < pos("mkfs.btrfs"));
+    for sv in ["@", "@home", "@vault", "@snapshots", "@log", "@pkg"] {
+        assert!(r.contains(&format!("btrfs subvolume create /mnt/{sv}")), "{sv}");
+    }
+    assert!(r.contains(&"mount -o subvol=@vault,compress=zstd,noatime /dev/mapper/root /mnt/vault".to_string()));
+    assert!(r.contains(&"mount -o subvol=@pkg,compress=zstd,noatime /dev/mapper/root /mnt/var/cache/pacman/pkg".to_string()));
+    assert!(r.contains(&"mount -o umask=0077 /dev/nvme0n1p1 /mnt/boot".to_string()));
+    // The declared list, without `ais` (a local package, installed from the file after).
+    assert!(r.contains(&"pacstrap -K /mnt base linux".to_string()), "{r:#?}");
+    assert!(r.contains(&"pacstrap -U /mnt /usr/share/ais-install/ais-1-1-x86_64.pkg.tar.zst".to_string()));
+    assert!(pos("pacstrap -K") < pos("pacstrap -U"));
+    assert!(pos("pacstrap -U") < pos("arch-chroot /mnt mkinitcpio -P"));
+    assert!(r.contains(&"arch-chroot /mnt useradd -m -U -u 1000 -G wheel,ais,ais-share -s /bin/bash tim".to_string()));
+    assert!(r.contains(&"arch-chroot /mnt passwd -l root".to_string()));
+    assert!(r.contains(&"systemctl --root=/mnt enable iwd.service snapper-cleanup.timer".to_string()));
+    assert!(pos("arch-chroot /mnt snapper --no-dbus -c root create") < pos("arch-chroot /mnt ais snapboot pre"));
+    assert!(r.contains(&"cp /mnt/usr/share/limine/BOOTX64.EFI /mnt/boot/EFI/BOOT/BOOTX64.EFI".to_string()));
+    assert_eq!(r.last().unwrap(), "cryptsetup close root");
+    // Only cryptsetup and chpasswd read the secret files.
+    for s in &steps {
+        if let Step::Run { argv, input } = s {
+            let all = argv.join(" ");
+            if all.contains(KEY) || all.contains(PASSWD) || !input.is_empty() {
+                assert!(all.starts_with("cryptsetup") || all == "arch-chroot /mnt chpasswd", "{all}");
+            }
+            if all == "arch-chroot /mnt chpasswd" {
+                assert_eq!(input, PASSWD);
+            }
+        }
+    }
+    // Nothing touches another disk.
+    for x in &r {
+        for w in x.split(' ') {
+            if w.starts_with("/dev/") && !w.starts_with("/dev/mapper/root") {
+                assert!(w.starts_with("/dev/nvme0n1"), "{x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_written_files_match_the_layout() {
+    let steps = plan(&answers(), &disk("/dev/sda", 100, "M")).unwrap();
+    let luks = uuid(&answers().seed, 0).unwrap();
+    let btrfs = uuid(&answers().seed, 16).unwrap();
+    assert_ne!(luks, btrfs);
+    assert_eq!(luks.len(), 36);
+    assert_eq!(luks.chars().nth(14), Some('4'));
+    let r = runs(&steps);
+    assert!(r.iter().any(|x| x.contains(&format!("--uuid {luks}"))));
+    assert!(r.iter().any(|x| x.starts_with("mkfs.btrfs") && x.contains(&format!("-U {btrfs}"))));
+    let mirror = text(&steps, "/etc/pacman.d/mirrorlist");
+    assert_eq!(mirror.trim(), "Server = https://archive.archlinux.org/repos/2026/12/20/$repo/os/$arch");
+    let crypt = text(&steps, "/mnt/etc/crypttab.initramfs");
+    assert!(crypt.contains(&format!("root UUID={luks} none")), "{crypt}");
+    let fstab = text(&steps, "/mnt/etc/fstab");
+    // `/` comes from the kernel command line, so a snapshot entry can mount another subvolume there.
+    assert!(!fstab.lines().any(|l| l.split_whitespace().nth(1) == Some("/")), "{fstab}");
+    for (sv, dir) in [("@home", "/home"), ("@vault", "/vault"), ("@snapshots", "/.snapshots"), ("@log", "/var/log"), ("@pkg", "/var/cache/pacman/pkg")] {
+        assert!(fstab.contains(&format!("/dev/mapper/root {dir} btrfs subvol=/{sv},compress=zstd,noatime 0 0")), "{sv}\n{fstab}");
+    }
+    let fat = fat_id(&answers().seed, 32).unwrap();
+    assert!(r.iter().any(|x| x.starts_with("mkfs.fat") && x.contains(&format!("-i {fat}"))));
+    let (a, b) = fat.split_at(4);
+    assert!(fstab.contains(&format!("UUID={a}-{b} /boot vfat umask=0077 0 2")), "{fstab}");
+    assert_eq!(text(&steps, "/mnt/etc/kernel/cmdline").trim(), "root=/dev/mapper/root rootflags=subvol=@,compress=zstd,noatime rw");
+    assert_eq!(text(&steps, "/mnt/etc/hostname"), "ais\n");
+}
+
+#[test]
+fn serial_console_only_when_asked() {
+    let mut a = answers();
+    a.serial = true;
+    let steps = plan(&a, &disk("/dev/sda", 100, "M")).unwrap();
+    assert!(text(&steps, "/mnt/etc/kernel/cmdline").contains("console=tty0 console=ttyS0,115200"));
+}
+
+#[test]
+fn the_shown_plan_names_the_disk_and_says_it_erases_it() {
+    let d = disk("/dev/nvme0n1", 64, "QEMU NVMe Ctrl");
+    let steps = plan(&answers(), &d).unwrap();
+    let shown = show(&d, &steps);
+    assert!(shown.contains("/dev/nvme0n1"), "{shown}");
+    assert!(shown.contains("QEMU NVMe Ctrl"));
+    assert!(shown.contains("64 GiB"));
+    assert!(shown.contains("ERASES everything"), "{shown}");
+    assert!(shown.contains("sgdisk --zap-all /dev/nvme0n1"));
+    assert!(shown.contains("write /mnt/etc/fstab"));
+    assert!(!shown.contains("access code: "));
+}

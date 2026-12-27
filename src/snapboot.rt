@@ -1,0 +1,134 @@
+//! `ais snapboot`: Limine menu entries for snapper's root snapshots (traditional-base spec 3.1,
+//! 8.3), in place of the AUR's limine-snapper-sync. Pure: base_io.rt reads the snapshots and the
+//! ESP and writes what this computes.
+//!
+//! A snapshot boots its own kernel: just before pacman changes anything (after snap-pac's pre
+//! snapshot), `ais snapboot pre` copies the ESP's current kernel and initramfs to
+//! `/boot/ais/k-HASH` and `/boot/ais/i-HASH` (named by content, so equal copies are kept once)
+//! and records them for that snapshot in `/boot/ais/snap/N`. The menu lists every snapshot that
+//! has a record, newest first. A snapshot entry mounts `@snapshots/N/snapshot` (read-only) as `/`
+//! with `systemd.volatile=overlay`, so the system runs on a RAM overlay and the snapshot stays
+//! as it was; `ais rollback` (T3) makes it permanent.
+
+/// One snapshot as snapper's info.xml describes it.
+#[derive(Debug, PartialEq, Clone, Drop)]
+pub struct Snap {
+    pub num: u32,
+    /// single, pre or post.
+    pub kind: String,
+    pub date: String,
+    pub desc: String,
+}
+
+/// The text between `<name>` and `</name>`.
+#[never_panics]
+fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let (_, rest) = xml.split_once(open.as_str())?;
+    let (inner, _) = rest.split_once(close.as_str())?;
+    Some(inner)
+}
+
+#[never_panics]
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Parses `/.snapshots/N/info.xml`.
+#[never_panics]
+pub fn info(xml: &str) -> Option<Snap> {
+    let num: u32 = tag(xml, "num")?.trim().parse().ok()?;
+    let kind = tag(xml, "type")?.trim().to_string();
+    let date = tag(xml, "date")?.trim().to_string();
+    let desc = tag(xml, "description").map(unescape).unwrap_or_default();
+    Some(Snap { num, kind, date, desc })
+}
+
+/// A blob's file name: `prefix` and the first 8 bytes of its hash in hex.
+#[never_panics]
+pub fn blob(prefix: &str, digest: &[u8]) -> String {
+    let mut s = prefix.to_string();
+    for b in digest.iter().take(8) {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// A blob name `ais snapboot` itself made: `k-` or `i-`, then hex.
+#[never_panics]
+fn blob_name(s: &str) -> bool {
+    (s.starts_with("k-") || s.starts_with("i-")) && s.len() > 2
+        && s.chars().skip(2).all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// A snapshot's record: which kernel and initramfs it boots.
+#[never_panics]
+pub fn record(kernel: &str, initrd: &str) -> String {
+    format!("kernel={kernel}\ninitrd={initrd}\n")
+}
+
+#[never_panics]
+pub fn parse_record(t: &str) -> Option<(String, String)> {
+    let mut k: Option<String> = None;
+    let mut i: Option<String> = None;
+    for line in t.lines() {
+        if let Some(v) = line.strip_prefix("kernel=") {
+            k = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("initrd=") {
+            i = Some(v.to_string());
+        }
+    }
+    let (k, i) = (k?, i?);
+    if blob_name(&k) && blob_name(&i) { Some((k, i)) } else { None }
+}
+
+/// The command line for snapshot `num`: the system's, with `rootflags` pointing at the snapshot.
+#[never_panics]
+pub fn snap_cmdline(base: &str, num: u32) -> String {
+    let mut words: Vec<String> = base.split_whitespace().filter(|w| !w.starts_with("rootflags=")).map(|w| w.to_string()).collect();
+    let flags = format!("rootflags=subvol=@snapshots/{num}/snapshot");
+    match base.split_whitespace().position(|w| w.starts_with("rootflags=")) {
+        Some(at) if at <= words.len() => words.insert(at, flags),
+        _ => words.push(flags),
+    }
+    words.push("systemd.volatile=overlay".to_string());
+    words.join(" ")
+}
+
+/// Menu text on one line (runs of space and control characters become one space), not starting with `/`.
+#[never_panics]
+fn title(s: &str) -> String {
+    let one: Vec<&str> = s.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    one.join(" ").trim_start_matches('/').to_string()
+}
+
+#[never_panics]
+fn entry(t: &mut String, head: &str, kernel: &str, initrd: &str, cmdline: &str) {
+    t.push_str(&format!("{head}\n    protocol: linux\n    path: boot():{kernel}\n    module_path: boot():{initrd}\n    cmdline: {cmdline}\n"));
+}
+
+/// limine.conf: the system, then a Snapshots directory with one entry per (snapshot, kernel, initrd).
+#[never_panics]
+pub fn conf(base: &str, snaps: &[(Snap, String, String)]) -> String {
+    let base = title(base);
+    let mut t = String::from("# Written by `ais snapboot` (package ais). Changes are lost at the next pacman run.\ntimeout: 5\n\n");
+    entry(&mut t, "/AIS", "/vmlinuz-linux", "/initramfs-linux.img", &base);
+    if snaps.is_empty() {
+        return t;
+    }
+    // `+`: the directory starts open, so the newest snapshot is two keys down.
+    t.push_str("\n/+Snapshots\n");
+    let mut order: Vec<&(Snap, String, String)> = snaps.iter().collect();
+    order.sort_by(|a, b| b.0.num.cmp(&a.0.num));
+    let mut first = true;
+    for (s, k, i) in order {
+        if !first {
+            t.push('\n');
+        }
+        first = false;
+        let head = title(&format!("{} {} {} {}", s.num, s.date, s.kind, s.desc));
+        entry(&mut t, &format!("//{}", head.trim_end()), &format!("/ais/{k}"), &format!("/ais/{i}"), &snap_cmdline(&base, s.num));
+    }
+    t
+}
