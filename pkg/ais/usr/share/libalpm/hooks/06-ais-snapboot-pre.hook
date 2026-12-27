@@ -1,0 +1,14 @@
+# AIS (package ais): after snap-pac's pre snapshot (05-), before pacman changes anything, keep the
+# kernel and initramfs that snapshot boots with, and add its Limine entry.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = AIS: boot entry for the pre-update snapshot...
+When = PreTransaction
+Exec = /usr/bin/ais snapboot pre
+Depends = snapper
