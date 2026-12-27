@@ -114,7 +114,7 @@ fn session_main() -> i32 {
 
 /// `ais ui`: aisui, watched (today's PID 1 rule, moved; session::after_exit): restarted after a
 /// crash, left stopped after Ctrl+Q (Super+A starts it again), and after the third crash in a
-/// minute a Terminal window (foot) instead. One at a time: a second `ais ui` only says so.
+/// minute a Terminal window (foot running rsh) instead. One at a time: a second `ais ui` only says so.
 fn ui_main() -> i32 {
     let run_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let pid_file = format!("{run_dir}/ais-ui.pid");
@@ -143,7 +143,8 @@ fn ui_main() -> i32 {
             session::Next::Fallback => {
                 let _ = fs::remove_file(&pid_file);
                 eprintln!("ais ui: aisui ended (status {status}), {} times in a minute; a Terminal window instead (Super+A tries aisui again)", crashes.len());
-                return sys::run(&words(&["foot"]), b"", b"", false);
+                // rsh named, not foot's default ($SHELL), so the fallback is rsh whatever the session's environment.
+                return sys::run(&words(&["foot", "rsh"]), b"", b"", false);
             }
         }
     }
