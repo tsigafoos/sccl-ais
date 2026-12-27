@@ -34,6 +34,14 @@ unsafe extern "C" {
     fn rsh_getrandom(b: *mut u8, bl: usize) -> i32;
     fn rsh_rows() -> i32;
     fn rsh_mouse_read(fd: i32, b: *mut u8, bl: usize) -> i32;
+    fn rsh_unix_listen(p: *const u8, pl: usize, mode: u32) -> i32;
+    fn rsh_unix_accept(fd: i32, ms: u32, c: *mut u32, cl: usize) -> i32;
+    fn rsh_unix_connect(p: *const u8, pl: usize) -> i32;
+    fn rsh_msg_send(fd: i32, m: *const u8, ml: usize) -> i32;
+    fn rsh_msg_recv(fd: i32, b: *mut u8, bl: usize, ms: u32) -> i32;
+    fn rsh_wait_any(f: *const i32, n: usize, ms: u32) -> i32;
+    fn rsh_peer_cred(fd: i32, c: *mut u32, cl: usize) -> i32;
+    fn rsh_spawn_fd(w: *const u8, wl: usize, l: *const u8, ll: usize, fd: i32) -> i32;
 }
 pub fn run(w: &[u8], i: &[u8], o: &[u8], a: bool) -> i32 { unsafe { rsh_run(w.as_ptr(), w.len(), i.as_ptr(), i.len(), o.as_ptr(), o.len(), a as u32) } }
 pub fn run_quiet(w: &[u8]) -> i32 { let o = b"/dev/null"; unsafe { rsh_run(w.as_ptr(), w.len(), b"".as_ptr(), 0, o.as_ptr(), o.len(), 2) } }
@@ -95,3 +103,16 @@ pub fn console_keys() -> bool { false }
 
 /// Ends a console paste (none in the stand-in).
 pub fn paste_end() {}
+pub fn listen_fd() -> Option<i32> {
+    let pid = std::env::var("LISTEN_PID").ok()?.parse::<u32>().ok()?;
+    let n = std::env::var("LISTEN_FDS").ok()?.parse::<u32>().ok()?;
+    if pid == std::process::id() && n >= 1 { Some(3) } else { None }
+}
+pub fn unix_listen(p: &str, mode: u32) -> i32 { unsafe { rsh_unix_listen(p.as_ptr(), p.len(), mode) } }
+pub fn unix_accept(fd: i32, ms: u32) -> Option<(i32, u32, i32)> { let mut c = [0u32; 2]; let a = unsafe { rsh_unix_accept(fd, ms, c.as_mut_ptr(), 2) }; if a < 0 { None } else { Some((a, c[0], c[1] as i32)) } }
+pub fn unix_connect(p: &str) -> i32 { unsafe { rsh_unix_connect(p.as_ptr(), p.len()) } }
+pub fn msg_send(fd: i32, m: &[u8]) -> i32 { unsafe { rsh_msg_send(fd, m.as_ptr(), m.len()) } }
+pub fn msg_recv(fd: i32, max: usize, ms: u32) -> Result<Vec<u8>, i32> { let mut b = vec![0u8; max]; let n = unsafe { rsh_msg_recv(fd, b.as_mut_ptr(), b.len(), ms) }; if n < 0 { return Err(n); } b.truncate(n as usize); Ok(b) }
+pub fn wait_any(f: &[i32], ms: u32) -> i32 { unsafe { rsh_wait_any(f.as_ptr(), f.len(), ms) } }
+pub fn peer_cred(fd: i32) -> Option<(u32, i32)> { let mut c = [0u32; 2]; if unsafe { rsh_peer_cred(fd, c.as_mut_ptr(), 2) } < 0 { None } else { Some((c[0], c[1] as i32)) } }
+pub fn spawn_fd(w: &[u8], log: &str, fd: i32) -> i32 { unsafe { rsh_spawn_fd(w.as_ptr(), w.len(), log.as_ptr(), log.len(), fd) } }

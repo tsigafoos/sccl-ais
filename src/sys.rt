@@ -181,6 +181,22 @@ unsafe extern "C" {
     safe fn rsh_req_recv(fd: i32, buf: &mut [u8], out: &mut [i32]) -> i32;
     #[unconfined]
     safe fn rsh_req_spawn(name: &[u8], out_fd: i32, reply_fd: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_unix_listen(path: &[u8], mode: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_unix_accept(fd: i32, ms: u32, cred: &mut [u32]) -> i32;
+    #[unconfined]
+    safe fn rsh_unix_connect(path: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_msg_send(fd: i32, msg: &[u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_msg_recv(fd: i32, buf: &mut [u8], ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_wait_any(fds: &[i32], ms: u32) -> i32;
+    #[unconfined]
+    safe fn rsh_peer_cred(fd: i32, cred: &mut [u32]) -> i32;
+    #[unconfined]
+    safe fn rsh_spawn_fd(words: &[u8], log: &[u8], fd: i32) -> i32;
 }
 
 /// Runs a pipeline. `words`: each word ends in a 0 byte, each stage in one more.
@@ -778,4 +794,68 @@ pub fn jail_pid(slot: u32) -> i32 {
 /// How the jail process in `slot` ended (status, or 128 + signal), once; None if not (yet).
 pub fn jail_ended(slot: u32) -> Option<i32> {
     match rsh_jail_ended(slot) { e if e >= 0 => Some(e), _ => None }
+}
+
+/// The socket systemd passed this process (socket activation): fd 3 if `LISTEN_PID` is our pid
+/// and `LISTEN_FDS` is at least 1.
+pub fn listen_fd() -> Option<i32> {
+    let pid = std::env::var("LISTEN_PID").ok()?.parse::<u32>().ok()?;
+    let n = std::env::var("LISTEN_FDS").ok()?.parse::<u32>().ok()?;
+    if pid == std::process::id() && n >= 1 { Some(3) } else { None }
+}
+
+/// A listening Unix SEQPACKET socket at `path` with mode `mode` (a stale one is replaced). The fd, or -errno.
+pub fn unix_listen(path: &str, mode: u32) -> i32 {
+    rsh_unix_listen(path.as_bytes(), mode)
+}
+
+/// The next connection on `fd` within `ms`: (fd, peer uid, peer pid) from SO_PEERCRED. None on timeout or error.
+pub fn unix_accept(fd: i32, ms: u32) -> Option<(i32, u32, i32)> {
+    let mut cred = [0u32; 2];
+    let c = rsh_unix_accept(fd, ms, &mut cred);
+    if c < 0 {
+        return None;
+    }
+    Some((c, cred[0], cred[1] as i32))
+}
+
+/// Connects to the Unix SEQPACKET socket at `path`. The fd, or -errno.
+pub fn unix_connect(path: &str) -> i32 {
+    rsh_unix_connect(path.as_bytes())
+}
+
+/// Sends one record. Its length, or -errno.
+pub fn msg_send(fd: i32, msg: &[u8]) -> i32 {
+    rsh_msg_send(fd, msg)
+}
+
+/// One record of at most `max` bytes within `ms`. Ok(empty): the peer closed.
+/// Err(-110): timeout; Err(-90): longer than `max` (dropped); else Err(-errno).
+pub fn msg_recv(fd: i32, max: usize, ms: u32) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; max];
+    let n = rsh_msg_recv(fd, &mut buf, ms);
+    if n < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// Waits up to `ms` for one of `fds` (at most 16) to be readable or hung up: its index, -110, or -errno.
+pub fn wait_any(fds: &[i32], ms: u32) -> i32 {
+    rsh_wait_any(fds, ms)
+}
+
+/// The peer of an already-accepted socket (such as `Accept=yes`'s fd 3): (uid, pid), or None.
+pub fn peer_cred(fd: i32) -> Option<(u32, i32)> {
+    let mut cred = [0u32; 2];
+    if rsh_peer_cred(fd, &mut cred) < 0 {
+        return None;
+    }
+    Some((cred[0], cred[1] as i32))
+}
+
+/// As `spawn`, and the program gets `fd` as its fd 3. The pid, or -errno.
+pub fn spawn_fd(words: &[u8], log: &str, fd: i32) -> i32 {
+    rsh_spawn_fd(words, log.as_bytes(), fd)
 }

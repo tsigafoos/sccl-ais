@@ -789,11 +789,24 @@ int32_t rsh_udp_recv(int32_t fd, uint8_t *buf, size_t buf_len, uint8_t *from, si
 // Closes a socket or file descriptor.
 void rsh_close(int32_t fd) { sc1(SYS_close, fd); }
 
+static int32_t spawn_with(const uint8_t *words, size_t words_len, const uint8_t *log, size_t log_len, int32_t keep);
+
 // Starts one program in the background (a daemon such as tailscaled) and does not wait.
 // `words`: as for rsh_run, one stage. Its stdin is /dev/null; stdout and stderr go to
 // `log` (appended). It gets its own session, so it outlives the command that started it;
 // PID 1's reaper collects it if it exits. Gives its pid, or -errno / -1.
 int32_t rsh_spawn(const uint8_t *words, size_t words_len, const uint8_t *log, size_t log_len) {
+    return spawn_with(words, words_len, log, log_len, -1);
+}
+
+// As rsh_spawn, and the child gets `fd` as its fd 3 (aisd's long jobs, D-T3-18).
+int32_t rsh_spawn_fd(const uint8_t *words, size_t words_len, const uint8_t *log, size_t log_len, int32_t fd) {
+    if (fd < 0) return -9;  // EBADF
+    return spawn_with(words, words_len, log, log_len, fd);
+}
+
+// `keep` >= 0: put it at fd 3 (open across exec) before anything else can take 3.
+static int32_t spawn_with(const uint8_t *words, size_t words_len, const uint8_t *log, size_t log_len, int32_t keep) {
     if (words_len < 2 || words[words_len - 1] != 0 || words[words_len - 2] != 0) return -1;
     char *argv[MAX_ARGS + 1];
     int argc = 0;
@@ -812,6 +825,11 @@ int32_t rsh_spawn(const uint8_t *words, size_t words_len, const uint8_t *log, si
     if (pid != 0) return (int32_t)pid;
     reset_signals();
     sc0(SYS_setsid);
+    if (keep >= 0) {
+        // dup2 clears close-on-exec, but dup2(3, 3) does nothing: clear it by hand then.
+        long k = keep == 3 ? sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0) : sc2(SYS_dup2, keep, 3);
+        if (k < 0) sc1(SYS_exit_group, 127);  // never run a job without its socket
+    }
     long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
     if (null >= 0) sc2(SYS_dup2, null, 0);
     long fd = sc4(SYS_openat, AT_FDCWD, log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -2279,4 +2297,89 @@ int32_t rsh_mount_ro(const uint8_t *source, size_t source_len, const uint8_t *ta
     r = sc5(SYS_mount, 0, t, 0, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
     if (r < 0) sc2(SYS_umount2, t, 0);
     return (int32_t)r;
+}
+
+// ---- Unix SEQPACKET sockets: aisd, ais-agent, ais-exec and aisui's approval socket (traditional-base
+// spec 2.2, 2.3). One message per record; the peer's uid and pid come from SO_PEERCRED. ----
+#define SYS_unlink 87
+#define SYS_chmod_ 90
+#define AF_UNIX_ 1
+#define SOCK_SEQPACKET_ 5
+#define SO_PEERCRED_ 17
+#define MSG_TRUNC_ 0x20
+#define MSG_DONTWAIT_ 0x40
+#define MSG_MAX_ 0x7fffffff  // a length must fit the int32_t it is returned in
+struct sun_ { uint16_t family; char path[108]; };
+static int sun_fill(struct sun_ *a, const uint8_t *path, size_t len) {
+    if (len == 0 || len >= sizeof a->path) return -36;  // ENAMETOOLONG
+    a->family = AF_UNIX_;
+    for (size_t i = 0; i < len; i++) { if (!path[i]) return -22; a->path[i] = (char)path[i]; }
+    a->path[len] = 0;
+    return 0;
+}
+static int poll1(int fd, uint32_t ms) {
+    struct { int32_t fd; int16_t ev, rev; } p = { fd, 1 /* POLLIN */, 0 };
+    long r = poll_ms(&p, 1, ms);
+    return r < 0 ? (int)r : r == 0 ? -110 : 0;
+}
+int32_t rsh_unix_listen(const uint8_t *path, size_t len, uint32_t mode) {
+    struct sun_ a; int r = sun_fill(&a, path, len);
+    if (r < 0) return r;
+    long s = sc3(SYS_socket, AF_UNIX_, SOCK_SEQPACKET_ | SOCK_CLOEXEC, 0);
+    if (s < 0) return (int32_t)s;
+    sc1(SYS_unlink, a.path);  // a stale socket from a crash
+    long old = sc1(SYS_umask, 0777);  // born with no access: no one connects before the chmod
+    long e = sc3(SYS_bind, s, &a, sizeof a);
+    sc1(SYS_umask, old);
+    if (e >= 0) e = sc2(SYS_chmod_, a.path, mode & 07777);  // a socket's mode is its path's
+    if (e >= 0) e = sc2(SYS_listen, s, 16);
+    if (e < 0) { sc1(SYS_close, s); return (int32_t)e; }
+    return (int32_t)s;
+}
+int32_t rsh_peer_cred(int32_t fd, uint32_t *cred, size_t cred_len) {
+    struct { int32_t pid; uint32_t uid, gid; } uc = {0, 0, 0};
+    uint32_t sl = sizeof uc;
+    if (cred_len < 2 || sc5(SYS_getsockopt, fd, SOL_SOCKET, SO_PEERCRED_, &uc, &sl) < 0) return -13;
+    cred[0] = uc.uid; cred[1] = (uint32_t)uc.pid;
+    return 0;
+}
+int32_t rsh_unix_accept(int32_t fd, uint32_t ms, uint32_t *cred, size_t cred_len) {
+    int r = poll1(fd, ms);
+    if (r < 0) return r;
+    long c = sc4(SYS_accept4, fd, 0, 0, SOCK_CLOEXEC);
+    if (c < 0) return (int32_t)c;
+    if (rsh_peer_cred((int32_t)c, cred, cred_len) < 0) { sc1(SYS_close, c); return -13; }
+    return (int32_t)c;
+}
+int32_t rsh_unix_connect(const uint8_t *path, size_t len) {
+    struct sun_ a; int r = sun_fill(&a, path, len);
+    if (r < 0) return r;
+    long s = sc3(SYS_socket, AF_UNIX_, SOCK_SEQPACKET_ | SOCK_CLOEXEC, 0);
+    if (s < 0) return (int32_t)s;
+    long e = sc3(SYS_connect, s, &a, sizeof a);
+    if (e < 0) { sc1(SYS_close, s); return (int32_t)e; }
+    return (int32_t)s;
+}
+int32_t rsh_msg_send(int32_t fd, const uint8_t *msg, size_t len) {
+    if (len > MSG_MAX_) return -90;  // EMSGSIZE
+    return (int32_t)sc6(SYS_sendto, fd, (long)msg, (long)len, 0x4000 /* MSG_NOSIGNAL */, 0, 0);
+}
+int32_t rsh_msg_recv(int32_t fd, uint8_t *buf, size_t len, uint32_t ms) {
+    if (len > MSG_MAX_) len = MSG_MAX_;
+    int r = poll1(fd, ms);
+    if (r < 0) return r;
+    // MSG_TRUNC: the record's real length, so a too-long one is refused (and consumed), not cut.
+    long n = sc6(SYS_recvfrom, fd, (long)buf, (long)len, MSG_TRUNC_ | MSG_DONTWAIT_, 0, 0);
+    if (n < 0) return (int32_t)n;
+    return (size_t)n > len ? -90 : (int32_t)n;
+}
+int32_t rsh_wait_any(const int32_t *fds, size_t n, uint32_t ms) {
+    struct { int32_t fd; int16_t ev, rev; } p[16];
+    if (n == 0 || n > 16) return -22;
+    for (size_t i = 0; i < n; i++) { p[i].fd = fds[i]; p[i].ev = 1; p[i].rev = 0; }
+    long r = poll_ms(p, (long)n, ms);
+    if (r < 0) return (int32_t)r;
+    if (r == 0) return -110;
+    for (size_t i = 0; i < n; i++) if (p[i].rev) return (int32_t)i;
+    return -110;
 }

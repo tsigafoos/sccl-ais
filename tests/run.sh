@@ -22,6 +22,9 @@ for n in $names; do
   # The request channel's descriptor passing is C (c/rsh_sys.c): checked with the host's gcc.
   if [ "$n" = req ]; then
     gcc -O1 -fno-stack-protector -c "$out/c/rsh_sys.c" -o "$out/rsh_sys.o"
+    # rsh_sys.c calls ais_wl_on/ais_wl_flush: link c/ais_wl.c as BUILD.bazel does.
+    gcc -O1 -fno-stack-protector -c "$out/c/ais_wl.c" -o "$out/ais_wl.o"
+    gcc "$here/seq_c_test.c" "$out/rsh_sys.o" "$out/ais_wl.o" -o "$out/seq_c" && "$out/seq_c"
     gcc "$here/req_c_test.c" "$out/rsh_sys.o" -o "$out/req_c" && "$out/req_c"
   fi
   # The browser jail's init (reaping, signals) is C too.
