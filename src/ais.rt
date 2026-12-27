@@ -162,8 +162,35 @@ fn first_boot(vault_at: &vault::Found, old_code: Option<&str>) -> Result<BTreeMa
     Ok(conf)
 }
 
+/// Where PID 1 leaves the boot partition's theme name for the login page (`rsh --login`) and the text
+/// prompt, so they need not mount it themselves.
+pub const LOGIN_THEME: &str = "/run/ais/login-theme";
+
+/// Copies the boot partition's theme name (theme::BOOT_FILE, validated) to LOGIN_THEME.
+fn login_theme_prepare() {
+    let name = theme::boot_name(&link::stick_read(theme::BOOT_FILE, 16).unwrap_or_default());
+    let _ = fs::create_dir_all("/run/ais");
+    let _ = fs::write(LOGIN_THEME, name);
+}
+
+/// The theme for the login page and the text prompt: LOGIN_THEME's name, teal without it.
+pub fn login_theme() -> &'static str {
+    theme::boot_name(&fs::read_to_string(LOGIN_THEME).unwrap_or_default())
+}
+
+/// Keeps the boot partition's theme name the same as ais.conf's `theme` (teal when unset or not a
+/// built-in), so the next login page has the Controller's colours. Writes only when it differs.
+pub fn boot_theme_sync(conf: &BTreeMap<String, String>) {
+    let name = theme::boot_name(conf.get("theme").map(|s| s.as_str()).unwrap_or(""));
+    if link::stick_read(theme::BOOT_FILE, 16).map(|t| theme::boot_name(&t)) != Some(name) {
+        let _ = link::stick_write(theme::BOOT_FILE, &format!("{name}\n"));
+    }
+}
+
 fn ask_code() -> String {
-    print!("AIS // Clearance required. Access code: ");
+    // The text console's colours: cyan for teal, yellow for amber, none for mono.
+    let colour = match login_theme() { "amber" => "\x1b[33m", "mono" => "", _ => "\x1b[36m" };
+    print!("{colour}AIS // Clearance required.{} Access code: ", if colour.is_empty() { "" } else { "\x1b[0m" });
     let _ = io::stdout().flush();
     sys::echo(false);
     let mut line = String::new();
@@ -200,6 +227,7 @@ fn denied(pid1: bool) {
 /// page when it can be drawn, else at the text prompt. What is printed here is under the page.
 fn unseal_login(dev: &str, pid1: bool, page: &mut Login) -> Option<(BTreeMap<String, String>, String)> {
     if pid1 {
+        login_theme_prepare();
         page.open();
     }
     for _ in 0..3 {
@@ -300,6 +328,7 @@ pub fn boot(pid1: bool, page: &mut Login) -> Session {
     if let Some(s) = conf.get("sphere") {
         let _ = sys::set_hostname(&hostname(s));
     }
+    if pid1 { boot_theme_sync(&conf); }
     page.step(VAULT, "open");
     greet(&conf);
     // A key file dropped on the stick since the last boot is taken in now, with no command.
@@ -1495,6 +1524,8 @@ fn theme_cmd(args: &[&str], journal: &mut undo::Journal) -> Result<(), String> {
                 let _held = journal.lock()?;
                 journal.run(&format!("ais theme {n}"), Vec::new(), &[undo::Act::Conf { path: vault::CONF, keys: &[("theme", n)] }])?;
             }
+            // The login page's copy on the boot partition (an undo is caught up at the next unlock).
+            if let Some(c) = vault::read_conf() { boot_theme_sync(&c); }
             println!("Theme: {n} (undo reverts it){}", if fs::metadata(THEME_FILE).is_ok() { format!("; {THEME_FILE} still overrides it") } else { String::new() });
         }
         _ => return Err("usage: ais theme [NAME]".to_string()),

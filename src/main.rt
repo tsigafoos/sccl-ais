@@ -1618,7 +1618,8 @@ fn aisui() -> i32 {
 /// it answers one byte when that page is on the screen, and ends when PID 1 closes its side. It never
 /// sees the access code, only how many characters are typed.
 fn login_main() -> i32 {
-    let th = theme::teal(); // the theme setting is in the locked vault
+    // The theme setting is in the locked vault: PID 1 leaves the boot partition's copy of its name.
+    let th = theme::builtin(ais::login_theme()).unwrap_or_else(theme::teal);
     let mut screen: Option<(fb::Canvas, psf::Font)> = None;
     let mut tz = String::new();
     loop {

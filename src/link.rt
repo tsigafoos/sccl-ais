@@ -163,6 +163,22 @@ pub fn with_stick<T>(f: impl Fn(&str) -> Vec<T>) -> Vec<T> {
     out
 }
 
+/// The first of the stick's FAT partitions to hold top-level file `name`: its first `max` bytes.
+pub fn stick_read(name: &str, max: u64) -> Option<String> {
+    with_stick(|m| {
+        let mut s = String::new();
+        let ok = fs::File::open(format!("{m}/{name}")).ok()
+            .map(|f| std::io::Read::read_to_string(&mut std::io::Read::take(f, max), &mut s).is_ok()).unwrap_or(false);
+        if ok { vec![s] } else { Vec::new() }
+    }).into_iter().next()
+}
+
+/// Writes top-level file `name` on each of the stick's FAT partitions (mounted read-write in turn, as
+/// for the key file). True if one took it.
+pub fn stick_write(name: &str, text: &str) -> bool {
+    !with_stick(|m| if fs::write(format!("{m}/{name}"), text).is_ok() { vec![()] } else { Vec::new() }).is_empty()
+}
+
 /// True if the stick's FAT partition holds a key file (read only; nothing is moved).
 pub fn dropped_present() -> bool {
     let _ = fs::create_dir_all(DROP_MNT);
