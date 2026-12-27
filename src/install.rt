@@ -29,12 +29,19 @@ const RESERVED: [&str; 5] = ["root", "agent", "aisgate", "web", "app"];
 /// How many seed bytes `plan` needs: two UUIDs and a FAT volume id.
 pub const SEED: usize = 36;
 
-/// The target disk as sysfs describes it.
+/// The target disk as sysfs and udev describe it.
 #[derive(Debug, PartialEq, Drop)]
 pub struct Disk {
+    /// The kernel's name for it now (/dev/nvme0n1); names can change between boots.
     pub path: String,
     pub bytes: u64,
     pub model: String,
+    /// What the Controller types to confirm: two disks can share a model, not a serial.
+    pub serial: String,
+    /// World Wide Name, if the disk has one ("" if not).
+    pub wwn: String,
+    /// Its /dev/disk/by-id link, resolved once: every step that writes uses it, not `path`.
+    pub by_id: String,
 }
 
 /// What the Controller chose, plus what the installer image brings.
@@ -61,6 +68,8 @@ pub struct Answers {
 /// One step: a program and its arguments (stdin from the file `input`, or none), or a file to write.
 #[derive(Debug, PartialEq, Drop)]
 pub enum Step {
+    /// Before anything is written: the disk at `by_id` must still have this serial and size.
+    Verify { by_id: String, serial: String, bytes: u64 },
     Run { argv: Vec<String>, input: String },
     Write { path: String, text: String },
 }
@@ -89,7 +98,8 @@ pub fn check(d: &Disk, boot: &str) -> Result<(), String> {
         return Err(format!("{}: not a whole disk (for example /dev/nvme0n1 or /dev/sda)", d.path));
     }
     if boot.is_empty() {
-        return Err("could not tell which disk the installer started from; refusing to install".to_string());
+        return Err("could not tell which disk the installer started from (it may have been booted with copytoram); \
+            refusing to install. Start the installer from its USB stick without copytoram".to_string());
     }
     if d.path == boot {
         return Err(format!("{} is the disk the installer started from; refusing", d.path));
@@ -99,21 +109,57 @@ pub fn check(d: &Disk, boot: &str) -> Result<(), String> {
         return Err(format!("{} is {gib} GiB; AIS needs at least 64 GiB", d.path));
     }
     if d.model.trim().is_empty() {
-        return Err(format!("{} has no model name to confirm with; refusing", d.path));
+        return Err(format!("{} has no model name; refusing", d.path));
+    }
+    if d.serial.trim().is_empty() {
+        return Err(format!("{} has no serial number to confirm with; refusing", d.path));
+    }
+    if !valid_by_id(&d.by_id) {
+        return Err(format!("{} has no /dev/disk/by-id link; refusing", d.path));
     }
     Ok(())
 }
 
-/// The typed confirmation: exactly the disk's model name (spaces around ignored).
+/// `/dev/disk/by-id/NAME`, NAME a whole disk's link (no `-partN`), no path tricks.
 #[never_panics]
-pub fn confirmed(typed: &str, model: &str) -> bool {
-    !model.trim().is_empty() && typed.trim() == model.trim()
+fn valid_by_id(p: &str) -> bool {
+    let Some(name) = p.strip_prefix("/dev/disk/by-id/") else { return false };
+    !name.is_empty() && !name.contains('/') && !name.starts_with('.') && !name.contains("-part")
+        && name.chars().all(|c| c.is_ascii_graphic())
 }
 
-/// Partition `n` of `disk`: `p` goes between when the disk name ends in a digit.
+/// The typed confirmation: exactly the disk's serial number (spaces around ignored).
 #[never_panics]
-pub fn part(disk: &str, n: u32) -> String {
-    if disk.ends_with(|c: char| c.is_ascii_digit()) { format!("{disk}p{n}") } else { format!("{disk}{n}") }
+pub fn confirmed(typed: &str, d: &Disk) -> bool {
+    !d.serial.trim().is_empty() && typed.trim() == d.serial.trim()
+}
+
+/// The /dev/disk/by-id link for kernel disk `name`, from (link name, link target) pairs: one with
+/// the serial in it, else any whole-disk link but `wwn-` and `nvme-eui.` ones, else those.
+#[never_panics]
+pub fn pick_by_id(name: &str, serial: &str, links: &[(String, String)]) -> Option<String> {
+    let ours: Vec<&String> = links.iter()
+        .filter(|(l, t)| !l.contains("-part") && t.rsplit('/').next() == Some(name))
+        .map(|(l, _)| l).collect();
+    let generic = |l: &&String| l.starts_with("wwn-") || l.starts_with("nvme-eui.") || l.starts_with("nvme-nvme.");
+    let pick = ours.iter().find(|l| !serial.is_empty() && l.contains(serial))
+        .or_else(|| ours.iter().find(|l| !generic(l)))
+        .or_else(|| ours.first())?;
+    Some(format!("/dev/disk/by-id/{pick}"))
+}
+
+/// Whether `now` (read just before step 1) is still the disk the plan was made for.
+#[never_panics]
+pub fn same(before: &Disk, now: &Disk) -> Result<(), String> {
+    // Field by field: a derived PartialEq has no never-panics proof.
+    let unchanged = before.path == now.path && before.bytes == now.bytes && before.model == now.model
+        && before.serial == now.serial && before.wwn == now.wwn && before.by_id == now.by_id;
+    if unchanged {
+        Ok(())
+    } else {
+        Err(format!("the disk changed since the plan was made ({} {} {} bytes, now {} {} {} bytes); nothing was written",
+            before.path, before.serial, before.bytes, now.path, now.serial, now.bytes))
+    }
 }
 
 #[never_panics]
@@ -250,6 +296,9 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
     if !whole_disk(&d.path) {
         return Err(format!("{}: not a whole disk", d.path));
     }
+    if !valid_by_id(&d.by_id) {
+        return Err(format!("{}: no /dev/disk/by-id link", d.path));
+    }
     if !valid_user(&a.controller) {
         return Err(format!("{:?}: a user name is 1 to 32 of a-z, 0-9, _ and -, starting with a letter, and not one of AIS's own", a.controller));
     }
@@ -274,13 +323,14 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
     let (Some(luks), Some(btrfs), Some(fat)) = (uuid(&a.seed, 0), uuid(&a.seed, 16), fat_id(&a.seed, 32)) else {
         return Err(format!("need {SEED} random bytes"));
     };
-    let disk = d.path.as_str();
-    let esp = part(disk, 1);
-    let crypt = part(disk, 2);
+    let disk = d.by_id.as_str();
+    let esp = format!("{disk}-part1");
+    let crypt = format!("{disk}-part2");
     let m = |p: &str| format!("{MNT}{p}");
     let mut s: Vec<Step> = Vec::new();
 
-    // Partitions, encryption, file systems (spec 10 steps 3 to 5).
+    // Partitions, encryption, file systems (spec 10 steps 3 to 5), on the by-id path only.
+    s.push(Step::Verify { by_id: d.by_id.clone(), serial: d.serial.clone(), bytes: d.bytes });
     run(&mut s, &["sgdisk", "--zap-all", disk]);
     run(&mut s, &["sgdisk", "-n", "1:0:+2G", "-t", "1:ef00", "-c", "1:AIS-ESP", "-n", "2:0:0", "-t", "2:8309", "-c", "2:AIS-ROOT", disk]);
     run(&mut s, &["udevadm", "settle"]);
@@ -360,7 +410,9 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
 #[never_panics]
 pub fn show(d: &Disk, steps: &[Step]) -> String {
     let gib = d.bytes.checked_div(GIB).unwrap_or(0);
-    let mut t = format!("Target: {} ({}, {gib} GiB)\nThis ERASES everything on {}.\n\nSteps:\n", d.path, d.model.trim(), d.path);
+    let wwn = if d.wwn.trim().is_empty() { "none" } else { d.wwn.trim() };
+    let mut t = format!("Target: {} ({}, serial {}, WWN {wwn}, {gib} GiB)\n        {}\nThis ERASES everything on {}.\n\nSteps:\n",
+        d.path, d.model.trim(), d.serial.trim(), d.by_id, d.path);
     for (i, st) in steps.iter().enumerate() {
         let n = i.saturating_add(1);
         match st {
@@ -372,6 +424,10 @@ pub fn show(d: &Disk, steps: &[Step]) -> String {
                 t.push('\n');
             }
             Step::Write { path, .. } => t.push_str(&format!("{n:3}. write {path}\n")),
+            Step::Verify { by_id, serial, bytes } => {
+                let g = bytes.checked_div(GIB).unwrap_or(0);
+                t.push_str(&format!("{n:3}. check {by_id} is still serial {serial}, {g} GiB\n"));
+            }
         }
     }
     t

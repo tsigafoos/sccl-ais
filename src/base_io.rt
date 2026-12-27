@@ -26,9 +26,24 @@ fn words(args: &[&str]) -> Vec<u8> {
     w
 }
 
+/// A new empty file only this user can read, under a random name: in /run/ais (root only) as root, else /tmp.
+fn scratch() -> Option<String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = if is_root() {
+        let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create("/run/ais");
+        "/run/ais"
+    } else {
+        "/tmp"
+    };
+    let name: String = sys::random(8)?.iter().map(|b| format!("{b:02x}")).collect();
+    let path = format!("{dir}/.ais-out-{name}");
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok()?;
+    Some(path)
+}
+
 /// Runs `args` with stdout and stderr captured; gives (status, output).
 fn output(args: &[&str]) -> (i32, String) {
-    let path = format!("/tmp/.ais-out-{}", std::process::id());
+    let Some(path) = scratch() else { return (-1, "no scratch file".to_string()) };
     let st = sys::run_to(&words(args), &path);
     let text = fs::read_to_string(&path).unwrap_or_default();
     let _ = fs::remove_file(&path);
@@ -93,24 +108,65 @@ fn mount_source(dir: &str) -> Option<String> {
     }).last()
 }
 
-/// The disk the installer started from: the archiso boot medium, else the disk holding `/`. "" when unknown.
+/// The disk the installer started from: the archiso boot medium; with copytoram (no boot medium
+/// mounted), the disk labelled `AIS_*` (the installer's ISO label); else the disk holding `/`. "" when unknown.
 fn boot_disk() -> String {
-    let src = mount_source("/run/archiso/bootmnt").or_else(|| mount_source("/"));
+    let by_label = || -> Option<String> {
+        let e = fs::read_dir("/dev/disk/by-label").ok()?.filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("AIS_"))?;
+        Some(fs::canonicalize(e.path()).ok()?.to_string_lossy().to_string())
+    };
+    let src = mount_source("/run/archiso/bootmnt").or_else(by_label).or_else(|| mount_source("/"));
     src.and_then(|s| whole_disk_of(&s)).unwrap_or_default()
 }
 
-/// Whether any partition of `disk` is mounted (or the disk itself).
-fn in_use(disk: &str) -> bool {
+/// Why `disk` is in use, if it is: a partition mounted, used as swap, or held by dm-crypt, LVM or md.
+fn in_use(disk: &str) -> Option<String> {
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    mounts.lines().filter_map(|l| l.split_whitespace().next()).any(|src| whole_disk_of(src).as_deref() == Some(disk))
+    if let Some(src) = mounts.lines().filter_map(|l| l.split_whitespace().next()).find(|src| whole_disk_of(src).as_deref() == Some(disk)) {
+        return Some(format!("{src} is mounted"));
+    }
+    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+    if let Some(src) = swaps.lines().skip(1).filter_map(|l| l.split_whitespace().next()).find(|src| whole_disk_of(src).as_deref() == Some(disk)) {
+        return Some(format!("{src} is swap"));
+    }
+    let name = disk.strip_prefix("/dev/").unwrap_or(disk);
+    let mut dirs = vec![format!("/sys/block/{name}")];
+    if let Ok(d) = fs::read_dir(format!("/sys/block/{name}")) {
+        dirs.extend(d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(name)).map(|n| format!("/sys/block/{name}/{n}")));
+    }
+    for dir in dirs {
+        let held: Vec<String> = fs::read_dir(format!("{dir}/holders")).map(|d| d.filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        if !held.is_empty() {
+            return Some(format!("{} is held by {} (dm-crypt, LVM or md)", dir.rsplit('/').next().unwrap_or(name), held.join(", ")));
+        }
+    }
+    None
 }
 
+/// `lsblk -dno COLUMN dev`, trimmed ("" if lsblk fails).
+fn lsblk(column: &str, dev: &str) -> String {
+    let (st, out) = output(&["lsblk", "-dno", column, dev]);
+    if st == 0 { out.trim().to_string() } else { String::new() }
+}
+
+/// The disk `path` (a /dev name or a /dev/disk/by-id link) as it is now.
 fn describe(path: &str) -> Result<install::Disk, String> {
-    let name = path.strip_prefix("/dev/").ok_or(format!("{path}: give a disk as /dev/NAME"))?;
-    let sectors: u64 = fs::read_to_string(format!("/sys/block/{name}/size")).map_err(|_| format!("{path}: no such disk"))?
+    let real = fs::canonicalize(path).map_err(|_| format!("{path}: no such disk"))?.to_string_lossy().to_string();
+    let name = real.strip_prefix("/dev/").ok_or(format!("{path}: give a disk as /dev/NAME"))?.to_string();
+    let sectors: u64 = fs::read_to_string(format!("/sys/block/{name}/size")).map_err(|_| format!("{path}: not a whole disk"))?
         .trim().parse().map_err(|_| format!("{path}: unreadable size"))?;
     let model = fs::read_to_string(format!("/sys/block/{name}/device/model")).unwrap_or_default().trim().to_string();
-    Ok(install::Disk { path: path.to_string(), bytes: sectors.saturating_mul(512), model })
+    let serial = lsblk("SERIAL", &real);
+    let wwn = lsblk("WWN", &real);
+    let links: Vec<(String, String)> = fs::read_dir("/dev/disk/by-id").map(|d| d.filter_map(|e| e.ok()).filter_map(|e| {
+        let target = fs::read_link(e.path()).ok()?.to_string_lossy().to_string();
+        Some((e.file_name().to_string_lossy().to_string(), target))
+    }).collect()).unwrap_or_default();
+    let by_id = install::pick_by_id(&name, &serial, &links).unwrap_or_default();
+    Ok(install::Disk { path: real, bytes: sectors.saturating_mul(512), model, serial, wwn, by_id })
 }
 
 fn ais_pkg() -> Result<String, String> {
@@ -142,7 +198,7 @@ fn install_main(args: &[&str]) -> i32 {
 }
 
 /// Writes the secret files, runs `steps`, removes the files. Err names the step that failed.
-fn execute(steps: &[install::Step], controller: &str, code: &str) -> Result<(), String> {
+fn execute(d: &install::Disk, steps: &[install::Step], controller: &str, code: &str) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = std::path::Path::new(install::KEY).parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir);
@@ -155,6 +211,14 @@ fn execute(steps: &[install::Step], controller: &str, code: &str) -> Result<(), 
         for (i, st) in steps.iter().enumerate() {
             let n = i.saturating_add(1);
             match st {
+                install::Step::Verify { by_id, .. } => {
+                    println!("[{n}/{total}] check {by_id}");
+                    let now = describe(by_id)?;
+                    install::same(d, &now)?;
+                    if let Some(why) = in_use(&now.path) {
+                        return Err(format!("{why}; nothing was written"));
+                    }
+                }
                 install::Step::Run { argv, input } => {
                     println!("[{n}/{total}] {}", argv.join(" "));
                     let a: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
@@ -174,8 +238,7 @@ fn execute(steps: &[install::Step], controller: &str, code: &str) -> Result<(), 
         }
         Ok(())
     });
-    let _ = fs::remove_file(install::KEY);
-    let _ = fs::remove_file(install::PASSWD);
+    let _ = fs::remove_dir_all(&dir);
     r
 }
 
@@ -202,11 +265,16 @@ fn install_run(args: &[&str]) -> Result<i32, String> {
     }
     let d = describe(&disk)?;
     install::check(&d, &boot_disk())?;
-    if in_use(&d.path) {
-        return Err(format!("{} has mounted partitions; refusing", d.path));
+    if let Some(why) = in_use(&d.path) {
+        return Err(format!("{} is in use ({why}); refusing. After a stopped install: umount -R /mnt; cryptsetup close root", d.path));
+    }
+    if !plan_only {
+        // Ctrl+C stops the tool that is running (it resets the signal), not this program, so the
+        // access code files are always removed and echo comes back.
+        sys::ui_signals();
     }
     println!("Current partitions of {}:", d.path);
-    let _ = sys::run(&words(&["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MODEL", &d.path]), b"", b"", false);
+    let _ = sys::run(&words(&["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MODEL,SERIAL,WWN", &d.path]), b"", b"", false);
     println!();
     let controller = match user {
         Some(u) => u,
@@ -237,9 +305,9 @@ fn install_run(args: &[&str]) -> Result<i32, String> {
     }
     let code = loop {
         sys::echo(false);
-        let first = ask("Access code (unlocks the disk; also your password): ");
+        let first = ask("Access code (unlocks the disk; also your password; Ctrl+D cancels): ");
         println!();
-        let second = ask("Access code again: ");
+        let second = if first.is_some() { ask("Access code again: ") } else { None };
         println!();
         sys::echo(true);
         let (Some(first), Some(second)) = (first, second) else { return Err("no answer".to_string()) };
@@ -248,19 +316,20 @@ fn install_run(args: &[&str]) -> Result<i32, String> {
             Err(e) => println!("{e}"),
         }
     };
-    let typed = ask(&format!("This ERASES everything on {}. To go on, type the disk's model name ({}): ", d.path, d.model.trim())).unwrap_or_default();
-    if !install::confirmed(&typed, &d.model) {
+    let typed = ask(&format!("This ERASES everything on {} ({}). To go on, type the disk's serial number ({}): ",
+        d.path, d.model.trim(), d.serial.trim())).unwrap_or_default();
+    if !install::confirmed(&typed, &d) {
         println!("Not confirmed. Nothing was written.");
         return Ok(1);
     }
-    match execute(&steps, &controller, &code) {
+    match execute(&d, &steps, &controller, &code) {
         Ok(()) => {
             println!("AIS is installed on {}. Remove the installer and reboot.", d.path);
             Ok(0)
         }
         Err(e) => {
             eprintln!("ais install: {e}");
-            eprintln!("The install stopped; {} is partly written. Run ais install again to start over.", d.path);
+            eprintln!("The install stopped; {} may be partly written. To start over: umount -R /mnt; cryptsetup close root; then ais install again.", d.path);
             Ok(1)
         }
     }
