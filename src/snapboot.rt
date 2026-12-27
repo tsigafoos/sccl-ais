@@ -59,7 +59,7 @@ pub fn blob(prefix: &str, sha256sum: &str) -> Option<String> {
 
 /// A blob name `ais snapboot` itself made: `k-` or `i-`, then hex.
 #[never_panics]
-fn blob_name(s: &str) -> bool {
+pub fn blob_name(s: &str) -> bool {
     (s.starts_with("k-") || s.starts_with("i-")) && s.len() > 2
         && s.chars().skip(2).all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }

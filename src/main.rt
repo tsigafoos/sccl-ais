@@ -17,6 +17,7 @@ mod drift;
 mod install;
 mod session;
 mod snapboot;
+mod rollback;
 mod agent;
 mod ais;
 mod bignum;

@@ -1,0 +1,185 @@
+//! `ais rollback` and `ais update` for aisd (traditional-base spec 8.3; review G M5; plan D-T3-4). Pure.
+//!
+//! `/` is mounted with `rootflags=subvol=@`, so snapper's rollback (which changes the default
+//! subvolume) would be ignored. Rollback instead makes a writable snapshot of the target as
+//! `@rollback-new`, removes snap-pac's stale pacman lock from it, keeps the current `@` as
+//! `@rollback-STAMP`, and puts the target in its place; the ESP gets back the kernel and initramfs
+//! that snapshot booted (`ais snapboot`'s copies), so a rollback across a kernel update boots.
+//! `/boot` is remounted read-write first: a snapshot boot keeps it read-only (ais-snapshot-boot.service).
+
+use crate::req::hex;
+use crate::sha2::sha256;
+use crate::snapboot::{blob_name, Snap};
+
+pub const TOP: &str = "/run/ais/top";
+pub const ROOT_DEV: &str = "/dev/mapper/root";
+pub const KERNEL: &str = "/boot/vmlinuz-linux";
+pub const INITRD: &str = "/boot/initramfs-linux.img";
+
+/// The snapshot this boot runs from (a snapshot entry: `rootflags=subvol=@snapshots/N/snapshot`).
+#[never_panics]
+pub fn booted(cmdline: &str) -> Option<u32> {
+    for w in cmdline.split_whitespace() {
+        if let Some(flags) = w.strip_prefix("rootflags=") {
+            for f in flags.split(',') {
+                if let Some(p) = f.strip_prefix("subvol=@snapshots/") {
+                    let n = p.strip_suffix("/snapshot")?;
+                    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    return n.parse().ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+/// What `ais rollback` with no number rolls back to: the snapshot booted, if snapper still has it;
+/// else the newest pre-update snapshot.
+#[never_panics]
+pub fn target(snaps: &[Snap], booted: Option<u32>) -> Option<u32> {
+    if let Some(n) = booted {
+        return if snaps.iter().any(|s| s.num == n) { Some(n) } else { None };
+    }
+    let mut best: Option<u32> = None;
+    for s in snaps.iter() {
+        if s.kind == "pre" && best.map(|b| s.num > b).unwrap_or(true) {
+            best = Some(s.num);
+        }
+    }
+    best
+}
+
+#[never_panics]
+fn w(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+/// One rollback step and how to undo it (empty: nothing to undo).
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Step {
+    pub run: Vec<String>,
+    pub undo: Vec<String>,
+}
+
+#[never_panics]
+fn st(run: &[&str], undo: &[&str]) -> Step {
+    Step { run: w(run), undo: w(undo) }
+}
+
+/// The commands, in order, that roll `/` back to snapshot `n`, whose record (snapboot) names `kernel` and
+/// `initrd`; `stale` are old `@rollback-*` subvolumes to delete once the swap is done. aisd runs them and,
+/// at the first failure, runs `unwind` (review C4); it reboots after the last. Works from a normal boot
+/// (the mounted `@` is renamed; btrfs allows it) and from a snapshot boot.
+#[never_panics]
+pub fn steps(n: u32, kernel: &str, initrd: &str, stamp: u64, stale: &[String]) -> Option<Vec<Step>> {
+    if !blob_name(kernel) || !blob_name(initrd) || !kernel.starts_with("k-") || !initrd.starts_with("i-") {
+        return None;
+    }
+    let top = |p: &str| format!("{TOP}/{p}");
+    let new = top("@rollback-new");
+    let at = top("@");
+    let kept = top(&format!("@rollback-{stamp}"));
+    let (kn, ko) = (format!("{KERNEL}.new"), format!("{KERNEL}.old"));
+    let (inn, io) = (format!("{INITRD}.new"), format!("{INITRD}.old"));
+    let mut v = vec![
+        st(&["mount", "-o", "remount,rw", "/boot"], &[]),
+        st(&["mkdir", "-p", TOP], &[]),
+        st(&["mount", "-o", "subvolid=5", ROOT_DEV, TOP], &["umount", TOP]),
+        st(&["btrfs", "subvolume", "snapshot", &top(&format!("@snapshots/{n}/snapshot")), &new], &["btrfs", "subvolume", "delete", &new]),
+        st(&["rm", "-f", &format!("{new}/var/lib/pacman/db.lck")], &[]),
+        st(&["cp", &format!("/boot/ais/{kernel}"), &kn], &["rm", "-f", &kn]),
+        st(&["cp", &format!("/boot/ais/{initrd}"), &inn], &["rm", "-f", &inn]),
+        st(&["cp", KERNEL, &ko], &["rm", "-f", &ko]),
+        st(&["cp", INITRD, &io], &["rm", "-f", &io]),
+        st(&["mv", &at, &kept], &["mv", &kept, &at]),
+        st(&["mv", &new, &at], &["mv", &at, &new]),
+        st(&["mv", &kn, KERNEL], &["cp", &ko, KERNEL]),
+        st(&["mv", &inn, INITRD], &["cp", &io, INITRD]),
+    ];
+    for old in stale.iter() {
+        if old.starts_with("@rollback-") && !old.contains('/') {
+            v.push(st(&["btrfs", "subvolume", "delete", &top(old)], &[]));
+        }
+    }
+    v.push(st(&["umount", TOP], &["mount", "-o", "subvolid=5", ROOT_DEV, TOP]));
+    v.push(st(&["ais", "snapboot"], &[]));
+    v.push(st(&["rm", "-f", &ko, &io], &[]));
+    v.push(st(&["sync"], &[]));
+    Some(v)
+}
+
+/// The undo commands for the first `done` steps (those that succeeded), newest first.
+#[never_panics]
+pub fn unwind(steps: &[Step], done: usize) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut i = if done < steps.len() { done } else { steps.len() };
+    while i > 0 {
+        i -= 1;
+        if let Some(s) = steps.get(i) {
+            if !s.undo.is_empty() {
+                out.push(s.undo.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The `@rollback-STAMP` subvolumes in `btrfs subvolume list /` output, oldest first.
+#[never_panics]
+pub fn rollbacks_in(list: &str) -> Vec<String> {
+    let mut out: Vec<(u64, String)> = Vec::new();
+    for l in list.lines() {
+        let Some(name) = l.rsplit(' ').next() else { continue };
+        let Some(stamp) = name.strip_prefix("@rollback-") else { continue };
+        if stamp.is_empty() || stamp.len() > 19 || !stamp.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        if let Ok(t) = stamp.parse::<u64>() { out.push((t, name.to_string())); }
+    }
+    out.sort();
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// All but the newest `keep` of `rollbacks` (oldest first).
+#[never_panics]
+pub fn stale(rollbacks: &[String], keep: usize) -> Vec<String> {
+    let n = rollbacks.len().saturating_sub(keep);
+    rollbacks.iter().take(n).cloned().collect()
+}
+
+/// What `aisd Update` would do, for the approval screen: `pacman -Qu` lines ("NAME OLD -> NEW";
+/// `[ignored]` ones are left out) and the declared packages not installed. The kernel is named as such.
+#[never_panics]
+pub fn update_plan(qu: &str, missing: &[String]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for l in qu.lines() {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if t.len() != 4 || t.get(2) != Some(&"->") {
+            continue;
+        }
+        let (n, o, v) = (t.first().copied().unwrap_or(""), t.get(1).copied().unwrap_or(""), t.get(3).copied().unwrap_or(""));
+        let head = if n == "linux" { "kernel" } else { "upgrade" };
+        lines.push(format!("{head} {n} {o} -> {v}"));
+    }
+    for m in missing.iter() {
+        lines.push(format!("install {m}"));
+    }
+    lines.sort();
+    if lines.is_empty() {
+        return "nothing to do\n".to_string();
+    }
+    let mut p = lines.join("\n");
+    p.push('\n');
+    p
+}
+
+/// The plan's id: Update must name the plan the Controller saw (SHA-256, hex).
+#[never_panics]
+pub fn plan_id(plan: &str) -> String {
+    hex(&sha256(plan.as_bytes()))
+}
+
+#[never_panics]
+pub fn kernel_change(plan: &str) -> bool {
+    plan.lines().any(|l| l.starts_with("kernel "))
+}
