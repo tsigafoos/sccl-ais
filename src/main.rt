@@ -116,6 +116,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::undo::{absolute, secret_path, Act, Change};
+use crate::wire::{FromAgent, ToAgent};
 
 /// Text as a JSON string, with quotes and escapes.
 fn json_str(text: &str) -> String {
@@ -1147,6 +1148,18 @@ struct Station {
     drag: Option<((usize, usize), (u16, u16))>,
     /// When the Terminal windows last got a new size.
     sized: Instant,
+    /// aisui as the approver (spec 5.3): the control socket `ais approve` connects to, the connection
+    /// to the Mind (ToAgent::Approver) and when that was last tried; -1: none.
+    ctl: i32,
+    approver: i32,
+    approver_tried: Option<Instant>,
+    /// The Ask on screen: its id, the root request's bytes (empty: not a root step) and when it appeared.
+    pending: Option<(u32, Vec<u8>, Instant)>,
+    /// An approved root request's Grant, run in a thread so aisui keeps drawing: the Ask id, the token,
+    /// the `ais approve` connection waiting for the answer, and the call.
+    granting: Option<(u32, String, i32, thread::JoinHandle<(u8, String)>)>,
+    /// The Agent panel's conversation with the Mind (-1: none); `working` is set while a turn runs.
+    agent_fd: i32,
 }
 
 /// An aisui Terminal window: its pseudo-terminal's master (-1 once it hung up), the rsh on it, the
@@ -1219,7 +1232,16 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
         failed: false,
         drag: None,
         sized: Instant::now(),
+        ctl: -1,
+        approver: -1,
+        approver_tried: None,
+        pending: None,
+        granting: None,
+        agent_fd: -1,
     };
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        st.ctl = sys::unix_listen(&format!("{dir}/{}", session::UI_SOCK), 0o600);
+    }
     st.ed.set_wrap(st.layout.wrap);
     // A saved Terminal window opens in its place with a new shell.
     terms_fill(&mut st);
@@ -1999,12 +2021,15 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
     loop {
         mission_check(sh, st, m);
         ui_reply(st);
+        ui_approvals(st, m);
         // shortcut: the size is read once per key, so a resize shows at the next key; redraw on a timeout if it matters.
         station_draw(st, m);
         // Ticks only while an instrument waits to refresh on its own.
         let tick = st.insts.iter().any(|x| x.due != 0) || st.browser.is_some();
         // Terminal windows' output wakes the loop; the focused one's keys are read as a terminal's.
-        m.ptys = st.terms.iter().filter(|t| t.fd >= 0).map(|t| t.fd).take(station::MAX_TERMS).collect();
+        // The approval sockets and the Mind's conversation come first: wait3 takes 8 at most.
+        m.ptys = [st.ctl, st.approver, st.agent_fd].into_iter().filter(|fd| *fd >= 0).collect();
+        m.ptys.extend(st.terms.iter().filter(|t| t.fd >= 0).map(|t| t.fd).take(station::MAX_TERMS));
         m.term = term_keys(st);
         let ev = wait_ev(m, &mut pend, tick);
         m.ptys.clear();
@@ -2037,6 +2062,13 @@ fn station_loop(sh: &mut Shell, st: &mut Station, m: &mut Mice) {
         };
         st.msg = None;
         st.drag = None; // a key may change the layout under it
+        // An approval on screen: only Super+Return (ais approve) approves; Esc, n or Ctrl+Q deny.
+        if st.pending.is_some() {
+            if matches!(k, editor::Key::Esc | editor::Key::Quit | editor::Key::Char('n')) {
+                ui_deny(st, m, "(denied)");
+            }
+            continue;
+        }
         if st.ask.is_some() {
             if station_answer(sh, st, m, k) { return; }
             continue;
@@ -2120,6 +2152,9 @@ fn station_draw(st: &mut Station, m: &Mice) {
                     _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.agent_cur, st.working.as_deref(), w, h, st.agent_back),
                 };
                 st.agent_back = back;
+                if let (Some((_, root, _)), Some((station::Slot::Agent, _, _, head))) = (&st.pending, &st.asking) {
+                    cells.push((panels.len(), approval_cells(&l, head, !root.is_empty(), w)));
+                }
                 let title = if back > 0 { format!("Agent  [{back} rows back, more below: PgDn]") } else { "Agent".to_string() };
                 (title, l, (c.saturating_add(1), h))
             }
@@ -2509,6 +2544,28 @@ fn term_pump(st: &mut Station) {
 /// through the gate, with the report and `Approve? (yes/no)` in the panel.
 fn agent_send(sh: &mut Shell, st: &mut Station, m: &mut Mice, text: &str) {
     if text.is_empty() { return; }
+    if mind::up() {
+        // The installed base: the Mind (ais-agent) runs the conversation; the loop reads its answers.
+        if st.working.is_some() {
+            st.agent_in = text.to_string();
+            st.msg = Some("the Agent is working: wait for it to finish".to_string());
+            return;
+        }
+        st.agent.push(&format!("> {text}"));
+        let first = if st.agent_fd >= 0 { ToAgent::Reply(text.to_string()) } else { ToAgent::Task(text.to_string()) };
+        if st.agent_fd < 0 {
+            match mind::connect() {
+                Ok(fd) => st.agent_fd = fd,
+                Err(e) => { st.agent.push(&format!("error: {e}")); return; }
+            }
+        }
+        if sys::msg_send(st.agent_fd, &wire::encode_to(&first)) < 0 {
+            agent_close(st, "the Agent closed the conversation (type to start a new one)");
+            return;
+        }
+        st.working = Some(format!("[{} is working]", sh.ais.agent.as_deref().unwrap_or("Agent")));
+        return;
+    }
     st.agent.push(&format!("> {text}"));
     let mut t = match st.talk.take() {
         Some(mut t) => {
@@ -2550,10 +2607,232 @@ fn agent_log(sh: &Shell, text: &str, status: i32) {
 
 /// Ctrl+N in the Agent panel: the next line starts a new conversation.
 fn agent_new(st: &mut Station) {
+    if st.agent_fd >= 0 {
+        let _ = sys::msg_send(st.agent_fd, &wire::encode_to(&ToAgent::End));
+        agent_close(st, "(new conversation)");
+        return;
+    }
     match st.talk.take() {
         Some(t) => st.agent.push(&format!("(new conversation; the last one: {})", t.usage_line())),
         None => st.agent.push("(new conversation)"),
     }
+}
+
+/// Ends the Agent panel's conversation with the Mind, saying `why` in the panel.
+fn agent_close(st: &mut Station, why: &str) {
+    if st.agent_fd >= 0 { sys::close(st.agent_fd); }
+    st.agent_fd = -1;
+    st.working = None;
+    st.agent.push(why);
+}
+
+/// One message of the Agent panel's conversation with the Mind (the loop polls it, so aisui keeps
+/// drawing and an approval can be shown and answered while a turn runs).
+fn agent_recv(st: &mut Station) {
+    let got = match sys::msg_recv(st.agent_fd, wire::MAX_MSG, 1000) {
+        Ok(b) if !b.is_empty() => wire::decode_from(&b),
+        Err(-110) | Err(-90) => return,
+        _ => None,
+    };
+    match got {
+        Some(FromAgent::Say(s)) => for l in s.lines() { st.agent.push(l); },
+        Some(FromAgent::Wait) => st.working = None,
+        Some(FromAgent::Done(u)) => agent_close(st, &format!("(conversation over: {u}; type to start a new one)")),
+        Some(FromAgent::Busy) => agent_close(st, "the Agent is busy with another conversation (type to try again)"),
+        Some(FromAgent::Error(e)) => agent_close(st, &format!("error: {e} (type to start a new conversation)")),
+        _ => agent_close(st, "the Agent closed the conversation (type to start a new one)"),
+    }
+}
+
+/// The question under an approval in the Agent panel.
+const APPROVE_Q: &str = "Super+Return approves · Esc denies";
+
+/// aisui as the approver, once per loop: connects to the Mind when it is not (every 5 s), serves
+/// `ais approve`, the Mind's messages and the panel's conversation, finishes a Grant that is done, and
+/// denies an approval shown for 2 minutes or that no longer fits its panel.
+fn ui_approvals(st: &mut Station, m: &mut Mice) {
+    if st.approver < 0 && mind::up() && st.approver_tried.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+        st.approver_tried = Some(Instant::now());
+        if let Ok(fd) = mind::connect() {
+            if sys::msg_send(fd, &wire::encode_to(&ToAgent::Approver)) >= 0 { st.approver = fd; } else { sys::close(fd); }
+        }
+    }
+    for _ in 0..16 {
+        match sys::wait_any(&[st.ctl, st.approver, st.agent_fd], 0) {
+            0 => ui_control(st, m),
+            1 => ui_ask(st, m),
+            2 => agent_recv(st),
+            _ => break,
+        }
+    }
+    if st.granting.as_ref().is_some_and(|g| g.3.is_finished()) {
+        if let Some((id, tok, peer, h)) = st.granting.take() {
+            let (code, text) = h.join().unwrap_or((req::FAILED, "the grant failed".to_string()));
+            let reply = if code == req::DONE {
+                approver_answer(st, id, true, &tok);
+                "approved".to_string()
+            } else {
+                approver_answer(st, id, false, "");
+                st.agent.push(&format!("(not approved: aisd did not grant it: {text})"));
+                format!("refused: aisd did not grant it: {text}")
+            };
+            let _ = sys::msg_send(peer, reply.as_bytes());
+            sys::close(peer);
+        }
+    }
+    let late = st.pending.as_ref().is_some_and(|p| p.2.elapsed() >= Duration::from_millis(mind::APPROVAL_WAIT_MS as u64));
+    let small = st.pending.is_some() && !st.asking.as_ref().is_some_and(|a| head_fits(st, station::Slot::Agent, &a.3));
+    if late {
+        ui_deny(st, m, "(not approved in 2 minutes: denied)");
+    } else if small {
+        ui_deny(st, m, PANEL_SMALL);
+    }
+}
+
+fn approver_answer(st: &Station, id: u32, yes: bool, tok: &str) {
+    if st.approver >= 0 { let _ = sys::msg_send(st.approver, &wire::encode_to(&ToAgent::Answer(id, yes, tok.to_string()))); }
+}
+
+/// Takes the approval off the screen.
+fn ui_drop(st: &mut Station, m: &mut Mice, why: &str) {
+    st.pending = None;
+    st.asking = None;
+    m.no_paste = false;
+    st.agent.push(why);
+}
+
+/// Denies the approval on screen (Esc, n, Ctrl+Q, too small, too late, a refused `ais approve`).
+fn ui_deny(st: &mut Station, m: &mut Mice, why: &str) {
+    if let Some((id, _, _)) = st.pending { approver_answer(st, id, false, ""); }
+    ui_drop(st, m, why);
+}
+
+/// One message from the Mind on the approver connection: an Ask is shown, a Cancel takes its prompt
+/// away, an Error says another connection became the approver.
+fn ui_ask(st: &mut Station, m: &mut Mice) {
+    let got = match sys::msg_recv(st.approver, wire::MAX_MSG, 1000) {
+        Ok(b) if !b.is_empty() => wire::decode_from(&b),
+        Err(-110) | Err(-90) => return,
+        _ => {
+            sys::close(st.approver);
+            st.approver = -1;
+            if st.pending.is_some() { ui_drop(st, m, "(the Agent stopped: the approval is gone)"); }
+            return;
+        }
+    };
+    match got {
+        Some(FromAgent::Ask(id, head, root)) => {
+            // A new Ask replaces one the Mind stopped waiting for.
+            if st.pending.is_some() { ui_drop(st, m, "(the Agent stopped waiting: the approval is gone)"); }
+            // The root request is shown as aisd will grant it, decoded from the very bytes the token is
+            // bound to, in its own row: the head (aisgate's report and the model's reason) can't fake it.
+            let mut full = String::new();
+            if !root.is_empty() {
+                match req::inner(&req::hex(&root)).filter(|r| req::encode(r) == root) {
+                    Some(r) => full = format!("Root request: {}\n", req::logged(&r)),
+                    None => {
+                        approver_answer(st, id, false, "");
+                        st.agent.push("(an approval for a root request that does not read was denied)");
+                        return;
+                    }
+                }
+            }
+            for l in head.lines().filter(|l| !l.starts_with("Root request")) { full.push_str(l); full.push('\n'); }
+            if !head_fits(st, station::Slot::Agent, &full) {
+                approver_answer(st, id, false, "");
+                st.agent.push(PANEL_SMALL);
+                return;
+            }
+            ask_quiet(m);
+            st.asking = Some((station::Slot::Agent, APPROVE_Q.to_string(), String::new(), full));
+            st.pending = Some((id, root, Instant::now()));
+        }
+        Some(FromAgent::Cancel(id)) => {
+            if st.pending.as_ref().is_some_and(|p| p.0 == id) { ui_drop(st, m, "(the Agent stopped waiting: the approval is gone)"); }
+        }
+        Some(FromAgent::Error(e)) => {
+            // Another controller program took the approver's place (mind::REPLACED): aisui takes it back
+            // in 5 s, and says so each time.
+            sys::close(st.approver);
+            st.approver = -1;
+            st.approver_tried = Some(Instant::now());
+            if st.pending.is_some() { ui_drop(st, m, "(the approval is gone)"); }
+            st.agent.push(&format!("warning: AIS is no longer the approver: {e}"));
+            st.msg = Some(format!("warning: {e}"));
+        }
+        _ => {}
+    }
+}
+
+/// The uid this process runs as (/proc/self/status `Uid:` real), or u32::MAX.
+fn own_uid() -> u32 {
+    fs::read_to_string("/proc/self/status").unwrap_or_default().lines()
+        .find(|l| l.starts_with("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        .unwrap_or(u32::MAX)
+}
+
+/// One `ais approve` on the control socket (Super+Return, spec 5.3; plan D-T3-5).
+fn ui_control(st: &mut Station, m: &mut Mice) {
+    let Some((fd, uid, pid)) = sys::unix_accept(st.ctl, 0) else { return };
+    let tty = fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| session::stat_tty(&s));
+    if sys::msg_recv(fd, 64, 1000).ok().as_deref() != Some(b"approve".as_slice()) {
+        sys::close(fd);
+        return;
+    }
+    // One approval per Super press: the press is used up by this attempt, whatever its outcome.
+    let super_ms = sys::wl_super_ms();
+    sys::wl_super_take();
+    let shown = st.pending.as_ref().map(|p| p.2.elapsed().as_millis() as u64).unwrap_or(0);
+    let v = session::approve_check(st.pending.is_some(), shown, own_uid(), uid, tty, super_ms);
+    if v == session::Approve::Yes {
+        if let Some((id, root, _)) = st.pending.take() {
+            st.asking = None;
+            m.no_paste = false;
+            if root.is_empty() {
+                approver_answer(st, id, true, "");
+                st.agent.push("(approved)");
+            } else {
+                let Some(b) = sys::random(token::TOKEN_BYTES) else {
+                    approver_answer(st, id, false, "");
+                    st.agent.push("(not approved: no random bytes for the token)");
+                    let _ = sys::msg_send(fd, b"refused: no random bytes for the token");
+                    sys::close(fd);
+                    return;
+                };
+                let tok = req::hex(&b);
+                let r = req::Request { kind: req::Kind::Grant, args: vec![tok.clone(), req::hex(&root)] };
+                // aisd answers a quick kind within 25 s (D-T3-18): never on the loop's time.
+                st.granting = Some((id, tok, fd, thread::spawn(move || aisd::call(&r, None))));
+                st.agent.push("(approved: aisd is granting the root request)");
+                return;
+            }
+        }
+    } else if v.cancels() {
+        // The first refused attempt cancels (D-T3-5): a script retrying loses at once.
+        if st.pending.is_some() { ui_deny(st, m, v.text()); } else { st.agent.push(v.text()); }
+        ais::log("controller", &["ais", "approve"], &format!("REFUSED/{v:?}"), "-");
+    }
+    let _ = sys::msg_send(fd, v.text().as_bytes());
+    sys::close(fd);
+}
+
+/// The Agent panel's rows while an approval is shown, as cells: the root request's row in the warn
+/// colour, reversed across the panel (only aisui draws it: the model's text can't), the question in
+/// Approve's colour.
+fn approval_cells(lines: &[String], head: &str, root: bool, w: u16) -> Vec<Vec<vt::Cell>> {
+    let n = lines.len();
+    let first = n.saturating_sub(1).saturating_sub(station::hang(head, w as usize, HANG).len());
+    let root_rows = if root { station::hang(head.lines().next().unwrap_or(""), w as usize, HANG).len() } else { 0 };
+    let mut rows = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let band = i >= first && i < first + root_rows;
+        let fg = if i + 1 == n { 1 } else if band { 3 } else { vt::DEFAULT };
+        let mut row: Vec<vt::Cell> = l.chars().map(|ch| vt::Cell { ch, fg, bg: vt::DEFAULT, bold: false, reverse: band }).collect();
+        while band && row.len() < w as usize { row.push(vt::Cell { ch: ' ', fg, bg: vt::DEFAULT, bold: false, reverse: true }); }
+        rows.push(row);
+    }
+    rows
 }
 
 /// The most a program the Terminal runs may write to its capture file (on /tmp, in RAM); 1 MiB is shown.
@@ -3694,16 +3973,12 @@ fn head_fits(st: &Station, slot: station::Slot, head: &str) -> bool {
     w > 0 && station::hang(head, w as usize, HANG).len() < h as usize
 }
 
-/// Asks `q` on the input line of the panel `slot`, `head` pinned above it, and gives the line typed
-/// (Enter); Esc, Ctrl+Q or the end of input give "". Nothing typed or pasted before the question can
-/// answer it. Err: the panel is too small to show `head` and the question (also after a resize).
-fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head: &str) -> Result<String, String> {
-    const SMALL: &str = "Not asked: the panel is too small to show what is approved; make the panel bigger (Ctrl+X) and try again";
-    if !head_fits(st, slot, head) {
-        return Err(SMALL.to_string());
-    }
-    // No paste may answer: the mouse can't start one, one still being typed is ended, queued mouse
-    // events and typed-ahead keys are dropped, then whatever still arrives until 150 ms are quiet.
+const PANEL_SMALL: &str = "Not asked: the panel is too small to show what is approved; make the panel bigger (Ctrl+X) and try again";
+
+/// Before a question: no paste may answer it. The mouse can't start one, one still being typed is
+/// ended, queued mouse events and typed-ahead keys are dropped, then whatever still arrives until
+/// 150 ms are quiet.
+fn ask_quiet(m: &mut Mice) {
     m.no_paste = true;
     sys::paste_end();
     m.drain();
@@ -3715,6 +3990,16 @@ fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head:
             _ => dropped += 1,
         }
     }
+}
+
+/// Asks `q` on the input line of the panel `slot`, `head` pinned above it, and gives the line typed
+/// (Enter); Esc, Ctrl+Q or the end of input give "". Nothing typed or pasted before the question can
+/// answer it. Err: the panel is too small to show `head` and the question (also after a resize).
+fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head: &str) -> Result<String, String> {
+    if !head_fits(st, slot, head) {
+        return Err(PANEL_SMALL.to_string());
+    }
+    ask_quiet(m);
     let working = st.working.take();
     st.asking = Some((slot, q.to_string(), String::new(), head.to_string()));
     let mut pend: Vec<u8> = Vec::new();
@@ -3740,7 +4025,7 @@ fn panel_ask(st: &mut Station, m: &mut Mice, slot: station::Slot, q: &str, head:
     let a = st.asking.take().map(|(_, _, a, _)| a).unwrap_or_default();
     st.working = working;
     if small {
-        return Err(SMALL.to_string());
+        return Err(PANEL_SMALL.to_string());
     }
     let shown = format!("{q}{a}");
     scroll_of(st, slot).push(&shown);

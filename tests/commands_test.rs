@@ -212,14 +212,21 @@ fn panel_question_is_answered_only_by_keys_typed_for_it() {
     // A paste still being typed, a queued middle-click or keys typed ahead must not answer Approve?:
     // the paste child is ended, the mice drained, input flushed, then dropped until 150 ms are quiet;
     // the mouse can't paste while the question is open.
+    let quiet = between(MAIN, "fn ask_quiet(", "\n}\n");
+    let order = ["m.no_paste = true", "sys::paste_end()", "m.drain()", "sys::raw_flushed()", "input(m, 150)"];
+    let at: Vec<usize> = order.iter().map(|o| quiet.find(o).unwrap_or_else(|| panic!("ask_quiet lacks {o}"))).collect();
+    assert!(at.windows(2).all(|p| p[0] < p[1]), "{order:?} out of order in ask_quiet");
     let ask = between(MAIN, "fn panel_ask(", "\n}\n");
-    let order = ["m.no_paste = true", "sys::paste_end()", "m.drain()", "sys::raw_flushed()", "input(m, 150)", "next_ev("];
-    let at: Vec<usize> = order.iter().map(|o| ask.find(o).unwrap_or_else(|| panic!("panel_ask lacks {o}"))).collect();
-    assert!(at.windows(2).all(|p| p[0] < p[1]), "{order:?} out of order in panel_ask");
+    assert!(ask.find("ask_quiet(m)").unwrap() < ask.find("next_ev(").unwrap());
     assert!(ask.contains("m.no_paste = false"));
+    // aisui's approval (the Mind's Ask) is quieted the same way before it is shown.
+    let ui = between(MAIN, "fn ui_ask(", "\n}\n");
+    assert!(ui.find("ask_quiet(m)").unwrap() < ui.find("st.pending = Some(").unwrap());
+    assert!(between(MAIN, "fn ui_drop(", "\n}\n").contains("m.no_paste = false"));
     assert!(between(MAIN, "fn input(", "\n}\n").contains("mouse::Action::Paste if m.no_paste => true"));
     // The approval head stays pinned above the prompt; too short a panel is not asked in.
-    assert!(ask.contains("make the panel bigger (Ctrl+X)"));
+    assert!(ask.contains("PANEL_SMALL") && ui.contains("PANEL_SMALL"));
+    assert!(between(MAIN, "const PANEL_SMALL", "\";").contains("make the panel bigger (Ctrl+X)"));
     let c = include_str!("../c/rsh_sys.c");
     let reap = between(c, "void rsh_reap(void) {", "\n}\n");
     assert!(reap.contains("if (p == paste_pid) paste_pid = 0;"), "a collected paste pid is forgotten");
@@ -289,4 +296,22 @@ fn mind_rules() {
     assert!(act.find("c.token = None").unwrap() < act.find("gate(d, words").unwrap());
     // The mind's journal is its own: not the vault's, not the agent's (D-T3-10).
     assert!(mind.contains("const UNDO_DIR: &str = \"/vault/agent/.undo\";") && !mind.contains("AGENT_DIR"));
+}
+
+#[test]
+fn aisui_approves_only_by_ais_approve_and_mints_for_the_bytes_shown() {
+    let c = between(MAIN, "fn ui_control(", "\n}\n");
+    // One approval per Super press, read before it is used up; the first refused attempt cancels.
+    assert!(c.find("sys::wl_super_ms()").unwrap() < c.find("sys::wl_super_take()").unwrap());
+    assert!(c.contains("v.cancels()") && c.contains("ui_deny(st, m, v.text())"));
+    // 32 random bytes, a Grant bound to the Ask's own bytes, never run on the loop's time.
+    assert!(c.contains("sys::random(token::TOKEN_BYTES)") && c.contains("req::hex(&root)"));
+    assert!(c.contains("thread::spawn(move || aisd::call(&r, None))"));
+    let a = between(MAIN, "fn ui_ask(", "\n}\n");
+    assert!(a.contains("req::inner(&req::hex(&root)).filter(|r| req::encode(r) == root)"));
+    assert!(a.contains(".filter(|l| !l.starts_with(\"Root request\"))"));
+    // A Cancel drops only its own prompt.
+    assert!(a.contains("is_some_and(|p| p.0 == id)"));
+    // Typed keys only deny.
+    assert!(between(MAIN, "fn station_loop(", "\n}\n").contains("editor::Key::Esc | editor::Key::Quit | editor::Key::Char('n')"));
 }

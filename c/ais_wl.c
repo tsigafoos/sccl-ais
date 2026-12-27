@@ -507,6 +507,9 @@ int32_t ais_wl_super_ms(void) {
     return d > 0x7fffffff ? 0x7fffffff : (int32_t)d;
 }
 
+// aisui's approve attempt uses the press up: one approval per Super press (a held Super needs a new press).
+void ais_wl_super_take(void) { super_at = -1; }
+
 int32_t rsh_wl_fd(int32_t i) { return i == 0 ? sock : i == 1 ? rep_fd : -1; }
 
 // rsh_fb_flush under Wayland: the damaged rectangles of this frame and the last one (the buffer

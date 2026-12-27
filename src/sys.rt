@@ -124,6 +124,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn ais_wl_super_ms() -> i32;
     #[unconfined]
+    safe fn ais_wl_super_take();
+    #[unconfined]
     safe fn rsh_set_env(block: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_stop_signals();
@@ -549,6 +551,11 @@ pub fn wl_open(path: &str) -> Result<(u32, u32), i32> {
 /// have been up for more than 300 ms (a Super key still down counts, however long). Not "Super was pressed once".
 pub fn wl_super_ms() -> i32 {
     ais_wl_super_ms()
+}
+
+/// Uses up the Super press wl_super_ms reads: it gives -1 until Super is pressed again.
+pub fn wl_super_take() {
+    ais_wl_super_take()
 }
 
 /// The Wayland socket and the key-repeat timer, once wl_open succeeded (else empty).

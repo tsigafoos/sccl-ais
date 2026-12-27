@@ -1,6 +1,6 @@
 // Test client for c/ais_wl.c: opens the window, draws one frame, then prints what arrives for
 // `secs` seconds: "KEY <hex>" for bytes on fd 0, "EV <type> <code> <value>" for pointer events.
-// `client SECS super` also prints "SUPER <ms>" (ais_wl_super_ms) and `client SECS repeat` prints
+// `client SECS super` also prints "SUPER <ms>" (ais_wl_super_ms; `take`: then takes the press and prints it again) and `client SECS repeat` prints
 // "REPEAT <interval us> <next us>" (the key-repeat timer, when armed), after each read of the socket.
 // `client SECS fds` prints "FDS <open fds after the window opened> <open fds at the end>".
 // Used by fake.py (host) and by hand against niri in QEMU.
@@ -17,6 +17,7 @@ int32_t rsh_wl_open(const uint8_t *path, size_t path_len, uint32_t *out, size_t 
 int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len);
 int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len);
 int32_t ais_wl_super_ms(void);
+void ais_wl_super_take(void);
 static int open_fds(void) {
     int n = 0;
     DIR *d = opendir("/proc/self/fd");
@@ -73,6 +74,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
             if (i == 1 && !strcmp(mode, "super")) printf("SUPER %d\n", ais_wl_super_ms());
+            if (i == 1 && !strcmp(mode, "take")) { printf("SUPER %d\n", ais_wl_super_ms()); ais_wl_super_take(); printf("SUPER %d\n", ais_wl_super_ms()); }
             if (i == 1 && !strcmp(mode, "repeat")) {
                 struct itimerspec its;
                 if (timerfd_gettime((int)o[3], &its) == 0 && (its.it_value.tv_sec || its.it_value.tv_nsec))

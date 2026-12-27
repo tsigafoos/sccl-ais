@@ -53,3 +53,50 @@ pub fn base_command(first: &str) -> bool {
 pub fn console_link_ok(link: &str) -> bool {
     link.starts_with("/dev/pts/") || (link.starts_with("/dev/tty") && link.len() > 8)
 }
+
+/// aisui's control socket in $XDG_RUNTIME_DIR (0700, the controller's): `ais approve` (Super+Return) talks here.
+pub const UI_SOCK: &str = "ais-ui.sock";
+/// Super must have gone down at most this long before `ais approve` arrived, and after the approval appeared.
+pub const SUPER_WINDOW_MS: i32 = 1500;
+/// An approval shown for less than this cannot be approved yet.
+pub const SHOWN_MIN_MS: u64 = 300;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Approve { Yes, NothingPending, WrongUser, FromTerminal, TooSoon, NoSuperKey }
+
+impl Approve {
+    /// A refused route cancels the pending approval (plan D-T3-5): a script retrying loses at once.
+    #[never_panics]
+    pub fn cancels(self) -> bool { !matches!(self, Approve::Yes | Approve::NothingPending) }
+
+    #[never_panics]
+    pub fn text(self) -> &'static str {
+        match self {
+            Approve::Yes => "approved",
+            Approve::NothingPending => "nothing is waiting for approval",
+            Approve::WrongUser => "refused: not the controller",
+            Approve::FromTerminal => "refused: only Super+Return approves, not a command typed in a terminal; the approval is cancelled",
+            Approve::TooSoon => "refused: the approval had only just appeared; it is cancelled, ask again",
+            Approve::NoSuperKey => "refused: Super+Return was not pressed; the approval is cancelled",
+        }
+    }
+}
+
+/// Whether `ais approve` (peer `peer_uid`, controlling tty `peer_tty`) approves what has been shown for
+/// `shown_ms`, Super having gone down `super_ms` ago in aisui (-1: not since it had focus).
+#[never_panics]
+pub fn approve_check(pending: bool, shown_ms: u64, own_uid: u32, peer_uid: u32, peer_tty: Option<u32>, super_ms: i32) -> Approve {
+    if peer_uid != own_uid { return Approve::WrongUser; }
+    if peer_tty != Some(0) { return Approve::FromTerminal; }
+    if !pending { return Approve::NothingPending; }
+    if shown_ms < SHOWN_MIN_MS { return Approve::TooSoon; }
+    if super_ms < 0 || super_ms > SUPER_WINDOW_MS || (super_ms as u64) >= shown_ms { return Approve::NoSuperKey; }
+    Approve::Yes
+}
+
+/// The controlling terminal (tty_nr) in /proc/PID/stat; the comm field may hold spaces and parentheses.
+#[never_panics]
+pub fn stat_tty(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(4)?.parse().ok()
+}

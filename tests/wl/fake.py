@@ -476,6 +476,22 @@ v = super_vals(run_mode("super", t_super_held_long))
 ok("Super held at the focus, still down 600 ms later: valid", v and v[-1] >= 500, v)
 
 
+def t_super_take(f):
+    kb_enter(f, [])
+    key(f, 125, 1)
+    f.pump(0.1)
+    ping(f, 0.1)           # Super still held, but its press was taken
+    key(f, 125, 0)
+    key(f, 125, 1)         # a new press counts once more
+    f.pump(0.1)
+    ping(f, 0.1)
+
+
+v = super_vals(run_mode("take", t_super_take))
+ok("a taken Super press reads -1 until Super is pressed again: one approval per press",
+   v and all(x == -1 for x in v[1::2]) and sum(1 for x in v[0::2] if x >= 0) == 2, v)
+
+
 # Key repeat: a rate of 5000 and a delay of -1 (int32) must not make a zero interval or a disarmed timer.
 def t_repeat(f):
     f.send(f.kb, 5, struct.pack("<ii", 5000, -1))

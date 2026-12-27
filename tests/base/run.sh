@@ -141,16 +141,16 @@ ok
 fresh hold
 touch "$t/w/release"
 out=$(printf 'ais approve\nais ui\nais session\nais drift\nais snapboot extra\nais install\n' | box /w/rsh)
-grep -qx "rsh:/w# ais approve: approvals by Super+Return arrive with aisd (T3); approve in the panel for now" <<<"$out" || fail "rsh: ais approve: $out"
+grep -qx "rsh:/w# ais approve: aisui is not running" <<<"$out" || fail "rsh: ais approve: $out"
 grep -q "usage: ais install" <<<"$out" || fail "rsh: ais snapboot extra / install give base_io's usage: $out"
 grep -q "^drift" <<<"$out" || grep -q "drift:" <<<"$out" || fail "rsh: ais drift: $out"
 ! grep -q "unknown subcommand" <<<"$out" || fail "rsh: a base command went to the station: $out"
 expect_log $'aisui --ui\nniri --session NIRI_CONFIG=/usr/share/ais/niri.kdl' "rsh: ais ui, ais session"
 ok
 
-# `ais approve` exits nonzero, from bash too.
-out=$(box /w/ais approve) && st=0 || st=$?
-[ $st != 0 ] && grep -q "(T3)" <<<"$out" || fail "bash: ais approve: status $st: $out"
+# `ais approve` with no aisui says so and exits 1, from bash too.
+out=$(box /w/ais approve 2>&1) && st=0 || st=$?
+[ $st = 1 ] && [ "$out" = "ais approve: aisui is not running" ] || fail "bash: ais approve: status $st: $out"
 ok
 
 # The station's own ais still works in rsh, and from bash /usr/bin/ais reaches it the same way.

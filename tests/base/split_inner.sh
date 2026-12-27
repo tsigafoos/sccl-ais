@@ -231,6 +231,15 @@ ok "approver: an Ask left is cancelled"   'grep -q "^cancel " /w/appr.log && [ "
 ok "  the next Ask has a new id"          'set -- $(sed -n "s/^ids //p" /w/appr.log); [ -n "${2:-}" ] && [ "${1:-}" != "$2" ]'
 ok "  a late yes to it approves nothing"  '[ ! -e /home/agent/a1 ] && [ ! -e /home/agent/b1 ]'
 ok "  an answered Ask is carried out"     '[ "$(stat -c %u /home/agent/c1)" = 1200 ] && grep -q "waiting for approval in AIS" /w/c1.out'
+# A second approver takes the place: the first hears so (aisui shows it) and is closed.
+cat > /w/replaced.py <<'PY'
+import socket, time
+def approver():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); s.connect("/run/ais/agent.sock"); s.send(b"P"); return s
+a = approver(); time.sleep(0.3); b = approver(); a.settimeout(5)
+open("/w/replaced.log", "w").write(a.recv(65536).decode() + "|" + a.recv(65536).decode())
+PY
+ok "a replaced approver is told, then closed" 'touch /w/replaced.log; chmod 666 /w/replaced.log; as 1000 python3 -I /w/replaced.py 2>> /w/appr.err; [ "$(cat /w/replaced.log)" = "Xanother program connected as the approver|" ]'
 kill $sg $sm 2> /dev/null
 kill $se 2> /dev/null
 kill $sa 2> /dev/null   # aisd runs until stopped

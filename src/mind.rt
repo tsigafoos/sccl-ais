@@ -21,6 +21,8 @@ const CONVERSE_WAIT_MS: u32 = 60 * 60 * 1000;
 /// Ids go in 9 digits on the wire (wire.rt `num`): they wrap below 1e9.
 const MAX_ID: u32 = 999_999_999;
 const DENIED: &str = "the Controller did not approve the root request";
+/// What an approver hears when another connection becomes the approver (aisui shows it).
+pub const REPLACED: &str = "another program connected as the approver";
 const SHARE_FIRST: &str = "share the folder first (`ais share PATH`)";
 
 #[derive(Drop)]
@@ -58,7 +60,7 @@ pub fn main() -> i32 {
     loop {
         let Some(fd) = accept_controller(l, 60_000) else { continue };
         match recv(fd, 5000) {
-            Some(ToAgent::Approver) => { if let Some(old) = approver.replace(fd) { sys::close(old); } }
+            Some(ToAgent::Approver) => { if let Some(old) = approver.replace(fd) { replaced(old); } }
             Some(ToAgent::Task(t)) => { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id };
                                          converse(&mut sh, &mut c, Some(t), None); approver = c.approver; next_id = c.next_id; sys::close(fd); }
             Some(ToAgent::Act(w)) =>  { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id };
@@ -66,6 +68,12 @@ pub fn main() -> i32 {
             _ => sys::close(fd),
         }
     }
+}
+
+/// Tells an approver another controller connection took its place (aisui shows it), and closes it.
+fn replaced(old: i32) {
+    send(old, &FromAgent::Error(REPLACED.to_string()));
+    sys::close(old);
 }
 
 /// The next connection on `l` within `ms`, if its peer is the Controller (SO_PEERCRED); any other is closed.
@@ -84,7 +92,7 @@ fn busy_others(c: &mut Conn) {
     let Some(fd) = accept_controller(c.listen, 0) else { return };
     // 1 s: a silent newcomer holds the conversation no longer (review 11b M3).
     match recv(fd, 1000) {
-        Some(ToAgent::Approver) => { if let Some(old) = c.approver.replace(fd) { sys::close(old); } }
+        Some(ToAgent::Approver) => { if let Some(old) = c.approver.replace(fd) { replaced(old); } }
         _ => { send(fd, &FromAgent::Busy); sys::close(fd); }
     }
 }

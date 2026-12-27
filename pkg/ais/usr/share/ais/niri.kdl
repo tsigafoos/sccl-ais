@@ -51,16 +51,17 @@ binds {
     // Approvals are confirmed with a key only the compositor sees (spec 5.3): no client gets
     // Super+Return, not even one that asks to inhibit shortcuts.
     Mod+Return allow-inhibiting=false { spawn "ais" "approve"; }
-    Mod+A { spawn "ais" "ui"; }
+    // Keys that get the Controller back to AIS: no client can inhibit them (plan D-T3-6).
+    Mod+A allow-inhibiting=false { spawn "ais" "ui"; }
     Mod+L allow-inhibiting=false { spawn "swaylock" "-f"; }
     // A Terminal window runs rsh, named so the shell is rsh whatever $SHELL says, with AIS_PTY=1
     // as in every Terminal window (spec 5.2).
-    Mod+T { spawn "foot" "env" "AIS_PTY=1" "rsh"; }
+    Mod+T allow-inhibiting=false { spawn "foot" "env" "AIS_PTY=1" "rsh"; }
     Mod+Q { close-window; }
     Mod+F { fullscreen-window; }
     Mod+Left { focus-column-left; }
     Mod+Right { focus-column-right; }
-    Mod+1 { focus-workspace 1; }
+    Mod+1 allow-inhibiting=false { focus-workspace 1; }
     Mod+2 { focus-workspace 2; }
     Mod+Shift+1 { move-column-to-workspace 1; }
     Mod+Shift+2 { move-column-to-workspace 2; }

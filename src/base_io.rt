@@ -83,9 +83,16 @@ pub fn main(args: &[String]) -> i32 {
         Some("session") if rest.is_empty() => session_main(),
         Some("ui") if rest.is_empty() => ui_main(),
         Some("approve") if rest.is_empty() => {
-            // Super+Return (niri's reserved bind) is wired to the approval prompt with aisd's tokens (T3).
-            eprintln!("ais approve: approvals by Super+Return arrive with aisd (T3); approve in the panel for now");
-            1
+            // Super+Return (niri, spec 5.3) runs this; aisui decides whether it really was the key (session::approve_check).
+            let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+            let fd = sys::unix_connect(&format!("{dir}/{}", session::UI_SOCK));
+            if fd < 0 { eprintln!("ais approve: aisui is not running"); return 1; }
+            let _ = sys::msg_send(fd, b"approve");
+            let ans = sys::msg_recv(fd, 512, 5000).unwrap_or_default();
+            sys::close(fd);
+            let text = String::from_utf8_lossy(&ans).to_string();
+            println!("ais approve: {text}");
+            if text == "approved" { 0 } else { 1 }
         }
         Some("share") if rest.is_empty() => {
             let shares = crate::perms::shares_of(&fs::read_to_string(crate::perms::DROPIN).unwrap_or_default());
