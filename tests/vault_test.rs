@@ -40,7 +40,7 @@ fn ais_conf_is_private_and_others_keep_their_mode() {
     std::fs::write(p("private"), "x").unwrap();
     std::fs::set_permissions(p("private"), std::fs::Permissions::from_mode(0o600)).unwrap();
     for n in ["ais.conf", "private", "new"] { vault::write_atomic(&p(n), "a=2\n").unwrap(); }
-    assert_eq!((mode("ais.conf"), mode("private"), mode("new")), (0o600, 0o600, 0o644));
+    assert_eq!((mode("ais.conf"), mode("private"), mode("new")), (0o600, 0o600, 0o600)); // new files: private by default
     for n in ["ais.conf.7.tmp", "ais.conf.7.rsh-tmp", "ais.conf.bak", "notes.7.tmp"] { std::fs::write(p(n), "").unwrap(); }
     vault::clean_temps(d.to_str().unwrap());
     let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
@@ -55,9 +55,15 @@ fn ais_conf_is_group_readable_only_in_a_setgid_vault() {
         let d = std::env::temp_dir().join(format!("ais-sgid-{}-{dmode:o}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(dmode)).unwrap();
-        let p = d.join("ais.conf");
-        vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "dir {dmode:o}");
+        for n in ["ais.conf", "orders.md"] {
+            let p = d.join(n);
+            vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "{n} in dir {dmode:o}");
+        }
+        // any other new file (station.conf, memory.conf, history) is the controller's alone, even here
+        let other = d.join("station.conf");
+        vault::write_atomic(other.to_str().unwrap(), "a=1\n").unwrap();
+        assert_eq!(std::fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

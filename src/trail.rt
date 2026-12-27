@@ -25,8 +25,12 @@ pub fn append(path: &str, e: &Entry) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let line = format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.time, clean(&e.actor), clean(&e.mission),
         clean(&e.disposition), clean(&e.status), clean(&e.command));
-    // O_NOFOLLOW (0o400000): a symlink planted in place of the trail is refused, not followed.
-    let mut f = OpenOptions::new().create(true).append(true).custom_flags(0o400000).open(path).map_err(|ee| format!("{path}: {ee}"))?;
+    // O_NOFOLLOW (0o400000, x86-64 value): a symlink planted in place of the trail is refused, not followed.
+    // O_NONBLOCK (0o4000) and the regular-file check: a FIFO there cannot hang aisd.
+    let mut f = OpenOptions::new().create(true).append(true).custom_flags(0o400000 | 0o4000).open(path).map_err(|ee| format!("{path}: {ee}"))?;
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("{path}: not a regular file"));
+    }
     f.write_all(line.as_bytes()).and_then(|_| f.sync_data()).map_err(|ee| format!("{path}: {ee}"))
 }
 

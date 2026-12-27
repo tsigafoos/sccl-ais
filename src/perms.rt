@@ -119,12 +119,14 @@ pub fn passwd_home(passwd: &str, uid: u32) -> Option<String> {
 
 /// The drop-in for `paths` (plan D-T3-11): `-` so a deleted folder does not stop ais-exec starting;
 /// the folder's `.git` read-only, so the agent cannot plant hooks or config the Controller's git would run.
+/// `ReadOnlyPaths=`, not `BindReadOnlyPaths=`: it resolves inside the sandbox, so a `.git` the agent
+/// swapped for a symlink (to /dev, /tmp, /proc) cannot make systemd bind a host path in.
 #[never_panics]
 pub fn shares_dropin(paths: &[String]) -> String {
     let mut t = String::from("# Written by aisd (ais share): folders the Controller shared with the Agent (spec 2.1, 7).\n[Service]\n");
     for p in paths.iter() {
         if home_path_ok(p) {
-            t.push_str(&format!("BindPaths=-{p}\nBindReadOnlyPaths=-{p}/.git\n"));
+            t.push_str(&format!("BindPaths=-{p}\nReadOnlyPaths=-{p}/.git\n"));
         }
     }
     t

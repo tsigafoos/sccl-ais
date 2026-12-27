@@ -54,7 +54,7 @@ fn passwd_lookups() {
 fn shares_dropin_round_trips_and_drops_bad_paths() {
     let p = vec!["/home/tim/a".to_string(), "/home/tim/b/c".to_string()];
     let d = shares_dropin(&p);
-    assert!(d.contains("[Service]\nBindPaths=-/home/tim/a\nBindReadOnlyPaths=-/home/tim/a/.git\nBindPaths=-/home/tim/b/c\n"));
+    assert!(d.contains("[Service]\nBindPaths=-/home/tim/a\nReadOnlyPaths=-/home/tim/a/.git\nBindPaths=-/home/tim/b/c\n"));
     assert_eq!(shares_of(&d), p);
     assert_eq!(shares_of("[Service]\nBindPaths=-/etc\nBindPaths=-/home/tim/x y\nBindPaths=-/home/tim/x:/etc\nBindPaths=/home/tim/a\n"), Vec::<String>::new());
 }

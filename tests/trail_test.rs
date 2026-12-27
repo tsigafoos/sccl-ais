@@ -24,6 +24,16 @@ fn append_refuses_a_symlink_in_place_of_the_trail() {
 }
 
 #[test]
+fn append_refuses_a_fifo_without_blocking() {
+    let d = std::env::temp_dir().join(format!("ais-trail-fifo-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let fifo = d.join("papertrail.log");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(trail::append(fifo.to_str().unwrap(), &entry()).is_err()); // returns, does not hang
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn the_installed_trail_path() {
     assert_eq!(trail::PATH, "/vault/trail/papertrail.log");
 }

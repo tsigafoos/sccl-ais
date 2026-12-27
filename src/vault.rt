@@ -240,11 +240,13 @@ pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = format!("{path}.{}.tmp", std::process::id());
-    // ais.conf: 0640 on the installed base, where /vault is setgid ais (spec 6: aisgate reads it through
-    // group ais); 0600 on the stick, where it holds the access-code seal.
+    // ais.conf and orders.md: 0640 on the installed base, where /vault is setgid ais (spec 6: aisgate reads
+    // them through group ais); 0600 on the stick, where ais.conf holds the access-code seal.
+    // Any other file keeps its mode; a new one is 0600, so group ais never sees it by default.
     use std::os::unix::fs::MetadataExt;
     let base = std::path::Path::new(path).parent().and_then(|d| fs::metadata(d).ok()).map(|m| m.mode() & 0o2000 != 0).unwrap_or(false);
-    let mode = if path.ends_with("/ais.conf") { if base { 0o640 } else { 0o600 } } else { fs::metadata(path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644) };
+    let shared = path.ends_with("/ais.conf") || path.ends_with("/orders.md");
+    let mode = if shared { if base { 0o640 } else { 0o600 } } else { fs::metadata(path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o600) };
     let _ = fs::remove_file(&tmp); // a leftover from a crash would keep its own mode
     let wrote = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)
         .and_then(|mut f| {
