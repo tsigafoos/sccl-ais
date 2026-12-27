@@ -1,8 +1,8 @@
 # AIS on a traditional installed base: design
 
-Date: 2026-12-27. Status: **draft for review; no code.** The direction was approved by Tim in chat on 2026-12-26
-(section "Decisions already made"). The open decisions at the end (section 19) need Tim's answers before
-milestone T1 starts.
+Date: 2026-12-27. Status: **approved; T1 in progress.** The direction was approved by Tim in chat on 2026-12-26
+(section "Decisions already made"). Tim answered the decisions of section 19 on 2026-12-27 (section 19.1); where an
+answer differs from the first draft (D-1 kernel, D-2 compositor, no stick import), this text follows the answer.
 
 AIS stops being a USB image whose PID 1 is `rsh`. It becomes an Arch Linux system installed on the Surface Pro 7's
 internal SSD, started by systemd. AIS is the **session** on top: the login, `aisui`, the Agent, the gate and the
@@ -71,7 +71,7 @@ Read at `origin/main` `f86af45` (browser M2 merged).
 
 ```
  UEFI → Limine (menu: current + snapshot entries)
-      → linux-surface kernel + initramfs (systemd hooks)
+      → stock Arch `linux` kernel + initramfs (systemd hooks)
            → ais-unlock (Rattle, framebuffer): the AIS login page. Code → LUKS2 open → root mounted
       → systemd
            ├─ aisd.service            root, Rattle. Closed request set. Socket /run/ais/aisd.sock
@@ -81,8 +81,8 @@ Read at `origin/main` `f86af45` (browser M2 merged).
            ├─ iwd, systemd-networkd, systemd-resolved, systemd-timesyncd, tailscaled
            ├─ snapper timers, ais-drift.timer
            └─ greetd → autologin once (initial_session) → controller's AIS session
-                 └─ compositor (sway, see section 5)
-                       ├─ aisui (Wayland client, fullscreen on workspace 1): Agent, Terminal (rsh as controller), Nano, instruments
+                 └─ compositor (niri, see section 5)
+                       ├─ aisui (Wayland client, fullscreen column on workspace 1): Agent, Terminal (rsh as controller), Nano, instruments
                        ├─ Chromium windows (browser, app mode)  ← spawned by the broker, not by the session
                        └─ native apps (uid controller, or uid app when sandboxed)
       tty2: getty → controller login (shell: rsh) — the rescue console
@@ -131,7 +131,6 @@ socket protocol between them (`ais-exec`), which already exists in spirit: `act`
   | `Rekey` | old and new code over the socket | `cryptsetup luksChangeKey`, `chpasswd` for the controller |
   | `ShareFolder`, `UnshareFolder` | a path under the controller's home | set group `ais-share`, mode 2770, default ACL |
   | `BrowserShow`, `BrowserHide`, `BrowserInstall` | none | kept from the browser spec, now on `aisd` |
-  | `ImportStick` | block device of an old AIS stick | section 11 |
 
 - **Who may ask.** `aisd` reads the peer's uid with `SO_PEERCRED`. Requests from `controller` are allowed (the
   Controller typed them, as today). Requests from `aisgate` are allowed only with a **single-use approval token**
@@ -199,7 +198,8 @@ The ESP is not encrypted. It holds only signed (D-6) or hashed kernels and initr
 `/` must also roll back the kernel: Limine snapshot entries must carry their own kernel and initramfs copies
 (`limine-snapper-sync`, as Omarchy uses). **UNVERIFIED:** that `limine-snapper-sync` keeps per-snapshot kernel
 copies on the ESP and prunes them with snapper's cleanup; how much ESP space 10 entries need with the
-linux-surface kernel (estimate 60–80 MB each, so 2 GiB is enough).
+stock `linux` kernel (estimate 60–80 MB each, so 2 GiB is enough). T1 replaces `limine-snapper-sync` (AUR only, not
+in the archive) with `ais snapboot` (`src/snapboot.rt`, proven), which keeps the copies by content hash.
 
 ### 3.2 Unlock = the AIS login
 
@@ -208,7 +208,7 @@ The LUKS passphrase **is** the access code. There is one prompt per boot, and it
 - The initramfs is built by `mkinitcpio` with the `systemd` and `sd-encrypt` hooks, plus a new hook `ais-unlock`.
 - `ais-unlock` is a small Rattle program in the initramfs. It reuses `login.rt` (proven), `fb.rt`, `psf.rt` and
   `theme.rt` to draw today's login page on the framebuffer that the kernel's `simpledrm` / i915 fbdev emulation
-  gives (**UNVERIFIED** that the linux-surface kernel config has `DRM_FBDEV_EMULATION`; Arch's stock config does).
+  gives (Arch's stock kernel config has `DRM_FBDEV_EMULATION`; **UNVERIFIED** on the Surface's i915).
   It reads the keyboard through evdev, as `aisui --login` does today.
 - It answers the systemd password query for `AIS-ROOT` as a password agent (the `systemd-ask-password` agent
   protocol: `/run/systemd/ask-password/ask.*` files and a datagram socket). This keeps `sd-encrypt` and `crypttab`
@@ -245,16 +245,17 @@ The LUKS passphrase **is** the access code. There is one prompt per boot, and it
 
 ## 4. Kernel and Surface Pro 7 hardware
 
-Recommendation: **`linux-surface` kernel from the linux-surface pacman repo, with Arch `linux-lts` as a second boot
-entry** (D-1). The linux-surface repo is signed with its own key, which the installer adds to pacman's keyring
-(fingerprint pinned in the repo).
+Decided (D-1, Tim 2026-12-27): **the stock Arch `linux` kernel only.** No linux-surface kernel or repo, and no
+`linux-lts` entry: rollback comes from the Btrfs snapshot entries in the boot menu (section 8.3). The cost: the
+touchscreen and pen may not work (IPTS support in mainline is the open question below), so the first step on the
+device is a check from the installer USB before anything is erased (T1 plan, "device check").
 
 | Hardware | Driver / package | Status |
 |---|---|---|
 | Wi-Fi (Intel AX201) | `iwlwifi`, `linux-firmware-intel` (`iwlwifi-Qu-c0-hr-b0-77.ucode`, as on the stick today) | Works on the stick today |
 | GPU (Ice Lake Iris Plus) | `i915`, `mesa`, `vulkan-intel`, `intel-media-driver` (VA-API) | Mainline; Omarchy already runs on this device. Video decode **UNVERIFIED** |
 | Type Cover keyboard and touchpad | `surface_aggregator`, `surface_hid`, `hid-multitouch` | Mainline for SP7 (**UNVERIFIED** detach/reattach) |
-| Touchscreen and pen | IPTS: needs linux-surface's kernel side plus the `iptsd` daemon | **UNVERIFIED**: which parts are in mainline 6.18; this is the main reason for the linux-surface kernel |
+| Touchscreen and pen | IPTS: needs linux-surface's kernel side plus the `iptsd` daemon | **UNVERIFIED**, likely **not working** on the stock kernel (D-1). Checked from the installer USB first (device check); accepted as a gap if missing |
 | Audio | HDA codec + `sof-firmware`, PipeWire + WirePlumber | **UNVERIFIED** which path SP7 needs; browser spec section 11 listed SOF |
 | Battery, buttons, lid | `surface_aggregator` family (`surface_battery`, `surface_acpi_notify`, `soc_button_array`) | Mainline (**UNVERIFIED** on 6.18) |
 | Cameras | not supported | Out of scope |
@@ -293,12 +294,14 @@ workspace". The fbdev drawing code survives because `ais-unlock` still uses it i
 | Pace of breaking change | Slow, stable config | Fast; config and plugin breakage between releases | Fast, young |
 | Tiling model vs aisui | i3-style; simple to keep aisui fullscreen | Dynamic tiling, animations | Scrolling columns |
 | Touch and tablet | Basic touch; no gestures without extra tools | Better gestures (plugin) | Some |
-| Security-context protocol (`wp-security-context-v1`), to stop sandboxed clients using privileged protocols | **UNVERIFIED** (believed yes, since 1.9) | **UNVERIFIED** | **UNVERIFIED** |
+| Security-context protocol (`wp-security-context-v1`), to stop sandboxed clients using privileged protocols | **UNVERIFIED** (believed yes, since 1.9) | **UNVERIFIED** | **Yes**, read in niri's source (v26.04, `src/niri.rs`, `SecurityContextState`): a client on a security-context socket is "restricted" and gets no layer-shell, session-lock, wlr/ext data-control, input-method, virtual keyboard or pointer, foreign-toplevel, output-management or screencopy globals. Not yet tested against a running niri (T2/T5) |
 | Tim's familiarity | Low | High | Low |
 
-**Recommendation: sway** (D-2). It is boring and stable, it is the wlroots family the browser work already tested,
-and its config is a short static file AIS ships. Hyprland is the close second if Tim's daily comfort and touch
-gestures matter more than stability; the rest of this spec does not depend on the choice, except 5.3.
+**Decided (D-2, Tim 2026-12-27): niri** (Arch package `niri`, 26.04 at the pinned date). It supports the
+security-context protocol (row above), which section 5.3 depends on. Its scrolling-column model fits `aisui`: one
+fullscreen column on workspace 1. Its config (KDL, `~/.config/niri/config.kdl`; AIS ships it in the `ais` package and
+points the session at it with `niri --config`) is short and static. The cost is pace: niri is young and changes
+between releases, which the pinned archive date and snapshots absorb. The first draft recommended sway.
 
 ### 5.2 `aisui` as a Wayland client
 
@@ -316,13 +319,17 @@ gestures matter more than stability; the rest of this spec does not depend on th
 Today only `aisui` can draw, so its pinned approval overlay is trustworthy. Under a compositor, any client could draw
 a fake "Approve?" box, and any focused window gets keys. Rules:
 
-- Approval is confirmed by a **compositor-reserved key** (for example Super+Enter), bound in the compositor config to
-  send a message to `aisui` over its socket. Clients never receive that key, so a web page or app cannot press it.
-  Clicking a button is not enough.
+- Approval is confirmed by a **compositor-reserved key**, Super+Enter, bound in niri's config
+  (`binds { Mod+Return { spawn "ais" "approve"; } }`, which talks to `aisui` over its socket). niri does not pass a
+  bound key to the focused client, so a web page or app cannot press it. Clicking a button is not enough.
+  **UNVERIFIED** until T2: that no other niri binding or the keyboard-shortcuts-inhibit protocol (which a fullscreen
+  client may ask for) lets a client receive Mod+Return; AIS's config sets `allow-inhibiting=false` on that bind.
+- `aisui` is a normal xdg toplevel (app id `ais.aisui`) that a niri window rule opens fullscreen on workspace 1
+  (`window-rule { match app-id="^ais\\.aisui$"; open-on-workspace "1"; open-fullscreen true; }`).
 - The overlay is drawn by `aisui` as a layer-shell overlay. Chromium and `app`-uid clients connect through a
   security-context socket (5.1), so they cannot create layer-shell surfaces, capture the screen or inject input.
-  **UNVERIFIED** for the chosen compositor; if not available, those clients get no access to layer-shell by
-  running them on a nested or filtered socket, or this becomes a stated risk.
+  niri implements this (5.1); a test in T2 confirms it on the running system. If it failed, the mitigation is to
+  start those clients on a filtering Wayland proxy, or state it as a risk.
 - Paste is still blocked while an approval is open (TUI spec section 3).
 
 ---
@@ -377,11 +384,10 @@ for (and getting, if approved) any `aisd` request. That is by design: those are 
 ### 8.1 Declared package list
 
 - `pkg/ais.packages` in the repo: the explicit packages (`pacman -Qqe` should equal it), one per line, with a comment
-  per group (base, kernel, Surface, graphics, browser, audio, network, AIS).
+  per group (base, kernel, disk and boot, graphics, browser, audio, network, compositor, AIS).
 - `pkg/archive.date`: the Arch Linux Archive date the system is pinned to (as `boot/browser/packages.lock` pins a
   snapshot today). `/etc/pacman.d/mirrorlist` points at `https://archive.archlinux.org/repos/YYYY/MM/DD/$repo/os/$arch`.
-  The linux-surface repo has no archive; its packages are pinned by version in `pkg/surface.lock` (**UNVERIFIED**
-  that old linux-surface packages stay downloadable from their repo or GitHub releases).
+  Every package comes from the archive (D-1: no third-party repo).
 - The AIS programs themselves (`rsh`, `aisui`, `aisd`, `ais-unlock`, configs, units) are built into a local package
   `ais` (a `PKGBUILD` in `pkg/ais/`), so pacman owns every file AIS installs and `pacman -Qkk ais` detects changes.
 
@@ -470,35 +476,24 @@ name to confirm.
 3. `sgdisk`: ESP 2 GiB, LUKS rest (section 3.1).
 4. Ask for the access code twice (`login.rt` rules); `cryptsetup luksFormat --type luks2 --pbkdf argon2id`.
 5. `mkfs.btrfs`, create subvolumes, mount with `compress=zstd,noatime`.
-6. Add the linux-surface key; write the archive mirrorlist; `pacstrap` the declared list.
+6. Write the archive mirrorlist; `pacstrap` the declared list; install the `ais` package from the installer.
 7. `fstab`, `crypttab.initramfs`, `mkinitcpio` with `ais-unlock`, Limine on the ESP, `limine-snapper-sync`, snapper
    configs, `snap-pac`.
 8. Users and groups (section 2.1); controller password = access code; root locked.
 9. Enable units; copy `ais` config; first snapshot `install`.
 10. Optional (D-6): Secure Boot with `sbctl` and own keys.
-11. Reboot. The first session runs AIS setup (Agent codename, provider key by phone QR, Wi-Fi), or imports a stick
-    vault (section 11).
+11. Reboot. The first session runs AIS setup (Agent codename, provider key by phone QR, Wi-Fi). The vault starts
+    empty: it is rebuilt from scratch (section 11).
 
 The installer never writes to a disk the Controller did not confirm. In QEMU it writes only to a disk image file.
 
 ---
 
-## 11. Moving from the stick vault
+## 11. Moving from the stick vault: dropped
 
-`ais import-stick` (an `aisd ImportStick` request, approved by the Controller):
-
-1. The Controller plugs the old AIS stick into the installed system.
-2. `aisd` finds the `AIS-VAULT` LUKS partition by label (`vault.rt` `find`, kept for this), asks for the old access
-   code, and opens it **read-only** (`cryptsetup open --readonly`, `mount -o ro`). The stick is never written.
-3. It shows what it will copy, then copies with the new owners and modes of section 6:
-   `ais.conf` (settings that no longer apply, such as the stick's boot options, dropped and listed),
-   `intel/*.key`, `secrets/`, `mail/`, `missions/`, `roles/`, orders, journal (`.undo`, last 50), paper trail,
-   `station.conf`, `theme.conf`, `browser/profile` (optional, asks), `downloads/`.
-4. `net/wifi.conf` (wpa_supplicant format) is converted to iwd `SSID.psk` files.
-5. It closes and detaches the stick. Tim keeps the stick as a cold backup.
-
-**UNVERIFIED:** that a Chromium profile from the squashfs build (Chromium 159.0.8154.112) opens in the packaged
-Chromium version without loss. If not, the profile copy is skipped and bookmarks are exported instead.
+Decided (Tim, 2026-12-27): **the vault is rebuilt from scratch** on the new base. There is no `ais import-stick`
+and no `ImportStick` request. Tim sets up the provider key, Wi-Fi, roles and missions again in the first session;
+the old stick stays as it is, as a cold backup that nothing reads.
 
 ---
 
@@ -541,7 +536,7 @@ Nothing in testing writes a real drive except the final Surface install, which T
 snapper + Limine. Accept: installs to a qcow2 file; boots with the stock text LUKS prompt to a tty login;
 `pacman -S` makes a pre/post pair and a Limine entry; booting that entry works; `ais drift` is clean.
 
-**T2: AIS session.** `ais` package, greetd `initial_session`, sway config, `aisui` as a Wayland client, Terminal
+**T2: AIS session.** `ais` package, greetd `initial_session`, niri config, `aisui` as a Wayland client, Terminal
 windows as controller `rsh`, tty2 rescue, swaylock. Accept: after unlock the session appears with no second prompt;
 all panels work; killing `aisui` 3 times in a minute falls back as specified; lock asks for the access code.
 
@@ -556,9 +551,8 @@ codes power off; `ais reset` changes LUKS and the controller password together; 
 then M4 and M5 as specified in the browser spec. Accept: browser spec M2 checks pass in QEMU; overlay spoof test
 passes.
 
-**T6: Surface install and migration.** Tim erases Omarchy and runs `ais install` on the device; `ais import-stick`.
-Accept: section 4's table checked and filled in on the device; stick vault imported; the stick unchanged (its hash
-before and after, read-only); 1 week of daily use.
+**T6: Surface install.** Tim erases Omarchy and runs `ais install` on the device; the vault starts empty (section 11).
+Accept: section 4's table checked and filled in on the device; 1 week of daily use.
 
 **T7: updates and rollback on the device; Secure Boot (if D-6 yes).** Accept: one real `ais update` and one
 `ais rollback` on the device; drift timer reports in the status bar.
@@ -574,8 +568,8 @@ section 12 is listed; image scripts removed or tagged per D-11.
 |---|---|
 | The trusted base grows from "a kernel and a shell" to a whole distribution | Said plainly in the README. The proven parts are the gate, the request parser, the UI's logic and crypto; the rest is the same as any Arch system |
 | Rolling-release breakage | Pinned archive date; pre-update snapshots; rollback from the boot menu |
-| Kernel/ESP mismatch after rollback | `limine-snapper-sync` per-snapshot kernels (UNVERIFIED); T1 rollback test covers a kernel update |
-| linux-surface repo is third-party and not archived | Its key pinned; `linux-lts` second entry; versions in `pkg/surface.lock` |
+| Kernel/ESP mismatch after rollback | `ais snapboot` keeps each pre-update snapshot's kernel and initramfs on the ESP; T1 boots a snapshot entry; a kernel update is covered in T3's rollback test |
+| Stock kernel lacks Surface touch and pen (D-1) | Device check from the installer USB before the install; accepted as a gap |
 | Approval spoofing by windows | Compositor-reserved key, security context (5.3), tested |
 | Autologin and an open laptop | Screen lock on lid and suspend; same code as the disk |
 | A gate bug | Now bounded by uid `agent`'s permissions and the unit sandbox, not "root" |
@@ -626,7 +620,7 @@ part of T5 on the new base, because the jail, audio stack and compositor all cha
 
 ---
 
-## 19. Open decisions (for Tim)
+## 19. Decisions (asked 2026-12-26; answers in 19.1)
 
 - **D-1 Kernel.** linux-surface kernel (touch and pen through IPTS) with `linux-lts` as a backup entry, or stock Arch
   `linux` only? *Recommend linux-surface + linux-lts.*
@@ -651,3 +645,24 @@ part of T5 on the new base, because the jail, audio stack and compositor all cha
 - **D-11 Image code.** Tag `image-final` and delete the image scripts from `main` after T6, or keep them building?
   *Recommend tag and delete.*
 - **D-12 Browser M3/M4.** Pause on the image and do them on the new base in T5? *Recommend yes.*
+
+### 19.1 Decided (Tim, 2026-12-26 and 2026-12-27)
+
+| | Decision |
+|---|---|
+| Users | As in section 2.1: `controller`, `aisgate` (the mind), `agent` (the hands), `web`, `app`. |
+| Root actions | Through `aisd`, the Rattle root helper with a closed request set (section 2.2). |
+| Wayland | Yes (section 5, option B). |
+| D-1 | **Changed:** the stock Arch `linux` kernel only. No linux-surface, no `linux-lts` entry; rollback is the Btrfs snapshot entries. Touch, pen and IPTS may not work; a device check from the installer USB comes first. |
+| D-2 | **Changed:** niri (not sway). niri has the security-context protocol (5.1); approval key and `aisui` window rule in niri's config (5.3). |
+| D-3 | As recommended: shared folders only; no command ever runs as the Controller. |
+| D-4 | As recommended: `wheel` + sudo (password = access code), root locked. |
+| D-5 | As recommended: systemd-networkd + resolved + timesyncd + iwd; the Rattle modules stay proven in the tree. |
+| D-6 | As recommended: Secure Boot off for T1–T6, tried in T7. |
+| D-7 | As recommended: daily snapshots of `@vault` and `@home`, keep 7. |
+| D-8 | As recommended: swaylock (it uses the ext-session-lock protocol, which niri supports) on lid close, suspend and a key. |
+| D-9 | As recommended: `rsh` on tty2, `bash` available. |
+| D-10 | As recommended: Arch's `ca-certificates`. |
+| D-11 | As recommended: tag `image-final`, delete the image scripts after T6. |
+| D-12 | As recommended: browser M3/M4 on the new base in T5. |
+| Vault | **New:** rebuilt from scratch. `ais import-stick` and the `ImportStick` request are dropped (section 11). |
