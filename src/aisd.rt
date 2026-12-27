@@ -5,7 +5,7 @@
 use crate::{ais, perms, req, sys, tailscale, token, trail, undo};
 use std::fs;
 use std::io::{Read, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const SOCK: &str = "/run/ais/aisd.sock";
 const RUN: &str = "/run/aisd";
@@ -17,7 +17,7 @@ const JOB_STARTED: u8 = 255;
 
 /// The most a quick kind's command may take (`timeout` kills it), so aisd's one loop never stalls
 /// behind it: approvals, grants and reboot keep being served (D-T3-18, review 9a).
-const CAP: &str = "18";
+const CAP: u64 = 18;
 
 /// How long a client waits for `kind`'s answer: an update downloads; a quick kind's command has
 /// CAP seconds (plus `timeout`'s 2 s kill grace), and the 1 s read before it.
@@ -163,8 +163,14 @@ pub fn job_main() -> i32 {
 
 /// Runs `words` as root, output to aisd's 0700 scratch folder (review I3). Status and output.
 fn run_words(words: &[&str], id: &str) -> (i32, String) {
+    run_for(CAP, words, id)
+}
+
+/// run_words with `secs` (at most CAP) for the command.
+fn run_for(secs: u64, words: &[&str], id: &str) -> (i32, String) {
     let out = format!("{RUN}/out-{id}");
-    let mut w: Vec<&str> = vec!["timeout", "--kill-after=2", CAP];
+    let cap = secs.min(CAP).to_string();
+    let mut w: Vec<&str> = vec!["timeout", "--kill-after=2", &cap];
     w.extend_from_slice(words);
     let st = sys::run_to(&tailscale::words(&w), &out);
     let text = fs::read_to_string(&out).unwrap_or_default();
@@ -176,8 +182,154 @@ fn run_words(words: &[&str], id: &str) -> (i32, String) {
 fn tool(words: &[&str], id: &str, ok: &str) -> (u8, String) {
     match run_words(words, id) {
         (0, _) => (req::DONE, ok.to_string()),
-        (124 | 137, out) => (req::FAILED, format!("{} took over {CAP} s and was stopped: {out}", words.first().copied().unwrap_or(""))),
-        (st, out) => (req::FAILED, format!("{} failed ({st}): {out}", words.first().copied().unwrap_or(""))),
+        (st, out) => (req::FAILED, failed(words, st, &out)),
+    }
+}
+
+fn failed(words: &[&str], st: i32, out: &str) -> String {
+    let w0 = words.first().copied().unwrap_or("");
+    if st == 124 || st == 137 { format!("{w0} took over {CAP} s and was stopped: {out}") } else { format!("{w0} failed ({st}): {out}") }
+}
+
+/// Runs `steps` in order, stopping at the first failure, all within CAP seconds from `t0` together:
+/// a share is a quick kind, so aisd's one loop stalls no longer than for any other (D-T3-18).
+fn run_steps(steps: &[&[&str]], id: &str, t0: Instant) -> Result<(), String> {
+    for w in steps {
+        let left = CAP.saturating_sub(t0.elapsed().as_secs());
+        if left == 0 {
+            return Err(failed(w, 124, "(no time left)"));
+        }
+        match run_for(left, w, id) {
+            (0, _) => {}
+            (st, out) => return Err(failed(w, st, &out)),
+        }
+    }
+    Ok(())
+}
+
+/// ais-share's gid, from /etc/group's 4-field `name:x:gid:members` line.
+fn share_gid() -> Option<u32> {
+    let g = fs::read_to_string("/etc/group").unwrap_or_default();
+    g.lines().map(|l| l.split(':').collect::<Vec<&str>>())
+        .find(|f| f.len() == 4 && f.first() == Some(&"ais-share"))
+        .and_then(|f| f.get(2).and_then(|n| n.parse().ok()))
+}
+
+/// Plan D-T3-11, review C1, carried finding N1: root changes a tree the Agent will write, so `p` must
+/// be strictly under `home` (compared with the `/`: /home/timX is not under /home/tim), with no dot
+/// component (.git, .ssh: `req::home_path_ok`), and every component from `home` down to `p` a real
+/// folder (lstat, never followed) the controller owns. `p`'s parent must not be group `share_gid`
+/// (no share inside a share; the Agent can then never rename `p` or a folder above it). Unshare passes
+/// u32::MAX (no group has it): its `p` is a share.
+pub fn share_checks(p: &str, home: &str, controller: u32, share_gid: u32) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let under = format!("{home}/");
+    let Some(rest) = p.strip_prefix(under.as_str()).filter(|_| !home.is_empty() && req::home_path_ok(p)) else {
+        return Err("only a folder in the controller's home");
+    };
+    let mut at = home.to_string();
+    let mut gids: Vec<u32> = Vec::new();
+    for part in std::iter::once("").chain(rest.split('/')) {
+        if !part.is_empty() {
+            at = format!("{at}/{part}");
+        }
+        let m = fs::symlink_metadata(&at).map_err(|_| "no such folder")?;
+        if m.file_type().is_symlink() {
+            return Err("a symlink is in the path");
+        }
+        if !m.is_dir() || m.uid() != controller {
+            return Err("a folder in the path is not the controller's");
+        }
+        gids.push(m.gid());
+    }
+    if gids.iter().rev().nth(1) == Some(&share_gid) {
+        return Err("a folder inside a shared folder cannot be shared on its own");
+    }
+    Ok(())
+}
+
+/// Writes DROPIN for `shares` (its folder 0755, the file 0644: a new temp file, then rename), then
+/// `systemctl daemon-reload`. Each ais-exec@ instance is new (D-T3-19), so nothing restarts.
+fn write_dropin(shares: &[String], id: &str, t0: Instant) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = perms::DROPIN.rsplit_once('/').map(|(d, _)| d).unwrap_or("/");
+    let _ = fs::DirBuilder::new().mode(0o755).create(dir); // already there: fine
+    let tmp = format!("{dir}/.aisd-{id}.tmp");
+    let res = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)
+        .and_then(|mut f| f.write_all(perms::shares_dropin(shares).as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| fs::rename(&tmp, perms::DROPIN));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {e}", perms::DROPIN));
+    }
+    run_steps(&[&["systemctl", "daemon-reload"]], id, t0)
+}
+
+fn shares_now() -> Vec<String> {
+    perms::shares_of(&fs::read_to_string(perms::DROPIN).unwrap_or_default())
+}
+
+/// ShareFolder: group ais-share, setgid folders, the ACL (and default ACL) for ais-share, then the
+/// drop-in. Every recursive change is a physical walk (`-P`, never `-L`), so a symlink in the tree is
+/// changed itself or skipped, never followed (review C1). The drop-in comes last: a step that fails
+/// leaves nothing bound into ais-exec.
+fn share(p: &str, passwd: &str, id: &str) -> (u8, String) {
+    let t0 = Instant::now();
+    let home = perms::passwd_home(passwd, token::CONTROLLER_UID).unwrap_or_default();
+    let Some(gid) = share_gid() else { return (req::FAILED, "no ais-share group in /etc/group".to_string()) };
+    if let Err(e) = share_checks(p, &home, token::CONTROLLER_UID, gid) {
+        return (req::REFUSED, format!("{e} ({p}); only a folder in the controller's home ({home}) can be shared"));
+    }
+    let mut shares = shares_now();
+    if shares.iter().any(|s| s == p) {
+        return (req::REFUSED, format!("{p} is already shared"));
+    }
+    // A share below p is the Agent's to change while root walks p: no walk over an Agent-writable tree.
+    if shares.iter().any(|s| s.starts_with(&format!("{p}/"))) {
+        return (req::REFUSED, format!("{p} holds a shared folder; unshare it first"));
+    }
+    let steps: [&[&str]; 6] = [
+        &["chgrp", "-R", "-P", "ais-share", p],
+        &["find", "-P", p, "-type", "d", "-exec", "chmod", "g+rwxs", "{}", "+"],
+        &["find", "-P", p, "-type", "f", "-exec", "chmod", "g+rw", "{}", "+"],
+        &["chmod", "2770", p], // p itself was checked: not a symlink
+        &["setfacl", "-R", "-P", "-m", "g:ais-share:rwX", p],
+        &["find", "-P", p, "-type", "d", "-exec", "setfacl", "-d", "-m", "g:ais-share:rwX", "{}", "+"],
+    ];
+    shares.push(p.to_string());
+    match run_steps(&steps, id, t0).and_then(|_| write_dropin(&shares, id, t0)) {
+        Ok(()) => (req::DONE, format!("shared {p} with the Agent: it can read and write there. Code in a shared folder (a Makefile, scripts) can be changed by the Agent: read it before you run it. `.git` stays read-only for the Agent.")),
+        Err(e) => (req::FAILED, e),
+    }
+}
+
+/// UnshareFolder: the drop-in first (the Agent loses the folder), then ACLs off, everything back to the
+/// controller (`chown -R -P`; fs.protected_hardlinks stops a hard link to a file the Agent did not
+/// own), and the folder's group bits off. A share whose folder is gone only leaves the drop-in.
+fn unshare(p: &str, passwd: &str, id: &str) -> (u8, String) {
+    let t0 = Instant::now();
+    let home = perms::passwd_home(passwd, token::CONTROLLER_UID).unwrap_or_default();
+    let shares = shares_now();
+    if !shares.iter().any(|s| s == p) {
+        return (req::REFUSED, format!("{p} is not shared"));
+    }
+    let gone = matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !gone {
+        if let Err(e) = share_checks(p, &home, token::CONTROLLER_UID, u32::MAX) {
+            return (req::REFUSED, format!("{e} ({p})"));
+        }
+    }
+    let rest: Vec<String> = shares.into_iter().filter(|s| s != p).collect();
+    let owner = format!("{0}:{0}", token::CONTROLLER_UID);
+    let steps: [&[&str]; 3] = [
+        &["setfacl", "-R", "-P", "-b", p],
+        &["chown", "-R", "-P", &owner, p],
+        &["chmod", "g-rwxs", p],
+    ];
+    let res = write_dropin(&rest, id, t0).and_then(|_| if gone { Ok(()) } else { run_steps(&steps, id, t0) });
+    match res {
+        Ok(()) => (req::DONE, format!("{p} is no longer shared")),
+        Err(e) => (req::FAILED, e),
     }
 }
 
@@ -227,14 +379,8 @@ fn carry_out(r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &st
         // The sockets too, or socket activation would start the Agent again.
         K::AgentStop => tool(&["systemctl", "--no-block", "stop", "ais-agent.socket", "ais-exec.socket", "ais-agent.service", "ais-exec@*.service"], id, "the Agent is stopped"),
         K::Rekey => (req::FAILED, "arrives with ais reset (T4)".to_string()),
-        K::ShareFolder | K::UnshareFolder => {
-            let home = perms::passwd_home(passwd, token::CONTROLLER_UID).unwrap_or_default();
-            if home.is_empty() || !arg0(r).starts_with(&format!("{home}/")) {
-                (req::REFUSED, format!("only a folder in the controller's home ({home}) can be shared"))
-            } else {
-                (req::FAILED, "arrives in Task 9b".to_string())
-            }
-        }
+        K::ShareFolder => share(arg0(r), passwd, id),
+        K::UnshareFolder => unshare(arg0(r), passwd, id),
         K::BrowserShow | K::BrowserHide | K::BrowserInstall => (req::FAILED, "the browser arrives on the new base in T5".to_string()),
         K::Grant => {
             let ok = match req::inner(r.args.get(1).map(|s| s.as_str()).unwrap_or("")) {

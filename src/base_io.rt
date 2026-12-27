@@ -87,6 +87,12 @@ pub fn main(args: &[String]) -> i32 {
             eprintln!("ais approve: approvals by Super+Return arrive with aisd (T3); approve in the panel for now");
             1
         }
+        Some("share") if rest.is_empty() => {
+            let shares = crate::perms::shares_of(&fs::read_to_string(crate::perms::DROPIN).unwrap_or_default());
+            if shares.is_empty() { println!("nothing is shared with the Agent"); }
+            for s in shares.iter() { println!("{s}"); }
+            0
+        }
         // As root, through aisd (spec 2.2).
         Some("share" | "unshare" | "rollback" | "update") => {
             let mut w: Vec<&str> = vec!["ais"];

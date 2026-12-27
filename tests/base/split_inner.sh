@@ -41,8 +41,39 @@ ok "gate update with a token: refused"  '[ "$(rc as 1000 /w/rsh --aisd-call gran
 ok "gate long kind while a job runs: refused, token kept" 'rm /usr/bin/rsh; printf "#!/usr/bin/bash\nexec sleep 3\n" > /usr/bin/rsh; chmod 755 /usr/bin/rsh; ( as 1000 /w/rsh --aisd-call update-plan > /dev/null 2>&1 & ); sleep 0.5; [ "$(rc as 1000 /w/rsh --aisd-call grant $W update-plan)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 2 ]; r=$?; rm /usr/bin/rsh; ln -s /w/rsh /usr/bin/rsh; sleep 3; [ $r = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 1 ]'
 # A quick kind's command that hangs (tailscale up waiting for a login) is stopped at the cap, and aisd serves on.
 ok "a hung command is stopped (FAILED in < 22 s), aisd serves on" 'rm /usr/bin/tailscale; printf "#!/usr/bin/bash\nexec sleep 60\n" > /usr/bin/tailscale; chmod 755 /usr/bin/tailscale; s0=$(date +%s%N); o=$(as 1000 /w/rsh --aisd-call tailscale-up); c=$?; ms=$(( ($(date +%s%N) - s0) / 1000000 )); printf "#!/usr/bin/bash\necho \"tailscale \$*\" >> /w/log\n" > /usr/bin/tailscale; [ $c = 1 ] && [ $ms -lt 22000 ] && grep -q "was stopped" <<< "$o" && [ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ]'
+# Review C1: root's recursive changes must never follow an agent-made symlink.
+mkdir -p /home/tim/proj/sub /home/tim/real; ln -s /etc /home/tim/link; ln -s /etc /home/tim/proj/sub/esc
+/real-bin/chown -R 1000:1000 /home/tim/proj /home/tim/real; /real-bin/chown -h 1000:1000 /home/tim/link
+ok "share a symlink: refused"            '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/link)" = 2 ]'
+ok "share through a symlink: refused"    '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/link/x)" = 2 ]'
+mkdir /home/tim/agents; /real-bin/chown 1200:1200 /home/tim/agents
+ok "share a folder not the controller's: refused" '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/agents)" = 2 ]'
+# Carried finding N1: the home itself, dot folders, a look-alike home; root-owned fixtures behind links in the tree.
+mkdir -p /home/tim/.ssh /home/tim/proj/.git /home/timX/a; /real-bin/chown -R 1000:1000 /home/tim/.ssh /home/tim/proj/.git /home/timX
+printf 'root:x:0:0\n' > /etc/fake-shadow; chmod 600 /etc/fake-shadow; mkdir -p /etc/fake-dir; chmod 755 /etc/fake-dir
+ln -s /etc/fake-shadow /home/tim/proj/sub/shadow; ln -s /etc/fake-dir /home/tim/proj/dir; /real-bin/chown -h 1000:1000 /home/tim/proj/sub/shadow /home/tim/proj/dir
+ok "share the home itself: refused"      '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim)" = 2 ]'
+ok "share .ssh: refused"                 '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/.ssh)" = 2 ]'
+ok "share a .git: refused"               '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj/.git)" = 2 ]'
+ok "share in /home/timX: refused"        '[ "$(rc as 1000 /w/rsh --aisd-call share /home/timX/a)" = 2 ]'
+ok "share in the home: done"             '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj)" = 0 ]'
+ok "  physical walks only"               'grep -q "^setfacl -R -P -m g:ais-share:rwX /home/tim/proj" /w/log && grep -q "^chgrp -R -P ais-share /home/tim/proj" /w/log && ! grep -q "chmod.*-R" /w/log'
+ok "  the symlink's target untouched"    '[ "$(stat -c %a /etc)" != 2770 ]'
+ok "  root's files behind links untouched" '[ "$(stat -c %a:%g /etc/fake-shadow)" = 600:0 ] && [ "$(stat -c %a:%g /etc/fake-dir)" = 755:0 ] && ! grep -q "/etc" /w/log'
+ok "  the folder itself 2770, sub-folders g+rwxs" '[ "$(stat -c %a /home/tim/proj)" = 2770 ] && [ $(( 0$(stat -c %a /home/tim/proj/sub) & 02070 )) = $(( 02070 )) ]'
+ok "  drop-in"                           'grep -qx "BindPaths=-/home/tim/proj" /etc/systemd/system/ais-exec@.service.d/shares.conf && grep -qx "ReadOnlyPaths=-/home/tim/proj/.git" /etc/systemd/system/ais-exec@.service.d/shares.conf'
+ok "  drop-in 0644 in a 0755 folder, daemon-reload" '[ "$(stat -c %a /etc/systemd/system/ais-exec@.service.d/shares.conf)" = 644 ] && [ "$(stat -c %a /etc/systemd/system/ais-exec@.service.d)" = 755 ] && grep -qx "systemctl daemon-reload" /w/log'
+ok "  ais share lists it"                '[ "$(as 1000 /w/ais share)" = /home/tim/proj ]'
+ok "share it again: refused"             '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj)" = 2 ]'
+ok "share the home's folder holding a share: refused" 'mkdir -p /home/tim/top/in; /real-bin/chown -R 1000:1000 /home/tim/top; ed=/etc/systemd/system/ais-exec@.service.d/shares.conf; cp $ed /w/dropin.keep; printf "BindPaths=-/home/tim/top/in\n" >> $ed; [ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/top)" = 2 ]; r=$?; cp /w/dropin.keep $ed; [ $r = 0 ]'
+/real-bin/chgrp 951 /home/tim/proj   # what the real chgrp did (the fake only logged)
+ok "share inside a share: refused"       '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj/sub)" = 2 ]'
+ok "unshare what is not shared: refused" '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/real)" = 2 ]'
+ok "unshare: done"                       '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
+ok "  chown -R -P, chmod g-rwxs"         'grep -qx "chown -R -P 1000:1000 /home/tim/proj" /w/log && [ $(( 0$(stat -c %a /home/tim/proj) & 02070 )) = 0 ]'
+ok "ais share lists nothing"             'grep -q "nothing is shared with the Agent" <(as 1000 /w/ais share)'
 n_journal=$(grep -c "^aisd: id=" /w/aisd.err); n_trail=$(grep -c "	aisd " /vault/trail/papertrail.log)
-ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 14 ] && [ "$n_journal" -eq "$n_trail" ]'
+ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 21 ] && [ "$n_journal" -eq "$n_trail" ]'
 ok "a silent peer holds aisd at most 1 s" '( as 1000 python3 -Ic "import socket,time;s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);s.connect(\"/run/ais/aisd.sock\");time.sleep(5)" & ); sleep 0.2; s0=$(date +%s%N); as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
 ok "a trail symlink is refused and journaled" 'mv /vault/trail/papertrail.log /w/trail.keep; ln -s /w/elsewhere /vault/trail/papertrail.log; as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ ! -e /w/elsewhere ] && grep -q TRAIL-FAILED /w/aisd.err; r=$?; rm /vault/trail/papertrail.log; mv /w/trail.keep /vault/trail/papertrail.log; [ $r = 0 ]'
 # Request lines only (not TRAIL-FAILED, whose request has no trail line by design); \b keeps uid= out.
