@@ -426,6 +426,9 @@ int32_t rsh_wl_open(const uint8_t *path, size_t path_len, uint32_t *out, size_t 
     if (until(&synced) < 0) return -104;
     if (cfg_w == 0 || cfg_h == 0) { cfg_w = 1280; cfg_h = 800; }
     if (cv < 3) scale = 1;
+    // A compositor's size is not trusted: at most 16384 buffer pixels a side (bounds the memfd).
+    if (cfg_w > 16384 / scale) cfg_w = 16384 / scale;
+    if (cfg_h > 16384 / scale) cfg_h = 16384 / scale;
     bw = cfg_w * scale; bh = cfg_h * scale;
     long size = (long)bw * bh * 4 * 2;
     long mfd = W2(S_MEMFD_CREATE, "ais-wl", 1 /* MFD_CLOEXEC */);

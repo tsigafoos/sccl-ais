@@ -273,7 +273,8 @@ def phase_c(vm, num):
     # The pre snapshot holds pacman's db.lck; ais-snapshot-boot.service drops it and turns snap-pac off.
     st, out = vm.sh(sudo("pacman -Sy"), 300)
     ok("pacman -Sy works on the snapshot boot (no stale db.lck)", st == 0, out)
-    esp = sudo("sha256sum /boot/limine.conf /boot/vmlinuz-linux /boot/initramfs-linux.img")
+    # Every file on the ESP: limine.conf, kernel, initramfs, and loader/random-seed if there is one.
+    esp = sudo("find /boot -type f -exec sha256sum {} +") + " | sort -k2"
     _, before = vm.sh(esp)
     st, out = vm.sh(sudo("pacman -S --noconfirm tree"), 900)
     ok("pacman -S on the snapshot boot: no snap-pac snapshot, no snapper error",
@@ -282,7 +283,7 @@ def phase_c(vm, num):
     # sudo may start its output with an OSC 3008 context sequence on the first hash's line.
     sums = lambda o: re.findall(r"^[0-9a-f]{64} ", re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", o), re.M)
     ok("the snapshot boot leaves the real ESP unchanged (/boot read-only)",
-       len(sums(before)) == 3 and sums(before) == sums(after), before + after)
+       len(sums(before)) >= 3 and sums(before) == sums(after), before + after)
     st, out = vm.sh("systemctl --failed --no-legend --no-pager")
     print("failed units in the snapshot boot:\n" + out, flush=True)
     vm.line(sudo("poweroff"))

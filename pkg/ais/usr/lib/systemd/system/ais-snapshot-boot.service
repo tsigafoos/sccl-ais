@@ -6,12 +6,13 @@
 #   fails with "Invalid snapshot '--type'". Nothing done on this boot is kept, so snap-pac is off.
 # - /boot is the real ESP: read-only here, so pacman (mkinitcpio's kernel hook, `ais snapboot`) cannot
 #   change the real system's kernel, initramfs or Limine menu. Those hooks then fail; pacman still exits 0.
+#   Before systemd-boot-random-seed.service, so it cannot refresh the real ESP's loader/random-seed either.
 [Unit]
 Description=AIS: snapshot boot (stale pacman lock, no snap-pac snapshots, read-only ESP)
 ConditionKernelCommandLine=systemd.volatile=overlay
 DefaultDependencies=no
 After=local-fs.target boot.mount
-Before=sysinit.target shutdown.target
+Before=sysinit.target shutdown.target systemd-boot-random-seed.service
 Conflicts=shutdown.target
 
 [Service]

@@ -30,8 +30,9 @@ class Fake:
                (6, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
                (7, "wp_security_context_manager_v1", 1)]
 
-    def __init__(self, conn, globals=None, bad=False):
+    def __init__(self, conn, globals=None, bad=False, cfg=(400, 300)):
         self.c = conn
+        self.cfg = cfg         # the size the first configure asks for
         self.globals = globals or self.GLOBALS
         self.bad = bad         # also send malformed events (a string longer than its message)
         self.iface = {1: "wl_display"}
@@ -111,7 +112,7 @@ class Fake:
         elif it == "wl_surface" and op == 6:
             self.commits += 1
             if self.commits == 1:               # the first commit asks for a configure
-                self.send(self.toplevel, 0, struct.pack("<ii", 400, 300) + struct.pack("<I", 0))
+                self.send(self.toplevel, 0, struct.pack("<ii", *self.cfg) + struct.pack("<I", 0))
                 self.send(self.xsurf, 0, struct.pack("<I", 7))
         elif it == "wl_seat" and op == 1:       # get_keyboard
             kb = struct.unpack_from("<I", a)[0]
@@ -301,6 +302,17 @@ for keys_sent, want in (([125, 28], "SUPER_RETURN yes"), ([28], "SUPER_RETURN no
     inh = getattr(p, "inhibitor", None)
     ok(f"probe inhibit, keys {keys_sent}: {want}", inh is not None and p.iface.get(inh[1]) == "wl_surface" and
        inh[2] == p.bound["wl_seat"][0] and "INHIBIT active" in out and want in out and "PROBE 0" in out, (inh, out))
+# A compositor asking for a huge window: the buffer is clamped to 16384 pixels a side (here scale 2, so
+# 8192 x 8192 logical), not a multi-GiB allocation.
+proc = subprocess.Popen([client_bin, "1"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+h = Fake(conn, cfg=(100000, 0x7fffffff))
+h.pump(1.0)
+size_line = proc.stdout.readline().decode().strip()
+proc.kill()
+proc.wait()
+conn.close()
+ok("a huge configure is clamped: 16384 x 16384 buffer pixels", size_line == "SIZE 16384 16384", size_line)
 # The compositor going away ends the keyboard (EOF on fd 0) for a running client.
 proc = subprocess.Popen([client_bin, "5"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()
