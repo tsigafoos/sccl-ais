@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 47 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 48 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command, restart and age policy and its memory checks, and the installed base's install plan and disk checks, drift report and snapshot boot entries) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command, restart and age policy and its memory checks, and the installed base's install plan and disk checks, drift report, snapshot boot entries and session restart policy) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -66,10 +66,25 @@ rsh:/# exit
 [   24.57] reboot: Power down
 ```
 
+
+## The installed base (not shipped, tested in QEMU only)
+
+T1 and T2 of the installed-base work (spec `docs/superpowers/specs/2026-12-27-traditional-base-design.md`) give an
+Arch Linux system on the disk instead of the USB image:
+
+- `ais install` (from the installer ISO): partitions the disk, LUKS2 + btrfs, installs the packages.
+- Snapshots with boot entries (`ais snapboot`, Limine) and `ais drift`, which reports packages and units that differ from what is declared.
+- A session: greetd starts niri, which runs `aisui` as a Wayland client (`ais session`, `ais ui`).
+- A crash fallback: if the session keeps dying, the base stops restarting it and falls back (`src/session.rt`).
+- A lock, and a `rsh` rescue console on tty2 (Ctrl+Alt+F2).
+
+All of this passes its tests in QEMU. It has not been installed on a real machine, and the agent daemon, approvals
+(`ais approve`) and the rest of the spec come later (T3 and on). Nothing here is shipped.
+
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 47 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 48 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -123,6 +138,7 @@ rsh:/# exit
 | `src/install.rt`: the installed base's `ais install` plan (not shipped): disk checks, serial confirmation, the steps | **Proven never to panic**: all 25 functions are `#[never_panics]`. Check it: `boot/prove.sh install`. |
 | `src/drift.rt`: `ais drift` on the installed base (not shipped): declared packages and units against the system | **Proven never to panic**: all 6 functions are `#[never_panics]`. Check it: `boot/prove.sh drift`. |
 | `src/snapboot.rt`: Limine boot entries for snapper snapshots on the installed base (not shipped) | **Proven never to panic**: all 11 functions are `#[never_panics]`. Check it: `boot/prove.sh snapboot`. |
+| `src/session.rt`: the installed base's session restart and crash-fallback policy and the base command list (not shipped) | **Proven never to panic**: all 2 functions are `#[never_panics]`. Check it: `boot/prove.sh session`. |
 | `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 52 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -144,7 +160,7 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 31 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the renderer line, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
-| Other `src/*.rt` (33 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| Other `src/*.rt` (34 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
