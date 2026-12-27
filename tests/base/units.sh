@@ -10,5 +10,7 @@ has aisd.socket "SocketMode=0660"
 has aisd.service "ExecStart=/usr/bin/rsh --aisd"
 has aisd.service "RuntimeDirectory=aisd"
 has aisd.service "RuntimeDirectoryMode=0700"
-for k in UMask=0077 PrivateTmp=yes LockPersonality=yes RestrictRealtime=yes ProtectClock=yes ProtectHostname=yes; do has aisd.service "$k"; done
+for k in UMask=0077 PrivateTmp=yes LockPersonality=yes RestrictRealtime=yes ProtectHostname=yes; do has aisd.service "$k"; done
+# Device limits would stop the rollback job mounting /dev/mapper/root (Task 9c).
+! grep -qE "^(DeviceAllow|ProtectClock|PrivateDevices)=" "$u/aisd.service" || { echo "FAIL aisd.service: a device limit"; fails=$((fails+1)); }
 echo "units: $fails failed"; exit $((fails > 0))

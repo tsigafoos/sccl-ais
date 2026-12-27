@@ -16,7 +16,7 @@ UMask=0077
 PrivateTmp=yes
 LockPersonality=yes
 RestrictRealtime=yes
-ProtectClock=yes
+# No ProtectClock= (or PrivateDevices=): it implies DeviceAllow=char-rtc, and the rollback job mounts /dev/mapper/root.
 ProtectHostname=yes
 # Grants live in memory: aisd stays up once started.
 Restart=on-failure
