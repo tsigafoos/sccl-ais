@@ -44,4 +44,6 @@ for l in "CapabilityBoundingSet=" "SystemCallArchitectures=native" "PrivateIPC=y
 # Arch's nftables.service flushes the whole ruleset, ais's table with it (review M4).
 { [ -f "$u/../../../../../ais.units" ] && ! grep -qx "nftables.service" "$u/../../../../../ais.units"; } || { echo "FAIL ais.units: nftables.service enabled"; fails=$((fails+1)); }
 grep -q 'meta skuid "agent" drop' "$u/../../../share/ais/agent.nft" || { echo "FAIL agent.nft"; fails=$((fails+1)); }
+# A bare repository the Agent planted in a share is never found implicitly by the Controller's git (T3 13 re-review).
+grep -qxF "	bareRepository = explicit" "$u/../../../../etc/gitconfig" && grep -qx "\[safe\]" "$u/../../../../etc/gitconfig" && grep -q "etc/gitconfig" "$u/../../../../PKGBUILD" || { echo "FAIL /etc/gitconfig: [safe] bareRepository = explicit"; fails=$((fails+1)); }
 echo "units: $fails failed"; exit $((fails > 0))

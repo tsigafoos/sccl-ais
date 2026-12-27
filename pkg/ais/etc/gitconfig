@@ -1,0 +1,4 @@
+# AIS: git never finds a bare repository implicitly; one the Agent planted in a shared folder would run its
+# hooks and config as you (T3 13). Use --git-dir or GIT_DIR for a bare repository on purpose.
+[safe]
+	bareRepository = explicit
