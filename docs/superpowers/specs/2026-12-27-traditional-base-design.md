@@ -96,7 +96,7 @@ Read at `origin/main` `f86af45` (browser M2 merged).
 | `agent` | 1200 | The Agent's hands. Every command the Agent runs runs as this uid. | No (`nologin`) | `ais-share` |
 | `aisgate` | system (below 1000) | The Agent's mind: the model loop, the gate, the model/mail credentials. Never runs a command the model wrote. | No | `ais` |
 | `web` | 1100 | Chromium for the web (kept from the browser spec). | No | `render` |
-| `app` | 1101 | Chromium in app mode, and sandboxed native apps (browser spec M5). | No | `render` |
+| `app` | 1102 (not the browser spec's 1101: that is the image's `render` gid) | Chromium in app mode, and sandboxed native apps (browser spec M5). | No | `render` |
 | `root` | 0 | `aisd`, the broker, system services. | Locked password (D-4) | |
 
 Groups: `ais` (read `ais.conf`, the role and standing orders), `ais-share` (folders the Controller shares with the
@@ -468,8 +468,8 @@ Booted from an AIS installer USB: an `archiso` profile in the repo (`pkg/iso/`) 
 `ais install`. Writing that USB is a manual step for Tim; this spec does not automate writing a drive.
 
 `ais install` is a Rattle program that computes a **plan** (a pure function from the answers to a list of steps,
-proven never to panic and tested on the host), shows it, and runs it after the Controller types the disk's model
-name to confirm.
+proven never to panic and tested on the host), shows it, and runs it after the Controller types the disk's serial
+number to confirm (review of T1: two disks can share a model name).
 
 1. Pick the target disk (refuse the disk the installer booted from, and any disk under 64 GiB).
 2. Show the disk's current partitions and say plainly that everything on it is erased.
@@ -576,7 +576,7 @@ section 12 is listed; image scripts removed or tagged per D-11.
 | Controller's `wheel`/sudo misused by an approved command | The gate refuses `sudo`/`su`/`pkexec`/`run0` for the Agent; commands never run as the controller (D-3) |
 | Losing the stick's "plug in anywhere" property | Accepted by Tim's decision; the stick image is tagged and can still be built from the tag |
 | Shared folders give the Agent more than intended | `ais share` is explicit, listed in `ais status`, and the Agent cannot share by itself |
-| Erasing the wrong disk | Installer refuses its own disk, requires typing the model name, shows partitions first; Tim runs it |
+| Erasing the wrong disk | Installer refuses its own disk and disks in use; shows model, serial, WWN, size and by-id path; requires typing the serial (two disks can share a model); writes only through the by-id path, checked again before the first write; Tim runs it |
 
 ---
 

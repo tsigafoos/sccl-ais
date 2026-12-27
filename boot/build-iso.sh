@@ -13,7 +13,8 @@ date=$(cat "$here/pkg/archive.date")
 pkgfile=$(ls "$here"/out/ais-*-x86_64.pkg.tar.zst | tail -1)
 [ -f "$pkgfile" ] || { echo "no ais package in out/ (boot/build-ais-pkg.sh)" >&2; exit 1; }
 [ -x "$here/out/rsh-rattle" ] || { echo "no out/rsh-rattle (boot/build-rattle.sh)" >&2; exit 1; }
-image=docker.io/library/archlinux:latest
+# Pinned by digest (pulled 2026-12-27); its packages are then moved to the archive date with -Syuu.
+image=docker.io/library/archlinux@sha256:4d20337386fe97f8da4f9815250ea19adbb813db31a8e2cf47d9c8dceefd6c7b
 podman pull -q "$image" >/dev/null
 podman run --rm --privileged \
   -v "$here/pkg:/ais/pkg:ro" -v "$here/out:/ais/out" -e DATE="$date" -e PKG="$(basename "$pkgfile")" \
@@ -22,7 +23,7 @@ podman run --rm --privileged \
     # The archive is one server and stalls at times: no stall timeout, and three tries.
     sed -i "s/^#DisableDownloadTimeout/DisableDownloadTimeout/" /etc/pacman.conf
     grep -q "^DisableDownloadTimeout" /etc/pacman.conf || sed -i "/^\[options\]/a DisableDownloadTimeout" /etc/pacman.conf
-    for try in 1 2 3; do pacman -Syu --noconfirm archiso >/dev/null && break; [ $try = 3 ] && exit 1; sleep 10; done
+    for try in 1 2 3; do pacman -Syuu --noconfirm archiso >/dev/null && break; [ $try = 3 ] && exit 1; sleep 10; done
     for f in /usr/bin/pacstrap /usr/bin/arch-chroot; do
       sed -i -e "s|chroot_add_mount udev \"\$1/dev\" -t devtmpfs -o mode=0755,nosuid|chroot_add_mount_lazy /dev \"\$1/dev\" --rbind|" \
              -e "s|chroot_add_mount sys \"\$1/sys\" -t sysfs -o nosuid,noexec,nodev,ro|chroot_add_mount_lazy /sys \"\$1/sys\" --rbind|" \
