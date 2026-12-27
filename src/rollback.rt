@@ -126,6 +126,8 @@ pub fn steps(n: u32, kernel: &str, initrd: &str, stamp: u64, stale: &[String], b
         st(&["cp", INITRD, &io], &["rm", "-f", &io]),
         st(&["mv", "--exchange", "-T", &new, &at], &["mv", "--exchange", "-T", &new, &at]),
         st(&["mv", "-T", &new, &kept], &["mv", "-T", &kept, &new]),
+        // the subvolume renames reach the disk before the ESP changes
+        st(&["sync"], &[]),
         st(&["mv", &kn, KERNEL], &["cp", &ko, KERNEL]),
         st(&["mv", &inn, INITRD], &["cp", &io, INITRD]),
     ];
@@ -197,9 +199,12 @@ fn name_version(l: &str) -> Option<(&str, &str)> {
 /// What `aisd Update` would do, for the approval screen. `sup`: every package `pacman -Su` would
 /// install (`pacman -Sup --print-format '%n %v'`, so new dependencies and replacements show);
 /// `q`: what is installed (`pacman -Q`); `missing`: declared packages not installed. An installed
-/// package is an upgrade (the kernel is named as such), any other an install.
+/// package is an upgrade (the kernel is named as such), any other an install. `replaced`: (X, N),
+/// installed X that new package N replaces; `--noconfirm` removes X silently, so the plan (and its
+/// id) names it. aisd's plan() fills it from `pacman -Si N`'s "Replaces" for each install line,
+/// kept to installed packages; here an X not in `q` is skipped too.
 #[never_panics]
-pub fn update_plan(sup: &str, q: &str, missing: &[String]) -> String {
+pub fn update_plan(sup: &str, q: &str, missing: &[String], replaced: &[(String, String)]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for l in sup.lines() {
         let Some((n, v)) = name_version(l) else { continue };
@@ -211,6 +216,11 @@ pub fn update_plan(sup: &str, q: &str, missing: &[String]) -> String {
                 lines.push(format!("{head} {n} {o} -> {v}"));
             }
             None => lines.push(format!("install {n} {v}")),
+        }
+    }
+    for (x, n) in replaced.iter() {
+        if q.lines().filter_map(name_version).any(|y| y.0 == x.as_str()) {
+            lines.push(format!("remove {x} (replaced by {n})"));
         }
     }
     for m in missing.iter() {

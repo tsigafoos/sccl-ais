@@ -55,10 +55,11 @@ fn steps_swap_subvolumes_restore_the_kernel_and_drop_the_lock() {
     at("cp /boot/ais/k-0123abcd /boot/vmlinuz-linux.new");
     at("cp /boot/ais/i-4567ef01 /boot/initramfs-linux.img.new");
     let menu = at("ais snapboot");
-    let sync = at("sync");
+    let sync = lines.iter().rposition(|l| l == "sync").unwrap();
+    let early = at("sync");
     let gone = at("rm -f /boot/vmlinuz-linux.old /boot/initramfs-linux.img.old");
     assert!(rw < top && top < free_new && top < free_kept && free_new < snapn && free_kept < snapn);
-    assert!(snapn < lock && lock < old && old < swap && swap < keep && keep < k && k < menu && menu < sync && sync < gone);
+    assert!(snapn < lock && lock < old && old < swap && swap < keep && keep < early && early < k && k < menu && menu < sync && sync < gone);
     assert_eq!(gone, lines.len() - 1);
     assert!(steps(7, "../etc", "i-4567ef01", 1, &[], false).is_none());
 }
@@ -152,13 +153,24 @@ ID 301 gen 9 top level 5 path @rollback-300\nID 302 gen 9 top level 5 path @roll
 fn update_plans_name_the_kernel_and_have_a_stable_id() {
     let sup = ":: Starting full system upgrade...\nlinux 6.17.4.arch1-1\nniri 26.04-2\nlibnew 1.0-1\nbash 5.3-1\n";
     let q = "bash 5.3-1\nlinux 6.17.1.arch1-1\nniri 26.04-1\nfoo 1-1\n";
-    let p = update_plan(sup, q, &["nftables".to_string(), "libnew".to_string()]);
+    let p = update_plan(sup, q, &["nftables".to_string(), "libnew".to_string()], &[]);
     assert_eq!(p, "install libnew 1.0-1\ninstall nftables\nkernel linux 6.17.1.arch1-1 -> 6.17.4.arch1-1\nupgrade niri 26.04-1 -> 26.04-2\n");
     assert!(kernel_change(&p));
-    assert!(!kernel_change(&update_plan("niri 26.04-2\n", q, &[])));
+    assert!(!kernel_change(&update_plan("niri 26.04-2\n", q, &[], &[])));
     assert_eq!(plan_id(&p).len(), 64);
     assert_eq!(plan_id(&p), plan_id(&p.clone()));
     assert_ne!(plan_id(&p), plan_id("nothing to do\n"));
-    assert_eq!(update_plan("", "", &[]), "nothing to do\n");
-    assert_eq!(update_plan(" there is nothing to do\n", q, &[]), "nothing to do\n");
+    assert_eq!(update_plan("", "", &[], &[]), "nothing to do\n");
+    assert_eq!(update_plan(" there is nothing to do\n", q, &[], &[]), "nothing to do\n");
+}
+
+/// Review round 2: `--noconfirm` removes a replaced package silently; the plan (and its id) names it.
+#[test]
+fn replaced_packages_are_named_in_the_plan() {
+    let sup = "pipewire-jack 1.4-1\n";
+    let q = "jack2 1.9-1\nniri 26.04-1\n";
+    let r = vec![("jack2".to_string(), "pipewire-jack".to_string()), ("notinstalled".to_string(), "pipewire-jack".to_string())];
+    let p = update_plan(sup, q, &[], &r);
+    assert_eq!(p, "install pipewire-jack 1.4-1\nremove jack2 (replaced by pipewire-jack)\n");
+    assert_ne!(plan_id(&p), plan_id(&update_plan(sup, q, &[], &[])));
 }
