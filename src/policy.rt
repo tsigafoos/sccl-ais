@@ -36,6 +36,25 @@ const NETWORK: &[&str] = &["curl", "wget", "ssh", "scp", "sftp", "nc", "ping", "
 /// Root needs go through aisd requests with a token. Matched by basename (`/usr/bin/sudo` too).
 const PRIVILEGE: &[&str] = &["sudo", "su", "doas", "pkexec", "run0", "systemd-run", "machinectl"];
 
+/// Programs that run another command (given as words, or as a string for a shell): classed like `sh -c`,
+/// and what they run is checked again (review carry, T3 11b). Matched by basename.
+const WRAPPERS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "busybox", "script", "unbuffer", "expect", "timeout",
+    "nice", "ionice", "renice", "env", "xargs", "stdbuf", "nohup", "setsid", "flock", "chrt", "taskset", "time",
+    "exec", "command", "chroot", "unshare", "nsenter", "setpriv", "runuser", "sg", "newgrp", "bwrap",
+    "firejail", "strace", "ltrace", "gdb", "valgrind", "xvfb-run", "dbus-run-session", "parallel", "watch",
+];
+
+/// What a wrapper runs: privilege and network programs named anywhere in its words (a shell's string
+/// is split at blanks and shell punctuation) are Unissued; anything else is Irreversible, as `sh -c`.
+fn wrapped(args: &[&str]) -> Class {
+    let named = args.iter()
+        .flat_map(|a| a.split(|c: char| c.is_whitespace() || ";&|()`$'\"{}<>=".contains(c)))
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
+        .any(|t| PRIVILEGE.contains(&t) || NETWORK.contains(&t));
+    if named { Class::Unissued } else { Class::Irreversible }
+}
+
 /// `find` actions that run a program or write a file.
 const FIND_ACTIONS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"];
 
@@ -149,6 +168,7 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
         "kill" => Class::Unknown,
         c if PRIVILEGE.contains(&c.rsplit('/').next().unwrap_or(c)) => Class::Unissued,
         c if NETWORK.contains(&c) => Class::Unissued,
+        c if WRAPPERS.contains(&c.rsplit('/').next().unwrap_or(c)) && installed(c) => wrapped(args),
         c if installed(c) => Class::Irreversible,
         _ => Class::Unknown,
     }
