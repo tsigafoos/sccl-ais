@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds rsh with plain rustc instead of Rattle, to test the boot path before the
+# Builds rsh with plain rustc instead of Rattle, to test the boot path before the Rattle compiler is ready.
 # Same source and C; sys.rt is rewritten by boot/standin-sys.py (rustc cannot pass &[u8] to C
 # as Rattle does: each slice becomes a pointer and a length), so it never drifts from the real one.
 # This binary has none of Rattle's proofs.
