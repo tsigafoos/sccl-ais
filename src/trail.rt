@@ -17,11 +17,16 @@ fn clean(s: &str) -> String {
     s.replace('\t', " ").replace('\n', " ")
 }
 
+/// The paper trail on the installed base (spec 6; plan D-T3-3). `ais::trail_path()` and aisd both use it.
+pub const PATH: &str = "/vault/trail/papertrail.log";
+
 /// Appends one entry. Fields with tabs or newlines are flattened.
 pub fn append(path: &str, e: &Entry) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let line = format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.time, clean(&e.actor), clean(&e.mission),
         clean(&e.disposition), clean(&e.status), clean(&e.command));
-    let mut f = OpenOptions::new().create(true).append(true).open(path).map_err(|ee| format!("{path}: {ee}"))?;
+    // O_NOFOLLOW (0o400000): a symlink planted in place of the trail is refused, not followed.
+    let mut f = OpenOptions::new().create(true).append(true).custom_flags(0o400000).open(path).map_err(|ee| format!("{path}: {ee}"))?;
     f.write_all(line.as_bytes()).and_then(|_| f.sync_data()).map_err(|ee| format!("{path}: {ee}"))
 }
 

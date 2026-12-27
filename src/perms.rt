@@ -1,0 +1,144 @@
+//! Who owns what on the installed base (traditional-base spec 2.1, 6; plan T3 D-T3-1..3): the
+//! permission table, the tmpfiles lines that keep it at every boot, /etc/passwd lookups, and the
+//! ais-exec drop-in listing shared folders. Pure. `undo::secret_path` and `control_only` stay the
+//! gate's first check; these modes are the second.
+
+use crate::req::home_path_ok;
+
+pub const AGENT_UID: u32 = 1200;
+pub const GATE: &str = "aisgate";
+/// Written by aisd (ais share): ais-exec's extra BindPaths=.
+pub const DROPIN: &str = "/etc/systemd/system/ais-exec@.service.d/shares.conf";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Who { Root, Controller, Gate, Agent, Ais, AisShare }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Perm {
+    pub path: &'static str,
+    pub owner: Who,
+    pub group: Who,
+    pub mode: u32,
+    pub dir: bool,
+    pub append_only: bool,
+}
+
+const fn d(path: &'static str, owner: Who, group: Who, mode: u32) -> Perm {
+    Perm { path, owner, group, mode, dir: true, append_only: false }
+}
+const fn f(path: &'static str, owner: Who, group: Who, mode: u32) -> Perm {
+    Perm { path, owner, group, mode, dir: false, append_only: false }
+}
+
+pub const TABLE: [Perm; 16] = [
+    d("/vault", Who::Controller, Who::Ais, 0o2750),
+    f("/vault/ais.conf", Who::Controller, Who::Ais, 0o640),
+    d("/vault/intel", Who::Controller, Who::Controller, 0o700),
+    d("/vault/secrets", Who::Controller, Who::Controller, 0o700),
+    d("/vault/mail", Who::Gate, Who::Gate, 0o700),
+    d("/vault/trail", Who::Gate, Who::Ais, 0o750),
+    Perm { path: "/vault/trail/papertrail.log", owner: Who::Gate, group: Who::Ais, mode: 0o660, dir: false, append_only: true },
+    d("/vault/roles", Who::Controller, Who::Ais, 0o2750),
+    f("/vault/orders.md", Who::Controller, Who::Ais, 0o640),
+    d("/vault/missions", Who::Controller, Who::Ais, 0o2750),
+    d("/vault/agent", Who::Gate, Who::Ais, 0o750),
+    f("/vault/station.conf", Who::Controller, Who::Controller, 0o600),
+    f("/vault/theme.conf", Who::Controller, Who::Controller, 0o600),
+    d("/home/agent", Who::Agent, Who::Agent, 0o700),
+    d("/home/agent/.undo", Who::Agent, Who::Agent, 0o700),
+    // snapper makes it; old secrets in snapshots stay out of the Agent's reach (spec 3.1)
+    d("/.snapshots", Who::Root, Who::Root, 0o750),
+];
+
+#[never_panics]
+pub fn who_name(w: Who, controller: &str) -> String {
+    match w {
+        Who::Root => "root", Who::Controller => controller, Who::Gate => GATE, Who::Agent => "agent",
+        Who::Ais => "ais", Who::AisShare => "ais-share",
+    }.to_string()
+}
+
+/// /etc/tmpfiles.d/ais-vault.conf for `controller`. Folders: `d` (made, and modes fixed). Files: `z`
+/// (fixed if there), except the paper trail, made (`f`) and append-only (`h +a`). /.snapshots is a
+/// mount point: `z` only.
+#[never_panics]
+pub fn tmpfiles(controller: &str) -> String {
+    let mut t = String::from("# Written by ais install from perms.rt (traditional-base spec 6). Applied at every boot.\n");
+    for p in TABLE.iter() {
+        let o = who_name(p.owner, controller);
+        let g = who_name(p.group, controller);
+        let line = |c: char| format!("{c} {} {:04o} {o} {g} -\n", p.path, p.mode);
+        if p.path == "/.snapshots" {
+            t.push_str(&line('z'));
+        } else if p.dir {
+            t.push_str(&line('d'));
+        } else if p.append_only {
+            t.push_str(&line('f'));
+            t.push_str(&line('z'));
+            t.push_str(&format!("h {} - - - - +a\n", p.path));
+        } else {
+            t.push_str(&line('z'));
+        }
+    }
+    t
+}
+
+// passwd lookups: three plain loops, not one with a `&dyn Fn` predicate (the prover rejects that).
+// A line counts only with 7 fields and a numeric uid.
+
+#[never_panics]
+pub fn passwd_uid(passwd: &str, name: &str) -> Option<u32> {
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 { continue; }
+        let Some(uid) = f.get(2).and_then(|u| u.parse::<u32>().ok()) else { continue };
+        if f.first().copied() == Some(name) { return Some(uid); }
+    }
+    None
+}
+
+#[never_panics]
+pub fn passwd_name(passwd: &str, uid: u32) -> Option<String> {
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 { continue; }
+        if f.get(2).and_then(|u| u.parse::<u32>().ok()) == Some(uid) { return f.first().map(|s| s.to_string()); }
+    }
+    None
+}
+
+#[never_panics]
+pub fn passwd_home(passwd: &str, uid: u32) -> Option<String> {
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 { continue; }
+        if f.get(2).and_then(|u| u.parse::<u32>().ok()) == Some(uid) { return f.get(5).map(|s| s.to_string()); }
+    }
+    None
+}
+
+/// The drop-in for `paths` (plan D-T3-11): `-` so a deleted folder does not stop ais-exec starting;
+/// the folder's `.git` read-only, so the agent cannot plant hooks or config the Controller's git would run.
+#[never_panics]
+pub fn shares_dropin(paths: &[String]) -> String {
+    let mut t = String::from("# Written by aisd (ais share): folders the Controller shared with the Agent (spec 2.1, 7).\n[Service]\n");
+    for p in paths.iter() {
+        if home_path_ok(p) {
+            t.push_str(&format!("BindPaths=-{p}\nBindReadOnlyPaths=-{p}/.git\n"));
+        }
+    }
+    t
+}
+
+#[never_panics]
+pub fn shares_of(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix("BindPaths=-") {
+            if home_path_ok(p) && !out.iter().any(|x: &String| x == p) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}

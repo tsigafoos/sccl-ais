@@ -576,7 +576,8 @@ pub fn net_cmd(args: &[&str]) -> Result<(), String> {
 }
 
 fn trail_path() -> String {
-    format!("{}/papertrail.log", vault::ROOT)
+    // spec 6: /vault/trail, aisgate:ais 0750; the one log, append-only (plan T3 D-T3-3)
+    trail::PATH.to_string()
 }
 
 /// True when AIS is configured (vault mounted with a config).
@@ -1007,6 +1008,7 @@ pub fn log(actor: &str, words: &[&str], disposition: &str, status: &str) {
 const TMP_NOTES: &str = "/tmp/.ais-memory.conf";
 
 fn notes_path() -> String {
+    if std::env::var("AIS_MIND").as_deref() == Ok("1") { return format!("{}/agent/memory.conf", vault::ROOT); }
     if configured() { format!("{}/memory.conf", vault::ROOT) } else { TMP_NOTES.to_string() }
 }
 

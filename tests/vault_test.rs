@@ -49,6 +49,20 @@ fn ais_conf_is_private_and_others_keep_their_mode() {
 }
 
 #[test]
+fn ais_conf_is_group_readable_only_in_a_setgid_vault() {
+    use std::os::unix::fs::PermissionsExt;
+    for (dmode, want) in [(0o2750, 0o640), (0o750, 0o600)] {
+        let d = std::env::temp_dir().join(format!("ais-sgid-{}-{dmode:o}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(dmode)).unwrap();
+        let p = d.join("ais.conf");
+        vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "dir {dmode:o}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
 fn atomic_write_replaces() {
     let p = std::env::temp_dir().join(format!("ais-conf-{}", std::process::id()));
     let ps = p.to_str().unwrap();

@@ -1,3 +1,7 @@
+#[path = "../src/req.rt"]
+mod req;
+#[path = "../src/perms.rt"]
+mod perms;
 #[path = "../src/install.rt"]
 mod install;
 use install::*;
@@ -176,10 +180,13 @@ fn the_plan_erases_partitions_encrypts_and_installs_in_order() {
     assert!(r.contains(&"pacstrap -U /mnt /usr/share/ais-install/ais-1-1-x86_64.pkg.tar.zst".to_string()));
     assert!(pos("pacstrap -K") < pos("pacstrap -U"));
     assert!(pos("pacstrap -U") < pos("arch-chroot /mnt mkinitcpio -P"));
-    // The controller's shell is rsh (D-9, tty2 rescue); /vault is the controller's until T3's table.
+    // The controller's shell is rsh (D-9, tty2 rescue); spec 6's table, kept by tmpfiles, owns /vault.
     assert!(r.contains(&"arch-chroot /mnt useradd -m -U -u 1000 -G wheel,ais,ais-share -s /usr/bin/rsh tim".to_string()));
-    assert!(pos("arch-chroot /mnt useradd") < pos("arch-chroot /mnt chown tim:tim /vault"));
-    assert!(r.contains(&"chmod 0700 /mnt/vault".to_string()));
+    let tf = steps.iter().position(|x| matches!(x, Step::Write { path, text } if path == "/mnt/etc/tmpfiles.d/ais-vault.conf" && *text == perms::tmpfiles("tim"))).unwrap();
+    let argv = |a: &str| steps.iter().position(|x| matches!(x, Step::Run { argv, .. } if argv.join(" ") == a)).unwrap();
+    assert!(argv("arch-chroot /mnt useradd -m -U -u 1000 -G wheel,ais,ais-share -s /usr/bin/rsh tim") < tf);
+    assert!(tf < argv("arch-chroot /mnt systemd-tmpfiles --create /etc/tmpfiles.d/ais-vault.conf"));
+    assert!(!r.iter().any(|l| l.contains("chmod 0700 /mnt/vault") || l.contains("chown tim:tim /vault")));
     // greetd logs the controller in once after the unlock (spec 3.3), after its package made /etc/greetd.
     let g = steps.iter().position(|x| matches!(x, Step::Write { path, text } if path == "/mnt/etc/greetd/config.toml" && *text == greetd("tim"))).unwrap();
     assert!(pos("pacstrap -K") < g);

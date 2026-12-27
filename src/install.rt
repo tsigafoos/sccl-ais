@@ -8,6 +8,8 @@
 //! never appears in a step: cryptsetup reads it from `KEY` and chpasswd from `PASSWD`, files the
 //! runner writes in RAM for the length of the install.
 
+use crate::perms;
+
 /// The smallest disk AIS installs to.
 pub const MIN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -439,9 +441,9 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
     run(&mut s, &["arch-chroot", MNT, "useradd", "-m", "-U", "-u", "1000", "-G", "wheel,ais,ais-share", "-s", "/usr/bin/rsh", &a.controller]);
     s.push(Step::Run { argv: vec!["arch-chroot".to_string(), MNT.to_string(), "chpasswd".to_string()], input: PASSWD.to_string() });
     run(&mut s, &["arch-chroot", MNT, "passwd", "-l", "root"]);
-    // aisui keeps its layout and settings in /vault. T3 replaces this with spec 6's table.
-    run(&mut s, &["arch-chroot", MNT, "chown", &format!("{0}:{0}", a.controller), "/vault"]);
-    run(&mut s, &["chmod", "0700", &m("/vault")]);
+    // Who owns what in the vault and the Agent's home (spec 6): tmpfiles keeps it at every boot.
+    write(&mut s, &m("/etc/tmpfiles.d/ais-vault.conf"), perms::tmpfiles(&a.controller));
+    run(&mut s, &["arch-chroot", MNT, "systemd-tmpfiles", "--create", "/etc/tmpfiles.d/ais-vault.conf"]);
     // The session (spec 3.3): greetd logs the controller in once, right after the unlock.
     write(&mut s, &m("/etc/greetd/config.toml"), greetd(&a.controller));
 

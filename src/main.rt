@@ -96,6 +96,7 @@ mod files;
 mod notes;
 mod psf;
 mod route;
+mod perms;
 mod theme;
 mod tile;
 mod ui;
