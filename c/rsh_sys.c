@@ -2009,6 +2009,7 @@ static int split_words(const uint8_t *w, size_t len, char **list, int max) {
 // The browser's own vault folders, bound into the web jail (spec section 5).
 #define WEB_PROFILE "/vault/browser/profile"
 #define WEB_DOWNLOADS "/vault/downloads"
+#define WEB_UPLOADS "/vault/uploads"
 
 // Binds `src` over `rel` in the jail, then remounts the bind with `fl` (nosuid, nodev, ...).
 static void jail_bind(const char *root, const char *src, const char *rel, unsigned long fl) {
@@ -2063,7 +2064,8 @@ void rsh_jail_init(void) {
 // `uid` with the one supplementary group 1101 (render). For uid 0 (seatd) it keeps root but drops every
 // capability from the bounding set except CAP_SYS_TTY_CONFIG (VT ioctls on tty3) and CAP_CHOWN (seatd
 // gives its socket to group web). Both get no_new_privs. For uid != 0 (cage and Chromium, milestone 2)
-// the jail also has /home/web = /vault/browser/profile and /home/web/Downloads = /vault/downloads
+// the jail also has /home/web = /vault/browser/profile, /home/web/Downloads = /vault/downloads and
+// /home/web/Uploads = /vault/uploads (read-only)
 // (read-write, nosuid, nodev), /etc/resolv.conf = the host's (read-only), and a fresh CDP pipe on fds 3
 // (Chromium reads) and 4 (Chromium writes), whose other ends PID 1 keeps (rsh_cdp_send). seatd's
 // /dev/input is read-only (it opens nodes, it must not chown them). Every other descriptor is closed;
@@ -2147,6 +2149,8 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     } else {
         jail_bind(R, WEB_PROFILE, "/home/web", MS_NOSUID | MS_NODEV);
         jail_bind(R, WEB_DOWNLOADS, "/home/web/Downloads", MS_NOSUID | MS_NODEV);
+        // Files to attach in a web page (fix3): Chromium may read them, never change them.
+        jail_bind(R, WEB_UPLOADS, "/home/web/Uploads", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
         jail_bind(R, "/etc/resolv.conf", "/etc/resolv.conf", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
     }
     // seatd is root: subset=pid hides /proc/sys, /proc/sysrq-trigger and the like, which root may

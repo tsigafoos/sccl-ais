@@ -44,6 +44,8 @@ const BOOT_MNT: &str = "/run/ais/boot";
 const PROFILE_ROOT: &str = "/vault/browser";
 const PROFILE: &str = "/vault/browser/profile";
 const DOWNLOADS: &str = "/vault/downloads";
+/// Files for web pages to upload (an attachment): root's, 0755, bound read-only at /home/web/Uploads.
+const UPLOADS: &str = "/vault/uploads";
 /// uid/gid `web` and gid `render` (the squashfs's /etc/passwd and /etc/group).
 const WEB: u32 = 1100;
 const RENDER: u32 = 1101;
@@ -303,16 +305,18 @@ fn vault_folders() -> Result<(), String> {
     }
     let free = sys::disk(vault::ROOT).map(|(_, f)| f).unwrap_or(0);
     browser::vault_check(free)?;
-    for (dir, uid) in [(PROFILE_ROOT, 0), (PROFILE, WEB), (DOWNLOADS, WEB)] {
+    for (dir, uid, mode) in [(PROFILE_ROOT, 0, 0o700), (PROFILE, WEB, 0o700), (DOWNLOADS, WEB, 0o700), (UPLOADS, 0, 0o755)] {
         fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-        let r = sys::chown(dir, uid, uid, 0o700);
+        let r = sys::chown(dir, uid, uid, mode);
         if r != 0 { return Err(format!("{dir}: error {r}")); }
     }
-    // The mount point for the downloads bind, inside the profile.
-    let mnt = format!("{PROFILE}/Downloads");
-    fs::create_dir_all(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
-    let r = sys::chown(&mnt, WEB, WEB, 0o700);
-    if r != 0 { return Err(format!("{mnt}: error {r}")); }
+    // The mount points for the downloads and uploads binds, inside the profile.
+    for name in ["Downloads", "Uploads"] {
+        let mnt = format!("{PROFILE}/{name}");
+        fs::create_dir_all(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
+        let r = sys::chown(&mnt, WEB, WEB, 0o700);
+        if r != 0 { return Err(format!("{mnt}: error {r}")); }
+    }
     Ok(())
 }
 
@@ -375,6 +379,8 @@ fn start(st: &mut State, l: &browser::Lock) -> Result<(), String> {
         "SEATD_SOCK=/run/seatd.sock".to_string(),
         format!("WLR_RENDERER={}", st.sup.level.renderer()),
         "LANG=C.UTF-8".to_string(),
+        // GTK's settings (the file chooser's) in memory: dconf would need a session bus.
+        "GSETTINGS_BACKEND=memory".to_string(),
     ];
     // -s: cage passes Ctrl+Alt+Fn (XF86Switch_VT_n) to seatd, so Ctrl+Alt+F1 and F2 leave the browser.
     // Chromium is cage's client; it inherits the CDP pipe (fds 3 and 4) that rsh_jail_spawn gives cage.
