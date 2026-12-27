@@ -32,6 +32,7 @@ static int net(int type, const char *ip, int port) {
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     const char *c = argv[1], *a = argc > 2 ? argv[2] : "";
+    if (!strcmp(c, "uid")) { printf("UID %u\n", (unsigned)getuid()); return 0; }
     if (!strcmp(c, "read")) { int fd = open(a, O_RDONLY); char b[1]; return res(fd < 0 ? -1 : (int)read(fd, b, 1), a); }
     if (!strcmp(c, "write")) return res(open(a, O_WRONLY | O_CREAT, 0600), a);
     if ((!strcmp(c, "tcp") || !strcmp(c, "udp")) && argc < 4) return 2;

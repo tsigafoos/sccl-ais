@@ -4,6 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); t=$(mktemp -d /tmp/ais-t3-confine.XXXXXX); trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$t"' EXIT
 gcc -O1 -static -o "$t/p" "$here/probe.c"
+"$t/p" uid | grep -qx "UID $(id -u)"
 echo x > "$t/f"
 "$t/p" read "$t/f" | grep -q ^ALLOWED
 "$t/p" write "$t/g" | grep -q ^ALLOWED
