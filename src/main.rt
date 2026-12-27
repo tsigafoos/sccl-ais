@@ -1405,7 +1405,8 @@ fn wl_path() -> Option<String> {
 }
 
 /// `rsh --wl-probe inhibit|restricted` (QEMU acceptance, niri properties; c/ais_wl.c rsh_wl_probe):
-/// restricted prints the globals the compositor offers on WAYLAND_DISPLAY's socket; inhibit opens a
+/// restricted makes a security-context listener on WAYLAND_DISPLAY's compositor, connects through it,
+/// prints that client's globals and fails (exit 1) if one is privileged; inhibit opens a
 /// window that asks to inhibit shortcuts and, after 10 s, prints whether Super+Return reached it.
 fn wl_probe_main() -> i32 {
     let mode = match env::args().nth(2).as_deref() {

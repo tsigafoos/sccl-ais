@@ -29,7 +29,7 @@ static long wsc6(long n, long a, long b, long c, long d, long e, long f) {
 #define W4(n, a, b, c, d) wsc6((n), (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
 #define W6(n, a, b, c, d, e, f) wsc6((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
 enum { S_READ = 0, S_WRITE = 1, S_CLOSE = 3, S_POLL = 7, S_MMAP = 9, S_DUP2 = 33, S_SOCKET = 41, S_CONNECT = 42,
-       S_SENDMSG = 46, S_RECVMSG = 47, S_FTRUNCATE = 77, S_TIMERFD_CREATE = 283, S_TIMERFD_SETTIME = 286,
+       S_SENDMSG = 46, S_RECVMSG = 47, S_BIND = 49, S_LISTEN = 50, S_FTRUNCATE = 77, S_UNLINK = 87, S_TIMERFD_CREATE = 283, S_TIMERFD_SETTIME = 286,
        S_CLOCK_GETTIME = 228, S_PIPE2 = 293, S_MEMFD_CREATE = 319 };
 
 int ais_wl_on = 0;            // set once the window is configured (rsh_sys.c reads it)
@@ -77,18 +77,19 @@ static void str(const char *s) {
     for (uint32_t i = 0; i < words * 4; i++) p[i] = i < n - 1 ? (uint8_t)s[i] : 0;
     mlen += (int)words;
 }
-// Sends the message built by begin/u32/str, with `fd` passed alongside when >= 0.
-static void send_fd(int fd) {
+// Sends the message built by begin/u32/str, with `fd` (and `fd2`) passed alongside when >= 0.
+static void send_fd2(int fd, int fd2) {
     if (dead) return;
     msg[1] |= (uint32_t)(mlen * 4) << 16;
     struct { void *base; size_t len; } iov = {msg, (size_t)mlen * 4};
-    struct { size_t len; int level, type; int fd; int pad; } cm = {20, 1 /* SOL_SOCKET */, 1 /* SCM_RIGHTS */, fd, 0};
+    struct { size_t len; int level, type; int fd[2]; } cm = {fd2 >= 0 ? 24 : 20, 1 /* SOL_SOCKET */, 1 /* SCM_RIGHTS */, {fd, fd2}};
     struct { void *name; uint32_t namelen; void *iov; size_t iovlen; void *ctl; size_t ctllen; int flags; } mh =
         {0, 0, &iov, 1, fd >= 0 ? &cm : 0, fd >= 0 ? 24 : 0, 0};
     long r;
     do r = W3(S_SENDMSG, sock, &mh, 0x4000 /* MSG_NOSIGNAL */); while (r == -4);
     if (r < 0) dead = 1;
 }
+static void send_fd(int fd) { send_fd2(fd, -1); }
 static void send0(void) { send_fd(-1); }
 static void bind_global(uint32_t name, const char *iface, uint32_t ver, uint32_t id) {
     begin(O_REGISTRY, 0); u32(name); str(iface); u32(ver); u32(id); send0();
@@ -232,8 +233,20 @@ static int take_fd(void) {
 }
 
 // rsh --wl-probe (rsh_wl_probe): 'r' prints the globals, 'i' the inhibitor's state and the keys.
-static int probe = 0;
-static uint32_t inh_name = 0, super_down = 0, super_ret = 0;
+static int probe = 0;  // 'R': the restricted connection, whose globals are printed
+static uint32_t inh_name = 0, sc_name = 0, forbidden = 0, super_down = 0, super_ret = 0;
+// Globals a security-context (restricted) client must not see (traditional-base spec, niri's SecurityContextState).
+static const char *const FORBID[] = {"layer_shell", "session_lock", "screencopy", "image_copy_capture", "data_control",
+    "virtual_keyboard", "virtual_pointer", "input_method", "foreign_toplevel", "output_manage", 0};
+static int shas(const uint8_t *s, uint32_t len, const char *n) {
+    uint32_t k = (uint32_t)sstrlen(n);
+    for (uint32_t i = 0; i + k <= len; i++) {
+        uint32_t j = 0;
+        while (j < k && s[i + j] == (uint8_t)n[j]) j++;
+        if (j == k) return 1;
+    }
+    return 0;
+}
 static void say(const char *s) { W3(S_WRITE, 1, s, sstrlen(s)); }
 static void say_u(uint32_t v) {
     char b[10];
@@ -243,19 +256,27 @@ static void say_u(uint32_t v) {
 }
 
 static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t words) {
+    // The compositor is not trusted with sizes: a message shorter than the event reads its missing
+    // arguments as 0 (fixed arguments are a[0..3]), and a string must fit in the message.
+    uint32_t z[4] = {0, 0, 0, 0};
+    if (words < 4) { for (uint32_t i = 0; i < words; i++) z[i] = a[i]; a = z; }
     if (obj == O_DISPLAY && op == 0) {  // error(object, code, message)
         wsay("aisui: Wayland protocol error: ");
-        if (words > 3) W3(S_WRITE, 2, &a[3], a[2] > 1 ? a[2] - 1 : 0);
+        if (words > 3 && a[2] <= (words - 3) * 4) W3(S_WRITE, 2, &a[3], a[2] > 1 ? a[2] - 1 : 0);
         wsay("\n");
         dead = 1;
-    } else if (obj && obj == O_REGISTRY && op == 0 && words >= 3) {  // global(name, interface, version)
+    } else if (obj && obj == O_REGISTRY && op == 0 && words >= 3 && a[1] <= (words - 3) * 4) {  // global(name, interface, version)
         uint32_t len = a[1];
         const uint8_t *s = (const uint8_t *)&a[2];
         uint32_t ver = a[2 + (len + 3) / 4];
         for (int g = 0; g < G_N; g++) if (sstreq(s, len, G_NAME[g])) { g_name[g] = a[0]; g_ver[g] = ver; }
         if (sstreq(s, len, "wl_output") && out_n < 4) out_name[out_n++] = a[0];
         if (sstreq(s, len, "zwp_keyboard_shortcuts_inhibit_manager_v1")) inh_name = a[0];
-        if (probe == 'r' && len > 0) { say("GLOBAL "); W3(S_WRITE, 1, s, len - 1); say(" "); say_u(ver); say("\n"); }
+        if (sstreq(s, len, "wp_security_context_manager_v1")) sc_name = a[0];
+        if (probe == 'R' && len > 0) {
+            say("GLOBAL "); W3(S_WRITE, 1, s, len - 1); say(" "); say_u(ver); say("\n");
+            for (int i = 0; FORBID[i]; i++) if (shas(s, len, FORBID[i])) forbidden++;
+        }
     } else if (obj && obj == sync_id && op == 0) {
         synced = 1;
     } else if (obj && obj == rep_cb && op == 0) {  // the repeat's sync: done
@@ -512,8 +533,9 @@ int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, 
 }
 
 // rsh --wl-probe, for the QEMU acceptance test's niri properties (plan T2 task 8). Mode 'r': connects to
-// `path` and prints "GLOBAL interface version" for each global offered (a restricted, security-context
-// client must see no privileged ones). Mode 'i': opens the window, asks the compositor to inhibit its
+// `path`, makes a security-context listener there (wp_security_context_manager_v1.create_listener on a
+// socket of its own at `path`.ais-probe), connects again through it, and prints "GLOBAL interface
+// version" for each global that restricted client is offered; gives 4 when one is privileged (FORBID). Mode 'i': opens the window, asks the compositor to inhibit its
 // shortcuts, and for `secs` seconds prints "INHIBIT active|inactive" and "KEY code 1|0"; then
 // "SUPER_RETURN yes|no": whether Super+Return reached it. Gives 0, 3 (no inhibit protocol) or -errno.
 static long now_ms(void) {
@@ -521,9 +543,46 @@ static long now_ms(void) {
     W2(S_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, ts);
     return ts[0] * 1000 + ts[1] / 1000000;
 }
+static int32_t probe_restricted(const uint8_t *path, size_t path_len) {
+    uint8_t lp[108];
+    const char *ext = ".ais-probe";
+    size_t el = (size_t)sstrlen(ext);
+    if (path_len + el >= sizeof lp) return -36;
+    for (size_t i = 0; i < path_len; i++) lp[i] = path[i];
+    for (size_t i = 0; i <= el; i++) lp[path_len + i] = (uint8_t)ext[i];
+    int r = wl_connect(path, path_len);
+    if (r < 0) return r;
+    if (!sc_name) { say("SECURITY_CONTEXT unsupported\n"); return 3; }
+    struct { uint16_t family; char path[108]; } sa;
+    sa.family = 1;
+    for (size_t i = 0; i < sizeof sa.path; i++) sa.path[i] = i <= path_len + el ? (char)lp[i] : 0;
+    long lfd = W3(S_SOCKET, 1, 1 | 02000000, 0);
+    if (lfd < 0) return (int32_t)lfd;
+    W1(S_UNLINK, lp);
+    if ((r = (int)W3(S_BIND, lfd, &sa, 2 + path_len + el + 1)) < 0 || (r = (int)W2(S_LISTEN, lfd, 4)) < 0) return r;
+    int cfd[2];
+    if ((r = (int)W2(S_PIPE2, cfd, 02000000)) < 0) return r;
+    uint32_t mgr = newid(), ctx = newid();
+    bind_global(sc_name, "wp_security_context_manager_v1", 1, mgr);
+    begin(mgr, 1); u32(ctx); send_fd2((int)lfd, cfd[0]);  // create_listener(id, listen_fd, close_fd)
+    begin(ctx, 1); str("ais"); send0();                    // set_sandbox_engine
+    begin(ctx, 4); send0();                                 // commit
+    W1(S_CLOSE, lfd);
+    W1(S_CLOSE, cfd[0]);  // cfd[1] stays open: the listener lives while this probe does
+    sync_req();
+    if (until(&synced) < 0) { W1(S_UNLINK, lp); return -104; }
+    // Again, as a new client of the listener: a fresh connection state (the first one stays open).
+    sock = -1; next_id = 2; rlen = 0; probe = 'R';
+    r = wl_connect(lp, path_len + el);
+    W1(S_UNLINK, lp);
+    if (r < 0) return r;
+    say(forbidden ? "RESTRICTED forbidden\n" : "RESTRICTED ok\n");
+    return forbidden ? 4 : 0;
+}
+
 int32_t rsh_wl_probe(uint32_t mode, const uint8_t *path, size_t path_len, uint32_t secs) {
     probe = (int)mode;
-    if (mode == 'r') return wl_connect(path, path_len);
+    if (mode == 'r') return probe_restricted(path, path_len);
     uint32_t o[4];
     int32_t r = rsh_wl_open(path, path_len, o, 4);
     if (r) return r;

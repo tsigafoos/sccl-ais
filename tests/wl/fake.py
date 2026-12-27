@@ -27,10 +27,13 @@ def read_str(a, i):
 
 class Fake:
     GLOBALS = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (3, "xdg_wm_base", 2), (4, "wl_seat", 7), (5, "wl_output", 4),
-               (6, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1)]
+               (6, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+               (7, "wp_security_context_manager_v1", 1)]
 
-    def __init__(self, conn):
+    def __init__(self, conn, globals=None, bad=False):
         self.c = conn
+        self.globals = globals or self.GLOBALS
+        self.bad = bad         # also send malformed events (a string longer than its message)
         self.iface = {1: "wl_display"}
         self.log = []          # (interface, opcode, args bytes)
         self.fds = []
@@ -53,7 +56,10 @@ class Fake:
         if it == "wl_display" and op == 1:      # get_registry
             reg = struct.unpack_from("<I", a)[0]
             self.iface[reg] = "wl_registry"
-            for name, i, v in self.GLOBALS:
+            if self.bad:
+                self.send(reg, 0, struct.pack("<II", 99, 0xfffffff0) + b"evil")   # length past the message
+                self.send(reg, 0, struct.pack("<II", 98, 9) + b"wl_s")             # 9 bytes claimed, 4 sent
+            for name, i, v in self.globals:
                 self.send(reg, 0, struct.pack("<I", name) + s_arg(i) + struct.pack("<I", v))
         elif it == "wl_display" and op == 0:    # sync (held while the fake "stalls")
             cb = struct.unpack_from("<I", a)[0]
@@ -114,6 +120,12 @@ class Fake:
         elif it == "zwp_keyboard_shortcuts_inhibit_manager_v1" and op == 1:  # inhibit_shortcuts(id, surface, seat)
             self.inhibitor = struct.unpack_from("<III", a)
             self.send(self.inhibitor[0], 0)                              # active
+        elif it == "wp_security_context_manager_v1" and op == 1:  # create_listener(id, listen_fd, close_fd)
+            ctx = struct.unpack_from("<I", a)[0]
+            self.iface[ctx] = "wp_security_context_v1"
+            self.listen_fd, self.close_fd = self.fds.pop(0), self.fds.pop(0)
+        elif it == "wp_security_context_v1" and op == 4:
+            self.sc_committed = True
         elif it == "wl_seat" and op == 0:
             ptr = struct.unpack_from("<I", a)[0]
             self.iface[ptr] = "wl_pointer"
@@ -152,7 +164,7 @@ srv.listen(1)
 env = dict(os.environ, XDG_RUNTIME_DIR=d, WAYLAND_DISPLAY="wl-test")
 proc = subprocess.Popen([client_bin, "3"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()
-f = Fake(conn)
+f = Fake(conn, bad=True)   # malformed registry events first: skipped, the rest still works
 f.pump(1.0)
 ok("app id ais.aisui, fullscreen", f.app_id == "ais.aisui" and f.fullscreen, (f.app_id, f.fullscreen))
 ok("configure acknowledged", f.acked == 7, f.acked)
@@ -180,6 +192,7 @@ f.send(f.kb, 3, struct.pack("<IIII", 3, 0, 42, 1))
 f.send(f.kb, 3, struct.pack("<IIII", 4, 0, 15, 1))
 f.send(f.kb, 3, struct.pack("<IIII", 5, 0, 15, 0))
 f.send(f.kb, 3, struct.pack("<IIII", 6, 0, 42, 0))
+f.send(f.kb, 3, struct.pack("<I", 7))                  # truncated key event: missing arguments read as 0
 # Pointer: motion to (10.5, 20) in a scale-2 buffer, a left click, a wheel notch down.
 fx = lambda v: struct.pack("<i", int(v * 256))
 f.send(f.ptr, 2, struct.pack("<I", 0) + fx(10.5) + fx(20))
@@ -245,15 +258,27 @@ out = proc.communicate(timeout=10)[0].decode()
 keys = [l for l in out.splitlines() if l.startswith("KEY")]
 b_count = sum(l.split()[1:].count("62") for l in keys)
 ok("held through a stall: one repeat for the stall, then 25/s again", 6 <= b_count <= 13, keys)
-# rsh --wl-probe restricted: every global, by name and version.
-proc = subprocess.Popen([client_bin, "probe", "r", "0"], env=env, stdout=subprocess.PIPE)
-conn, _ = srv.accept()
-p = Fake(conn)
-p.pump(0.3)
-conn.close()
-out = proc.communicate(timeout=10)[0].decode()
-ok("probe restricted: lists the globals", [l for l in out.splitlines() if l.startswith("GLOBAL")] ==
-   [f"GLOBAL {i} {v}" for _, i, v in Fake.GLOBALS] and "PROBE 0" in out, out)
+# rsh --wl-probe restricted: makes a security-context listener, connects through it, and lists that
+# client's globals; a privileged one fails it. Malformed registry events (bad string lengths) are skipped.
+SAFE = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (4, "wl_seat", 7)]
+for restricted, want in ((SAFE, 0), (SAFE + [(8, "zwlr_layer_shell_v1", 4)], 4), (SAFE + [(9, "ext_data_control_manager_v1", 1)], 4)):
+    proc = subprocess.Popen([client_bin, "probe", "r", "0"], env=env, stdout=subprocess.PIPE)
+    conn, _ = srv.accept()
+    p = Fake(conn, bad=True)
+    p.pump(0.3)
+    lst = socket.socket(fileno=p.listen_fd) if hasattr(p, "listen_fd") else None
+    q = None
+    if lst:
+        lst.settimeout(3)
+        c2, _ = lst.accept()
+        q = Fake(c2, globals=restricted, bad=True)
+        q.pump(0.3)
+    out = proc.communicate(timeout=10)[0].decode()
+    conn.close()
+    close_ok = hasattr(p, "close_fd") and getattr(p, "sc_committed", False)
+    ok(f"probe restricted ({restricted[-1][1]}): listener made, restricted client's globals listed, exit {want}",
+       q is not None and close_ok and [l for l in out.splitlines() if l.startswith("GLOBAL")] ==
+       [f"GLOBAL {i} {v}" for _, i, v in restricted] and f"PROBE {want}" in out, out)
 # rsh --wl-probe inhibit: asks to inhibit on its surface and seat, then reports whether Super+Return came.
 for keys_sent, want in (([125, 28], "SUPER_RETURN yes"), ([28], "SUPER_RETURN no")):
     proc = subprocess.Popen([client_bin, "probe", "i", "1"], env=env, stdout=subprocess.PIPE)
@@ -275,6 +300,8 @@ proc = subprocess.Popen([client_bin, "5"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()
 g = Fake(conn)
 g.pump(0.8)
+g.send(1, 0, struct.pack("<III", 1, 0, 0xffffff00))   # error() whose message length is past the message
+g.pump(0.2)
 conn.close()
 out = proc.communicate(timeout=10)[0].decode()
 ok("compositor gone: the client sees it", "GONE" in out or "END" in out, out[-300:])
