@@ -106,7 +106,7 @@ rsh:/# exit
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 10 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
@@ -135,7 +135,7 @@ rsh:/# exit
 | `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 29 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
-| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 25 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
+| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 29 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
 | Other `src/*.rt` (33 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
@@ -414,6 +414,8 @@ on the screen, and a right or middle click (or a two-finger click on a touchpad)
 as on any Linux console. rsh reads the pointer devices (evdev) and tells the console where (`TIOCLINUX`, as gpm
 does). The mouse works only while rsh waits at the prompt, not while a program runs; what it sends meanwhile is thrown
 away. A mouse plugged in later is found within about 2 s at the prompt. No wheel scrollback at the prompt (Linux has none on the console); in aisui the wheel scrolls the Agent panel and Terminal windows.
+On a touchpad, two fingers moving up or down turn the wheel (a notch per sixteenth of the pad's height; fingers
+down scroll forward, as a wheel turned toward you); one finger still moves the pointer.
 
 Ctrl+Shift+V pastes; selecting copies (Ctrl+Shift+C also works). Plain Ctrl+C is unchanged: it drops the line at
 the prompt and interrupts a running command. rsh binds the two keys in the console keymap at start; while a program
@@ -493,7 +495,7 @@ others, each on the side of the active panel that you choose. At most 9 panels a
 | Ctrl+Up / Ctrl+Down | the same with rows, only among the rows that the focused panel is one of |
 | Ctrl+Q | leave the UI (it asks first); with unsaved changes in Nano it then asks "Save Nano's changes? (y/n/Esc)" |
 | PgUp / PgDn (Shift too), mouse wheel | Agent panel: scroll back / forward a page (the wheel: 3 rows, over the panel); the title says `[N rows back, more below: PgDn]` meanwhile. Left/Right/Home stay the input line's; End, typing, Backspace, Delete and Enter go back to the bottom |
-| Shift+PgUp / Shift+PgDn, mouse wheel | Terminal window: scroll back / forward (plain PgUp/PgDn go to the program) |
+| PgUp / PgDn (Shift too), mouse wheel | Terminal window: scroll back / forward. In a full-screen program (`edit`, the alternate screen) plain PgUp/PgDn are the program's and only Shift+PgUp/PgDn scroll |
 
 A panel is at least 16 columns by 3 rows inside. One at that size gives no more, and when nothing can be given the
 status bar says so. An edge that comes within one step of another edge of the layout (a column border in another row,
@@ -704,7 +706,7 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
 | Alt+arrows | focus the panel on that side (Ctrl+O cycles) |
 | Alt+Shift+arrows | swap the active panel with the one on that side |
 | Alt+W | word wrap on or off in Nano and in `edit` |
-| PgUp/PgDn, wheel | scroll the Agent panel back (End or typing returns to the bottom); Shift+PgUp/PgDn or the wheel in a Terminal window |
+| PgUp/PgDn, wheel | scroll the Agent panel back (End or typing returns to the bottom); PgUp/PgDn (Shift+PgUp/PgDn in a full-screen program) or the wheel in a Terminal window |
 | Ctrl+Alt+F2 | the rescue console: PID 1's own prompt on tty2 (Ctrl+Alt+F1 goes back) |
 | `ui` / `ui off` | at PID 1's prompt: start aisui / keep it from starting at boot |
 | `ais theme` / `ais theme NAME` | show the theme / switch to `teal`, `amber` or `mono` (at a prompt) |
@@ -773,7 +775,7 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
   Keys go to the window as xterm's (arrows, Home/End, PgUp/PgDn, F1-F12, Delete, Ctrl+letters, Alt as an ESC
   prefix). Alt+arrows and Alt+Shift+arrows are always the station's. Ctrl+O, W, P, X, Q and Ctrl+arrows stay the station's, except while a full-screen program (the
   alternate screen, as `edit` uses) runs there: then they are the program's, and Ctrl+Shift+O, W, P, X, Q and
-  Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first when anything runs in the window, a full-screen program or a command (rsh's own, such as a long `cp`, too), and Ctrl+Q says so in its question; a program that puts the terminal in raw mode without the alternate screen is not noticed. Shift+PgUp and Shift+PgDn scroll back (2,000
+  Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first when anything runs in the window, a full-screen program or a command (rsh's own, such as a long `cp`, too), and Ctrl+Q says so in its question; a program that puts the terminal in raw mode without the alternate screen is not noticed. PgUp and PgDn (Shift+PgUp and Shift+PgDn while a full-screen program runs there) scroll back (2,000
   lines or 1 MiB of memory per window). A paste goes to the window, between `ESC[200~` and `ESC[201~` when its program
   asks; at most 64 KiB waits for a program that doesn't read, and a longer paste is cut between characters.
   The window's size is sent with `TIOCSWINSZ` when it opens and whenever it changes. `exit` ends the
@@ -1022,7 +1024,19 @@ neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, 
   `ais act` refuses any command that names it (typed by Control or asked for by the model), as for
   `/vault/secrets`. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed.
 - **Limits:** it needs 2.5 GiB of memory and 256 MiB free in the vault, or it does not start and says why. Its
-  cgroup has `memory.max` 2 GiB. The kernel needs `CONFIG_USER_NS=y` for Chromium's sandbox.
+  cgroup has `memory.max` 2 GiB and no `memory.high`: with no swap, throttling at `memory.high` can stall the
+  browser, while at `memory.max` the kernel's OOM killer ends a process in the cgroup (usually a tab's renderer,
+  which Chromium shows as a crashed tab). The kernel needs `CONFIG_USER_NS=y` for Chromium's sandbox.
+- **Jail init:** the jail's PID namespace has a small init from rsh as its PID 1. It reaps every process that ends
+  there (cage reaps only Chromium), passes SIGTERM on to cage, and ends with cage's status.
+- **Scale:** Chromium gets `--force-device-scale-factor` from the screen's EDID (its first timing's width in pixels
+  and millimetres): from 140 dpi 1.5, from 200 dpi 2 (the Surface Pro 7, 267 dpi), from 300 dpi 3, else 1 (QEMU).
+  `browser_scale=1.25` (0.5 to 4, at most two decimals) in ais.conf overrides it; other values are ignored and
+  the log says so. It applies at the next start of the browser. In the software fallback Chromium also gets `--disable-gpu`.
+- **Log:** seatd's, cage's and Chromium's output goes to `/run/ais/log/browser.log`, on a 2 MiB tmpfs of its own
+  (RAM only: emptied when the browser starts, cut back past 1 MiB, gone at power off). `ais browser log` shows its
+  last 60 lines in any shell, with control characters as `?`; its line `rsh: browser scale ...` says which scale was used and why. Web pages
+  can put text in it, so it is Control's alone: the Agent may not run it.
 - **Shutdown:** `poweroff` and `reboot` ask Chromium to close (`Browser.close` on its debugging pipe; there is
   no TCP debugging port), wait up to 5 s, then stop it, and only then sync the disks and power off. The vault is not unmounted or
   locked: its data is synced like the rest.

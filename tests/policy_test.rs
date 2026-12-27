@@ -93,7 +93,7 @@ fn classify_commands() {
     // The browser (spec section 6): looking is fine; Control's screen and installs are Control's alone.
     assert_eq!(classify(&["ais", "browser"], no, no), Class::Observe);
     assert_eq!(classify(&["ais", "browser", "status"], no, no), Class::Observe);
-    for w in [&["ais", "browser", "show"][..], &["ais", "browser", "hide"], &["ais", "browser", "install", "/x.sqfs"], &["ais", "browser", "status", "x"], &["ais", "browser", "zap"]] {
+    for w in [&["ais", "browser", "show"][..], &["ais", "browser", "hide"], &["ais", "browser", "log"], &["ais", "browser", "install", "/x.sqfs"], &["ais", "browser", "status", "x"], &["ais", "browser", "zap"]] {
         assert_eq!(classify(w, no, no), Class::Unknown, "{w:?}");
     }
     assert_eq!(classify(&["ui"], no, no), Class::Unknown);

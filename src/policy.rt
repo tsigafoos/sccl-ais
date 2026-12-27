@@ -126,6 +126,7 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
             Some("theme") => Class::Unknown,
             // The browser: its status is fine to look at; showing, hiding (Control's screen) and
             // installing are Control's keys only (browser spec section 6).
+            // `log` too: its text comes from web pages, so it never reaches the model (fix3).
             Some("browser") if args.len() == 1 || (args.len() == 2 && args.get(1) == Some(&"status")) => Class::Observe,
             Some("browser") => Class::Unknown,
             Some("mission") | Some("debrief") | Some("remember") => Class::Reversible,

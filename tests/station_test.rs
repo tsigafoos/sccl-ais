@@ -274,8 +274,12 @@ fn terminal_keys() {
     assert_eq!(tk(b"\x1b[[E", false, false), s("\x1b[15~", 4));
     assert_eq!(tk(b"\x1b[24~", false, false), s("\x1b[24~", 5));
     assert_eq!(tk(b"\x1b[3~", false, false), s("\x1b[3~", 4));
-    assert_eq!(tk(b"\x1b[5~", false, false), s("\x1b[5~", 4));
-    // Shift+PgUp/PgDn: the scrollback.
+    // Plain PgUp/PgDn: the scrollback at a prompt, the program's in a full-screen one.
+    assert_eq!(tk(b"\x1b[5~", false, false), ("back true".to_string(), 4));
+    assert_eq!(tk(b"\x1b[6~", false, false), ("back false".to_string(), 4));
+    assert_eq!(tk(b"\x1b[5~", true, false), s("\x1b[5~", 4));
+    assert_eq!(tk(b"\x1b[6~", true, true), s("\x1b[6~", 4));
+    // Shift+PgUp/PgDn: the scrollback, always.
     assert_eq!(tk(b"\x1b[5;2~", false, false), ("back true".to_string(), 6));
     assert_eq!(tk(b"\x1b[6;2~", true, false), ("back false".to_string(), 6));
     // Alt is an ESC prefix; a lone ESC and cut sequences wait.

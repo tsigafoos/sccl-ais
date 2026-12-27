@@ -24,4 +24,9 @@ for n in $names; do
     gcc -O1 -fno-stack-protector -c "$out/c/rsh_sys.c" -o "$out/rsh_sys.o"
     gcc "$here/req_c_test.c" "$out/rsh_sys.o" -o "$out/req_c" && "$out/req_c"
   fi
+  # The browser jail's init (reaping, signals) is C too.
+  if [ "$n" = browser ]; then
+    gcc -O1 -fno-stack-protector -c "$out/c/rsh_sys.c" -o "$out/rsh_sys.o"
+    gcc "$here/jail_c_test.c" "$out/rsh_sys.o" -o "$out/jail_c" && "$out/jail_c"
+  fi
 done

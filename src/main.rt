@@ -507,7 +507,7 @@ const SCHEMA: [(&str, &str, &str, &str); 34] = [
     ("watch", "watch mem|load|disk PATH >|< N[%] -> CMD.. | watch file PATH -> CMD.. | watch --list | watch --stop N",
      "watch N started; later [watch N] lines when it fires",
      "starts a background check every 2 s that runs CMD when the condition turns true"),
-    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO] | ais browser [status|show|hide|install [FILE]]",
+    ("ais", "ais orient|whoami|controller|sphere|standing-orders|clearance|quartermaster|skills|mission|debrief|inspect|transform|query|join|diff|sources|receipts|trace|papertrail|discretion|act|ask|standdown|resume-ops|status|sitrep|reset|instruments|role|orders|theme [NAME] | ais net [status]|up [IF]|down|time|resolve HOST|get URL|scan|join|forget NAME|tailscale | ais link [pair|setup|model|verify|import|forget] | ais secret [add NAME|forget NAME] | ais mail [setup|read N|save N K PATH [--replace]|send TO] | ais browser [status|show|hide|log|install [FILE]]",
      "text reports; net get prints HTTP CODE, N bytes and the first 2000 characters",
      "act/ask: run CMD as the Agent through the discretion gate (net get needs Control's approval); mission/debrief/standdown/link/secret write /vault; net up/down/join/forget change the network (in a Terminal window, net up, net down and net tailscale up ask PID 1), net time sets the clock; reset reruns the wizard; orient, mission, sitrep, debrief, papertrail, discretion, standing-orders, inspect, transform, query, receipts, quartermaster and clearance also run without the ais prefix"),
     ("ui", "ui [off]", "none",
@@ -1743,7 +1743,7 @@ fn power_off(reboot: bool) -> ! {
     sys::power_off(reboot)
 }
 
-/// `ais browser [status | show | hide | install [FILE]]` (browser.rt). Show and hide are PID 1's: a
+/// `ais browser [status | show | hide | log | install [FILE]]` (browser.rt). Show and hide are PID 1's: a
 /// Terminal window sends them on its channel (req.rt), aisui on Ctrl+B.
 fn browser_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
     let text = match browser::parse(args)? {
@@ -1755,6 +1755,7 @@ fn browser_cmd(sh: &mut Shell, args: &[&str]) -> Result<(), String> {
             return Err("browser: PID 1 does this: Ctrl+B in aisui, or type it in a Terminal window".to_string());
         }
         browser::Cmd::Install(f) => browser_io::install(f.as_deref())?,
+        browser::Cmd::Log => browser_io::log(),
     };
     println!("{text}");
     Ok(())
@@ -2097,7 +2098,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
                     hide = (late && !resize) || t.scroll > 0 || !t.vt.cursor_shown() || t.end.is_some();
                     let (x, y) = t.vt.cursor();
                     let mut title = format!("Terminal {}", (i as usize) + 1);
-                    if t.scroll > 0 { title.push_str(&format!("  [{} lines back: Shift+PgDn]", t.scroll)); }
+                    if t.scroll > 0 { title.push_str(&format!("  [{} lines back: PgDn]", t.scroll)); }
                     if t.end.is_some() { title.push_str("  [ended: any key closes]"); }
                     (title, lines, (x.saturating_add(1), y.saturating_add(1)))
                 }
@@ -2148,7 +2149,7 @@ fn station_draw(st: &mut Station, m: &Mice) {
                 // The focused panel's scroll keys, when there is room for them.
                 let scroll = match st.layout.focus {
                     station::Slot::Agent => "  PgUp/PgDn scroll",
-                    station::Slot::Term(_) if !full => "  Shift+PgUp/PgDn scroll",
+                    station::Slot::Term(_) if !full => "  PgUp/PgDn scroll",
                     _ => "",
                 };
                 let more = format!("{keys}{scroll}");
@@ -2391,7 +2392,7 @@ fn term_flush(t: &mut Term) {
     }
 }
 
-/// Shift+PgUp (`up`) or Shift+PgDn: a page back or forward in Terminal window `i`'s scrollback.
+/// PgUp (`up`) or PgDn, with or without Shift (station::term_key): a page back or forward in Terminal window `i`'s scrollback.
 fn term_back(st: &mut Station, i: usize, up: bool) {
     let Some(t) = st.terms.get_mut(i) else { return };
     let page = (t.vt.size().1 as usize).saturating_sub(1).max(1);
@@ -3756,7 +3757,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("files:    hello echo ls [-1|-c N|--json] find cat cd pwd");
             println!("changes:  mkdir touch cp mv   write PATH TEXT   edit FILE   plan CMD (dry run)   undo [--list]");
             println!("screen:   ui [off]  (aisui on tty1: Agent, Nano, Terminal and instrument panels; Ctrl+Alt+F2 is this console)   ais theme [NAME]  (teal, amber, mono)");
-            println!("browser:  ais browser [status|show|hide|install [FILE]]  (tty3; Ctrl+B in aisui, Ctrl+Alt+F1 back)");
+            println!("browser:  ais browser [status|show|hide|log|install [FILE]]  (tty3; Ctrl+B in aisui, Ctrl+Alt+F1 back)");
             println!("power:    reboot  poweroff  (PID 1; in a Terminal window they ask PID 1, as do ais net up, down and tailscale up)");
             println!("system:   uptime mem ps [-a] [--json] health [--json]   kill [-9] PID");
             println!("memory:   remember KEY VALUE   recall [KEY] [--json]   forget KEY");

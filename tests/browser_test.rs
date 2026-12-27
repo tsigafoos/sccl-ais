@@ -57,6 +57,8 @@ fn the_commands() {
     assert_eq!(parse(&["status"]), Ok(Cmd::Status));
     assert_eq!(parse(&["show"]), Ok(Cmd::Show));
     assert_eq!(parse(&["hide"]), Ok(Cmd::Hide));
+    assert_eq!(parse(&["log"]), Ok(Cmd::Log));
+    assert!(parse(&["log", "x"]).is_err());
     assert_eq!(parse(&["install", "/media/b.sqfs"]), Ok(Cmd::Install(Some("/media/b.sqfs".to_string()))));
     assert_eq!(parse(&["install"]), Ok(Cmd::Install(None)));
     for w in [&["install", "a", "b"][..], &["show", "x"], &["open", "x"], &["Show"], &["status", "x"]] {
@@ -276,7 +278,7 @@ fn a_full_vault_is_refused() {
 
 #[test]
 fn chromium_runs_with_the_spec_flags_and_no_tcp_debugging() {
-    let a = chromium_argv(None);
+    let a = chromium_argv(None, "1", Level::Full);
     assert_eq!(a.first().map(|s| s.as_str()), Some("/usr/lib/chromium/chromium"));
     for f in ["--ozone-platform=wayland", "--remote-debugging-pipe", "--user-data-dir=/home/web", "--disk-cache-dir=/tmp/cache",
               "--disk-cache-size=50000000", "--password-store=basic", "--renderer-process-limit=4", "--no-first-run",
@@ -287,19 +289,84 @@ fn chromium_runs_with_the_spec_flags_and_no_tcp_debugging() {
     assert!(!a.iter().any(|x| x == "--no-sandbox" || x.starts_with("--disable-setuid") || x == "--no-zygote"));
     assert!(!a.iter().any(|x| x.starts_with("data:")));
     // Stale: the first tab says so.
-    let a = chromium_argv(Some(45));
+    let a = chromium_argv(Some(45), "2", Level::Full);
     let page = a.last().unwrap();
     assert!(page.starts_with("data:text/html,"), "{page}");
     assert!(page.contains("browser%2045%20days%20old"), "{page}");
     assert!(!page.contains(' ') && !page.contains('#') && !page.contains('<'), "{page}");
-    assert_eq!(chromium_argv(Some(29)).len(), chromium_argv(None).len());
+    assert_eq!(chromium_argv(Some(29), "1", Level::Full).len(), chromium_argv(None, "1", Level::Full).len());
 }
 
 #[test]
 fn the_shutdown_message_and_limits() {
     assert_eq!(CDP_CLOSE, b"{\"id\":1,\"method\":\"Browser.close\"}\0");
     assert_eq!(MEMORY_MAX, 2 << 30);
-    assert_eq!(MEMORY_HIGH, 1879048192); // 1.75 GiB
     assert_eq!(PIDS_MAX, 512);
     assert_eq!((CLOSE_WAIT_MS, TERM_WAIT_MS), (5000, 2000));
+}
+
+#[test]
+fn chromium_gets_the_scale_and_no_gpu_in_software() {
+    let a = chromium_argv(None, "2", Level::Full);
+    assert!(a.iter().any(|x| x == "--force-device-scale-factor=2"));
+    assert!(!a.iter().any(|x| x == "--disable-gpu"));
+    let a = chromium_argv(Some(45), "1", Level::Software);
+    assert!(a.iter().any(|x| x == "--disable-gpu"));
+    assert!(a.last().unwrap().starts_with("data:"), "the stale page stays last");
+}
+
+/// A 128-byte EDID whose first detailed timing is `px` wide and `mm` millimetres wide.
+fn edid(px: u16, mm: u16) -> Vec<u8> {
+    let mut e = vec![0u8; 128];
+    e[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+    e[54] = 0x10;
+    e[55] = 0x27;
+    e[56] = (px & 0xff) as u8;
+    e[58] = ((px >> 8) as u8) << 4;
+    e[66] = (mm & 0xff) as u8;
+    e[68] = ((mm >> 8) as u8) << 4;
+    e
+}
+
+#[test]
+fn scale_from_the_edid() {
+    // Surface Pro 7: 2736 px over 260 mm, 267 dpi.
+    assert_eq!(edid_dpi(&edid(2736, 260)), Some(267));
+    assert_eq!(scale_for(edid_dpi(&edid(2736, 260))), "2");
+    // QEMU's EDID is 100 dpi; a 24-inch 1080p monitor 92; a 13-inch 1080p laptop 166; a 4K 13-inch 330.
+    assert_eq!(scale_for(edid_dpi(&edid(1280, 325))), "1");
+    assert_eq!(scale_for(edid_dpi(&edid(1920, 531))), "1");
+    assert_eq!(scale_for(edid_dpi(&edid(1920, 294))), "1.5");
+    assert_eq!(scale_for(edid_dpi(&edid(3840, 294))), "3");
+    // No size, no timing, too short, not an EDID: 1.
+    assert_eq!(edid_dpi(&edid(1920, 0)), None);
+    let mut e = edid(1920, 300);
+    e[54] = 0;
+    e[55] = 0;
+    assert_eq!(edid_dpi(&e), None);
+    assert_eq!(edid_dpi(&edid(1920, 300)[..60]), None); // cut before the size
+    assert_eq!(edid_dpi(&[]), None);
+    assert_eq!(edid_dpi(&[1u8; 128]), None);
+    assert_eq!(scale_for(None), "1");
+}
+
+#[test]
+fn browser_scale_setting() {
+    for s in ["1", "2", "1.5", "1.25", "0.5", "4", "4.00", "3.75"] {
+        assert!(scale_ok(s), "{s}");
+    }
+    for s in ["", "0", "0.4", "4.01", "5", "2.", ".5", "1.255", "1,5", "-1", "2x", "1..5", "--no-sandbox", "12"] {
+        assert!(!scale_ok(s), "{s}");
+    }
+}
+
+#[test]
+fn the_log_tail_is_the_last_lines_made_safe() {
+    assert_eq!(log_tail("a\nb\nc\n", 2), "b\nc\n");
+    assert_eq!(log_tail("a\nb\nc", 2), "b\nc");
+    assert_eq!(log_tail("a\nb\n", 5), "a\nb\n");
+    assert_eq!(log_tail("", 5), "");
+    assert_eq!(log_tail("x\n", 0), "");
+    assert_eq!(log_tail("ok\t\x1b[2Jbad\x07\n", 1), "ok\t?[2Jbad?\n");
+    assert_eq!(log_tail("é\nü\n", 1), "ü\n");
 }

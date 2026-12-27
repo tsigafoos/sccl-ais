@@ -64,6 +64,8 @@ pub struct Mouse {
     rem_y: i64,
     pend_x: Option<i32>,
     pend_y: Option<i32>,
+    // Two fingers on a touchpad scroll: finger travel not yet a whole wheel notch.
+    rem_scroll: i64,
     x_min: i32,
     x_max: i32,
     y_min: i32,
@@ -88,7 +90,7 @@ impl Mouse {
             last_x: cell(px), last_y: cell(py),
             left: false, start_x: 1, start_y: 1,
             paste: false, left_changed: false, tool2: false, tool3: false, tool4: false, click_new: false, swallow: false, touching: false, wheel: 0, dropped: false,
-            prev_x: None, prev_y: None, rem_x: 0, rem_y: 0, pend_x: None, pend_y: None,
+            prev_x: None, prev_y: None, rem_x: 0, rem_y: 0, pend_x: None, pend_y: None, rem_scroll: 0,
             x_min: 0, x_max: 1, y_min: 0, y_max: 1,
         }
     }
@@ -135,7 +137,34 @@ impl Mouse {
         self.rem_y = 0;
         self.pend_x = None;
         self.pend_y = None;
+        self.rem_scroll = 0;
         self.wheel = 0;
+    }
+
+    /// Starts finger motion afresh (a finger came or went: the pad's position may jump to another one).
+    #[never_panics]
+    fn restart(&mut self) {
+        self.prev_x = None;
+        self.prev_y = None;
+        self.rem_x = 0;
+        self.rem_y = 0;
+        self.rem_scroll = 0;
+    }
+
+    /// Two fingers on the pad: vertical travel turns the wheel, a notch per sixteenth of the pad's
+    /// height. Fingers moving down scroll forward (negative), as a wheel turned toward you.
+    #[never_panics]
+    fn touch_scroll(&mut self, v: i32) {
+        let step = ((self.y_max as i64 - self.y_min as i64) / 16).max(1);
+        let prev = self.prev_y;
+        self.prev_y = Some(v);
+        if let Some(p) = prev {
+            let acc = (v as i64 - p as i64).saturating_add(self.rem_scroll);
+            let n = acc / step;
+            self.rem_scroll = acc % step;
+            let n = n.max(i32::MIN as i64 + 1).min(i32::MAX as i64) as i32;
+            self.wheel = self.wheel.saturating_sub(n);
+        }
     }
 
     #[never_panics]
@@ -185,10 +214,7 @@ impl Mouse {
             let down = v != 0;
             if e.code == BTN_TOUCH {
                 self.touching = down;
-                self.prev_x = None;
-                self.prev_y = None;
-                self.rem_x = 0;
-                self.rem_y = 0;
+                self.restart();
             } else if e.code == BTN_LEFT {
                 if !down && self.swallow {
                     // Release of a click already turned into a paste.
@@ -204,6 +230,7 @@ impl Mouse {
                     }
                 }
             } else if e.code == BTN_TOOL_DOUBLETAP {
+                if self.tool2 != down { self.restart(); }
                 self.tool2 = down;
             } else if e.code == BTN_TOOL_TRIPLETAP {
                 self.tool3 = down;
@@ -221,7 +248,11 @@ impl Mouse {
     #[never_panics]
     fn frame(&mut self) -> Action {
         let (ax, ay) = (self.pend_x.take(), self.pend_y.take());
-        if self.touching {
+        if self.touching && self.tool2 && !self.left {
+            // Two fingers scroll; the pointer stays.
+            if let Some(v) = ax { self.prev_x = Some(v); }
+            if let Some(v) = ay { self.touch_scroll(v); }
+        } else if self.touching {
             if let Some(v) = ax { self.touch_move(0, v); }
             if let Some(v) = ay { self.touch_move(1, v); }
         }

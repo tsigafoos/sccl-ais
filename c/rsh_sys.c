@@ -2019,6 +2019,40 @@ static void jail_bind(const char *root, const char *src, const char *rel, unsign
     if (r < 0) jail_fail(rel, r);
 }
 
+#define SYS_rt_sigtimedwait 128
+
+// The jail's PID 1 stays a tiny init (fix3): cage reaps only its own child, so whatever else ends
+// in the namespace (Chromium's double-forked helpers) would stay a zombie under it. This forks; the
+// child returns (and execs the program), and the parent never does: it reaps every process that
+// ends in the namespace, passes SIGTERM, SIGINT and SIGHUP from PID 1 on to the program (a
+// namespace's init gets signals from outside only while it waits for them, as here) and ends with
+// the program's status (128 + signal for a signal), which ends the namespace too.
+void rsh_jail_init(void) {
+    unsigned long set = (1UL << (1 - 1)) | (1UL << (2 - 1)) | (1UL << (15 - 1)) | (1UL << (17 - 1));
+    sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &set, 0, 8);
+    long child = sc5(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+    if (child < 0) jail_fail("jail init", child);
+    if (child == 0) {
+        unsigned long none = 0;
+        sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &none, 0, 8);
+        return;
+    }
+    sc3(SYS_close_range, 3, ~0u, 0);  // the CDP pipe is the program's alone
+    for (;;) {
+        uint8_t info[128];
+        long sig = sc4(SYS_rt_sigtimedwait, &set, info, 0, 8);
+        if (sig == 17) {
+            int status = 0;
+            long p;
+            while ((p = sc4(SYS_wait4, -1, &status, 1 /* WNOHANG */, 0)) > 0) {
+                if (p == child) die((status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f));
+            }
+        } else if (sig > 0) {
+            sc2(SYS_kill, child, sig);
+        }
+    }
+}
+
 // Starts `argv` (absolute path in the squashfs) in a jail (spec section 3): new mount, PID, IPC and UTS
 // namespaces (the network is shared); root = the squashfs mounted at /run/ais/browser, by pivot_root;
 // /run = PID 1's /run/ais/web; a new nodev /dev with only null, zero, full, random, urandom, tty, pts
@@ -2165,6 +2199,7 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     } else {
         sc3(SYS_close_range, 3, ~0u, 0);
     }
+    rsh_jail_init();
     r = sc3(SYS_execve, argv[0], argv, envp);
     jail_fail(argv[0], r);
 }

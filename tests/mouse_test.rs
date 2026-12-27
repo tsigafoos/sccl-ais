@@ -281,3 +281,65 @@ fn wheel_notches_add_up_per_frame() {
     m.feed(ev(2, 11, 120));
     assert!(matches!(syn(&mut m), Action::None));
 }
+
+// A Surface Type Cover (hid-multitouch): ABS_X/ABS_Y follow the first finger, BTN_TOOL_DOUBLETAP
+// says two are down. Pad height 1600: a notch per 100.
+fn two_fingers(m: &mut Mouse, y: i32) {
+    m.feed(ev(1, 0x14a, 1));
+    m.feed(ev(1, 0x145, 0));
+    m.feed(ev(1, 0x14d, 1));
+    m.feed(ev(3, 0, 500));
+    m.feed(ev(3, 1, y));
+}
+
+#[test]
+fn two_finger_vertical_motion_turns_the_wheel() {
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 0, 2000);
+    m.set_abs_range(1, 0, 1600);
+    two_fingers(&mut m, 800);
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(3, 1, 1050)); // down 250: two notches forward, 50 kept
+    assert!(matches!(syn(&mut m), Action::Wheel { x: 41, y: 13, n: -2 }));
+    m.feed(ev(3, 1, 1100)); // the kept 50 and 50 more: one notch
+    assert!(matches!(syn(&mut m), Action::Wheel { n: -1, .. }));
+    m.feed(ev(3, 0, 1500)); // sideways only: the pointer stays
+    m.feed(ev(3, 1, 1060));
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(3, 1, 860)); // up 240 from 1100: two notches back
+    assert!(matches!(syn(&mut m), Action::Wheel { n: 2, .. }));
+    assert_eq!(m.at16(), (640, 200)); // where it started
+}
+
+#[test]
+fn one_finger_after_two_moves_the_pointer_without_a_jump() {
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 0, 1000);
+    m.set_abs_range(1, 0, 500);
+    two_fingers(&mut m, 100);
+    syn(&mut m);
+    m.feed(ev(1, 0x14d, 0));
+    m.feed(ev(1, 0x145, 1));
+    m.feed(ev(3, 0, 500));
+    m.feed(ev(3, 1, 400)); // the remaining finger: a jump moves nothing
+    assert!(matches!(syn(&mut m), Action::None));
+    m.feed(ev(3, 0, 550)); // 50/1000 of half of 80 = 2 cells
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 43, y: 13 }));
+}
+
+#[test]
+fn two_finger_click_still_pastes_and_drag_with_two_still_selects() {
+    let mut m = Mouse::new(80, 25);
+    m.set_abs_range(0, 0, 1000);
+    m.set_abs_range(1, 0, 1600);
+    two_fingers(&mut m, 800);
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Paste));
+    m.feed(ev(1, 0x110, 0));
+    assert!(matches!(syn(&mut m), Action::None));
+    // extreme coordinates never overflow
+    m.feed(ev(3, 1, i32::MIN));
+    syn(&mut m);
+    m.feed(ev(3, 1, i32::MAX));
+    assert!(matches!(syn(&mut m), Action::Wheel { .. }));
+}
