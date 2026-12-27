@@ -322,7 +322,7 @@ fn aisui_approves_only_by_ais_approve_and_mints_for_the_bytes_shown() {
     // any other listener is replaced with a warning (review M3, N1, N2). The console is PID 1's.
     let ui = between(MAIN, "fn aisui(", "\n}\n");
     assert!(ui.contains("(wl_path(), env::var(\"XDG_RUNTIME_DIR\"))"));
-    assert!(ui.contains("sys::peer_cred(fd)") && ui.contains("fs::read_link(\"/proc/self/exe\")"));
+    assert!(ui.contains("sys::peer_cred(fd)") && ui.contains("session::exe_link(") && ui.contains("exe(\"self\")"));
     assert!(ui.find("if ours {").unwrap() < ui.find("base_io::focus_ais();").unwrap());
     assert!(include_str!("../src/base_io.rt").contains("\"niri\", \"msg\", \"action\", \"focus-workspace\", \"1\""));
     // One Grant at a time (review M2).

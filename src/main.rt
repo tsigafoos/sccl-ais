@@ -1649,8 +1649,9 @@ fn aisui() -> i32 {
         if fd >= 0 {
             // The listener must be this program (review N2): another one holding the socket would keep
             // aisui, and its "no longer the approver" warning, from starting.
-            let exe = |pid: i32| fs::read_link(format!("/proc/{pid}/exe")).ok();
-            let ours = sys::peer_cred(fd).is_some_and(|(_, pid)| pid > 0 && exe(pid).is_some() && exe(pid) == fs::read_link("/proc/self/exe").ok());
+            // After `ais update` replaced /usr/bin/rsh, both links may end in " (deleted)" (session::exe_link).
+            let exe = |pid: &str| fs::read_link(format!("/proc/{pid}/exe")).ok().map(|l| session::exe_link(&l.to_string_lossy()).to_string());
+            let ours = sys::peer_cred(fd).is_some_and(|(_, pid)| pid > 0 && exe(&pid.to_string()).is_some() && exe(&pid.to_string()) == exe("self"));
             sys::close(fd);
             if ours {
                 eprintln!("aisui: another aisui is running; brought to the front");

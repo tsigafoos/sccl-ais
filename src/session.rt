@@ -54,6 +54,13 @@ pub fn console_link_ok(link: &str) -> bool {
     link.starts_with("/dev/pts/") || (link.starts_with("/dev/tty") && link.len() > 8)
 }
 
+/// A /proc/PID/exe link without the " (deleted)" the kernel adds once the binary is replaced (ais update):
+/// aisui's single-instance check compares two of them, and a replaced rsh is still aisui.
+#[never_panics]
+pub fn exe_link(link: &str) -> &str {
+    link.strip_suffix(" (deleted)").unwrap_or(link)
+}
+
 /// aisui's control socket in $XDG_RUNTIME_DIR (0700, the controller's): `ais approve` (Super+Return) talks here.
 pub const UI_SOCK: &str = "ais-ui.sock";
 /// Super must have gone down at most this long before `ais approve` arrived, and after the approval appeared.

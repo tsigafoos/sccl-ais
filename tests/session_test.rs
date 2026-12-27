@@ -115,3 +115,12 @@ fn the_first_refused_attempt_cancels_so_a_good_one_after_it_finds_nothing() {
     }
     assert_eq!(Approve::Yes.text(), "approved");
 }
+
+#[test]
+fn an_aisui_whose_binary_was_replaced_is_still_aisui() {
+    // After `ais update` replaces /usr/bin/rsh, the running aisui's /proc/PID/exe ends in " (deleted)".
+    assert_eq!(exe_link("/usr/bin/rsh (deleted)"), "/usr/bin/rsh");
+    assert_eq!(exe_link("/usr/bin/rsh"), "/usr/bin/rsh");
+    assert_eq!(exe_link("/usr/bin/foot"), "/usr/bin/foot");
+    assert_ne!(exe_link("/usr/bin/foot (deleted)"), exe_link("/usr/bin/rsh"));
+}
