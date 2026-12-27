@@ -188,6 +188,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_unix_connect(path: &[u8]) -> i32;
     #[unconfined]
+    safe fn rsh_lock(path: &[u8]) -> i32;
+    #[unconfined]
     safe fn rsh_msg_send(fd: i32, msg: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_msg_recv(fd: i32, buf: &mut [u8], ms: u32) -> i32;
@@ -832,6 +834,12 @@ pub fn unix_accept(fd: i32, ms: u32) -> Option<(i32, u32, i32)> {
         return None;
     }
     Some((c, cred[0], cred[1] as i32))
+}
+
+/// An exclusive, non-waiting flock on `path` (created 0600), held until exit: the fd, or -errno
+/// (-11 when another process holds it).
+pub fn lock(path: &str) -> i32 {
+    rsh_lock(path.as_bytes())
 }
 
 /// Connects to the Unix SEQPACKET socket at `path`. The fd, or -errno.

@@ -191,3 +191,11 @@ fn iwd_names_plain_and_hex() {
     assert_eq!(iwd_file("café"), "=636166c3a9.psk");
     assert_eq!(iwd_psk("hunter2hunter2"), "[Security]\nPassphrase=hunter2hunter2\n");
 }
+
+/// Task 9c: aisd's answers keep their lines (an update plan, `plan ID` first); nothing else gets through.
+#[test]
+fn aisd_answers_keep_newlines_only() {
+    let (c, t) = read_answer(&answer(DONE, "plan ab\nkernel linux\x1b[2J\r\tx\n"));
+    assert_eq!((c, t.as_str()), (DONE, "plan ab\nkernel linux [2J  x\n"));
+    assert_eq!(read_answer(&[9, b'x']).0, FAILED);
+}

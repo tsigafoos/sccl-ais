@@ -2368,6 +2368,19 @@ int32_t rsh_unix_accept(int32_t fd, uint32_t ms, uint32_t *cred, size_t cred_len
     if (rsh_peer_cred((int32_t)c, cred, cred_len) < 0) { sc1(SYS_close, c); return -13; }
     return (int32_t)c;
 }
+// Opens (creating, 0600) `path` and takes an exclusive flock without waiting: the fd (held until
+// exit; close-on-exec), -11 (EAGAIN) if another process holds it, or -errno.
+int32_t rsh_lock(const uint8_t *path, size_t len) {
+    char p[256];
+    if (len == 0 || len >= sizeof p) return -36;
+    for (size_t i = 0; i < len; i++) { if (!path[i]) return -22; p[i] = (char)path[i]; }
+    p[len] = 0;
+    long fd = sc4(SYS_openat, AT_FDCWD, p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return (int32_t)fd;
+    long r = sc2(73 /* SYS_flock */, fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */);
+    if (r < 0) { sc1(SYS_close, fd); return (int32_t)r; }
+    return (int32_t)fd;
+}
 int32_t rsh_unix_connect(const uint8_t *path, size_t len) {
     struct sun_ a; int r = sun_fill(&a, path, len);
     if (r < 0) return r;

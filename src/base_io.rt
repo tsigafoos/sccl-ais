@@ -502,7 +502,7 @@ fn drift_main() -> i32 {
 // ---- ais snapboot --------------------------------------------------------------------------
 
 /// Snapper's root snapshots.
-fn snapshots() -> Vec<snapboot::Snap> {
+pub(crate) fn snapshots() -> Vec<snapboot::Snap> {
     let mut v: Vec<snapboot::Snap> = Vec::new();
     if let Ok(dir) = fs::read_dir("/.snapshots") {
         for e in dir.filter_map(|e| e.ok()) {

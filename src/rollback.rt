@@ -196,6 +196,45 @@ fn name_version(l: &str) -> Option<(&str, &str)> {
     Some((n, v))
 }
 
+/// The (X, N) pairs for `update_plan`: each `Replaces` entry X of package N in `pacman -Si` output
+/// (run with LC_ALL=C), N one of `sup`'s names. A version constraint is dropped (`jack2<1.9` is
+/// `jack2`); `None` and names pacman would not print are skipped. An indented line continues a field.
+#[never_panics]
+pub fn replaces(si: &str, sup: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut name = "";
+    let mut field = "";
+    for l in si.lines() {
+        let val = if l.trim().is_empty() {
+            name = "";
+            field = "";
+            continue;
+        } else if l.starts_with(' ') {
+            l
+        } else if let Some((k, v)) = l.split_once(':') {
+            field = k.trim();
+            v
+        } else {
+            continue;
+        };
+        if field == "Name" {
+            name = val.trim();
+            continue;
+        }
+        if field != "Replaces" || name.is_empty() || !sup.lines().filter_map(name_version).any(|x| x.0 == name) {
+            continue;
+        }
+        for x in val.split_whitespace() {
+            let base = x.split(|c: char| c == '<' || c == '>' || c == '=').next().unwrap_or("");
+            let ok = !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b));
+            if ok && x != "None" && !out.iter().any(|p| p.0 == base && p.1 == name) {
+                out.push((base.to_string(), name.to_string()));
+            }
+        }
+    }
+    out
+}
+
 /// What `aisd Update` would do, for the approval screen. `sup`: every package `pacman -Su` would
 /// install (`pacman -Sup --print-format '%n %v'`, so new dependencies and replacements show);
 /// `q`: what is installed (`pacman -Q`); `missing`: declared packages not installed. An installed

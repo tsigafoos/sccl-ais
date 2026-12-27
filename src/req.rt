@@ -157,6 +157,16 @@ pub fn read_reply(msg: &[u8]) -> (u8, String) {
     (code, text)
 }
 
+/// As `read_reply`, for aisd's answers: newlines are kept (an update plan is a list), every other
+/// control character still becomes a space.
+#[never_panics]
+pub fn read_answer(msg: &[u8]) -> (u8, String) {
+    let (code, _) = read_reply(msg);
+    let rest = msg.get(1..).unwrap_or(&[]);
+    let text: String = String::from_utf8_lossy(rest).chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
+    (code, text)
+}
+
 // ---- aisd (traditional-base spec 2.2): the closed request set on /run/ais/aisd.sock ----
 
 /// What `aisd` does: nothing else exists. Each has fixed, typed arguments.

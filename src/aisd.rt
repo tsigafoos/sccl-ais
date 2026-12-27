@@ -2,7 +2,7 @@
 //! root uses. Socket-activated on /run/ais/aisd.sock; one request per connection. Each request and its
 //! answer go to the paper trail and the journal (stderr), with the same random id.
 
-use crate::{ais, perms, req, sys, tailscale, token, trail, undo};
+use crate::{ais, base_io, drift, install, perms, req, rollback, snapboot, sys, tailscale, token, trail, undo};
 use std::fs;
 use std::io::{Read, Write};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -143,7 +143,8 @@ fn euid_root() -> bool {
 }
 
 /// `rsh --aisd-job ID HEX`: one long request, its connection on fd 3. Only as root, and only with a
-/// socket on fd 3, whose peer (SO_PEERCRED) is the asker. Task 9c fills in the kinds.
+/// socket on fd 3, whose peer (SO_PEERCRED) is the asker. One job at a time: it holds
+/// /run/aisd/job.lock while it runs (aisd's own busy check aside, review N3).
 pub fn job_main() -> i32 {
     let a: Vec<String> = std::env::args().skip(2).collect();
     let (Some(id), Some(r)) = (a.first(), a.get(1).and_then(|h| req::inner(h))) else {
@@ -155,10 +156,179 @@ pub fn job_main() -> i32 {
         return 2;
     };
     let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let (code, text) = (req::FAILED, format!("{} arrives in Task 9c", r.kind.name()));
-    record(id, uid, who_is(uid, &passwd), &req::logged(&r), code, &text);
+    let who = who_is(uid, &passwd);
+    let (code, text) = if sys::lock(&format!("{RUN}/job.lock")) < 0 {
+        (req::REFUSED, "an update or rollback is already running".to_string())
+    } else {
+        match r.kind {
+            req::Kind::UpdatePlan => match plan(id) {
+                Ok((text, pid, _)) => (req::DONE, format!("plan {pid}\n{text}")),
+                Err(e) => (req::FAILED, e),
+            },
+            req::Kind::Update => update(arg0(&r), who, id),
+            req::Kind::Rollback => roll_back(arg0(&r), id),
+            _ => (req::FAILED, "not a long request".to_string()),
+        }
+    };
     let _ = sys::msg_send(3, &req::answer(code, &text));
+    record(id, uid, who, &req::logged(&r), code, &text);
+    if r.kind == req::Kind::Rollback && code == req::DONE {
+        let _ = sys::run_quiet(&tailscale::words(&["systemctl", "reboot"]));
+    }
     0
+}
+
+/// A job's command: as run_words, but with the client's wait (an update downloads), not CAP.
+fn job_run(words: &[&str], id: &str) -> (i32, String) {
+    run_secs(29 * 60, words, id)
+}
+
+/// FAILED text for a job step: the end of its output (the answer is cut at MAX_ANSWER).
+fn job_failed(words: &[&str], st: i32, out: &str) -> String {
+    let lines: Vec<&str> = out.lines().collect();
+    let tail = lines.get(lines.len().saturating_sub(15)..).unwrap_or(&[]).join("\n");
+    format!("{} failed ({st}): {tail}", words.join(" "))
+}
+
+/// A job step that must succeed: its output, or the FAILED text.
+fn must(words: &[&str], id: &str) -> Result<String, String> {
+    match job_run(words, id) {
+        (0, out) => Ok(out),
+        (st, out) => Err(job_failed(words, st, &out)),
+    }
+}
+
+/// A file of /usr/share/ais, or the test harness's stand-in named by `env` (tests only).
+fn share_file(env: &str, name: &str) -> Result<String, String> {
+    let p = std::env::var(env).unwrap_or_else(|_| format!("/usr/share/ais/{name}"));
+    fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))
+}
+
+/// The update plan, its id, and the declared packages not installed (spec 8.3; review I6).
+fn plan(id: &str) -> Result<(String, String, Vec<String>), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let date = share_file("AIS_ARCHIVE_DATE_FILE", "archive.date")?;
+    let ml = "/etc/pacman.d/mirrorlist";
+    // 0644 whatever aisd's UMask: pacman run by any user reads it.
+    fs::write(ml, install::mirrorlist(date.trim()))
+        .and_then(|_| fs::set_permissions(ml, fs::Permissions::from_mode(0o644)))
+        .map_err(|e| format!("{ml}: {e}"))?;
+    must(&["pacman", "-Sy"], id)?;
+    // --noconfirm: the answers -Su --noconfirm will give (a replacement is taken).
+    let sup = must(&["pacman", "-Sup", "--noconfirm", "--print-format", "%n %v"], id)?;
+    let q = must(&["pacman", "-Q"], id)?;
+    let declared = share_file("AIS_PACKAGES_FILE", "ais.packages")?;
+    let missing = drift::sets(&drift::list(&declared), &drift::list(&must(&["pacman", "-Qqe"], id)?)).1;
+    // New packages' Replaces: pacman -Su --noconfirm removes those silently, so the plan names them.
+    let installed: Vec<&str> = q.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    // `NAME VERSION` lines only (as update_plan reads them).
+    let new: Vec<&str> = sup.lines().filter(|l| l.split_whitespace().count() == 2).filter_map(|l| l.split_whitespace().next())
+        .filter(|n| !installed.contains(n) && !n.starts_with('-')).collect();
+    let replaced = if new.is_empty() {
+        Vec::new()
+    } else {
+        let mut w = vec!["env", "LC_ALL=C", "pacman", "-Si"];
+        w.extend(new.iter().copied());
+        rollback::replaces(&must(&w, id)?, &sup)
+    };
+    let text = rollback::update_plan(&sup, &q, &missing, &replaced);
+    let pid = rollback::plan_id(&text);
+    Ok((text, pid, missing))
+}
+
+/// Update(id): the plan the Controller saw, carried out (controller only, D-T3-9).
+fn update(want: &str, who: token::Asker, id: &str) -> (u8, String) {
+    if who != token::Asker::Controller {
+        return (req::REFUSED, "only the Controller can ask for this (D-T3-9)".to_string());
+    }
+    let (text, pid, missing) = match plan(id) {
+        Ok(p) => p,
+        Err(e) => return (req::FAILED, e),
+    };
+    if pid != want {
+        return (req::REFUSED, "the plan changed; run ais update again".to_string());
+    }
+    let mut steps: Vec<Vec<&str>> = vec![vec!["pacman", "-Su", "--noconfirm"]];
+    if !missing.is_empty() {
+        let mut w = vec!["pacman", "-S", "--needed", "--noconfirm"];
+        w.extend(missing.iter().map(|m| m.as_str()));
+        steps.push(w);
+    }
+    steps.push(vec!["ais", "drift"]);
+    for w in steps.iter() {
+        if let Err(e) = must(w, id) {
+            return (req::FAILED, e);
+        }
+    }
+    let k = if rollback::kernel_change(&text) { "; the kernel changed" } else { "" };
+    (req::DONE, format!("updated; reboot when ready{k}"))
+}
+
+/// Rollback(n), undone at the first failure before the swap is complete (review C4).
+fn roll_back(arg: &str, id: &str) -> (u8, String) {
+    let n = if arg.is_empty() {
+        let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        rollback::target(&base_io::snapshots(), rollback::booted(&cmdline))
+    } else {
+        arg.parse::<u32>().ok()
+    };
+    let Some(n) = n else { return (req::FAILED, "no snapshot to roll back to".to_string()) };
+    let rec = fs::read_to_string(format!("/boot/ais/snap/{n}")).ok().and_then(|t| snapboot::parse_record(&t));
+    let Some((k, i)) = rec else { return (req::FAILED, format!("snapshot {n} has no boot record")) };
+    let list = match must(&["btrfs", "subvolume", "list", "/"], id) {
+        Ok(l) => l,
+        Err(e) => return (req::FAILED, e),
+    };
+    let mut rollbacks = rollback::rollbacks_in(&list);
+    // From the list before a leftover is kept aside: that one is never deleted here.
+    let stale = rollback::stale(&rollbacks, 1);
+    let now = now();
+    // An earlier try's @rollback-new: kept under a fresh stamp, never deleted (it may be all that is left).
+    if list.lines().any(|l| l.rsplit(' ').next() == Some("@rollback-new")) {
+        let kept = format!("@rollback-{}", rollback::fresh_stamp(now, &rollbacks));
+        let (new, to) = (format!("{}/@rollback-new", rollback::TOP), format!("{}/{kept}", rollback::TOP));
+        let aside: [&[&str]; 4] = [&["mkdir", "-p", rollback::TOP], &["mount", "-o", "subvolid=5", rollback::ROOT_DEV, rollback::TOP],
+            &["mv", "-T", &new, &to], &["umount", rollback::TOP]];
+        for w in aside.iter() {
+            if job_run(w, id).0 != 0 {
+                let _ = job_run(&["umount", rollback::TOP], id);
+                return (req::FAILED, format!("a leftover @rollback-new could not be kept aside ({} failed); nothing changed", w.join(" ")));
+            }
+        }
+        eprintln!("aisd job {id}: a leftover @rollback-new is kept as {kept}");
+        rollbacks.push(kept);
+    }
+    let boot_ro = fs::read_to_string("/proc/mounts").unwrap_or_default().lines()
+        .any(|l| l.split(' ').nth(1) == Some("/boot") && l.split(' ').nth(3).map(|o| o.split(',').any(|f| f == "ro")).unwrap_or(false));
+    let stamp = rollback::fresh_stamp(now, &rollbacks);
+    let Some(steps) = rollback::steps(n, &k, &i, stamp, &stale, boot_ro) else {
+        return (req::FAILED, format!("snapshot {n}'s boot record names no kernel this can restore"));
+    };
+    for (j, s) in steps.iter().enumerate() {
+        let w: Vec<&str> = s.run.iter().map(|x| x.as_str()).collect();
+        let (st, out) = job_run(&w, id);
+        if st == 0 { continue; }
+        let cmd = s.run.join(" ");
+        if s.after_commit {
+            // The new root and kernel are in place: log it and go on.
+            eprintln!("aisd job {id}: after the swap, {cmd} failed ({st}): {}", out.replace('\n', " "));
+            continue;
+        }
+        let mut undo_failed: Option<String> = None;
+        for u in rollback::unwind(&steps, j) {
+            let uw: Vec<&str> = u.iter().map(|x| x.as_str()).collect();
+            let (us, uo) = job_run(&uw, id);
+            if us != 0 {
+                eprintln!("aisd job {id}: undo {} failed ({us}): {}", u.join(" "), uo.replace('\n', " "));
+                undo_failed.get_or_insert(u.join(" "));
+            }
+        }
+        return (req::FAILED, match undo_failed {
+            None => format!("rollback stopped at: {cmd}; undone, nothing changed"),
+            Some(u) => format!("rollback stopped at: {cmd}; undo also failed at: {u}; the Limine snapshot entries still boot"),
+        });
+    }
+    (req::DONE, format!("rolled back to snapshot {n}; rebooting. Settings kept in /var/lib (Wi-Fi networks, Tailscale, the Agent's gate) also went back to that snapshot; your vault did not."))
 }
 
 /// Runs `words` as root, output to aisd's 0700 scratch folder (review I3). Status and output.
@@ -168,8 +338,13 @@ fn run_words(words: &[&str], id: &str) -> (i32, String) {
 
 /// run_words with `secs` (at most CAP) for the command.
 fn run_for(secs: u64, words: &[&str], id: &str) -> (i32, String) {
+    run_secs(secs.min(CAP), words, id)
+}
+
+/// Runs `words` as root with `secs` for it (`timeout` kills it), output to aisd's scratch folder.
+fn run_secs(secs: u64, words: &[&str], id: &str) -> (i32, String) {
     let out = format!("{RUN}/out-{id}");
-    let cap = secs.min(CAP).to_string();
+    let cap = secs.to_string();
     let mut w: Vec<&str> = vec!["timeout", "--kill-after=2", &cap];
     w.extend_from_slice(words);
     let st = sys::run_to(&tailscale::words(&w), &out);
@@ -462,7 +637,7 @@ fn exchange(msg: &[u8], ms: u32) -> (u8, String) {
     let got = if sys::msg_send(fd, msg) < 0 { Err(0) } else { sys::msg_recv(fd, req::MAX_ANSWER, ms) };
     sys::close(fd);
     match got {
-        Ok(a) if !a.is_empty() => req::read_reply(&a),
+        Ok(a) if !a.is_empty() => req::read_answer(&a),
         Ok(_) => (req::FAILED, "aisd closed the connection".to_string()),
         Err(-110) => (req::FAILED, format!("aisd did not answer in {} s", ms / 1000)),
         Err(e) => (req::FAILED, format!("aisd: error {e}")),
@@ -513,8 +688,22 @@ pub fn call_main(args: &[String]) -> i32 {
 /// aisd request, None if not.
 pub fn client(words: &[&str]) -> Option<i32> {
     if words.len() == 2 && words.starts_with(&["ais", "update"]) {
-        println!("ais update arrives in Task 9c");
-        return Some(1);
+        let (code, text) = call(&req::Request { kind: req::Kind::UpdatePlan, args: Vec::new() }, None);
+        let (first, plan) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+        let Some(id) = first.strip_prefix("plan ").filter(|_| code == req::DONE) else {
+            println!("{text}");
+            return Some(if code == req::DONE { 1 } else { code as i32 });
+        };
+        print!("{plan}");
+        if plan == "nothing to do\n" { return Some(0); }
+        // The controller's own console: the Agent cannot answer this (it has no Update, D-T3-9).
+        if !ais::ask_yes("Update now? Type yes: ") {
+            println!("not updated");
+            return Some(1);
+        }
+        let (code, text) = call(&req::Request { kind: req::Kind::Update, args: vec![id.to_string()] }, None);
+        println!("{text}");
+        return Some(code as i32);
     }
     if words.starts_with(&["ais", "net", "join"]) {
         // Never a hint that puts a passphrase on a command line (spec 2.2).

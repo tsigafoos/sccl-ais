@@ -7,7 +7,8 @@ rc() { "$@" > /dev/null 2>&1; echo $?; }            # a command's exit status, a
 as() { local u=$1; shift; setpriv --reuid="$u" --regid="$u" --clear-groups "$@"; }
 mkdir -p /run/ais /run/aisd /vault/trail /home/tim/proj /var/lib/iwd /etc/systemd/system; chmod 755 /run/ais; chmod 700 /run/aisd; /real-bin/chown 1000:1000 /home/tim
 : > /vault/trail/papertrail.log; chmod 666 /vault/trail/papertrail.log; /real-bin/chown 1000:1000 /home/tim/proj
-systemd-socket-activate --seqpacket -l /run/ais/aisd.sock /w/rsh --aisd 2>> /w/aisd.err &  # >>: jobs append to it too
+echo 20260101 > /w/archive.date; printf "base\nnftables\n" > /w/ais.packages; mkdir -p /etc/pacman.d
+systemd-socket-activate --seqpacket -E AIS_ARCHIVE_DATE_FILE=/w/archive.date -E AIS_PACKAGES_FILE=/w/ais.packages -l /run/ais/aisd.sock /w/rsh --aisd 2>> /w/aisd.err &  # >>: jobs append to it too
 sa=$!
 sleep 0.5; chmod 666 /run/ais/aisd.sock   # the uid check is aisd's, not the mode's
 T=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -15,6 +16,7 @@ U=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 V=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 W=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 X=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+Y=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 H=$(printf "%064d" 0)
 
 ok "controller: net-up goes"            '[ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ]'
@@ -32,13 +34,12 @@ ok "browser: T5"                         'grep -q T5 <(as 1000 /w/rsh --aisd-cal
 ok "gate cannot rekey, even with a token" '[ "$(rc as 1000 /w/rsh --aisd-call grant $V rekey oldcode1 newcode1)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $V rekey oldcode1 newcode1)" = 2 ]'
 ok "rekey: T4"                           'grep -q "(T4)" <(as 1000 /w/rsh --aisd-call rekey oldcode1 newcode1)'
 ok "wifi passphrase never logged"        'as 1000 /w/rsh --aisd-call wifi-join home hunter2hunter2 > /dev/null; ! grep -q hunter2 /vault/trail/papertrail.log /w/aisd.err'
-ok "a long kind starts a job"            '[ "$(rc as 1000 /w/rsh --aisd-call update-plan)" = 1 ] && grep -q "Task 9c" <(as 1000 /w/rsh --aisd-call update-plan)'
 ok "  iwd's file, 0600"                  '[ "$(stat -c %a /var/lib/iwd/home.psk)" = 600 ] && grep -qx "Passphrase=hunter2hunter2" /var/lib/iwd/home.psk'
 # No /sys in this root, so "" (every interface but lo) finds none.
 ok "net-up with no interfaces: FAILED, nothing run" 'n=$(wc -l < /w/log); [ "$(rc as 1000 /w/rsh --aisd-call net-up "")" = 1 ] && [ "$(wc -l < /w/log)" = "$n" ]'
 ok "gate update with a token: refused"  '[ "$(rc as 1000 /w/rsh --aisd-call grant $X update $H)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $X update $H)" = 2 ]'
 # A job that runs 3 s (a fake rsh for aisd's /usr/bin/rsh): the gate's long request is refused, and its token still works after.
-ok "gate long kind while a job runs: refused, token kept" 'rm /usr/bin/rsh; printf "#!/usr/bin/bash\nexec sleep 3\n" > /usr/bin/rsh; chmod 755 /usr/bin/rsh; ( as 1000 /w/rsh --aisd-call update-plan > /dev/null 2>&1 & ); sleep 0.5; [ "$(rc as 1000 /w/rsh --aisd-call grant $W update-plan)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 2 ]; r=$?; rm /usr/bin/rsh; ln -s /w/rsh /usr/bin/rsh; sleep 3; [ $r = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 1 ]'
+ok "gate long kind while a job runs: refused, token kept" 'rm /usr/bin/rsh; printf "#!/usr/bin/bash\nexec sleep 3\n" > /usr/bin/rsh; chmod 755 /usr/bin/rsh; ( as 1000 /w/rsh --aisd-call update-plan > /dev/null 2>&1 & ); sleep 0.5; [ "$(rc as 1000 /w/rsh --aisd-call grant $W update-plan)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 2 ]; r=$?; rm /usr/bin/rsh; ln -s /w/rsh /usr/bin/rsh; sleep 3; [ $r = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 0 ]'
 # A quick kind's command that hangs (tailscale up waiting for a login) is stopped at the cap, and aisd serves on.
 ok "a hung command is stopped (FAILED in < 22 s), aisd serves on" 'rm /usr/bin/tailscale; printf "#!/usr/bin/bash\nexec sleep 60\n" > /usr/bin/tailscale; chmod 755 /usr/bin/tailscale; s0=$(date +%s%N); o=$(as 1000 /w/rsh --aisd-call tailscale-up); c=$?; ms=$(( ($(date +%s%N) - s0) / 1000000 )); printf "#!/usr/bin/bash\necho \"tailscale \$*\" >> /w/log\n" > /usr/bin/tailscale; [ $c = 1 ] && [ $ms -lt 22000 ] && grep -q "was stopped" <<< "$o" && [ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ]'
 # Review C1: root's recursive changes must never follow an agent-made symlink.
@@ -87,8 +88,53 @@ ok "unshare whose walk fails: FAILED, drop-in updated" 'cp /usr/bin/setfacl /w/s
 ok "unshare: done"                       '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
 ok "  chown -R -P, chmod g-rwxs"         'grep -qx "chown -R -P 1000:1000 /home/tim/proj" /w/log && [ $(( 0$(stat -c %a /home/tim/proj) & 02070 )) = 0 ]'
 ok "ais share lists nothing"             'grep -q "nothing is shared with the Agent" <(as 1000 /w/ais share)'
+# D-T3-18: a long kind runs in a job; quick kinds and grants do not wait behind it.
+rm -f /usr/bin/pacman
+cat > /usr/bin/pacman <<'FAKE'
+#!/usr/bin/bash
+echo "pacman $*" >> /w/log
+case "$1" in
+  -Sup) printf 'linux 6.17.4.arch1-1\npipewire-jack 1.4-1\n';;
+  -Q) printf 'linux 6.17.1.arch1-1\njack2 1.9-1\n';;
+  -Qqe) echo base;;
+  -Si) printf 'Name            : pipewire-jack\nReplaces        : jack2<1.9\n\n';;
+  -Sy) sleep 3;;
+esac
+FAKE
+chmod 755 /usr/bin/pacman
+ok "update-plan from the gate: allowed with a token" '[ "$(rc as 1000 /w/rsh --aisd-call grant $Y update-plan)" = 0 ]'
+( as 961 /w/rsh --aisd-call --token $Y update-plan > /w/plan.out ) & pj=$!
+sleep 0.5
+ok "a second long request: refused while one runs" 'grep -q "already running" <(as 1000 /w/rsh --aisd-call update-plan)'
+s0=$(date +%s%N)
+ok "net-up answers during the job"       '[ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ] && [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
+wait $pj   # not bare wait: aisd is a child too
+ok "the plan id comes first"             'head -1 /w/plan.out | grep -Eq "^plan [0-9a-f]{64}$" && grep -q "^kernel linux" /w/plan.out'
+ok "  replaced and missing packages named" 'grep -qx "remove jack2 (replaced by pipewire-jack)" /w/plan.out && grep -qx "install nftables" /w/plan.out && grep -qx "pacman -Sup --noconfirm --print-format %n %v" /w/log'
+ok "  the mirrorlist from the archive date, 0644" 'grep -q "/repos/20260101/" /etc/pacman.d/mirrorlist && [ "$(stat -c %a /etc/pacman.d/mirrorlist)" = 644 ]'
+ok "the gate cannot update"              '[ "$(rc as 961 /w/rsh --aisd-call --token $Y update $(head -1 /w/plan.out | cut -d" " -f2))" = 2 ]'
+ok "update with an old plan id: refused" '[ "$(rc as 1000 /w/rsh --aisd-call update $H)" = 2 ] && ! grep -q "^pacman -Su --noconfirm" /w/log'
+ok "update: done, missing ones installed, drift checked" 'o=$(as 1000 /w/rsh --aisd-call update $(head -1 /w/plan.out | cut -d" " -f2)); [ $? = 0 ] && grep -q "kernel changed" <<< "$o" && grep -A2 -x "pacman -Su --noconfirm" /w/log | tr "\n" "|" | grep -qx "pacman -Su --noconfirm|pacman -S --needed --noconfirm nftables|ais drift|"'
+ok "N3: a held job lock refuses the job" '( flock /run/aisd/job.lock sleep 2 & ); sleep 0.3; grep -q "already running" <(as 1000 /w/rsh --aisd-call update-plan); r=$?; sleep 2; [ $r = 0 ]'
+# Review C4: a rollback whose step after the swap fails is undone: the disk keeps an @.
+mkdir -p /boot/ais/snap; printf 'kernel=k-0123abcd\ninitrd=i-4567ef01\n' > /boot/ais/snap/7
+: > /boot/ais/k-0123abcd; : > /boot/ais/i-4567ef01; : > /boot/vmlinuz-linux; : > /boot/initramfs-linux.img
+ok "rollback without a boot record: FAILED, nothing run" 'n=$(wc -l < /w/log); o=$(as 1000 /w/rsh --aisd-call rollback 8); [ $? = 1 ] && grep -q "snapshot 8 has no boot record" <<< "$o" && [ "$(wc -l < /w/log)" = "$n" ]'
+rm -f /usr/bin/mv   # a link to the host's mv: replace the link, never write through it
+printf '#!/usr/bin/bash\necho "mv $*" >> /w/log\n[ "$1" = -T ] && [ "$2" = /run/ais/top/@rollback-new ] && exit 1\nexit 0\n' > /usr/bin/mv; chmod 755 /usr/bin/mv
+ok "rollback: keeping the old root fails, FAILED" '[ "$(rc as 1000 /w/rsh --aisd-call rollback 7)" = 1 ]'
+ok "  @ put back first"                  'grep -A1 -E "^mv -T /run/ais/top/@rollback-new /run/ais/top/@rollback-[0-9]+$" /w/log | tail -1 | grep -qx "mv --exchange -T /run/ais/top/@rollback-new /run/ais/top/@"'
+ok "  the new snapshot deleted, then unmounted" 'grep -q "^btrfs subvolume delete /run/ais/top/@rollback-new" /w/log && tail -3 /w/log | grep -q "^umount /run/ais/top"'
+ok "  no reboot"                         '! grep -q "systemctl reboot" /w/log'
+# A leftover @rollback-new is kept aside under a fresh stamp, never deleted; then the rollback goes through.
+printf '#!/usr/bin/bash\necho "mv $*" >> /w/log\n' > /usr/bin/mv
+rm -f /usr/bin/btrfs; printf '#!/usr/bin/bash\necho "btrfs $*" >> /w/log\n[ "$2" = list ] && echo "ID 300 gen 9 top level 5 path @rollback-new"\nexit 0\n' > /usr/bin/btrfs; chmod 755 /usr/bin/btrfs
+: > /w/log
+ok "rollback with a leftover @rollback-new: done, rebooting" 'o=$(as 1000 /w/rsh --aisd-call rollback 7); [ $? = 0 ] && grep -q "rolled back to snapshot 7; rebooting" <<< "$o" && sleep 0.3 && grep -qx "systemctl reboot" /w/log'
+ok "  the leftover renamed, not deleted" 'a=$(grep -m1 -oE "^mv -T /run/ais/top/@rollback-new /run/ais/top/@rollback-[0-9]+$" /w/log); b=$(grep -oE "^mv -T /run/ais/top/@rollback-new /run/ais/top/@rollback-[0-9]+$" /w/log | tail -1); [ -n "$a" ] && [ "$a" != "$b" ] && [ "$(grep -n "^mv -T /run/ais/top/@rollback-new" /w/log | head -1 | cut -d: -f1)" -lt "$(grep -n "^btrfs subvolume snapshot" /w/log | cut -d: -f1)" ] && ! grep -q "^btrfs subvolume delete /run/ais/top/@rollback-new" /w/log'
+rm -f /usr/bin/mv /usr/bin/btrfs; ln -s /real-bin/mv /usr/bin/mv; printf '#!/usr/bin/bash\necho "btrfs $*" >> /w/log\n' > /usr/bin/btrfs; chmod 755 /usr/bin/btrfs
 n_journal=$(grep -c "^aisd: id=" /w/aisd.err); n_trail=$(grep -c "	aisd " /vault/trail/papertrail.log)
-ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 21 ] && [ "$n_journal" -eq "$n_trail" ]'
+ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 30 ] && [ "$n_journal" -eq "$n_trail" ]'
 ok "a silent peer holds aisd at most 1 s" '( as 1000 python3 -Ic "import socket,time;s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);s.connect(\"/run/ais/aisd.sock\");time.sleep(5)" & ); sleep 0.2; s0=$(date +%s%N); as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
 ok "a trail symlink is refused and journaled" 'mv /vault/trail/papertrail.log /w/trail.keep; ln -s /w/elsewhere /vault/trail/papertrail.log; as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ ! -e /w/elsewhere ] && grep -q TRAIL-FAILED /w/aisd.err; r=$?; rm /vault/trail/papertrail.log; mv /w/trail.keep /vault/trail/papertrail.log; [ $r = 0 ]'
 # Request lines only (not TRAIL-FAILED, whose request has no trail line by design); \b keeps uid= out.

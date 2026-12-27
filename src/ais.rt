@@ -974,7 +974,7 @@ pub fn discretion_for(words: &[&str], agent: bool) -> (Disposition, String) {
 
 /// Asks `question` at the console; only y or yes is yes. Where stdin is /dev/null (a station
 /// panel) the answer is no.
-fn ask_yes(question: &str) -> bool {
+pub(crate) fn ask_yes(question: &str) -> bool {
     print!("{question}");
     let _ = io::stdout().flush();
     let mut line = String::new();

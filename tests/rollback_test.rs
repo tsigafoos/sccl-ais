@@ -174,3 +174,20 @@ fn replaced_packages_are_named_in_the_plan() {
     assert_eq!(p, "install pipewire-jack 1.4-1\nremove jack2 (replaced by pipewire-jack)\n");
     assert_ne!(plan_id(&p), plan_id(&update_plan(sup, q, &[], &[])));
 }
+
+/// Carry: plan() reads `pacman -Si`'s Replaces; constraints dropped, `None` skipped, N one of sup's.
+#[test]
+fn replaces_come_from_pacman_si() {
+    let si = "Repository      : extra\nName            : pipewire-jack\nVersion         : 1.4-1\n\
+URL             : https://pipewire.org\nReplaces        : jack2<1.9  jack>=0.1\n                  oldjack\n\
+Depends On      : None\n\nRepository      : extra\nName            : libnew\nReplaces        : None\n\n\
+Name            : notinsup\nReplaces        : bash\n\nName            : bad\nReplaces        : x/y\n";
+    let sup = "pipewire-jack 1.4-1\nlibnew 1.0-1\nbad 1-1\n";
+    assert_eq!(replaces(si, sup), vec![
+        ("jack2".to_string(), "pipewire-jack".to_string()),
+        ("jack".to_string(), "pipewire-jack".to_string()),
+        ("oldjack".to_string(), "pipewire-jack".to_string()),
+    ]);
+    assert!(replaces("", sup).is_empty());
+    assert!(replaces("Replaces        : bash\n", sup).is_empty()); // no Name before it
+}
