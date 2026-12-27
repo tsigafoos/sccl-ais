@@ -265,6 +265,12 @@ def phase_c(vm, num):
     ok("the snapshot entry booted", f"subvol=@snapshots/{num}/snapshot" in out and "overlay" in out, out)
     st, out = vm.sh("pacman -Q tree")
     ok("the snapshot is from before the install of tree", st == 1, out)
+    # The pre snapshot holds pacman's db.lck; ais-snapshot-boot.service drops it and turns snap-pac off.
+    st, out = vm.sh(sudo("pacman -Sy"), 300)
+    ok("pacman -Sy works on the snapshot boot (no stale db.lck)", st == 0, out)
+    st, out = vm.sh(sudo("pacman -S --noconfirm tree"), 900)
+    ok("pacman -S on the snapshot boot: no snap-pac snapshot, no snapper error",
+       st == 0 and "==> root" not in out and "Invalid snapshot" not in out, out)
     st, out = vm.sh("systemctl --failed --no-legend --no-pager")
     print("failed units in the snapshot boot:\n" + out, flush=True)
     vm.line(sudo("poweroff"))
