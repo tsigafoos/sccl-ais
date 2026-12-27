@@ -2122,7 +2122,8 @@ int32_t rsh_jail_spawn(const uint8_t *words, size_t words_len, const uint8_t *en
     const char *R = "/run/ais/browser";
     long r = sc5(SYS_mount, 0, "/", 0, MS_REC | MS_PRIVATE, 0);
     if (r < 0) jail_fail("private mounts", r);
-    jail_mount(R, "tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777");
+    // 256m: Chromium's HTTP cache (160 MB) lives here (fix3).
+    jail_mount(R, "tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777");
     jail_mount(R, "tmpfs", "/dev", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=64k,mode=0755");
     jail_node(R, "/dev/null", 0666, 1, 3);
     jail_node(R, "/dev/zero", 0666, 1, 5);

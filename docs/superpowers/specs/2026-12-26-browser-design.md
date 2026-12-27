@@ -107,7 +107,7 @@ Facts read from `origin/main` (35baa97) and from `out/kernel/config-ais-6.18.69`
 PID 1 tries each level once, in order, and records which level is in use. `ais browser status` shows it.
 
 1. **Full:** cage GLES2 plus Chromium GPU (VA-API decode in M3).
-2. **Software:** `WLR_RENDERER=pixman` for cage, `--disable-gpu` for Chromium. Used when cage or the Chromium GPU process fails twice within 10 s. Slower, but needs no mesa at all.
+2. **Software:** `WLR_RENDERER=pixman` for cage, `--disable-gpu` for Chromium. Used when cage's log says it could not make its GLES2 renderer. (Fix3: it used to be any two ends within 10 s, so two Chromium crashes, such as the file chooser's, left the device on software until power off.) `ais browser show` tries Full again. Slower, but needs no mesa at all.
 3. **No browser:** used when there is no KMS device (cage cannot start even with pixman). `aisui` is unaffected: it uses fbdev, and `simpledrm` still gives fbdev without i915. `ais browser show` then says: `the browser needs a KMS display; this machine has none (aisui keeps working)`.
 
 The crash rule follows the TUI spec: after 3 browser crashes within a minute, PID 1 stops restarting it until `ais browser show`.

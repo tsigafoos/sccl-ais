@@ -11,8 +11,6 @@ pub const MAX_WORD: usize = 64;
 /// The largest squashfs a lock may name: 4 GiB.
 pub const MAX_SIZE: u64 = 1 << 32;
 
-/// Two failures this close (ms) at the full level: software rendering from then on.
-pub const FAIL_WINDOW_MS: u64 = 10_000;
 /// Three crashes this close (ms): no more restarts until `ais browser show`. The third stops it.
 pub const CRASH_WINDOW_MS: u64 = 60_000;
 
@@ -246,23 +244,21 @@ impl Sup {
         Sup { level: Level::Full, ends: [None, None], stopped: false }
     }
 
-    /// The browser ended at `now` (ms): restart it (at `self.level`, which may have dropped to
-    /// Software), or stop.
+    /// The browser ended at `now` (ms): restart it (at `self.level`, which drops to Software when
+    /// cage's log says it could not make its GLES2 renderer, `gpu_failed`), or stop. Ends without
+    /// that (a Chromium crash, such as the file chooser's in fix3) never take the GPU away: two of
+    /// them within 10 s used to leave Chromium on --disable-gpu and pixman until power off (fix3).
     #[never_panics]
-    pub fn exited(&mut self, now: u64) -> Next {
+    pub fn exited(&mut self, now: u64, gpu_failed: bool) -> Next {
         if self.stopped {
             return Next::Stop;
         }
         let [a, b] = self.ends;
-        if matches!(self.level, Level::Full) {
-            if let Some(t) = a {
-                if t <= now && now.saturating_sub(t) <= FAIL_WINDOW_MS {
-                    // The next level gets a fresh count.
-                    self.level = Level::Software;
-                    self.ends = [None, None];
-                    return Next::Restart;
-                }
-            }
+        if matches!(self.level, Level::Full) && gpu_failed {
+            // The next level gets a fresh count.
+            self.level = Level::Software;
+            self.ends = [None, None];
+            return Next::Restart;
         }
         let ra = recent(a, now);
         let rb = ra && recent(b, now);
@@ -276,9 +272,11 @@ impl Sup {
         Next::Restart
     }
 
-    /// `ais browser show` (or Ctrl+B): restarts are allowed again, with a fresh count.
+    /// `ais browser show` (or Ctrl+B): restarts are allowed again, with a fresh count, and the GPU is
+    /// tried again.
     #[never_panics]
     pub fn show(&mut self) {
+        self.level = Level::Full;
         self.stopped = false;
         self.ends = [None, None];
     }
@@ -413,7 +411,9 @@ pub fn status_text(lock: Option<&Lock>, installed: bool, running: bool, kms: boo
 /// The browser's cgroup (spec section 9): memory.max and pids.max. No memory.high: with no swap it
 /// throttles a browser over it until it stands still instead of letting the OOM killer end a tab.
 pub const MEMORY_MAX: u64 = 2 << 30;
-pub const PIDS_MAX: u64 = 512;
+/// Threads count against pids.max, and Chromium runs about 20 to 60 in each process: 512 could stop a
+/// busy browser from making threads (fix3).
+pub const PIDS_MAX: u64 = 4096;
 /// The least MemTotal (KiB) the browser starts with: 2.5 GiB (spec section 9, base profile refusal).
 pub const MIN_MEMORY_KIB: u64 = 2_621_440;
 /// The least free space in the vault the browser starts with: its profile and downloads live there.
@@ -429,19 +429,29 @@ pub const STALE_DAYS: u64 = 30;
 
 /// Chromium and its flags (spec section 3, "Launch flags"). The debugging channel is the pipe on fds
 /// 3 and 4 only: never a TCP port.
-const CHROMIUM: [&str; 11] = [
+const CHROMIUM: [&str; 12] = [
     "/usr/lib/chromium/chromium",
     "--ozone-platform=wayland",
     "--remote-debugging-pipe",
     "--user-data-dir=/home/web",
     "--disk-cache-dir=/tmp/cache",
-    "--disk-cache-size=50000000",
+    // In the jail's 256 MiB /tmp (RAM, counted in memory.max). 50 MB in a 64 MiB /tmp evicted heavy
+    // sites' files between loads (fix3).
+    "--disk-cache-size=160000000",
     "--password-store=basic",
     "--renderer-process-limit=4",
     "--no-first-run",
     "--no-default-browser-check",
     "--lang=en-US",
+    // One profile, opened at once: never the "Who's using Chromium?" picker (fix3).
+    "--profile-directory=Default",
 ];
+
+/// cage's client: a bash line that sets cage's output scale to $AIS_SCALE (wlr-randr, through cage's
+/// wlr-output-management), then runs Chromium (its argv follows). Chromium then draws at the output's
+/// scale and fills it; --force-device-scale-factor on Wayland drew a 2x window in a quarter of the
+/// screen (fix3). A failed wlr-randr still starts Chromium, at scale 1.
+pub const SCALE_SH: &str = "o=$(wlr-randr) && o=${o%%[[:space:]]*} && wlr-randr --output \"$o\" --scale \"$AIS_SCALE\"; exec \"$@\"";
 
 /// Days from 1970-01-01 to a YYYY-MM-DD of 1970 or later (H. Hinnant's days_from_civil). None for a
 /// month or day out of range.
@@ -480,6 +490,59 @@ pub fn age_warning(days: Option<u64>) -> Option<String> {
         Some(n) if n >= STALE_DAYS => Some(format!("browser {n} days old: security updates pending")),
         _ => None,
     }
+}
+
+/// Whether cage's output (`log`, from its start) says it could not make its GLES2 renderer.
+#[never_panics]
+pub fn gpu_failed(log: &str) -> bool {
+    log.contains("Unable to create the wlroots renderer") || log.contains("Could not initialize renderer")
+}
+
+/// The renderer line of `ais browser status`, from the level and the browser log: the GPU cage's
+/// GLES2 renderer found (wlroots logs "GL renderer: NAME"), or software, and whether Chromium's GPU
+/// process gave up (Chromium then draws in software itself). chrome://gpu has the full answer.
+#[never_panics]
+pub fn renderer_text(level: Level, log: &str) -> String {
+    let mut t = match level {
+        Level::Software => "renderer: software (cage pixman, Chromium --disable-gpu)".to_string(),
+        Level::Full => {
+            let mut gpu = None;
+            for l in log.lines() {
+                if let Some((_, n)) = l.split_once("GL renderer: ") {
+                    gpu = Some(n.trim());
+                }
+            }
+            match gpu {
+                Some(n) => format!("renderer: GPU ({n})"),
+                None => "renderer: GPU (GLES2; cage has not named it yet)".to_string(),
+            }
+        }
+    };
+    if log.contains("GPU process isn't usable") || log.contains("Exiting GPU process") {
+        t.push_str("; Chromium's GPU process failed: it draws in software");
+    }
+    t.push_str("; chrome://gpu shows more");
+    t
+}
+
+/// The cgroup line of `ais browser status`, from the browser cgroup's memory.events and pids.peak:
+/// how often it reached memory.max and the OOM killer ended something, and its most tasks.
+#[never_panics]
+pub fn cgroup_text(events: &str, pids_peak: &str) -> String {
+    let mut max = "?";
+    let mut oom_kill = "?";
+    let mut high = "?";
+    for l in events.lines() {
+        match l.split_once(' ') {
+            Some(("max", v)) => max = v.trim(),
+            Some(("oom_kill", v)) => oom_kill = v.trim(),
+            Some(("high", v)) => high = v.trim(),
+            _ => {}
+        }
+    }
+    let peak = pids_peak.trim();
+    format!("cgroup: memory.max reached {max} times, OOM kills {oom_kill}, memory.high events {high}; most tasks {} of {PIDS_MAX}",
+        if peak.is_empty() { "?" } else { peak })
 }
 
 /// `status_text` with the staleness line after it, when there is one.
@@ -544,10 +607,10 @@ fn pct(s: &str) -> String {
     out
 }
 
-/// Chromium's argv inside the jail, drawn at device scale `scale` (scale_text). At Level::Software
-/// Chromium uses no GPU either. A stale browser (decision D10) opens with a first tab saying so.
+/// Chromium's argv inside the jail. At Level::Software Chromium uses no GPU either. A stale browser
+/// (decision D10) opens with a first tab saying so.
 #[never_panics]
-pub fn chromium_argv(days: Option<u64>, scale: &str, level: Level) -> Vec<String> {
+pub fn chromium_argv(days: Option<u64>, level: Level) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < CHROMIUM.len() {
@@ -556,7 +619,6 @@ pub fn chromium_argv(days: Option<u64>, scale: &str, level: Level) -> Vec<String
         }
         i = i.saturating_add(1);
     }
-    a.push(format!("--force-device-scale-factor={scale}"));
     if matches!(level, Level::Software) {
         a.push("--disable-gpu".to_string());
     }

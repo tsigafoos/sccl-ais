@@ -67,57 +67,71 @@ fn the_commands() {
 }
 
 #[test]
-fn full_falls_to_software_after_two_quick_failures() {
+fn full_falls_to_software_only_when_cage_had_no_gpu() {
     let mut s = Sup::new();
     assert_eq!(s.level, Level::Full);
-    assert_eq!(s.exited(1_000), Next::Restart);
+    // Chromium crashes, however close together, keep the GPU (fix3: the file chooser crash).
+    assert_eq!(s.exited(1_000, false), Next::Restart);
+    assert_eq!(s.exited(2_000, false), Next::Restart);
     assert_eq!(s.level, Level::Full);
-    // The second failure within 10 s: software, with a fresh count.
-    assert_eq!(s.exited(9_000), Next::Restart);
+    // cage could not make its renderer: software at once, with a fresh count.
+    let mut s = Sup::new();
+    assert_eq!(s.exited(1_000, true), Next::Restart);
     assert_eq!(s.level, Level::Software);
-    // Far apart, failures never change the level.
-    let mut s = Sup::new();
-    assert_eq!(s.exited(0), Next::Restart);
-    assert_eq!(s.exited(31_000), Next::Restart);
-    assert_eq!(s.exited(62_000), Next::Restart);
+    assert_eq!(s.ends, [None, None]);
+    // `ais browser show` tries the GPU again.
+    s.show();
     assert_eq!(s.level, Level::Full);
+}
+
+#[test]
+fn gpu_failure_and_renderer_lines_come_from_the_log() {
+    let cage_ok = "00:00:00.183 [INFO] [render/gles2/renderer.c:541] GL renderer: Mesa Intel(R) Iris(R) Plus Graphics (ICL GT2)\n";
+    let cage_bad = "00:00:00.170 [ERROR] [render/wlr_renderer.c:279] Could not initialize renderer\n00:00:00.170 [ERROR] [../cage/cage.c:345] Unable to create the wlroots renderer\n";
+    assert!(!gpu_failed(cage_ok));
+    assert!(gpu_failed(cage_bad));
+    assert!(!gpu_failed(""));
+    assert_eq!(renderer_text(Level::Full, cage_ok), "renderer: GPU (Mesa Intel(R) Iris(R) Plus Graphics (ICL GT2)); chrome://gpu shows more");
+    assert!(renderer_text(Level::Full, "").starts_with("renderer: GPU (GLES2; cage has not named it yet)"));
+    assert!(renderer_text(Level::Software, cage_bad).starts_with("renderer: software (cage pixman, Chromium --disable-gpu)"));
+    let gpu_died = format!("{cage_ok}[3:3:1227/1:ERROR:gpu_process_host.cc] GPU process isn't usable. Goodbye.\n");
+    assert!(renderer_text(Level::Full, &gpu_died).contains("Chromium's GPU process failed"));
 }
 
 #[test]
 fn three_crashes_in_a_minute_stop_it_until_show() {
     let mut s = Sup::new();
     s.level = Level::Software;
-    assert_eq!(s.exited(0), Next::Restart);
-    assert_eq!(s.exited(20_000), Next::Restart);
-    assert_eq!(s.exited(59_000), Next::Stop);
+    assert_eq!(s.exited(0, false), Next::Restart);
+    assert_eq!(s.exited(20_000, false), Next::Restart);
+    assert_eq!(s.exited(59_000, false), Next::Stop);
     assert!(s.stopped);
-    assert_eq!(s.exited(59_500), Next::Stop); // stays stopped
+    assert_eq!(s.exited(59_500, false), Next::Stop); // stays stopped
     s.show();
     assert!(!s.stopped);
-    assert_eq!(s.exited(70_000), Next::Restart);
+    assert_eq!(s.exited(70_000, false), Next::Restart);
     // Spread over more than a minute: never stops.
     let mut s = Sup::new();
     s.level = Level::Software;
     for t in 0..10u64 {
-        assert_eq!(s.exited(t * 31_000), Next::Restart);
+        assert_eq!(s.exited(t * 31_000, false), Next::Restart);
     }
     // The clock going backwards (or the same instant) cannot panic or underflow.
     let mut s = Sup::new();
-    assert_eq!(s.exited(u64::MAX), Next::Restart);
-    let _ = s.exited(0);
-    let _ = s.exited(0);
-    let _ = s.exited(0);
+    assert_eq!(s.exited(u64::MAX, false), Next::Restart);
+    let _ = s.exited(0, false);
+    let _ = s.exited(0, false);
+    let _ = s.exited(0, false);
 }
 
 #[test]
 fn software_after_full_still_has_the_crash_rule() {
     let mut s = Sup::new();
-    s.exited(0);
-    s.exited(1_000); // -> software
+    s.exited(0, true); // -> software
     assert_eq!(s.level, Level::Software);
-    assert_eq!(s.exited(2_000), Next::Restart);
-    assert_eq!(s.exited(3_000), Next::Restart);
-    assert_eq!(s.exited(4_000), Next::Stop);
+    assert_eq!(s.exited(2_000, false), Next::Restart);
+    assert_eq!(s.exited(3_000, false), Next::Restart);
+    assert_eq!(s.exited(4_000, false), Next::Stop);
 }
 
 #[test]
@@ -278,10 +292,10 @@ fn a_full_vault_is_refused() {
 
 #[test]
 fn chromium_runs_with_the_spec_flags_and_no_tcp_debugging() {
-    let a = chromium_argv(None, "1", Level::Full);
+    let a = chromium_argv(None, Level::Full);
     assert_eq!(a.first().map(|s| s.as_str()), Some("/usr/lib/chromium/chromium"));
     for f in ["--ozone-platform=wayland", "--remote-debugging-pipe", "--user-data-dir=/home/web", "--disk-cache-dir=/tmp/cache",
-              "--disk-cache-size=50000000", "--password-store=basic", "--renderer-process-limit=4", "--no-first-run",
+              "--disk-cache-size=160000000", "--password-store=basic", "--renderer-process-limit=4", "--no-first-run",
               "--no-default-browser-check", "--lang=en-US"] {
         assert!(a.iter().any(|x| x == f), "{f} missing");
     }
@@ -289,28 +303,30 @@ fn chromium_runs_with_the_spec_flags_and_no_tcp_debugging() {
     assert!(!a.iter().any(|x| x == "--no-sandbox" || x.starts_with("--disable-setuid") || x == "--no-zygote"));
     assert!(!a.iter().any(|x| x.starts_with("data:")));
     // Stale: the first tab says so.
-    let a = chromium_argv(Some(45), "2", Level::Full);
+    let a = chromium_argv(Some(45), Level::Full);
     let page = a.last().unwrap();
     assert!(page.starts_with("data:text/html,"), "{page}");
     assert!(page.contains("browser%2045%20days%20old"), "{page}");
     assert!(!page.contains(' ') && !page.contains('#') && !page.contains('<'), "{page}");
-    assert_eq!(chromium_argv(Some(29), "1", Level::Full).len(), chromium_argv(None, "1", Level::Full).len());
+    assert_eq!(chromium_argv(Some(29), Level::Full).len(), chromium_argv(None, Level::Full).len());
 }
 
 #[test]
 fn the_shutdown_message_and_limits() {
     assert_eq!(CDP_CLOSE, b"{\"id\":1,\"method\":\"Browser.close\"}\0");
     assert_eq!(MEMORY_MAX, 2 << 30);
-    assert_eq!(PIDS_MAX, 512);
+    assert_eq!(PIDS_MAX, 4096);
     assert_eq!((CLOSE_WAIT_MS, TERM_WAIT_MS), (5000, 2000));
 }
 
 #[test]
-fn chromium_gets_the_scale_and_no_gpu_in_software() {
-    let a = chromium_argv(None, "2", Level::Full);
-    assert!(a.iter().any(|x| x == "--force-device-scale-factor=2"));
+fn chromium_one_profile_scale_by_cage_no_gpu_in_software() {
+    let a = chromium_argv(None, Level::Full);
+    assert!(!a.iter().any(|x| x.starts_with("--force-device-scale-factor")), "the scale is cage's (SCALE_SH)");
+    assert!(a.iter().any(|x| x == "--profile-directory=Default"));
     assert!(!a.iter().any(|x| x == "--disable-gpu"));
-    let a = chromium_argv(Some(45), "1", Level::Software);
+    assert!(SCALE_SH.contains("wlr-randr --output") && SCALE_SH.ends_with("exec \"$@\""));
+    let a = chromium_argv(Some(45), Level::Software);
     assert!(a.iter().any(|x| x == "--disable-gpu"));
     assert!(a.last().unwrap().starts_with("data:"), "the stale page stays last");
 }
@@ -369,4 +385,11 @@ fn the_log_tail_is_the_last_lines_made_safe() {
     assert_eq!(log_tail("x\n", 0), "");
     assert_eq!(log_tail("ok\t\x1b[2Jbad\x07\n", 1), "ok\t?[2Jbad?\n");
     assert_eq!(log_tail("é\nü\n", 1), "ü\n");
+}
+
+#[test]
+fn cgroup_line_reads_memory_events_and_pids_peak() {
+    let ev = "low 0\nhigh 0\nmax 651\noom 0\noom_kill 2\noom_group_kill 0\n";
+    assert_eq!(cgroup_text(ev, "311\n"), "cgroup: memory.max reached 651 times, OOM kills 2, memory.high events 0; most tasks 311 of 4096");
+    assert_eq!(cgroup_text("", ""), "cgroup: memory.max reached ? times, OOM kills ?, memory.high events ?; most tasks ? of 4096");
 }

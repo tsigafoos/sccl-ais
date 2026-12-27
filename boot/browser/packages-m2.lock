@@ -1,5 +1,6 @@
 # boot/build-browser.sh --m2: Arch packages, pinned. Written by --relock-m2 on 2026-12-25.
 # name version filename sha256
+# wlr-randr was added by hand in fix3, with its filename and sha256 from the same day's extra.db.
 alsa-topology-conf 1.2.5.1-4 alsa-topology-conf-1.2.5.1-4-any.pkg.tar.zst a76b237e24973099b3cee9d3c89f4f8b46d9133411f0992bd46a5131e4427a0c
 alsa-ucm-conf 1.2.16.1-1 alsa-ucm-conf-1.2.16.1-1-any.pkg.tar.zst 73e3a6cf819dfcedf884616c18d2206dea77e98311717dca8135256fabe55fbc
 linux-api-headers 7.4-1 linux-api-headers-7.4-1-x86_64.pkg.tar.zst c73d62767215cff7326e97e1663e031a39c0394757e8dc126cf305052d862939
@@ -216,5 +217,6 @@ xcb-util-renderutil 0.3.10-2 xcb-util-renderutil-0.3.10-2-x86_64.pkg.tar.zst 485
 xcb-util-wm 0.4.2-2 xcb-util-wm-0.4.2-2-x86_64.pkg.tar.zst aa4becb215290dc33fcf2938b4e5604fceaf1189e4d2d5688861001413fc888c
 wlroots0.20 0.20.3-2 wlroots0.20-0.20.3-2-x86_64.pkg.tar.zst d55de8f2d2175b29d600984fa7f143f0032a4f070f9d81166fcc5eab74ea0a30
 cage 0.3.1-1 cage-0.3.1-1-x86_64.pkg.tar.zst d8a8a33d864b8aa85b63990ffd1956be20d56df2f50acde1713fd820d60f61a0
+wlr-randr 0.5.0-1 wlr-randr-0.5.0-1-x86_64.pkg.tar.zst cbefba7fd65a384eb44b12df6fbd36d871782827f21a4c793bff171a298887c9
 ttf-dejavu 2.37+18+g9b5d1b2f-8 ttf-dejavu-2.37+18+g9b5d1b2f-8-any.pkg.tar.zst d46da489e776dd3d74def85d6d613509db408e9de7a7e3445c63832fd3798e65
 noto-fonts 1:2026.12.01-1 noto-fonts-1:2026.12.01-1-any.pkg.tar.zst f82423461ca278ba98c40e51d6166ae95db86cb4d6a094c39b4c8e991e511f6e

@@ -109,7 +109,7 @@ rsh:/# exit
 | `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
-| `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 7 functions are `#[never_panics]`. Check it: `boot/prove.sh theme`. |
+| `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 8 functions are `#[never_panics]` (with the boot partition's theme name). Check it: `boot/prove.sh theme`. |
 | `src/ui.rt`: aisui's compositor: the station's panels as pixels, whole or by changed rows; Terminal windows' cells in colour | **Proven never to panic**: all 24 functions are `#[never_panics]`. Check it: `boot/prove.sh ui` (it brings station, editor, instrument, fb, psf, theme and vt). |
 | `src/login.rt`: the login page: the access-code field, PID 1's messages to the drawing process, the picture | **Proven never to panic**: all 16 functions are `#[never_panics]`. Check it: `boot/prove.sh login` (it brings ui and what ui uses). |
 | `src/setup.rt`: first-boot setup's screens and fields and every answer's check, shared by the text wizard and aisui's setup pages | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh setup` (it brings provider). |
@@ -135,7 +135,7 @@ rsh:/# exit
 | `src/mime.rt`: Mail messages (RFC 5322 + MIME) | **Proven never to panic**: all 29 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mime`. |
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
-| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 29 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
+| `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 31 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the renderer line, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
 | Other `src/*.rt` (33 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
 | `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
@@ -751,7 +751,12 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
   ready." and "What would you like to accomplish?".
 - **Themes:** `teal` (default), `amber`, `mono`. `ais theme` shows the theme in use; `ais theme NAME` sets `theme=NAME`
   in ais.conf, journaled (`undo` puts back the old theme, and only the theme key). It is Control's: the Agent may only look, and a station
-  panel refuses it. `/vault/theme.conf` (`key=#rrggbb` lines for `bg panel title title_text text dim accent warn
+  panel refuses it. The login page is drawn before the vault opens, so the theme's name (one word, not a secret)
+  is also kept in `ais-theme.txt` at the top of the boot partition: written by `ais theme NAME` and at every
+  unlock when it differs from ais.conf (so after an `undo` or the first boot with this file it is right from the
+  next boot). The login page and the text prompt (cyan for teal, yellow for amber, plain for mono) use it;
+  anything but `teal`, `amber` or `mono`, or no file, means teal. theme.conf's colours are not copied there.
+  `/vault/theme.conf` (`key=#rrggbb` lines for `bg panel title title_text text dim accent warn
   approve`, every key once, at most 4 KiB, a regular file) overrides the built-ins when it parses; otherwise the
   built-in is used and `ais theme` shows the error. theme.conf is Control's: as with ais.conf, any Agent action
   naming it (however spelt) is refused, `write`, `cp`, `mv` and `--out` included (also a `cp` or `mv` into
@@ -1015,27 +1020,57 @@ Ctrl+B shows Chromium on tty3; Ctrl+Alt+F1 goes back to aisui. **Chromium is not
 neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, jails, limits and stops them.
 
 - **Where it comes from:** Arch Linux packages from one Arch Linux Archive day (`boot/browser/packages-m2.lock`:
-  2026-12-25, chromium 159.0.8154.112-1, 218 packages with name, version, file and sha256).
+  2026-12-25, chromium 159.0.8154.112-1, 219 packages with name, version, file and sha256; `wlr-randr` was
+  added by hand later, from the same day).
   `boot/build-browser.sh --m2` fetches exactly those files, checks each sha256, and packs a squashfs
   (`out/browser-m2.sqfs`, 361.5 MiB; 1.03 GB unpacked) and a lock (name, version, snapshot date, size, sha256)
-  that goes into the initramfs. PID 1 refuses a squashfs whose sha256 differs.
+  that goes into the initramfs. PID 1 refuses a squashfs whose sha256 differs. The build also compiles the
+  GSettings schemas, the MIME database and the icon caches with the host's `glib-compile-schemas`,
+  `update-mime-database` and `gtk-update-icon-cache`, and keeps `bwrap` (gdk-pixbuf's image loader runs in it),
+  so the bytes of the squashfs depend on those host tools.
 - **Profile:** `/vault/browser/profile` (inside the vault, so encrypted at rest when sealed), seen by Chromium as
   `/home/web`; downloads go to `/vault/downloads`. The profile counts as a secret: `cat` refuses it, and
   `ais act` refuses any command that names it (typed by Control or asked for by the model), as for
-  `/vault/secrets`. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed.
+  `/vault/secrets`. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed, one
+  profile (`--profile-directory=Default`; no "Who's using Chromium?" picker, no adding people, no guest mode).
+- **Uploading files:** a web page's "attach file" opens GTK's file chooser. Put files in `/vault/uploads`
+  (root's, 0755): Chromium sees it read-only as `/home/web/Uploads`, next to `/home/web/Downloads`.
 - **Limits:** it needs 2.5 GiB of memory and 256 MiB free in the vault, or it does not start and says why. Its
   cgroup has `memory.max` 2 GiB and no `memory.high`: with no swap, throttling at `memory.high` can stall the
   browser, while at `memory.max` the kernel's OOM killer ends a process in the cgroup (usually a tab's renderer,
-  which Chromium shows as a crashed tab). The kernel needs `CONFIG_USER_NS=y` for Chromium's sandbox.
+  which Chromium shows as a crashed tab). `pids.max` is 4096 (threads count; a few tabs already reach about 300).
+  The HTTP cache is 160 MB in the jail's 256 MiB `/tmp` (RAM, counted in `memory.max`; nothing cached reaches
+  the stick). The kernel needs `CONFIG_USER_NS=y` for Chromium's sandbox.
+- **What `ais browser status` shows while it runs:** a `renderer:` line (below) and a `cgroup:` line: how often
+  the cgroup reached `memory.max`, OOM kills, `memory.high` events (none expected) and its most tasks
+  (`pids.peak`). The log's `rsh:` lines (shown first by `ais browser log`) give the scale, the CPU clock driver
+  and governor, the DNS servers and the uptime at each start. The kernel's default cpufreq governor here is
+  `userspace`, which leaves the clock where the firmware left it: at each start PID 1 switches it to
+  `schedutil` when the driver offers it (with `intel_pstate` in active mode the choices are `powersave` and
+  `performance`, and it is left alone). Images from `make-usb-image.sh` boot with `iwlmvm.power_scheme=1`
+  (the Wi-Fi card does not nap between packets; more battery, less latency).
 - **Jail init:** the jail's PID namespace has a small init from rsh as its PID 1. It reaps every process that ends
   there (cage reaps only Chromium), passes SIGTERM on to cage, and ends with cage's status.
-- **Scale:** Chromium gets `--force-device-scale-factor` from the screen's EDID (its first timing's width in pixels
-  and millimetres): from 140 dpi 1.5, from 200 dpi 2 (the Surface Pro 7, 267 dpi), from 300 dpi 3, else 1 (QEMU).
+- **Scale:** cage's output scale comes from the screen's EDID (its first timing's width in pixels and
+  millimetres): from 140 dpi 1.5, from 200 dpi 2 (the Surface Pro 7, 267 dpi), from 300 dpi 3, else 1 (QEMU).
   `browser_scale=1.25` (0.5 to 4, at most two decimals) in ais.conf overrides it; other values are ignored and
-  the log says so. It applies at the next start of the browser. In the software fallback Chromium also gets `--disable-gpu`.
+  the log says so. It applies at the next start of the browser. cage runs a bash line that sets it with
+  `wlr-randr --output NAME --scale S` and then starts Chromium, which fills the screen at that scale.
+  (`--force-device-scale-factor` instead drew a 2x window in the top-left quarter.) Chromium is maximized, not
+  full screen, so the address bar stays; F11 toggles full screen. Its tab strip keeps a close button: closing
+  Chromium counts as a crash, and PID 1 starts it again.
+- **GPU:** cage draws with GLES2 on mesa (`iris` on the Surface) and Chromium with ANGLE on the same mesa,
+  through `/dev/dri/renderD128` (group `render`, 0660; the jail's uid 1100 is in that group). PID 1 falls back to
+  software (cage `WLR_RENDERER=pixman`, Chromium `--disable-gpu`) only when cage's log says it could not make its
+  GLES2 renderer; Chromium crashes never take the GPU away, and `ais browser show` tries the GPU again.
+  `ais browser status` shows a `renderer:` line: the GPU cage found (`GL renderer: ...` in the log) or software,
+  and whether Chromium's GPU process gave up. `chrome://gpu` shows the rest. Checked in QEMU with virgl
+  (`virtio-gpu-gl-pci`): cage `GL renderer: virgl (...)`, Chromium "Hardware accelerated" on ANGLE/mesa. Not
+  checked on i915.
 - **Log:** seatd's, cage's and Chromium's output goes to `/run/ais/log/browser.log`, on a 2 MiB tmpfs of its own
-  (RAM only: emptied when the browser starts, cut back past 1 MiB, gone at power off). `ais browser log` shows its
-  last 60 lines in any shell, with control characters as `?`; its line `rsh: browser scale ...` says which scale was used and why. Web pages
+  (RAM only: emptied by `ais browser show`, cut back past 1 MiB, gone at power off). `ais browser log` shows rsh's
+  own lines (up to 8, such as `rsh: browser scale ...`, which says which scale was used and why), then the
+  last 60 lines, in any shell, with control characters as `?`. Web pages
   can put text in it, so it is Control's alone: the Agent may not run it.
 - **Shutdown:** `poweroff` and `reboot` ask Chromium to close (`Browser.close` on its debugging pipe; there is
   no TCP debugging port), wait up to 5 s, then stop it, and only then sync the disks and power off. The vault is not unmounted or
@@ -1045,7 +1080,7 @@ neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, 
 - **Updating:** `boot/build-browser.sh --relock-m2 YYYY-MM-DD` writes a new lock from that day's archive, then
   `--m2` builds the bundle, then a new image with `--browser` is written with `write-stick.sh --keep-vault`.
   The profile stays in the vault.
-- Checked in QEMU only (software rendering), not on the Surface. Spec and measurements:
+- Checked in QEMU only (software rendering, and virgl for the GPU path), not on the Surface. Spec and measurements:
   docs/superpowers/specs/2026-12-26-browser-design.md.
 
 Forgot the code? Mount the stick's AIS-VAULT partition on another machine and delete `ais.conf`.
