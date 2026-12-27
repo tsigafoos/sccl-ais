@@ -1,6 +1,7 @@
 //! What aisui's Terminal windows may ask PID 1 to do (spec section 1.5): a closed set. Pure.
 //! A request is one byte on the channel PID 1 gave aisui (c/rsh_sys.c, rsh_ui_spawn); anything else
 //! is refused. The answer is a status byte and a short text to show.
+//! and, on the installed base, what `aisd` does (traditional-base spec 2.2)
 
 /// The requests: nothing else exists.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -140,17 +141,7 @@ pub fn from_name(name: &str) -> Option<Req> {
 /// An answer: `code`, then as much of `text` as fits in MAX_REPLY, cut at a character.
 #[never_panics]
 pub fn reply(code: u8, text: &str) -> Vec<u8> {
-    let mut m = Vec::new();
-    m.push(code);
-    for c in text.chars() {
-        let n = c.len_utf8();
-        if m.len().saturating_add(n) > MAX_REPLY {
-            break;
-        }
-        let mut b = [0u8; 4];
-        m.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
-    }
-    m
+    reply_max(code, text, MAX_REPLY)
 }
 
 /// An answer's status (FAILED for none or one not known) and its text to show: control characters
@@ -164,4 +155,390 @@ pub fn read_reply(msg: &[u8]) -> (u8, String) {
     let rest = msg.get(1..).unwrap_or(&[]);
     let text: String = String::from_utf8_lossy(rest).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     (code, text)
+}
+
+// ---- aisd (traditional-base spec 2.2): the closed request set on /run/ais/aisd.sock ----
+
+/// What `aisd` does: nothing else exists. Each has fixed, typed arguments.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Reboot, PowerOff, NetUp, NetDown, WifiJoin, WifiForget, TailscaleUp, TailscaleDown,
+    AgentStart, AgentStop, UpdatePlan, Update, Rollback, Rekey, ShareFolder, UnshareFolder,
+    BrowserShow, BrowserHide, BrowserInstall,
+    /// From the controller only (aisui, when Super+Return approved a step): a single-use token for exactly one request.
+    Grant,
+}
+
+pub const KINDS: [Kind; 20] = [
+    Kind::Reboot, Kind::PowerOff, Kind::NetUp, Kind::NetDown, Kind::WifiJoin, Kind::WifiForget, Kind::TailscaleUp,
+    Kind::TailscaleDown, Kind::AgentStart, Kind::AgentStop, Kind::UpdatePlan, Kind::Update, Kind::Rollback, Kind::Rekey,
+    Kind::ShareFolder, Kind::UnshareFolder, Kind::BrowserShow, Kind::BrowserHide, Kind::BrowserInstall, Kind::Grant,
+];
+
+/// The largest message on aisd's socket, and the largest answer (an update plan is long).
+pub const MAX_MSG: usize = 4096;
+pub const MAX_ANSWER: usize = 4096;
+
+impl Kind {
+    /// Its name on the socket and in the paper trail.
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Reboot => "reboot", Kind::PowerOff => "poweroff", Kind::NetUp => "net-up", Kind::NetDown => "net-down",
+            Kind::WifiJoin => "wifi-join", Kind::WifiForget => "wifi-forget", Kind::TailscaleUp => "tailscale-up",
+            Kind::TailscaleDown => "tailscale-down", Kind::AgentStart => "agent-start", Kind::AgentStop => "agent-stop",
+            Kind::UpdatePlan => "update-plan", Kind::Update => "update", Kind::Rollback => "rollback", Kind::Rekey => "rekey",
+            Kind::ShareFolder => "share", Kind::UnshareFolder => "unshare", Kind::BrowserShow => "browser-show",
+            Kind::BrowserHide => "browser-hide", Kind::BrowserInstall => "browser-install", Kind::Grant => "grant",
+        }
+    }
+
+    /// How many arguments it takes, always exactly.
+    #[never_panics]
+    pub fn arity(self) -> usize {
+        match self {
+            Kind::WifiJoin | Kind::Rekey | Kind::Grant => 2,
+            Kind::NetUp | Kind::NetDown | Kind::WifiForget | Kind::Update | Kind::Rollback | Kind::ShareFolder
+            | Kind::UnshareFolder => 1,
+            _ => 0,
+        }
+    }
+
+    /// Whether argument `i` is a secret, never logged: WifiJoin's passphrase, Rekey's codes, Grant's token.
+    #[never_panics]
+    pub fn secret_arg(self, i: usize) -> bool {
+        matches!((self, i), (Kind::WifiJoin, 1) | (Kind::Rekey, _) | (Kind::Grant, 0))
+    }
+}
+
+/// One request: a kind and its arguments (`Kind::arity` of them).
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Request {
+    pub kind: Kind,
+    pub args: Vec<String>,
+}
+
+#[never_panics]
+pub fn kind_named(name: &str) -> Option<Kind> {
+    let mut i = 0;
+    while i < KINDS.len() {
+        if let Some(k) = KINDS.get(i) {
+            if k.name() == name {
+                return Some(*k);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[never_panics]
+fn printable(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control())
+}
+
+/// An interface name for networkctl, or "" for every interface but lo.
+#[never_panics]
+pub fn iface_ok(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= 15 && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-'))
+}
+
+/// An SSID: 1-32 bytes (spec 2.2), no control characters.
+#[never_panics]
+pub fn ssid_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && printable(s)
+}
+
+/// A WPA passphrase: 8-63 printable ASCII characters.
+#[never_panics]
+pub fn passphrase_ok(s: &str) -> bool {
+    s.len() >= 8 && s.len() <= 63 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Exactly `n` lowercase hex digits.
+#[never_panics]
+pub fn hex_ok(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A snapper snapshot number, or "" for the default (aisd picks it).
+#[never_panics]
+pub fn snapshot_ok(s: &str) -> bool {
+    s.is_empty() || (s.len() <= 6 && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An access code as Rekey carries it (login.rt's own rules are checked in ais reset, T4).
+#[never_panics]
+pub fn code_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && printable(s)
+}
+
+/// A folder under a home, as `ais share` takes it: `/home/USER/...` with at least one more component;
+/// each component 1-255 bytes of `[A-Za-z0-9._+-]`, not starting with `.` (plan D-T3-11: systemd's
+/// `BindPaths=` gives `:`, `%` and `\` meanings); at most 1024 bytes. Whose home it is, that no component
+/// is a symlink, and who owns each, aisd checks.
+#[never_panics]
+pub fn home_path_ok(s: &str) -> bool {
+    if s.len() > 1024 || !s.starts_with("/home/") || s.ends_with('/') {
+        return false;
+    }
+    let mut n: usize = 0;
+    for part in s.split('/').skip(1) {
+        if part.is_empty() || part.len() > 255 || part.starts_with('.') {
+            return false;
+        }
+        if !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'+' || b == b'-') {
+            return false;
+        }
+        n = n.saturating_add(1);
+    }
+    n >= 3
+}
+
+/// The arguments of any kind but Grant.
+#[never_panics]
+fn plain_args_ok(kind: Kind, args: &[String]) -> bool {
+    if args.len() != kind.arity() {
+        return false;
+    }
+    let a0 = args.first().map(|s| s.as_str()).unwrap_or("");
+    let a1 = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    match kind {
+        Kind::NetUp | Kind::NetDown => iface_ok(a0),
+        Kind::WifiJoin => ssid_ok(a0) && passphrase_ok(a1),
+        Kind::WifiForget => ssid_ok(a0),
+        Kind::Update => hex_ok(a0, 64),
+        Kind::Rollback => snapshot_ok(a0),
+        Kind::Rekey => code_ok(a0) && code_ok(a1),
+        Kind::ShareFolder | Kind::UnshareFolder => home_path_ok(a0),
+        Kind::Grant => false,
+        _ => true,
+    }
+}
+
+/// Argument `i`, or "" if there is none.
+#[never_panics]
+fn arg(args: &[String], i: usize) -> &str {
+    match args.get(i) {
+        Some(s) => s.as_str(),
+        None => "",
+    }
+}
+
+/// Whether `args` are valid for `kind`. A Grant carries a 64-hex token and the hex of one plain request.
+#[never_panics]
+pub fn args_ok(kind: Kind, args: &[String]) -> bool {
+    if !matches!(kind, Kind::Grant) {
+        return plain_args_ok(kind, args);
+    }
+    args.len() == 2 && hex_ok(arg(args, 0), 64) && inner(arg(args, 1)).is_some()
+}
+
+#[never_panics]
+pub fn hex(b: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::new();
+    for x in b.iter() {
+        s.push(*D.get((x >> 4) as usize & 15).unwrap_or(&b'0') as char);
+        s.push(*D.get((x & 15) as usize).unwrap_or(&b'0') as char);
+    }
+    s
+}
+
+#[never_panics]
+fn nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+#[never_panics]
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let hi = nibble(*b.get(i)?)?;
+        let lo = nibble(*b.get(i.saturating_add(1))?)?;
+        out.push((hi << 4) | lo);
+        i = i.saturating_add(2);
+    }
+    Some(out)
+}
+
+/// The request in `msg` as fields, unchecked: name, the arguments, then `t=TOKEN` if one more.
+#[never_panics]
+fn decode_fields(msg: &[u8]) -> Option<(Request, Option<String>)> {
+    if msg.is_empty() || msg.len() > MAX_MSG {
+        return None;
+    }
+    let text = std::str::from_utf8(msg).ok()?;
+    let mut fields = text.split('\0');
+    let kind = kind_named(fields.next()?)?;
+    let mut rest: Vec<String> = Vec::new();
+    for f in fields {
+        rest.push(f.to_string());
+    }
+    let n = kind.arity();
+    let token = if rest.len() == n.saturating_add(1) {
+        let t = rest.pop()?;
+        Some(t.strip_prefix("t=")?.to_string())
+    } else if rest.len() == n {
+        None
+    } else {
+        return None;
+    };
+    Some((Request { kind, args: rest }, token))
+}
+
+/// The request a Grant names (hex of its encoding): one plain, valid request, never a Grant, no token.
+#[never_panics]
+pub fn inner(hex_body: &str) -> Option<Request> {
+    let bytes = unhex(hex_body)?;
+    let (r, token) = decode_fields(&bytes)?;
+    if token.is_some() || matches!(r.kind, Kind::Grant) || !plain_args_ok(r.kind, &r.args) {
+        return None;
+    }
+    Some(r)
+}
+
+/// A message from aisd's socket: a valid request and, if given, a 64-hex token.
+#[never_panics]
+pub fn decode_msg(msg: &[u8]) -> Option<(Request, Option<String>)> {
+    let (r, token) = decode_fields(msg)?;
+    if !args_ok(r.kind, &r.args) {
+        return None;
+    }
+    if let Some(t) = &token {
+        if !hex_ok(t, 64) {
+            return None;
+        }
+    }
+    Some((r, token))
+}
+
+/// The request's bytes on the socket (and what a Grant binds its token to): name, then each argument, NUL-separated.
+#[never_panics]
+pub fn encode(r: &Request) -> Vec<u8> {
+    let mut m = r.kind.name().as_bytes().to_vec();
+    for a in r.args.iter() {
+        m.push(0);
+        m.extend_from_slice(a.as_bytes());
+    }
+    m
+}
+
+#[never_panics]
+pub fn encode_with(r: &Request, token: Option<&str>) -> Vec<u8> {
+    let mut m = encode(r);
+    if let Some(t) = token {
+        m.push(0);
+        m.extend_from_slice(b"t=");
+        m.extend_from_slice(t.as_bytes());
+    }
+    m
+}
+
+#[never_panics]
+fn logged_plain(r: &Request) -> String {
+    let mut s = r.kind.name().to_string();
+    let mut i = 0;
+    while i < r.args.len() {
+        s.push(' ');
+        if r.kind.secret_arg(i) {
+            s.push_str("***");
+        } else if let Some(a) = r.args.get(i) {
+            s.push_str(&a.chars().map(|c| if c.is_control() { '.' } else { c }).collect::<String>());
+        }
+        i += 1;
+    }
+    s
+}
+
+/// The request as the paper trail and the journal keep it: secrets as ***, a Grant by what it is for.
+#[never_panics]
+pub fn logged(r: &Request) -> String {
+    if !matches!(r.kind, Kind::Grant) {
+        return logged_plain(r);
+    }
+    match inner(arg(&r.args, 1)) {
+        Some(i) => format!("grant for {}", logged_plain(&i)),
+        None => "grant for ?".to_string(),
+    }
+}
+
+#[never_panics]
+fn checked(kind: Kind, args: Vec<String>) -> Option<Request> {
+    if plain_args_ok(kind, &args) { Some(Request { kind, args }) } else { None }
+}
+
+/// The aisd request a typed line is, if it is exactly one (the controller's Terminal, or an Agent step).
+/// `ais update` alone is not one: its client asks UpdatePlan first, then Update with the plan's id.
+#[never_panics]
+pub fn parse_line(words: &[&str]) -> Option<Request> {
+    let w = |i: usize| words.get(i).copied();
+    let one = |s: Option<&str>| vec![s.unwrap_or("").to_string()];
+    let n = words.len();
+    match (w(0), w(1), w(2), w(3)) {
+        (Some("reboot"), _, _, _) if n == 1 => checked(Kind::Reboot, Vec::new()),
+        (Some("poweroff"), _, _, _) if n == 1 => checked(Kind::PowerOff, Vec::new()),
+        (Some("ais"), Some("net"), Some("up"), x) if n == 3 || n == 4 => checked(Kind::NetUp, one(x)),
+        (Some("ais"), Some("net"), Some("down"), x) if n == 3 || n == 4 => checked(Kind::NetDown, one(x)),
+        (Some("ais"), Some("net"), Some("forget"), x) if n == 4 => checked(Kind::WifiForget, one(x)),
+        (Some("ais"), Some("net"), Some("tailscale"), Some("up")) if n == 4 => checked(Kind::TailscaleUp, Vec::new()),
+        (Some("ais"), Some("net"), Some("tailscale"), Some("down")) if n == 4 => checked(Kind::TailscaleDown, Vec::new()),
+        (Some("ais"), Some("standdown"), _, _) if n == 2 => checked(Kind::AgentStop, Vec::new()),
+        (Some("ais"), Some("resume-ops"), _, _) if n == 2 => checked(Kind::AgentStart, Vec::new()),
+        (Some("ais"), Some("update"), Some("--plan"), _) if n == 3 => checked(Kind::UpdatePlan, Vec::new()),
+        (Some("ais"), Some("update"), x, _) if n == 3 => checked(Kind::Update, one(x)),
+        (Some("ais"), Some("rollback"), x, _) if n == 2 || n == 3 => checked(Kind::Rollback, one(x)),
+        (Some("ais"), Some("share"), x, _) if n == 3 => checked(Kind::ShareFolder, one(x)),
+        (Some("ais"), Some("unshare"), x, _) if n == 3 => checked(Kind::UnshareFolder, one(x)),
+        (Some("ais"), Some("browser"), Some("show"), _) if n == 3 => checked(Kind::BrowserShow, Vec::new()),
+        (Some("ais"), Some("browser"), Some("hide"), _) if n == 3 => checked(Kind::BrowserHide, Vec::new()),
+        (Some("ais"), Some("browser"), Some("install"), _) if n == 3 => checked(Kind::BrowserInstall, Vec::new()),
+        _ => None,
+    }
+}
+
+/// An answer: `code`, then as much of `text` as fits in `max`, cut at a character.
+#[never_panics]
+fn reply_max(code: u8, text: &str, max: usize) -> Vec<u8> {
+    let mut m = Vec::new();
+    m.push(code);
+    for c in text.chars() {
+        if m.len().saturating_add(c.len_utf8()) > max {
+            break;
+        }
+        let mut b = [0u8; 4];
+        m.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+    }
+    m
+}
+
+/// aisd's answer: as `reply`, up to MAX_ANSWER. `read_reply` reads it.
+#[never_panics]
+pub fn answer(code: u8, text: &str) -> Vec<u8> {
+    reply_max(code, text, MAX_ANSWER)
+}
+
+/// iwd's file for `ssid` in /var/lib/iwd: the name itself when it is plain, else `=` and its hex.
+#[never_panics]
+pub fn iwd_file(ssid: &str) -> String {
+    if ssid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'_' || b == b'-') {
+        format!("{ssid}.psk")
+    } else {
+        format!("={}.psk", hex(ssid.as_bytes()))
+    }
+}
+
+#[never_panics]
+pub fn iwd_psk(pass: &str) -> String {
+    format!("[Security]\nPassphrase={pass}\n")
 }

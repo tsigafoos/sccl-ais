@@ -76,3 +76,118 @@ fn shown_text_has_no_control_characters() {
     let (_, t) = read_reply(&reply(REFUSED, "a\x1b[2Jb\nc"));
     assert!(!t.chars().any(|c| c.is_control()), "{t:?}");
 }
+
+fn r(kind: Kind, args: &[&str]) -> Request {
+    Request { kind, args: args.iter().map(|s| s.to_string()).collect() }
+}
+const T: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+#[test]
+fn every_kind_round_trips_by_name() {
+    assert_eq!(KINDS.len(), 20);
+    for k in KINDS {
+        assert_eq!(kind_named(k.name()), Some(k));
+    }
+    assert_eq!(kind_named("shell"), None);
+}
+
+#[test]
+fn messages_round_trip_with_and_without_a_token() {
+    let q = r(Kind::ShareFolder, &["/home/tim/proj"]);
+    assert_eq!(decode_msg(&encode(&q)), Some((q.clone(), None)));
+    assert_eq!(decode_msg(&encode_with(&q, Some(T))), Some((q.clone(), Some(T.to_string()))));
+    // an empty argument is a real field (NetUp "" = every interface)
+    let up = r(Kind::NetUp, &[""]);
+    assert_eq!(decode_msg(&encode(&up)), Some((up.clone(), None)));
+}
+
+#[test]
+fn malformed_messages_are_refused() {
+    assert_eq!(decode_msg(b""), None);
+    assert_eq!(decode_msg(b"reboot\0extra\0more"), None); // wrong arity
+    assert_eq!(decode_msg(b"reboot\0t=xyz"), None); // token not 64 hex
+    assert_eq!(decode_msg(b"net-up\0eth0;rm"), None);
+    assert_eq!(decode_msg(&[0xff, 0xfe]), None);
+    assert_eq!(decode_msg(&vec![b'a'; MAX_MSG + 1]), None);
+    assert_eq!(decode_msg(b"wifi-join\0home\0short"), None); // passphrase < 8
+    assert_eq!(decode_msg(b"update\0abc"), None);
+    assert_eq!(decode_msg(b"rollback\0007"), None);
+}
+
+#[test]
+fn share_paths_are_folders_under_a_home() {
+    assert!(home_path_ok("/home/tim/proj"));
+    assert!(home_path_ok("/home/tim/a/b"));
+    for bad in ["/home/tim", "/home/tim/", "/etc/x", "/home/tim/../x", "/home/tim/./x", "/home/tim/.ssh",
+                "/home/tim/a b", "/home//tim/x", "home/tim/x", "/home/tim/x\n",
+                // systemd reads these in BindPaths= (D-T3-11): ':' splits SRC:DEST, '%' is a specifier, '\\' escapes
+                "/home/tim/x:/etc", "/home/tim/a%b", "/home/tim/a\\b", "/home/tim/café"] {
+        assert!(!home_path_ok(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_grant_names_exactly_one_plain_request() {
+    let body = hex(&encode(&r(Kind::NetUp, &[""])));
+    let g = r(Kind::Grant, &[T, &body]);
+    assert_eq!(decode_msg(&encode(&g)).map(|x| x.0), Some(g.clone()));
+    assert_eq!(inner(&body), Some(r(Kind::NetUp, &[""])));
+    // a grant of a grant, a token inside, or garbage: refused
+    let nested = hex(&encode(&g));
+    assert!(decode_msg(&encode(&r(Kind::Grant, &[T, &nested]))).is_none());
+    let with_token = hex(&encode_with(&r(Kind::Reboot, &[]), Some(T)));
+    assert!(inner(&with_token).is_none());
+    assert!(inner("zz").is_none());
+}
+
+#[test]
+fn secrets_never_reach_the_log() {
+    let j = r(Kind::WifiJoin, &["home", "hunter2hunter2"]);
+    assert_eq!(logged(&j), "wifi-join home ***");
+    assert_eq!(logged(&r(Kind::Rekey, &["old-code", "new-code"])), "rekey *** ***");
+    let g = r(Kind::Grant, &[T, &hex(&encode(&r(Kind::Rollback, &["12"])))]);
+    assert_eq!(logged(&g), "grant for rollback 12");
+    assert!(!logged(&g).contains(T));
+}
+
+#[test]
+fn typed_lines_that_are_requests() {
+    let p = |w: &[&str]| parse_line(w);
+    assert_eq!(p(&["reboot"]), Some(r(Kind::Reboot, &[])));
+    assert_eq!(p(&["ais", "net", "up"]), Some(r(Kind::NetUp, &[""])));
+    assert_eq!(p(&["ais", "net", "down", "wlan0"]), Some(r(Kind::NetDown, &["wlan0"])));
+    assert_eq!(p(&["ais", "net", "forget", "home"]), Some(r(Kind::WifiForget, &["home"])));
+    assert_eq!(p(&["ais", "standdown"]), Some(r(Kind::AgentStop, &[])));
+    assert_eq!(p(&["ais", "resume-ops"]), Some(r(Kind::AgentStart, &[])));
+    assert_eq!(p(&["ais", "update", "--plan"]), Some(r(Kind::UpdatePlan, &[])));
+    assert_eq!(p(&["ais", "update", T]), Some(r(Kind::Update, &[T])));
+    assert_eq!(p(&["ais", "rollback"]), Some(r(Kind::Rollback, &[""])));
+    assert_eq!(p(&["ais", "rollback", "12"]), Some(r(Kind::Rollback, &["12"])));
+    assert_eq!(p(&["ais", "share", "/home/tim/proj"]), Some(r(Kind::ShareFolder, &["/home/tim/proj"])));
+    assert_eq!(p(&["ais", "browser", "install"]), Some(r(Kind::BrowserInstall, &[])));
+    // not requests: wrong shape, invalid argument, or not in the set
+    for w in [&["reboot", "now"][..], &["ais", "share", "/etc"], &["ais", "update"], &["ais", "net", "join", "x"],
+              &["ais", "grant", T], &["sudo", "reboot"], &["ais", "net", "up", "a", "b"]] {
+        assert_eq!(p(w), None, "{w:?}");
+    }
+}
+
+#[test]
+fn the_pid1_channel_is_unchanged() {
+    assert_eq!(ALL.len(), 7);
+    assert_eq!(parse(&["ais", "share", "/home/tim/x"]), None);
+}
+
+#[test]
+fn answers_are_capped_at_max_answer() {
+    let a = answer(DONE, &"x".repeat(10000));
+    assert_eq!(a.len(), MAX_ANSWER);
+    assert_eq!(read_reply(&a).0, DONE);
+}
+
+#[test]
+fn iwd_names_plain_and_hex() {
+    assert_eq!(iwd_file("Home Net-1"), "Home Net-1.psk");
+    assert_eq!(iwd_file("café"), "=636166c3a9.psk");
+    assert_eq!(iwd_psk("hunter2hunter2"), "[Security]\nPassphrase=hunter2hunter2\n");
+}
