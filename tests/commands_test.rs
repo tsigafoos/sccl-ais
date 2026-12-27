@@ -99,7 +99,7 @@ fn pid1_requests_come_only_from_typed_lines() {
     // A Terminal window's shell asks PID 1 only for a line typed at its prompt (main's loop)...
     let main = between(MAIN, "fn main(", "\n}\n");
     assert!(main.contains("let chan = if pty { sys::req_take() } else { -1 };"));
-    assert!(main.contains("Some(r) if pty => req_ask(chan, r),"));
+    assert!(main.contains("Some(r) if pty && chan >= 0 => req_ask(chan, r),"));
     assert_eq!(MAIN.matches("req_ask(").count(), 2, "req_ask is called from main's loop only");
     // ...and `ais act` (the Agent, through run) is refused there before anything runs.
     let run = run_body();

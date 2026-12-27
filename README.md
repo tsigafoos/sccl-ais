@@ -22,9 +22,9 @@ What makes it different:
   Claude API, all from the stick.
 - **Skills.** 28 standard skills the Agent reads on demand, and `ais skills install` for your own.
 
-**Status: compiled with Rattle; 47 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
+**Status: compiled with Rattle; 48 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13).** The whole shell and AIS (every `src/*.rt`
 file) compile with the real Rattle compiler (`boot/build-rattle.sh`) and boot as PID 1, in QEMU and on a Surface
-Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command, restart and age policy and its memory checks, and the installed base's install plan and disk checks, drift report and snapshot boot entries) are proven never to panic, and 3 more
+Pro 7. The network and data modules (SNTP, DNS, DHCP, QR, providers, decimal arithmetic, HTTP, SHA-2 with HMAC and HKDF, AES-GCM, ChaCha20-Poly1305, X25519, big-number arithmetic, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS, X.509 certificate verification, TLS 1.3 client, TLS 1.2 client, TLS session adapter, console mouse, aisui's PSF fonts, framebuffer drawing, themes and pixel compositor, the login page, first-boot setup's screens and checks, aisui's setup pages, aisui's request set to PID 1, aisui's Terminal emulator, editor buffer, table editor grid, station layout, keys and status text, station instrument manifests, Agent role manifests and their narrowing of the gate, the gate's verdict types, prompt line lexer, table join, table diff, source refs, lineage records, the browser lock file, command, restart and age policy and its memory checks, and the installed base's install plan and disk checks, drift report, snapshot boot entries and session restart policy) are proven never to panic, and 3 more
 partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13); see the proof table below. Rattle's verdict is honest about the rest: "No theorem covers the
 executable." The other modules, then a whole-program theorem, are the next piece of work.
 
@@ -33,8 +33,9 @@ the disk (spec `docs/superpowers/specs/2026-12-27-traditional-base-design.md`). 
 `ais install`, `ais drift`, snapshot boot entries) exists and passes its tests in QEMU only; it has not been installed
 on a real machine. Everything else on this page describes the USB image.
 
-What is not Rattle: one small C file (`c/rsh_sys.c`) for the system calls Rattle leaves out on purpose (fork,
-execve, mount, sockets), which the verdict lists as 62 axioms; the Linux kernel; and the outside tools the image
+What is not Rattle: two small C files, compiled into every rsh: `c/rsh_sys.c` for the system calls Rattle leaves
+out on purpose (fork, execve, mount, sockets), and `c/ais_wl.c`, aisui's Wayland client on the installed base (it
+parses what the compositor sends: configure, keys, pointer); the verdict lists their 86 imports as axioms; the Linux kernel; and the outside tools the image
 carries (wpa_supplicant, tailscaled, cryptsetup). The browser (Chromium, cage, seatd, mesa and their Arch
 libraries, in a squashfs on the boot partition) is not Rattle and is not proven. A rustc stand-in build (`boot/build-standin.sh`)
 is kept for fast development without the Rattle toolchain.
@@ -66,10 +67,24 @@ rsh:/# exit
 [   24.57] reboot: Power down
 ```
 
+## The installed base (not shipped, tested in QEMU only)
+
+T1 and T2 of the installed-base work (spec `docs/superpowers/specs/2026-12-27-traditional-base-design.md`) give an
+Arch Linux system on the disk instead of the USB image:
+
+- `ais install` (from the installer ISO): partitions the disk, LUKS2 + btrfs, installs the packages.
+- Snapshots with boot entries (`ais snapboot`, Limine) and `ais drift`, which reports packages and units that differ from what is declared.
+- A session: greetd starts niri, which runs `aisui` as a Wayland client (`ais session`, `ais ui`).
+- A crash fallback: after aisui crashes 3 times in a minute, a Terminal window (rsh) opens instead; Super+A tries aisui again (`src/session.rt`).
+- A lock, and a `rsh` rescue console on tty2 (Ctrl+Alt+F2).
+
+All of this passes its tests in QEMU. It has not been installed on a real machine, and the agent daemon, approvals
+(`ais approve`) and the rest of the spec come later (T3 and on). Nothing here is shipped.
+
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.
-- **Partly proven:** 47 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
+- **Partly proven:** 48 modules fully proven never to panic, 3 more partly (JSON: 13 of 17 functions; query: 27 of 32; records: 12 of 13) (`boot/proof-status.sh` lists them); the verdict still says no theorem covers the executable.
 - **Stand-in:** the same source also builds with rustc (`boot/build-standin.sh`) for fast iteration.
 
 ## Commands
@@ -111,7 +126,7 @@ rsh:/# exit
 | `src/lineage.rt`: `ais trace` lineage records, lookups and receipt lines | **Proven never to panic**: all 20 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh lineage`. |
 | `src/diff.rt`: `ais diff` | **Proven never to panic**: all 5 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh diff decimal join`. |
 | `src/lex.rt`: Prompt line lexer: quoted words, `|` and `#` comments, pipe stages | **Proven never to panic**: all 4 functions are `#[never_panics]`, so nothing overflows or panics on any input line. Check it: `boot/prove.sh lex`. |
-| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
+| `src/mouse.rt`: Console mouse: evdev events to pointer, selection, paste and wheel | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh mouse`. |
 | `src/psf.rt`: PSF2 bitmap fonts (aisui's Terminus) | **Proven never to panic**: all 7 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh psf`. |
 | `src/fb.rt`: aisui's back buffer: fills, glyphs, lines, pointer, damage, all clipped | **Proven never to panic**: all 25 functions are `#[never_panics]`, so every pixel write is in bounds and nothing overflows. Check it: `boot/prove.sh fb`. |
 | `src/theme.rt`: aisui's colours: built-in themes, theme.conf and its contrast rule | **Proven never to panic**: all 8 functions are `#[never_panics]` (with the boot partition's theme name). Check it: `boot/prove.sh theme`. |
@@ -120,9 +135,10 @@ rsh:/# exit
 | `src/setup.rt`: first-boot setup's screens and fields and every answer's check, shared by the text wizard and aisui's setup pages | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh setup` (it brings provider). |
 | `src/setup_ui.rt`: aisui's setup pages: Guided and Form, keys, PID 1's messages to the drawing process (secrets as dots), the picture | **Proven never to panic**: all 32 functions are `#[never_panics]`. Check it: `boot/prove.sh setup_ui` (it brings setup, editor, ui and what ui uses). |
 | `src/req.rt`: what a Terminal window may ask PID 1 (reboot, power off, network up/down, Tailscale up) | **Proven never to panic**: all 9 functions are `#[never_panics]`. Check it: `boot/prove.sh req`. |
-| `src/install.rt`: the installed base's `ais install` plan (not shipped): disk checks, serial confirmation, the steps | **Proven never to panic**: all 25 functions are `#[never_panics]`. Check it: `boot/prove.sh install`. |
+| `src/install.rt`: the installed base's `ais install` plan (not shipped): disk checks, serial confirmation, the steps | **Proven never to panic**: all 26 functions are `#[never_panics]`. Check it: `boot/prove.sh install`. |
 | `src/drift.rt`: `ais drift` on the installed base (not shipped): declared packages and units against the system | **Proven never to panic**: all 6 functions are `#[never_panics]`. Check it: `boot/prove.sh drift`. |
 | `src/snapboot.rt`: Limine boot entries for snapper snapshots on the installed base (not shipped) | **Proven never to panic**: all 11 functions are `#[never_panics]`. Check it: `boot/prove.sh snapboot`. |
+| `src/session.rt`: the installed base's session restart and crash-fallback policy and the base command list (not shipped) | **Proven never to panic**: all 2 functions are `#[never_panics]`. Check it: `boot/prove.sh session`. |
 | `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 52 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
@@ -144,9 +160,10 @@ rsh:/# exit
 | `src/imap.rt`: IMAP4rev1 client bytes (RFC 3501) | **Proven never to panic**: all 8 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh imap`. |
 | `src/smtp.rt`: SMTP client bytes (RFC 5321) and the outgoing message (RFC 5322, MIME) | **Proven never to panic**: all 15 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh smtp`. |
 | `src/browser.rt`: the browser's lock file, `ais browser` commands, restart policy and status text | **Proven never to panic**: all 31 functions are `#[never_panics]` (the lock, its age warning, Chromium's flags and scale, the log's tail, the renderer line, the memory and vault-space checks), so every index is in bounds and nothing overflows. Check it: `boot/prove.sh browser`. |
-| Other `src/*.rt` (33 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
-| `src/sys.rt`: 76 C imports | **Axioms.** The verdict prints them as assumptions. |
+| Other `src/*.rt` (35 modules): the shell, AIS, network, vault, the browser supervisor and jail (`browser_io.rt`) | **Compiled by Rattle, not yet proven.** The verdict says no theorem covers the executable. |
+| `src/sys.rt`: 86 C imports | **Axioms.** The verdict prints them as assumptions. |
 | `c/rsh_sys.c`: fork, execve, wait4, mount, sockets, clock, reboot, evdev, console selection, framebuffer mapping, VT ioctls, pseudo-terminals, the request channel's socket pair and descriptor passing | **Trusted, not proved.** Rattle's logic models one process running one program, so fork, execve and wait4 are left out on purpose (`logic/linux/calls/src/Calls.antt`), and std has no `Command`. |
+| `c/ais_wl.c`: aisui's Wayland client (raw wire protocol, no libwayland): it parses the compositor's messages (configure, keys, pointer, globals), so a compositor bug or a hostile compositor reaches C here; event sizes and strings are bounds-checked | **Trusted, not proved.** Compiled into every rsh; used only under a Wayland compositor (the installed base's niri). Host tests: `tests/wl/run.sh` (a fake compositor). |
 | Kernel, wpa_supplicant, tailscaled, cryptsetup | Outside Rattle. |
 | Browser bundle: Chromium, seatd, cage (wlroots), mesa and the other Arch packages in `boot/browser/packages-m2.lock` (M1's test bundle with foot: `packages-m1.lock`) | Outside Rattle, not proven. Chromium also runs its own sandbox (user namespaces, seccomp-BPF). Jailed on tty3 (`rsh_jail_spawn`): own mount, PID, IPC and UTS namespaces (network shared); the squashfs as `/` by pivot_root; `nodev` `/dev` with only the device nodes PID 1 binds in; `/sys` = read-only `devices`, `class` and `dev` only; no_new_privs for all. cage and Chromium (or foot) run as uid 1100, in cgroup `browser` (2 GiB memory, 512 tasks). seatd runs as root with only `CAP_SYS_TTY_CONFIG` and `CAP_CHOWN` and a pid-only `/proc`. Checked in QEMU, not on the Surface. |
 <!-- proof-status:end -->
@@ -164,7 +181,7 @@ Next steps up the proof ladder: mark the parser and /proc readers `#[never_panic
 ```
 BUILD.bazel             rattle_binary rsh + cc_library for the C
 src/main.rt             the shell (Rust dialect)
-src/sys.rt              the 76 C imports, as axioms
+src/sys.rt              the 86 C imports, as axioms
 src/login.rt            the login page: the code field, the messages, the picture (proven)
 src/login_io.rt         PID 1's side of the login page; the drawing process it shares with setup
 src/setup.rt            first-boot setup's screens, fields and checks, shared by both wizards (proven)
@@ -178,6 +195,7 @@ src/records.rt          JSON/JSONL records to a table (partly proven)
 src/browser.rt          the browser's lock file, commands, restart policy, status (proven)
 src/browser_io.rt       PID 1's browser supervisor: install, squashfs mount, jail, seatd and cage on tty3
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
+c/ais_wl.c              aisui's Wayland client (raw wire protocol), rsh --wl-probe
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
 boot/run-qemu.sh        boot kernel + initramfs on this terminal

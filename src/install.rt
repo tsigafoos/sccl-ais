@@ -226,6 +226,16 @@ pub fn fat_id(seed: &[u8], at: usize) -> Option<String> {
     Some(hex(seed.get(at..end)?).to_ascii_uppercase())
 }
 
+/// greetd's configuration (spec 3.3): `initial_session` starts the controller's session once per
+/// boot without asking (the access code was just typed to unlock the disk); every later login asks
+/// for the password, which is the access code, through agreety.
+#[never_panics]
+pub fn greetd(controller: &str) -> String {
+    format!(
+        "[terminal]\nvt = 1\n\n[default_session]\ncommand = \"agreety --cmd '/usr/bin/ais session'\"\nuser = \"greeter\"\n\n[initial_session]\ncommand = \"/usr/bin/ais session\"\nuser = \"{controller}\"\n"
+    )
+}
+
 /// A user name useradd and AIS accept: `[a-z_][a-z0-9_-]{0,31}`, not reserved.
 #[never_panics]
 fn valid_user(s: &str) -> bool {
@@ -425,9 +435,15 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
 
     // Users (step 8): AIS's own come from the ais package (sysusers); the controller's password is
     // the access code; root is locked.
-    run(&mut s, &["arch-chroot", MNT, "useradd", "-m", "-U", "-u", "1000", "-G", "wheel,ais,ais-share", "-s", "/bin/bash", &a.controller]);
+    // The controller's shell is rsh, with bash a word away (D-9).
+    run(&mut s, &["arch-chroot", MNT, "useradd", "-m", "-U", "-u", "1000", "-G", "wheel,ais,ais-share", "-s", "/usr/bin/rsh", &a.controller]);
     s.push(Step::Run { argv: vec!["arch-chroot".to_string(), MNT.to_string(), "chpasswd".to_string()], input: PASSWD.to_string() });
     run(&mut s, &["arch-chroot", MNT, "passwd", "-l", "root"]);
+    // aisui keeps its layout and settings in /vault. T3 replaces this with spec 6's table.
+    run(&mut s, &["arch-chroot", MNT, "chown", &format!("{0}:{0}", a.controller), "/vault"]);
+    run(&mut s, &["chmod", "0700", &m("/vault")]);
+    // The session (spec 3.3): greetd logs the controller in once, right after the unlock.
+    write(&mut s, &m("/etc/greetd/config.toml"), greetd(&a.controller));
 
     // Units, resolver, first snapshot and its boot entry (step 9).
     if !a.units.is_empty() {

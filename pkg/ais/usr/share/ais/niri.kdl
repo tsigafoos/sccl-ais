@@ -1,0 +1,68 @@
+// AIS's niri configuration (traditional-base spec 3.3 and 5.3). `ais session` starts niri with it
+// (NIRI_CONFIG). The ais package owns it, so `ais drift` (pacman -Qkk ais) reports any change.
+
+input {
+    keyboard {
+        xkb {
+            // aisui reads keys as a US layout (c/ais_wl.c).
+            layout "us"
+        }
+    }
+    touchpad {
+        tap
+    }
+}
+
+layout {
+    gaps 0
+    focus-ring {
+        off
+    }
+    border {
+        off
+    }
+    default-column-width { proportion 1.0; }
+}
+
+prefer-no-csd
+hotkey-overlay {
+    skip-at-startup
+}
+animations {
+    off
+}
+
+workspace "1"
+
+// aisui: fullscreen on workspace 1. `ais ui` restarts it after a crash; after 3 crashes in a
+// minute it opens a Terminal window (foot running rsh) instead (spec 3.3).
+window-rule {
+    match app-id="^ais\\.aisui$"
+    open-on-workspace "1"
+    open-fullscreen true
+}
+
+spawn-at-startup "ais" "ui"
+// The screen lock asks for the controller's password, which is the access code (spec 3.3, D-8):
+// on `loginctl lock-session` and before sleep (lid close suspends through logind).
+spawn-at-startup "swayidle" "-w" "lock" "swaylock -f" "before-sleep" "swaylock -f"
+
+binds {
+    // Approvals are confirmed with a key only the compositor sees (spec 5.3): no client gets
+    // Super+Return, not even one that asks to inhibit shortcuts.
+    Mod+Return allow-inhibiting=false { spawn "ais" "approve"; }
+    Mod+A { spawn "ais" "ui"; }
+    Mod+L allow-inhibiting=false { spawn "swaylock" "-f"; }
+    // A Terminal window runs rsh, named so the shell is rsh whatever $SHELL says, with AIS_PTY=1
+    // as in every Terminal window (spec 5.2).
+    Mod+T { spawn "foot" "env" "AIS_PTY=1" "rsh"; }
+    Mod+Q { close-window; }
+    Mod+F { fullscreen-window; }
+    Mod+Left { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+Shift+1 { move-column-to-workspace 1; }
+    Mod+Shift+2 { move-column-to-workspace 2; }
+    Mod+Shift+E { quit; }
+}

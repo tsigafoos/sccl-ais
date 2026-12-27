@@ -300,7 +300,7 @@ workspace". The fbdev drawing code survives because `ais-unlock` still uses it i
 **Decided (D-2, Tim 2026-12-27): niri** (Arch package `niri`, 26.04 at the pinned date). It supports the
 security-context protocol (row above), which section 5.3 depends on. Its scrolling-column model fits `aisui`: one
 fullscreen column on workspace 1. Its config (KDL, `~/.config/niri/config.kdl`; AIS ships it in the `ais` package and
-points the session at it with `niri --config`) is short and static. The cost is pace: niri is young and changes
+points the session at it with the `NIRI_CONFIG` environment variable) is short and static. The cost is pace: niri is young and changes
 between releases, which the pinned archive date and snapshots absorb. The first draft recommended sway.
 
 ### 5.2 `aisui` as a Wayland client

@@ -343,3 +343,35 @@ fn two_finger_click_still_pastes_and_drag_with_two_still_selects() {
     m.feed(ev(3, 1, i32::MAX));
     assert!(matches!(syn(&mut m), Action::Wheel { .. }));
 }
+
+#[test]
+fn place_sets_an_absolute_position_and_clamps() {
+    // A Wayland pointer gives where it is, not how far it moved (aisui under niri).
+    let mut m = Mouse::new(80, 25);
+    m.place(16 * 9 + 3, 16 * 4);
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 10, y: 5 }));
+    m.place(-50, 1 << 40);
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 1, y: 25 }));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { xs: 1, ys: 25, xe: 1, ye: 25 }));
+}
+
+#[test]
+fn a_click_in_pixels_lands_on_the_cell_under_it() {
+    // aisui under niri: a grid at pixel (4, 6) with 8x16 cells; a click on cell (9, 2) (0-based) anywhere in it.
+    for (x, y) in [(4 + 9 * 8, 6 + 2 * 16), (4 + 9 * 8 + 7, 6 + 2 * 16 + 15)] {
+        let mut m = Mouse::new(80, 25);
+        m.place_px(x, y, 4, 6, 8, 16);
+        assert!(matches!(syn(&mut m), Action::Pointer { x: 10, y: 3 }));
+        m.feed(ev(1, 0x110, 1));
+        syn(&mut m);
+        m.feed(ev(1, 0x110, 0));
+        assert!(matches!(syn(&mut m), Action::Select { xs: 10, ys: 3, xe: 10, ye: 3 }));
+    }
+    // Outside the grid (the margin, past the edge) clamps; a zero pitch does not divide by zero.
+    let mut m = Mouse::new(80, 25);
+    m.place_px(0, 0, 4, 6, 8, 16);
+    assert_eq!(m.at16(), (0, 0));
+    m.place_px(i64::MAX, i64::MIN, 4, 6, 0, 0);
+    assert_eq!(m.at16(), (80 * 16 - 1, 0));
+}

@@ -38,7 +38,7 @@ def ok(name, cond, detail=""):
 
 
 class VM:
-    def __init__(self, tag, iso=None, dup=False):
+    def __init__(self, tag, iso=None, dup=False, extra=()):
         self.log = open(f"{W}/serial-{tag}.log", "wb")
         self.buf = b""
         ser, mon = f"{W}/serial.sock", f"{W}/monitor.sock"
@@ -65,6 +65,7 @@ class VM:
             cmd += ["-device", "pcie-root-port,id=rp1,chassis=1",
                     "-drive", f"file={W}/dup.qcow2,format=qcow2,if=none,id=dupdrive",
                     "-device", "virtio-blk-pci,drive=dupdrive,serial=AIST1,id=dup,bus=rp1"]
+        cmd += list(extra)
         self.mon = mon
         self.proc = subprocess.Popen(cmd)
         for _ in range(100):
@@ -236,6 +237,8 @@ def phase_b():
         return None
     st, out = vm.sh(sudo("ais drift"), 120)
     ok("ais drift is clean on the fresh install", st == 0 and "drift: clean" in out, out)
+    st, out = vm.sh("systemctl show -p ConditionResult --value ais-snapshot-boot")
+    ok("ais-snapshot-boot.service is skipped on a normal boot", re.search(r"^no\r?$", out, re.M), out)
     st, out = vm.sh(sudo("snapper list"), 60)
     ok("first snapshot `install` exists", "install" in out, out)
     st, out = vm.sh(sudo("pacman -S --noconfirm tree"), 900)
@@ -261,9 +264,26 @@ def phase_c(vm, num):
         vm.proc.kill()
         return
     st, out = vm.sh("cat /proc/cmdline; findmnt -no FSTYPE /")
-    ok("the snapshot entry booted", f"subvol=@snapshots/{num}/snapshot" in out and "overlay" in out, out)
+    ok("the snapshot entry booted, on an overlay root",
+       f"subvol=@snapshots/{num}/snapshot" in out and re.search(r"^overlay\r?$", out, re.M), out)
+    st, out = vm.sh("systemctl show -p ConditionResult --value ais-snapshot-boot")
+    ok("ais-snapshot-boot.service ran on the snapshot boot", re.search(r"^yes\r?$", out, re.M), out)
     st, out = vm.sh("pacman -Q tree")
     ok("the snapshot is from before the install of tree", st == 1, out)
+    # The pre snapshot holds pacman's db.lck; ais-snapshot-boot.service drops it and turns snap-pac off.
+    st, out = vm.sh(sudo("pacman -Sy"), 300)
+    ok("pacman -Sy works on the snapshot boot (no stale db.lck)", st == 0, out)
+    # Every file on the ESP: limine.conf, kernel, initramfs, and loader/random-seed if there is one.
+    esp = sudo("find /boot -type f -exec sha256sum {} +") + " | sort -k2"
+    _, before = vm.sh(esp)
+    st, out = vm.sh(sudo("pacman -S --noconfirm tree"), 900)
+    ok("pacman -S on the snapshot boot: no snap-pac snapshot, no snapper error",
+       st == 0 and "==> root" not in out and "Invalid snapshot" not in out, out)
+    _, after = vm.sh(esp)
+    # sudo may start its output with an OSC 3008 context sequence on the first hash's line.
+    sums = lambda o: re.findall(r"^[0-9a-f]{64} ", re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", o), re.M)
+    ok("the snapshot boot leaves the real ESP unchanged (/boot read-only)",
+       len(sums(before)) >= 3 and sums(before) == sums(after), before + after)
     st, out = vm.sh("systemctl --failed --no-legend --no-pager")
     print("failed units in the snapshot boot:\n" + out, flush=True)
     vm.line(sudo("poweroff"))

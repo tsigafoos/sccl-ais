@@ -107,6 +107,21 @@ impl Mouse {
         self.left
     }
 
+    /// Puts the pointer at (x, y) in sixteenths of a cell, clamped to the screen (an absolute pointer,
+    /// as a Wayland compositor gives it). The next SYN reports it.
+    #[never_panics]
+    pub fn place(&mut self, x: i64, y: i64) {
+        self.px = x.max(0).min((self.cols as i64).saturating_mul(16).saturating_sub(1));
+        self.py = y.max(0).min((self.rows as i64).saturating_mul(16).saturating_sub(1));
+    }
+
+    /// Puts the pointer at pixel (x, y) of a grid whose cell (0, 0) starts at pixel (ox, oy), with
+    /// cells cw by ch pixels (aisui under Wayland: the compositor gives the pointer in pixels).
+    #[never_panics]
+    pub fn place_px(&mut self, x: i64, y: i64, ox: i64, oy: i64, cw: i64, ch: i64) {
+        self.place(x.saturating_sub(ox).saturating_mul(16) / cw.max(1), y.saturating_sub(oy).saturating_mul(16) / ch.max(1));
+    }
+
     /// The touchpad's absolute range for ABS_X (0) or ABS_Y (1). Other axes are ignored.
     #[never_panics]
     pub fn set_abs_range(&mut self, axis: u16, min: i32, max: i32) {

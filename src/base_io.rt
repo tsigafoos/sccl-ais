@@ -1,12 +1,13 @@
-//! The commands of AIS's installed Arch base (traditional-base spec, milestone T1), run as
-//! `/usr/bin/ais` (a link to rsh) from any shell: `ais install`, `ais drift`, `ais snapboot`.
-//! The decisions are pure and proven (install.rt, drift.rt, snapboot.rt); this file reads the
-//! system, runs the tools and writes files.
+//! The commands of AIS's installed Arch base (traditional-base spec, milestones T1 and T2), run as
+//! `/usr/bin/ais` (a link to rsh) from any shell or typed in rsh: `ais install`, `ais drift`,
+//! `ais snapboot`, and the session's `ais session`, `ais ui` and `ais approve`. The decisions are
+//! pure and proven (install.rt, drift.rt, snapboot.rt, session.rt); this file reads the system,
+//! runs the tools and writes files.
 
 use std::fs;
 use std::io::{BufRead, Write};
 
-use crate::{drift, install, setup, snapboot, sys};
+use crate::{drift, install, session, setup, snapboot, sys};
 
 /// What the ais package installs: the declared lists and the pinned date (spec 8.1).
 const SHARE: &str = "/usr/share/ais";
@@ -14,7 +15,9 @@ const SHARE: &str = "/usr/share/ais";
 const INSTALL_PKG_DIR: &str = "/usr/share/ais-install";
 const ESP: &str = "/boot";
 
-const USAGE: &str = "usage: ais install [--plan] [--serial] [--user NAME] [--host NAME] DISK | ais drift | ais snapboot [pre]";
+const USAGE: &str = "usage: ais install [--plan] [--serial] [--user NAME] [--host NAME] DISK | ais drift | ais snapboot [pre] | ais session | ais ui | ais approve";
+/// AIS's niri configuration (pkg/ais/usr/share/ais/niri.kdl).
+const NIRI_CONFIG: &str = "/usr/share/ais/niri.kdl";
 
 fn words(args: &[&str]) -> Vec<u8> {
     let mut w = Vec::new();
@@ -77,10 +80,73 @@ pub fn main(args: &[String]) -> i32 {
                 1
             }
         },
+        Some("session") if rest.is_empty() => session_main(),
+        Some("ui") if rest.is_empty() => ui_main(),
+        Some("approve") if rest.is_empty() => {
+            // Super+Return (niri's reserved bind) is wired to the approval prompt with aisd's tokens (T3).
+            eprintln!("ais approve: approvals by Super+Return arrive with aisd (T3); approve in the panel for now");
+            1
+        }
         _ => {
             eprintln!("{USAGE}");
-            eprintln!("(the other ais commands run inside rsh)");
             2
+        }
+    }
+}
+
+// ---- the session (spec 3.3) ------------------------------------------------------------------
+
+/// This process's environment, with `name` set to `value`.
+fn env_with(name: &str, value: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k != name)
+        .collect();
+    v.push((name.to_string(), value.to_string()));
+    v
+}
+
+/// `ais session`, greetd's session command: niri with AIS's configuration, which starts `ais ui`.
+fn session_main() -> i32 {
+    sys::set_env(&env_with("NIRI_CONFIG", NIRI_CONFIG));
+    sys::run(&words(&["niri", "--session"]), b"", b"", false)
+}
+
+/// `ais ui`: aisui, watched (today's PID 1 rule, moved; session::after_exit): restarted after a
+/// crash, left stopped after Ctrl+Q (Super+A starts it again), and after the third crash in a
+/// minute a Terminal window (foot running rsh) instead. One at a time: a second `ais ui` only says so.
+fn ui_main() -> i32 {
+    let run_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let pid_file = format!("{run_dir}/ais-ui.pid");
+    let me = std::process::id();
+    if let Some(n) = fs::read_to_string(&pid_file).ok().and_then(|p| p.trim().parse::<u32>().ok()) {
+        let alive = fs::read(format!("/proc/{n}/cmdline")).map(|c| c.split(|b| *b == 0).any(|a| a == b"ui")).unwrap_or(false);
+        if n != me && alive {
+            eprintln!("ais ui: aisui is already running");
+            return 0;
+        }
+    }
+    // shortcut: two `ais ui` started in the same instant can both run; a flock would close that.
+    let _ = fs::write(&pid_file, format!("{me}\n"));
+    let mut crashes: Vec<u64> = Vec::new();
+    loop {
+        let status = sys::run(&words(&["rsh", "--ui"]), b"", b"", false);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let (kept, next) = session::after_exit(&crashes, now, status);
+        crashes = kept;
+        match next {
+            session::Next::Restart => eprintln!("ais ui: aisui ended (status {status}); starting it again"),
+            session::Next::Stop => {
+                let _ = fs::remove_file(&pid_file);
+                return 0;
+            }
+            session::Next::Fallback => {
+                let _ = fs::remove_file(&pid_file);
+                eprintln!("ais ui: aisui ended (status {status}), {} times in a minute; a Terminal window instead (Super+A tries aisui again)", crashes.len());
+                // rsh named, not foot's default ($SHELL), so the fallback is rsh whatever the session's environment;
+                // AIS_PTY=1 as in every Terminal window (spec 5.2).
+                return sys::run(&words(&["foot", "env", "AIS_PTY=1", "rsh"]), b"", b"", false);
+            }
         }
     }
 }

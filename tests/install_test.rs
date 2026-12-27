@@ -176,7 +176,13 @@ fn the_plan_erases_partitions_encrypts_and_installs_in_order() {
     assert!(r.contains(&"pacstrap -U /mnt /usr/share/ais-install/ais-1-1-x86_64.pkg.tar.zst".to_string()));
     assert!(pos("pacstrap -K") < pos("pacstrap -U"));
     assert!(pos("pacstrap -U") < pos("arch-chroot /mnt mkinitcpio -P"));
-    assert!(r.contains(&"arch-chroot /mnt useradd -m -U -u 1000 -G wheel,ais,ais-share -s /bin/bash tim".to_string()));
+    // The controller's shell is rsh (D-9, tty2 rescue); /vault is the controller's until T3's table.
+    assert!(r.contains(&"arch-chroot /mnt useradd -m -U -u 1000 -G wheel,ais,ais-share -s /usr/bin/rsh tim".to_string()));
+    assert!(pos("arch-chroot /mnt useradd") < pos("arch-chroot /mnt chown tim:tim /vault"));
+    assert!(r.contains(&"chmod 0700 /mnt/vault".to_string()));
+    // greetd logs the controller in once after the unlock (spec 3.3), after its package made /etc/greetd.
+    let g = steps.iter().position(|x| matches!(x, Step::Write { path, text } if path == "/mnt/etc/greetd/config.toml" && *text == greetd("tim"))).unwrap();
+    assert!(pos("pacstrap -K") < g);
     assert!(r.contains(&"arch-chroot /mnt passwd -l root".to_string()));
     assert!(r.contains(&"systemctl --root=/mnt enable iwd.service snapper-cleanup.timer".to_string()));
     assert!(pos("arch-chroot /mnt snapper --no-dbus -c root create") < pos("arch-chroot /mnt ais snapboot pre"));
@@ -284,4 +290,13 @@ fn a_partition_must_belong_to_the_verified_disk() {
     assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "259:0", "8:18", true).is_err());
     assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "259:0", "259:2", false).is_err());
     assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "", "", true).is_err());
+}
+
+#[test]
+fn greetd_logs_the_controller_in_once_then_asks() {
+    let g = greetd("tim");
+    assert!(g.contains("[initial_session]\ncommand = \"/usr/bin/ais session\"\nuser = \"tim\"\n"), "{g}");
+    // Later logins (after logout) ask for the password: agreety as the greeter user.
+    assert!(g.contains("[default_session]\ncommand = \"agreety --cmd '/usr/bin/ais session'\"\nuser = \"greeter\"\n"), "{g}");
+    assert!(g.starts_with("[terminal]\nvt = 1\n"), "{g}");
 }
