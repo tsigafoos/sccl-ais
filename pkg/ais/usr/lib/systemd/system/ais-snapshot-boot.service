@@ -4,11 +4,13 @@
 #   the lock file. Removed here, early in boot (before sysinit.target), when no pacman can be running.
 # - / is an overlay, which snapper cannot snapshot: snap-pac's pre then gets no number and its post
 #   fails with "Invalid snapshot '--type'". Nothing done on this boot is kept, so snap-pac is off.
+# - /boot is the real ESP: read-only here, so pacman (mkinitcpio's kernel hook, `ais snapboot`) cannot
+#   change the real system's kernel, initramfs or Limine menu. Those hooks then fail; pacman still exits 0.
 [Unit]
-Description=AIS: snapshot boot (stale pacman lock, no snap-pac snapshots)
+Description=AIS: snapshot boot (stale pacman lock, no snap-pac snapshots, read-only ESP)
 ConditionKernelCommandLine=systemd.volatile=overlay
 DefaultDependencies=no
-After=local-fs.target
+After=local-fs.target boot.mount
 Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 
@@ -16,6 +18,7 @@ Conflicts=shutdown.target
 Type=oneshot
 ExecStart=/usr/bin/rm -f /var/lib/pacman/db.lck
 ExecStart=/usr/bin/sed -i "s/^snapshot = yes$/snapshot = no/" /etc/snap-pac.ini
+ExecStart=/usr/bin/mount -o remount,ro /boot
 
 [Install]
 WantedBy=sysinit.target
