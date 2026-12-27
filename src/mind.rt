@@ -1,0 +1,341 @@
+//! `ais-agent` (traditional-base spec 2.3): the Agent's mind, uid aisgate. Talks to the controller's
+//! Terminal (`ais ask`, `ais act`) or aisui's Agent panel over /run/ais/agent.sock (controller uid only),
+//! calls the model with the key from its credentials, runs today's gate on every step, asks aisui (the
+//! approver connection) for approval, and sends each allowed step where route.rt says: ais-exec, the
+//! mind itself, or aisd with the token aisui minted. Approvals are never read from any stdin.
+
+use crate::{ais, aisd, agent, exec, route, req, station, sys, token, wire, Shell, Say};
+use route::Place;
+use std::io::{self, Write};
+use std::time::Instant;
+use wire::{FromAgent, ToAgent};
+
+pub const SOCK: &str = "/run/ais/agent.sock";
+pub const APPROVAL_WAIT_MS: u32 = 120_000;
+/// The mind's own change journal (memory in /vault/agent): never the vault's, nor the agent's (D-T3-10).
+const UNDO_DIR: &str = "/vault/agent/.undo";
+
+/// The longest the mind waits for the Controller's reply in a conversation, and a client for the mind.
+const CONVERSE_WAIT_MS: u32 = 60 * 60 * 1000;
+/// Ids go in 9 digits on the wire (wire.rt `num`): they wrap below 1e9.
+const MAX_ID: u32 = 999_999_999;
+const DENIED: &str = "the Controller did not approve the root request";
+const SHARE_FIRST: &str = "share the folder first (`ais share PATH`)";
+
+#[derive(Drop)]
+pub struct Conn { pub client: i32, pub approver: Option<i32>, pub listen: i32, pub token: Option<String>, pub next_id: u32 }
+
+/// Shows `text` on the client, whole: complete lines, in records of at most wire::MAX_MSG.
+pub fn say(c: &mut Conn, text: &str) {
+    let text = if text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        let mut end = rest.len().min(wire::MAX_MSG - 1);
+        while !rest.is_char_boundary(end) { end -= 1; }
+        let (a, b) = rest.split_at(end);
+        send(c.client, &FromAgent::Say(a.to_string()));
+        rest = b;
+    }
+}
+
+fn send(fd: i32, m: &FromAgent) -> bool {
+    sys::msg_send(fd, &wire::encode_from(m)) >= 0
+}
+
+/// One message from `fd` within `ms`: None when it closed, timed out or sent something unreadable.
+fn recv(fd: i32, ms: u32) -> Option<ToAgent> {
+    sys::msg_recv(fd, wire::MAX_MSG, ms).ok().and_then(|m| wire::decode_to(&m))
+}
+
+pub fn main() -> i32 {
+    let Some(l) = sys::listen_fd() else { eprintln!("ais-agent: not socket-activated"); return 1 };
+    let mut sh = crate::shell_with(crate::undo::Journal::open(UNDO_DIR));
+    let mut approver: Option<i32> = None;
+    loop {
+        let Some(fd) = accept_controller(l, 60_000) else { continue };
+        match recv(fd, 5000) {
+            Some(ToAgent::Approver) => { if let Some(old) = approver.replace(fd) { sys::close(old); } }
+            Some(ToAgent::Task(t)) => { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id: 1 };
+                                         converse(&mut sh, &mut c, Some(t), None); approver = c.approver; sys::close(fd); }
+            Some(ToAgent::Act(w)) =>  { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id: 1 };
+                                         converse(&mut sh, &mut c, None, Some(w)); approver = c.approver; sys::close(fd); }
+            _ => sys::close(fd),
+        }
+    }
+}
+
+/// The next connection on `l` within `ms`, if its peer is the Controller (SO_PEERCRED); any other is closed.
+pub fn accept_controller(l: i32, ms: u32) -> Option<i32> {
+    let (fd, uid, _) = sys::unix_accept(l, ms)?;
+    if uid != token::CONTROLLER_UID {
+        sys::close(fd);
+        return None;
+    }
+    Some(fd)
+}
+
+/// A connection made while a conversation runs (review M2): an approver (aisui) takes the approver's
+/// place; anything else gets Busy and is closed.
+fn busy_others(c: &mut Conn) {
+    let Some(fd) = accept_controller(c.listen, 0) else { return };
+    match recv(fd, 5000) {
+        Some(ToAgent::Approver) => { if let Some(old) = c.approver.replace(fd) { sys::close(old); } }
+        _ => { send(fd, &FromAgent::Busy); sys::close(fd); }
+    }
+}
+
+#[derive(Drop)]
+enum Ev { Client(Option<ToAgent>), Approver(Option<ToAgent>), Timeout }
+
+fn left(start: Instant, ms: u32) -> u32 {
+    ms.saturating_sub(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX))
+}
+
+/// The next message from the client or the approver within `ms`, answering newcomers meanwhile.
+/// Approver(None): the approver closed (c.approver is None now). Client(None): the client is gone.
+fn next(c: &mut Conn, ms: u32) -> Ev {
+    let start = Instant::now();
+    loop {
+        let wait = left(start, ms);
+        if wait == 0 { return Ev::Timeout; }
+        // Newcomers first: one that came while the model was answering hears Busy before this ends.
+        let mut fds = vec![c.listen, c.client];
+        if let Some(a) = c.approver { fds.push(a); }
+        match sys::wait_any(&fds, wait) {
+            0 => busy_others(c),
+            1 => return Ev::Client(recv(c.client, 1000)),
+            2 => {
+                let Some(a) = c.approver else { continue };
+                match sys::msg_recv(a, wire::MAX_MSG, 1000) {
+                    Ok(m) if !m.is_empty() => return Ev::Approver(wire::decode_to(&m)),
+                    Err(-110) | Err(-90) => {}
+                    _ => { sys::close(a); c.approver = None; return Ev::Approver(None); }
+                }
+            }
+            -4 => {}
+            _ => return Ev::Timeout,
+        }
+    }
+}
+
+/// Drops what the approver sent while nothing was pending: an Answer counts only for the Ask it answers.
+fn drain_approver(c: &mut Conn) {
+    for _ in 0..64 {
+        let Some(a) = c.approver else { return };
+        match sys::msg_recv(a, wire::MAX_MSG, 0) {
+            Ok(m) if !m.is_empty() => {}
+            Err(-90) => {}
+            Err(-110) => return,
+            _ => { sys::close(a); c.approver = None; return; }
+        }
+    }
+}
+
+fn converse(sh: &mut Shell, c: &mut Conn, task: Option<String>, act: Option<Vec<String>>) {
+    if let Some(w) = act {
+        let ws: Vec<&str> = w.iter().map(|s| s.as_str()).collect();
+        let (_, failed) = crate::agent_act(sh, &ws, &mut Say::Sock(c));
+        send(c.client, &if failed { FromAgent::Error("not carried out".to_string()) } else { FromAgent::Done(String::new()) });
+        return;
+    }
+    let Some(task) = task else { return };
+    // The trail shows what the Controller asked (review M3).
+    ais::log("controller", &["ais", "ask", &task], "TASK", "-");
+    let mut t = match crate::talk_open(&task) {
+        Ok(t) => t,
+        Err(e) => { send(c.client, &FromAgent::Error(e)); return; }
+    };
+    loop {
+        match crate::talk_turns(sh, &mut t, &mut Say::Sock(c)) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => { say(c, &e); break; }
+        }
+        if !send(c.client, &FromAgent::Wait) { return; }
+        match wait_reply(c) {
+            Some(x) => t.convo.reply(&x),
+            None => break,
+        }
+    }
+    send(c.client, &FromAgent::Done(t.usage_line()));
+}
+
+/// The Controller's Reply; None on End, a closed client or the wait running out.
+fn wait_reply(c: &mut Conn) -> Option<String> {
+    loop {
+        match next(c, CONVERSE_WAIT_MS) {
+            Ev::Client(Some(ToAgent::Reply(x))) => return Some(x),
+            Ev::Client(_) | Ev::Timeout => return None,
+            // Nothing is pending: an approver's message counts for nothing.
+            Ev::Approver(_) => {}
+        }
+    }
+}
+
+/// Asks the approver (aisui) about one step whose report head is `head`. Ok(true) also leaves
+/// `c.token` set when the step is Root. Never reads an answer from the client.
+pub fn approve(c: &mut Conn, head: &str, words: &[&str]) -> Result<bool, String> {
+    c.token = None;
+    let root = match route::place(words) { Place::Root(r) => req::encode(&r), _ => Vec::new() };
+    if c.approver.is_none() {
+        say(c, "Approval needed: open AIS (Super+A), then press Super+Return");
+        let start = Instant::now();
+        while c.approver.is_none() {
+            let wait = left(start, APPROVAL_WAIT_MS);
+            if wait == 0 { return Err("no approver: AIS is not open".to_string()); }
+            match sys::wait_any(&[c.listen, c.client], wait) {
+                0 => busy_others(c),
+                1 => if sys::msg_recv(c.client, wire::MAX_MSG, 1000).map(|m| m.is_empty()).unwrap_or(true) {
+                    return Err("the Terminal closed while waiting for AIS".to_string());
+                },
+                -4 => {}
+                _ => return Err("no approver: AIS is not open".to_string()),
+            }
+        }
+    }
+    drain_approver(c);
+    let id = c.next_id;
+    c.next_id = if id >= MAX_ID { 1 } else { id + 1 };
+    let ask = wire::encode_from(&FromAgent::Ask(id, agent::clip(head, 16000), root.clone()));
+    let mut asked: Option<i32> = None;
+    let start = Instant::now();
+    loop {
+        // A new approver (aisui restarted) is asked again.
+        if c.approver != asked {
+            let Some(a) = c.approver else { return Err("AIS closed while asking".to_string()) };
+            if sys::msg_send(a, &ask) < 0 {
+                sys::close(a);
+                c.approver = None;
+                return Err("AIS closed while asking".to_string());
+            }
+            if asked.is_none() { say(c, "waiting for approval in AIS (Super+Return)"); }
+            asked = Some(a);
+        }
+        match next(c, left(start, APPROVAL_WAIT_MS)) {
+            Ev::Timeout => return Err("not answered in 2 minutes".to_string()),
+            Ev::Client(None) => return Ok(false),
+            // Conversation text is never an approval.
+            Ev::Client(Some(_)) => {}
+            Ev::Approver(None) => return Err("AIS closed while asking".to_string()),
+            Ev::Approver(Some(ToAgent::Answer(i, yes, tok))) if i == id => {
+                if yes && !root.is_empty() {
+                    if !req::hex_ok(&tok, token::TOKEN_BYTES * 2) { return Ok(false); }
+                    c.token = Some(tok);
+                }
+                return Ok(yes);
+            }
+            Ev::Approver(Some(_)) => {}
+        }
+    }
+}
+
+/// D-3: a step that failed on a path in the Controller's home is told to have the folder shared.
+fn share_hint(words: &[&str], out: &str, status: i32) -> bool {
+    status != 0 && (out.contains("Permission denied") || out.contains("No such file"))
+        && words.iter().any(|w| w.starts_with("/home/") && *w != "/home/agent" && !w.starts_with("/home/agent/"))
+}
+
+/// Carries one step the gate allowed (agent_act, after `gate`): to aisd with the approval's token,
+/// to ais-exec, or in the mind. Gives what the model is told, and whether it failed.
+pub fn carry(sh: &mut Shell, words: &[&str], tag: &str, c: &mut Conn) -> (String, bool) {
+    let (out, status) = match route::place(words) {
+        Place::Root(r) => {
+            // Every root step needs the token (spec 2.3 step 6; review I9), whatever `escalation` says.
+            if c.token.is_none() {
+                let head = station::report_head(&ais::discretion(words).1).join("\n");
+                if let Err(e) = approve(c, &head, words) { say(c, &e); }
+            }
+            match c.token.take() {
+                None => (format!("{DENIED}\n"), 1),
+                Some(tok) => {
+                    let (code, text) = aisd::call(&r, Some(&tok));
+                    (format!("{text}\n"), if code == req::DONE { 0 } else { 1 })
+                }
+            }
+        }
+        Place::Exec => {
+            let owned: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            match exec::call(&owned) {
+                Ok((o, s)) if share_hint(words, &o, s) => (format!("{o}{SHARE_FIRST}\n"), s),
+                Ok((o, s)) => (o, s),
+                Err(e) => (format!("ais-exec: {e}\n"), 1),
+            }
+        }
+        Place::Mind => {
+            sh.journal.agent = true;
+            let (o, s) = crate::capture_run(sh, words, true);
+            sh.journal.agent = false;
+            (agent::clip(&o, agent::MAX_OUTPUT), s)
+        }
+        Place::NotHere(why) => {
+            say(c, &format!("Not carried out: {why}."));
+            ais::log("agent", words, tag, "-");
+            return (why.to_string(), true);
+        }
+    };
+    if !out.is_empty() { say(c, &out); }
+    ais::log("agent", words, tag, &status.to_string());
+    (format!("{}[status {status}]", crate::told(words, out)), status != 0)
+}
+
+/// Connects to the mind.
+pub fn connect() -> Result<i32, String> {
+    let fd = sys::unix_connect(SOCK);
+    if fd < 0 { Err("the Agent is not running (ais resume-ops)".to_string()) } else { Ok(fd) }
+}
+
+/// Whether the mind's socket is there: then `ais ask` and `ais act` are its clients.
+pub fn up() -> bool {
+    std::path::Path::new(SOCK).exists()
+}
+
+/// `ais ask TASK` from a Terminal.
+pub fn ask_main(task: &str) -> i32 {
+    if task.trim().is_empty() { eprintln!("usage: ais ask WHAT YOU NEED"); return 1; }
+    client(&ToAgent::Task(task.to_string()))
+}
+
+/// `ais act WORDS` from a Terminal.
+pub fn act_main(words: &[&str]) -> i32 {
+    if words.is_empty() { eprintln!("usage: ais act CMD ARGS.."); return 1; }
+    client(&ToAgent::Act(words.iter().map(|w| w.to_string()).collect()))
+}
+
+fn client(first: &ToAgent) -> i32 {
+    let fd = match connect() { Ok(fd) => fd, Err(e) => { eprintln!("{e}"); return 1; } };
+    let status = talk(fd, first);
+    sys::close(fd);
+    status
+}
+
+fn talk(fd: i32, first: &ToAgent) -> i32 {
+    if sys::msg_send(fd, &wire::encode_to(first)) < 0 {
+        eprintln!("the Agent is not running (ais resume-ops)");
+        return 1;
+    }
+    loop {
+        let m = sys::msg_recv(fd, wire::MAX_MSG, CONVERSE_WAIT_MS).ok().filter(|m| !m.is_empty());
+        match m.and_then(|m| wire::decode_from(&m)) {
+            // Written, not print!: a closed pipe (`ais ask .. | head`) must not panic the client.
+            Some(FromAgent::Say(s)) => { let _ = write!(io::stdout(), "{s}"); let _ = io::stdout().flush(); }
+            Some(FromAgent::Busy) => { let _ = writeln!(io::stdout(), "the Agent is busy with another conversation"); return 1; }
+            Some(FromAgent::Error(e)) => { eprintln!("{e}"); return 1; }
+            Some(FromAgent::Wait) => {
+                // Conversation text only: an approval is never read here (only in AIS, Super+Return).
+                let name = crate::vault::read_conf().and_then(|c| c.get("agent").cloned()).unwrap_or_else(|| "the Agent".to_string());
+                let _ = write!(io::stdout(), "\x1b[2mReply to {name} (Enter to finish):\x1b[0m ");
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                let _ = io::stdin().read_line(&mut line);
+                let line = line.trim();
+                let m = if line.is_empty() { ToAgent::End } else { ToAgent::Reply(line.to_string()) };
+                if sys::msg_send(fd, &wire::encode_to(&m)) < 0 { eprintln!("the Agent closed the conversation"); return 1; }
+            }
+            Some(FromAgent::Done(u)) => {
+                if !u.is_empty() { let _ = writeln!(io::stdout(), "\x1b[2m({u})\x1b[0m"); }
+                return 0;
+            }
+            Some(FromAgent::Ask(..)) | None => { eprintln!("the Agent closed the conversation"); return 1; }
+        }
+    }
+}

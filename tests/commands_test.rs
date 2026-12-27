@@ -233,9 +233,12 @@ fn agent_mail_rules() {
     assert!(between(MAIN, "fn interactive(", "\n}\n").contains("mail_asks(words)"));
     // What the model is told from `ais mail` / `ais mail read` is wrapped as untrusted.
     // ..clipped first (inside the markers) and with a fresh nonce.
-    let act = between(MAIN, "fn agent_act(", "\n}\n");
-    assert!(act.contains("policy::untrusted(words, &agent::clip(&out, agent::MAX_OUTPUT - 512), &nonce)"));
-    assert!(act.contains("sys::random(8)"));
+    // (in `told`, which agent_act and the mind's carry both use).
+    let told = between(MAIN, "fn told(", "\n}\n");
+    assert!(told.contains("policy::untrusted(words, &agent::clip(&out, agent::MAX_OUTPUT - 512), &nonce)"));
+    assert!(told.contains("sys::random(8)"));
+    assert!(between(MAIN, "fn agent_act(", "\n}\n").contains("told(words, out)"));
+    assert!(between(include_str!("../src/mind.rt"), "pub fn carry(", "\n}\n").contains("crate::told(words, out)"));
     // /vault/history never keeps a send's subject or body.
     assert!(between(MAIN, "fn save_history(", "\n}\n").contains("policy::history_ok"));
     // SMTP AUTH only inside a finished TLS handshake.
@@ -264,4 +267,26 @@ fn a_pathless_mail_save_is_protected_by_its_folder() {
     let body = AIS.split("fn agent_limits(").nth(1).expect("agent_limits");
     assert!(body.contains(r#"stage.starts_with(&["ais", "mail", "save"])"#));
     assert!(body.contains("role::protected(&rws)"));
+}
+
+#[test]
+fn mind_rules() {
+    let mind = include_str!("../src/mind.rt");
+    // Only the Controller's uid talks to the mind (SO_PEERCRED from unix_accept).
+    assert!(between(mind, "pub fn accept_controller(", "\n}\n").contains("uid != token::CONTROLLER_UID"));
+    // An approval is read only from the approver connection, for the Ask it answers; never from a stdin.
+    let approve = between(mind, "pub fn approve(", "\n}\n");
+    assert!(!approve.contains("stdin") && approve.contains("Ev::Approver(Some(ToAgent::Answer(i, yes, tok))) if i == id"));
+    assert!(approve.contains("drain_approver(c)") && approve.contains("req::hex_ok(&tok, token::TOKEN_BYTES * 2)"));
+    // Ids fit the wire's 9 digits.
+    assert!(mind.contains("const MAX_ID: u32 = 999_999_999;") && approve.contains("if id >= MAX_ID { 1 } else { id + 1 }"));
+    // Every root step needs a token, whatever `escalation` let through.
+    let carry = between(mind, "pub fn carry(", "\n}\n");
+    assert!(carry.contains("if c.token.is_none()") && carry.contains("c.token.take()"));
+    // agent_act hands every allowed step to the mind, and a token is for its own step only.
+    let act = between(MAIN, "fn agent_act(", "\n}\n");
+    assert!(act.contains("if let Say::Sock(c) = say { return mind::carry(sh, words, tag, c); }"));
+    assert!(act.find("c.token = None").unwrap() < act.find("gate(d, words").unwrap());
+    // The mind's journal is its own: not the vault's, not the agent's (D-T3-10).
+    assert!(mind.contains("const UNDO_DIR: &str = \"/vault/agent/.undo\";") && !mind.contains("AGENT_DIR"));
 }

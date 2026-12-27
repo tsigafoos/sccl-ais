@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 rsh=$(realpath "${1:-$here/../../out/rsh-rattle}")
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-mkdir -p "$t/w"; cp "$rsh" "$t/w/rsh"; ln -s rsh "$t/w/ais"; chmod -R a+rX "$t"
+mkdir -p "$t/w"; cp "$rsh" "$t/w/rsh"; ln -s rsh "$t/w/ais"; cp "$here/../qemu/fake_model.py" "$t/w/"; chmod -R a+rX "$t"
 printf 'root:x:0:0::/root:/bin/bash\naisgate:x:961:961::/var/lib/aisgate:/usr/bin/nologin\nagent:x:1200:1200::/home/agent:/usr/bin/nologin\ntim:x:1000:1000::/home/tim:/usr/bin/rsh\n' > "$t/passwd"
 printf 'root:x:0:\nais:x:950:tim,aisgate\nais-share:x:951:tim,agent\ntim:x:1000:\naisgate:x:961:\nagent:x:1200:\n' > "$t/group"
 # /usr/bin inside: links to the host's programs (seen at /real-bin), then fakes that log their argv over

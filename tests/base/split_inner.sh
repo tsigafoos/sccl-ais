@@ -174,6 +174,33 @@ ok "exec: a failed step's status comes back"   '[ "$(rc as 961 /w/rsh --exec-cal
 sed -i "s#/home/agent/f#/home/tim/target#g" /home/agent/.undo/*
 ok "undo: forged entry, the undo builtin as agent: target untouched" 'as 961 /w/rsh --exec-call undo >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
 ok "undo: the controller's undo never reads the agent's store" 'printf "undo\n" | as 1000 timeout 10 /w/rsh >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
+# ais-agent (Task 11b): the mind as uid aisgate, socket-activated, with the fake model as the `custom` provider
+# and its key from the credentials folder only. rsh has no -c: the clients are /w/ais (argv[0] ais).
+printf '[{"act": ["ls", "/home/agent"]}, {"act": ["write", "/home/agent/t3.txt", "hello"]}, {"text": "all done"}, {"text": "slow done", "delay": 3}, {"text": "hi back"}]' > /w/script.json
+python3 -I /w/fake_model.py 18731 /w/script.json /w/model.jsonl 2>> /w/model.err &
+sm=$!
+printf 'agent=Scout\nprovider=custom\nendpoint=http://127.0.0.1:18731/v1\nmodel=fake\nautonomy=discretion\nescalation=irreversible\n' > /vault/ais.conf; chmod 644 /vault/ais.conf
+mkdir -p /vault/agent; /real-bin/chown 961:950 /vault/agent; mkdir -p /w/creds; printf 't3-fake-key\n' > /w/creds/intel_custom.key; /real-bin/chown -R 961:961 /w/creds; chmod 700 /w/creds; chmod 600 /w/creds/intel_custom.key
+systemd-socket-activate --seqpacket -E CREDENTIALS_DIRECTORY=/w/creds -E AIS_MIND=1 -l /run/ais/agent.sock setpriv --reuid=961 --regid=961 --clear-groups /w/rsh --agent 2>> /w/agent.err &
+sg=$!
+sleep 0.5; chmod 666 /run/ais/agent.sock   # the uid check is the mind's, not the mode's
+ok "ask: end to end without approvals"   'echo | as 1000 /w/ais ask list my files then write t3 > /w/ask.out; grep -q "all done" /w/ask.out'
+ok "  the step ran as agent"             '[ "$(stat -c %u /home/agent/t3.txt)" = 1200 ]'
+ok "  the fake key came from credentials" 'grep -q "\"key_ok\": true" /w/model.jsonl'
+ok "  ls output went back to the model"  'grep -q "t3\|made" /w/model.jsonl'
+ok "  paper trail: agent entries"        'grep -c "	agent	" /vault/trail/papertrail.log | grep -qv "^0$"'
+ok "ask from uid agent: refused"         '[ "$(rc as 1200 /w/ais ask hi)" != 0 ]'
+sed -i 's/^autonomy=.*/autonomy=ask/' /vault/ais.conf
+# The first conversation's model answer takes 3 s; the second asker gets Busy once the mind waits again.
+# Outputs go to a file first: under pipefail, a client's own status (1 for Busy) would fail a pipe into grep.
+ok "a second conversation gets Busy"     'echo | as 1000 /w/ais ask slow > /dev/null & p=$!; sleep 0.5; echo | as 1000 /w/ais ask hi > /w/hi.out; grep -q "busy with another conversation" /w/hi.out; r=$?; wait $p; [ $r = 0 ]'
+ok "the task is in the trail"             'grep -q "	controller	.*ais ask list my files then write t3" /vault/trail/papertrail.log'
+n0=$(grep -c "request=net-up" /w/aisd.err)
+# No approver (aisui) is connected: the mind asks for AIS and waits; the Terminal gives up after 5 s.
+ok "a root step with escalation=never still needs approval" 'sed -i "s/^escalation=.*/escalation=never/" /vault/ais.conf; echo | timeout 5 setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act ais net up > /w/root.out 2>&1; grep -q "Approval needed: open AIS" /w/root.out && [ "$(grep -c "request=net-up" /w/aisd.err)" = "$n0" ]; r=$?; sed -i "s/^escalation=.*/escalation=irreversible/" /vault/ais.conf; [ $r = 0 ]'
+ok "approvals never from stdin"          'echo yes | timeout 5 setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act write /home/agent/piped x > /w/piped.out 2>&1; [ ! -e /home/agent/piped ] && grep -q "Approval needed: open AIS" /w/piped.out'
+ok "  the mind serves on after a Terminal left mid-approval" 'sleep 0.3; echo | as 1000 /w/ais ask hi > /w/hi.out; grep -q "hi back" /w/hi.out'
+kill $sg $sm 2> /dev/null
 kill $se 2> /dev/null
 kill $sa 2> /dev/null   # aisd runs until stopped
 echo "split: $fails failed"; exit $((fails > 0))

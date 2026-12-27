@@ -37,6 +37,8 @@ pub fn key(id: &str) -> Option<String> {
             if !k.is_empty() { return Some(k); }
         }
     }
+    // The mind's key is its credential only (T3 11a), never a vault file.
+    if std::env::var("AIS_MIND").as_deref() == Ok("1") { return None; }
     fs::read_to_string(key_path(id)).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
 }
 
