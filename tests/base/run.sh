@@ -95,10 +95,11 @@ fresh hold
 box /w/ais ui > "$t/first.out" &
 first=$!
 for _ in $(seq 100); do [ -s "$t/w/ais-ui.pid" ] && grep -q aisui "$t/w/log" && break; sleep 0.05; done
-out=$(box /w/ais ui) && st=0 || st=$?
+# Super+A again under niri: the running aisui's workspace comes to the front (review N1).
+out=$(box --setenv NIRI_SOCKET /w/niri.sock /w/ais ui) && st=0 || st=$?
 [ $st = 0 ] && grep -qx "ais ui: aisui is already running" <<<"$out" || fail "second instance: status $st: $out"
 touch "$t/w/release"; wait $first
-expect_log 'aisui --ui' "one instance"
+expect_log $'aisui --ui\nniri msg action focus-workspace 1 NIRI_CONFIG=' "one instance, brought to the front"
 ok
 
 # A pid file naming a live process that is not `ais ui` (a reused pid): `ais ui` starts.

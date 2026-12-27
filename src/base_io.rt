@@ -138,6 +138,14 @@ fn session_main() -> i32 {
 /// `ais ui`: aisui, watched (today's PID 1 rule, moved; session::after_exit): restarted after a
 /// crash, left stopped after Ctrl+Q (Super+A starts it again), and after the third crash in a
 /// minute a Terminal window (foot running rsh) instead. One at a time: a second `ais ui` only says so.
+/// Super+A with aisui already running: niri brings workspace 1, where its window rule keeps aisui, to
+/// the front (a niri bind has one action: the spawn of `ais ui`). Nothing outside niri.
+pub fn focus_ais() {
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        let _ = sys::run(&words(&["niri", "msg", "action", "focus-workspace", "1"]), b"", b"", false);
+    }
+}
+
 fn ui_main() -> i32 {
     let Ok(run_dir) = std::env::var("XDG_RUNTIME_DIR") else {
         // pam_systemd always sets it in a session; without it there is no private place for the pid file.
@@ -153,6 +161,7 @@ fn ui_main() -> i32 {
         let alive = (prog == b"ais" || prog == b"rsh") && args.get(1).map(|a| a.as_slice()) == Some(b"ui");
         if n != me && alive {
             eprintln!("ais ui: aisui is already running");
+            focus_ais();
             return 0;
         }
     }

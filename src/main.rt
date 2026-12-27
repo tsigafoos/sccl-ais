@@ -1182,7 +1182,7 @@ fn term_out() -> String {
 const INPUT_MAX: usize = 64 * 1024;
 
 /// The station in aisui's pixels: the Controller's workspace of Agent, Nano, Terminal and instrument panels.
-fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
+fn station_run(sh: &mut Shell, ui: Ui, note: Option<String>) -> Result<(), String> {
     // The saved layout (the active mission's own, if it has one), else the minimal first run.
     let mission = missions::current(vault::ROOT);
     let mut layout = station_io::load(vault::ROOT);
@@ -1191,7 +1191,7 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
         if station_io::saved(&dir) { layout = station::Layout { wrap: layout.wrap, ..station_io::load(&dir) }; }
     }
     layout.fit_to();
-    let mut msg = None;
+    let mut msg = note;
     // Nano starts as an empty scratch buffer (Tim, 2026-12-23).
     let (path, real, text) = (String::new(), String::new(), String::new());
     layout.file = path.clone();
@@ -1640,13 +1640,25 @@ const UI_CANNOT: i32 = 3;
 /// (status 0: PID 1 leaves it stopped, tty2 comes to the front). UI_CANNOT when it cannot start;
 /// any other end is another non-zero status, which PID 1 restarts.
 fn aisui() -> i32 {
-    // One aisui: a second would take the control socket and the approver's place from the first (M3).
-    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+    // One aisui under niri: a second would take the control socket and the approver's place from the
+    // first (review M3); Super+A brings the running one to the front instead. On the console PID 1
+    // runs only one.
+    let mut note = None;
+    if let (Some(_), Ok(dir)) = (wl_path(), env::var("XDG_RUNTIME_DIR")) {
         let fd = sys::unix_connect(&format!("{dir}/{}", session::UI_SOCK));
         if fd >= 0 {
+            // The listener must be this program (review N2): another one holding the socket would keep
+            // aisui, and its "no longer the approver" warning, from starting.
+            let exe = |pid: i32| fs::read_link(format!("/proc/{pid}/exe")).ok();
+            let ours = sys::peer_cred(fd).is_some_and(|(_, pid)| pid > 0 && exe(pid).is_some() && exe(pid) == fs::read_link("/proc/self/exe").ok());
             sys::close(fd);
-            eprintln!("aisui: another aisui is running");
-            return 0;
+            if ours {
+                eprintln!("aisui: another aisui is running; brought to the front");
+                base_io::focus_ais();
+                return 0;
+            }
+            note = Some("warning: another program held AIS's control socket (ais-ui.sock); it was replaced".to_string());
+            eprintln!("aisui: {}", note.as_deref().unwrap_or(""));
         }
     }
     // Ctrl+C and Ctrl+\ are for the command the Terminal runs (it leads tty1's foreground group).
@@ -1670,7 +1682,7 @@ fn aisui() -> i32 {
     };
     u.sel = None;
     sys::vt_graphics(true);
-    let r = station_run(&mut sh, u);
+    let r = station_run(&mut sh, u, note);
     sys::vt_graphics(false);
     match r {
         Ok(()) => {

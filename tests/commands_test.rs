@@ -318,6 +318,13 @@ fn aisui_approves_only_by_ais_approve_and_mints_for_the_bytes_shown() {
     assert!(a.contains("st.pending = Some((id, root, Instant::now(), None))"));
     assert!(between(MAIN, "fn station_draw(", "\n}\n").contains("*shown = Some(Instant::now())"));
     assert!(c.contains("and_then(|p| p.3).map(|t| t.elapsed()"));
+    // One aisui under niri: a live one (this very program, by /proc/PID/exe) is brought to the front;
+    // any other listener is replaced with a warning (review M3, N1, N2). The console is PID 1's.
+    let ui = between(MAIN, "fn aisui(", "\n}\n");
+    assert!(ui.contains("(wl_path(), env::var(\"XDG_RUNTIME_DIR\"))"));
+    assert!(ui.contains("sys::peer_cred(fd)") && ui.contains("fs::read_link(\"/proc/self/exe\")"));
+    assert!(ui.find("if ours {").unwrap() < ui.find("base_io::focus_ais();").unwrap());
+    assert!(include_str!("../src/base_io.rt").contains("\"niri\", \"msg\", \"action\", \"focus-workspace\", \"1\""));
     // One Grant at a time (review M2).
     assert!(c.find("st.granting.is_some()").unwrap() < c.find("st.granting = Some(").unwrap());
     // A Cancel drops only its own prompt.
