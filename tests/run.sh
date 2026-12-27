@@ -26,6 +26,12 @@ for n in $names; do
     gcc -O1 -fno-stack-protector -c "$out/c/ais_wl.c" -o "$out/ais_wl.o"
     gcc "$here/seq_c_test.c" "$out/rsh_sys.o" "$out/ais_wl.o" -o "$out/seq_c" && "$out/seq_c"
     gcc "$here/req_c_test.c" "$out/rsh_sys.o" "$out/ais_wl.o" -o "$out/req_c" && "$out/req_c"
+    # Under bwrap, /bin/rsh and /bin/aisui are the test itself (c/rsh_sys.c execs those paths).
+    mkdir -p "$out/fbin"
+    gcc "$here/fds_c_test.c" "$out/rsh_sys.o" "$out/ais_wl.o" -o "$out/fbin/fds_c"
+    ln "$out/fbin/fds_c" "$out/fbin/rsh"; ln "$out/fbin/fds_c" "$out/fbin/aisui"
+    bwrap --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /sbin \
+      --ro-bind "$out/fbin" /bin --proc /proc --dev /dev /bin/fds_c
   fi
   # The browser jail's init (reaping, signals) is C too.
   if [ "$n" = browser ]; then

@@ -1511,6 +1511,7 @@ int32_t rsh_ui_spawn(uint32_t tty2) {
     // The channel as fd 3, kept across execve; aisui makes it close-on-exec again (rsh_req_take).
     if (sv[1] == 3) sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0);
     else if (sv[1] >= 0) { sc2(SYS_dup2, sv[1], 3); sc1(SYS_close, sv[1]); }
+    close_from(4);  // aisui gets the channel and nothing else PID 1 held
     // --tty2: PID 1's prompt is on tty2, so aisui shows it when it is left (not on a serial console).
     char *argv[] = {"aisui", "--ui", tty2 ? "--tty2" : 0, 0};
     sc3(SYS_execve, "/bin/aisui", argv, ENVP);     // the initramfs's link to /init
@@ -1540,6 +1541,7 @@ int32_t rsh_login_spawn(int32_t *out, size_t out_len) {
         sc0(SYS_setsid);
         long null = sc4(SYS_openat, AT_FDCWD, "/dev/null", O_WRONLY | O_CLOEXEC, 0);
         if (null < 0 || sc2(SYS_dup2, sv[1], 0) < 0 || sc2(SYS_dup2, null, 1) < 0 || sc2(SYS_dup2, null, 2) < 0) die(126);
+        close_from(3);
         char *argv[] = {"aisui", mode, 0};
         sc3(SYS_execve, "/bin/aisui", argv, ENVP);
         sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
@@ -1706,6 +1708,7 @@ int32_t rsh_req_spawn(const uint8_t *name, size_t len, int32_t out_fd, int32_t r
     if (null < 0 || sc2(SYS_dup2, null, 0) < 0 || sc2(SYS_dup2, pp[1], 1) < 0 || sc2(SYS_dup2, pp[1], 2) < 0) die(126);
     if (reply_fd == 3) sc3(SYS_fcntl, 3, 2 /* F_SETFD */, 0);
     else if (sc2(SYS_dup2, reply_fd, 3) < 0) die(126);
+    close_from(4);
     char *argv[] = {"aisui", "--req", k, 0};
     sc3(SYS_execve, "/bin/aisui", argv, ENVP);
     sc3(SYS_execve, "/proc/self/exe", argv, ENVP);
@@ -1824,6 +1827,7 @@ int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len
         if (s > 2) sc1(SYS_close, s);
         // The window's shell may ask PID 1 (rsh_req_send): aisui's channel as its fd 3.
         if (req_fd >= 0) sc2(SYS_dup2, req_fd, 3);
+        close_from(req_fd >= 0 ? 4 : 3);  // the window's shell gets no other fd of aisui's
         char *argv[] = {"rsh", 0};
         sc3(SYS_execve, "/bin/rsh", argv, env_set ? pty_vec : PTY_ENVP);  // the initramfs's link to /init (ps shows rsh)
         sc3(SYS_execve, "/proc/self/exe", argv, env_set ? pty_vec : PTY_ENVP);
