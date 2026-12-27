@@ -71,7 +71,17 @@ static long now_ms(void) {
     W2(S_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, ts);
     return ts[0] * 1000 + ts[1] / 1000000;
 }
-static int64_t super_at = -1;  // now_ms() when Super last went down while focused; -1: not since the focus
+// Super (keys 125, 126) while aisui has the keyboard: super_at is now_ms() of the newest press (-1: none
+// since the focus came), super_down a bit per key still down, super_up the time both were up (-1: one is down).
+static int64_t super_at = -1, super_up = -1;
+static uint32_t super_down = 0;
+static void super_set(uint32_t key, uint32_t down) {
+    if (key != 125 && key != 126) return;
+    uint32_t bit = 1u << (key - 125);
+    if (down) { super_down |= bit; super_at = now_ms(); super_up = -1; }
+    else if (super_down & bit) { super_down &= ~bit; if (!super_down) super_up = now_ms(); }
+}
+static void super_reset(void) { super_at = super_up = -1; super_down = 0; }
 
 static int sstrlen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static int sstreq(const uint8_t *a, uint32_t alen, const char *b) {
@@ -296,14 +306,14 @@ static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t word
     } else if (obj && obj == O_KEYBOARD) {
         if (op == 0) { int fd = take_fd(); if (fd >= 0) W1(S_CLOSE, fd); }  // keymap: not read (US table)
         else if (op == 1) {                                                 // enter(serial, surface, keys)
-            super_at = -1;
+            super_reset();
             if (words >= 3 && a[2] <= (words - 3) * 4)
-                for (uint32_t i = 0; i < a[2] / 4; i++) if (a[3 + i] == 125 || a[3 + i] == 126) super_at = now_ms();
+                for (uint32_t i = 0; i < a[2] / 4; i++) super_set(a[3 + i], 1);
         }
-        else if (op == 2) { held = 0; super_at = -1; repeat(0); }          // leave: nothing stays down
+        else if (op == 2) { held = 0; super_reset(); repeat(0); }          // leave: nothing stays down
         else if (op == 3) {                                                 // key(serial, time, key, state)
             PROBE(probe_key(a[2], a[3]);)
-            if ((a[2] == 125 || a[2] == 126) && a[3]) super_at = now_ms();
+            if (words >= 4) super_set(a[2], a[3] ? 1 : 0);
             key_event(a[2], a[3]);
         }
         else if (op == 5) {                                                 // repeat_info(rate, delay)
@@ -481,9 +491,14 @@ int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len) {
     return ev_len;
 }
 
-// aisui's approval check (session.rs approve_check): ms since Super went down while focused; -1 if not since focus.
+// aisui's approval check (session.rs approve_check). Gives the ms since the newest Super press (key 125
+// or 126) while aisui had the keyboard, or since the focus came with Super held; and only while a Super
+// key is still down or both went up at most 300 ms ago (the Super+Return command is spawned by niri
+// after the press, so the release may precede the check a little). -1: no press since the focus came,
+// focus lost since, or Super up for more than 300 ms. A tap long past is not an approval.
 int32_t ais_wl_super_ms(void) {
     if (super_at < 0) return -1;
+    if (!super_down && now_ms() - super_up > 300) return -1;
     int64_t d = now_ms() - super_at;
     return d > 0x7fffffff ? 0x7fffffff : (int32_t)d;
 }

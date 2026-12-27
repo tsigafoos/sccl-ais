@@ -542,7 +542,9 @@ pub fn wl_open(path: &str) -> Result<(u32, u32), i32> {
     }
 }
 
-/// Milliseconds since Super went down while aisui had the keyboard (or since the focus arrived with it held); -1 if not since the focus.
+/// Milliseconds since the newest Super press (key 125 or 126) while aisui had the keyboard, or since the focus
+/// came with Super held. -1 when there was none since the focus came, the focus was lost since, or both Super keys
+/// have been up for more than 300 ms (a Super key still down counts, however long). Not "Super was pressed once".
 pub fn wl_super_ms() -> i32 {
     ais_wl_super_ms()
 }

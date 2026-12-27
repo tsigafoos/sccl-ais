@@ -406,6 +406,45 @@ v = super_vals(run_mode("super", t_super_two))
 ok("two Super keys: the newest press counts (under 250 ms, not 400)", v and 0 <= v[-1] < 250, v)
 
 
+def t_super_tap(f):
+    kb_enter(f, [])
+    key(f, 125, 1)
+    f.pump(0.05)
+    key(f, 125, 0)
+    f.pump(0.1)
+    ping(f, 0.05)          # released 100 ms ago: still counts
+    f.pump(0.4)
+    ping(f, 0.1)           # released 500+ ms ago: no
+
+
+v = super_vals(run_mode("super", t_super_tap))
+ok("Super tapped and released: counts within 300 ms, -1 after 400 ms", any(0 <= x <= 400 for x in v[1:-1]) and v[-1] == -1, v)
+
+
+def t_super_one_up(f):
+    kb_enter(f, [])
+    key(f, 125, 1)
+    key(f, 126, 1)
+    f.pump(0.1)
+    key(f, 125, 0)
+    f.pump(0.5)
+    ping(f, 0.1)
+
+
+v = super_vals(run_mode("super", t_super_one_up))
+ok("one Super key released while the other is held: still valid", v and v[-1] >= 500, v)
+
+
+def t_super_held_long(f):
+    kb_enter(f, [126])
+    f.pump(0.6)
+    ping(f, 0.1)
+
+
+v = super_vals(run_mode("super", t_super_held_long))
+ok("Super held at the focus, still down 600 ms later: valid", v and v[-1] >= 500, v)
+
+
 # Key repeat: a rate of 5000 and a delay of -1 (int32) must not make a zero interval or a disarmed timer.
 def t_repeat(f):
     f.send(f.kb, 5, struct.pack("<ii", 5000, -1))
