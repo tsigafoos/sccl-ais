@@ -50,6 +50,9 @@ class VM:
                "-drive", f"if=pflash,format=raw,file={W}/vars.fd",
                "-drive", f"file={W}/target.qcow2,format=qcow2,if=none,id=target",
                "-device", "nvme,drive=target,serial=AIST1",
+               # Same model, other serial: typing the model must not be enough, and it must stay untouched.
+               "-drive", f"file={W}/twin.qcow2,format=qcow2,if=none,id=twin",
+               "-device", "nvme,drive=twin,serial=AIST2",
                "-drive", f"file={W}/small.qcow2,format=qcow2,if=virtio",
                "-nic", "user,model=virtio-net-pci",
                "-serial", f"unix:{ser},server=on,wait=on", "-monitor", f"unix:{mon},server=on,wait=off",
@@ -148,10 +151,11 @@ def phase_a(iso):
     vm.line("exec bash")  # the live shell is zsh with a coloured prompt
     time.sleep(1)
     vm.shell_ready()
-    _, model = vm.sh("cat /sys/block/nvme0n1/device/model")
-    model = [l for l in model.splitlines() if l.strip() and "RC=" not in l and "cat " not in l]
-    model = model[-1].strip() if model else ""
-    ok("target has a model name", model, model)
+    target, twin = "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_AIST1", "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_AIST2"
+    _, models = vm.sh(f"cat /sys/block/$(basename $(readlink -f {target}))/device/model /sys/block/$(basename $(readlink -f {twin}))/device/model")
+    models = [l.strip() for l in models.splitlines() if l.strip() and "RC=" not in l and "cat " not in l and "AISPS" not in l]
+    model = models[0] if models else ""
+    ok("two disks with the same model", len(models) == 2 and models[0] == models[1] and model, str(models))
     # Test only: the live system's pacman tries the host's caching proxy first (the plan's archive
     # mirrorlist, which the installed system gets, is unchanged).
     date = DATE
@@ -160,33 +164,40 @@ def phase_a(iso):
     ok("refuses a disk under 64 GiB", st == 1 and "AIS needs at least 64 GiB" in out, out)
     st, out = vm.sh("ais install --plan /dev/sr0")
     ok("refuses the installer's own medium", st == 1 and "not a whole disk" in out, out)
-    st, out = vm.sh(f"ais install --plan --serial --user {USER} --host ais /dev/nvme0n1")
-    ok("plan mode shows the plan", st == 0 and "ERASES everything on /dev/nvme0n1" in out and "Plan only: nothing was written." in out, out)
-    st, out = vm.sh("cmp -n 4194304 /dev/nvme0n1 /dev/zero && echo DISK-ZERO")
+    st, out = vm.sh(f"ais install --plan --serial --user {USER} --host ais {target}")
+    ok("plan mode shows the plan", st == 0 and "ERASES everything on /dev/nvme" in out and "Plan only: nothing was written." in out, out)
+    ok("the plan shows serial, WWN and the by-id path", "serial AIST1" in out and "WWN " in out and f"sgdisk --zap-all {target}" in out
+       and f"check {target} is still serial AIST1, 64 GiB" in out, out)
+    zero = f"cmp -n 4194304 {target} /dev/zero && cmp -n 4194304 {twin} /dev/zero && echo DISK-ZERO"
+    st, out = vm.sh(zero)
     ok("plan mode wrote nothing", "DISK-ZERO" in out, out)
 
     def start_install(typed):
-        vm.line(f"ais install --serial --user {USER} --host ais /dev/nvme0n1; echo RC=$?")
+        vm.line(f"ais install --serial --user {USER} --host ais {target}; echo RC=$?")
         vm.expect(r"Access code \(", 60)
         vm.line(CODE)
         vm.expect(r"Access code again: ", 30)
         vm.line(CODE)
-        m, seen = vm.expect(r"type the disk's model name \([^)]*\): ", 30)
+        m, seen = vm.expect(r"type the disk's serial number \([^)]*\): ", 30)
         vm.line(typed)
         return m, seen
 
-    start_install("yes")
-    m, out = vm.expect(r"RC=(\d+)\r?\n", 60)
-    vm.expect(re.escape(PS1), 10)
-    ok("a wrong typed model name is refused", m and m.group(1) == b"1" and "Not confirmed. Nothing was written." in out, out)
-    st, out = vm.sh("cmp -n 4194304 /dev/nvme0n1 /dev/zero && echo DISK-ZERO")
-    ok("refused confirmation wrote nothing", "DISK-ZERO" in out, out)
+    for wrong, what in [(model, "the model name"), ("AIST2", "the other disk's serial")]:
+        start_install(wrong)
+        m, out = vm.expect(r"RC=(\d+)\r?\n", 60)
+        vm.expect(re.escape(PS1), 10)
+        ok(f"typing {what} is refused", m and m.group(1) == b"1" and "Not confirmed. Nothing was written." in out, out)
+    st, out = vm.sh(zero)
+    ok("refused confirmations wrote nothing", "DISK-ZERO" in out, out)
 
-    m, seen = start_install(model)
-    ok("the confirmation prompt names the model", m and model in seen, seen)
+    m, seen = start_install("AIST1")
+    ok("the confirmation prompt names model and serial", m and model in seen and "(AIST1)" in seen, seen)
     m, out = vm.expect(r"RC=(\d+)\r?\n", 5400)
     vm.expect(re.escape(PS1), 10)
-    installed = ok("install runs to the end", m and m.group(1) == b"0" and "AIS is installed on /dev/nvme0n1" in out, out)
+    installed = ok("install runs to the end", m and m.group(1) == b"0" and "AIS is installed on /dev/nvme" in out, out)
+    ok("the disk was checked again before step 1", f"check {target}" in out, out)
+    st, out = vm.sh(f"cmp -n 4194304 {twin} /dev/zero && echo TWIN-ZERO; ls /run/ais-install 2>&1")
+    ok("the other disk is untouched; no secret files left", "TWIN-ZERO" in out and "No such file" in out, out)
     vm.line("poweroff")
     vm.wait_off()
     return installed
@@ -236,10 +247,11 @@ def phase_c(vm, num):
 def main():
     iso = os.path.abspath(sys.argv[1])
     os.makedirs(W, exist_ok=True)
-    for f in ("target.qcow2", "small.qcow2"):
+    for f in ("target.qcow2", "twin.qcow2", "small.qcow2"):
         if os.path.exists(f"{W}/{f}"):
             os.unlink(f"{W}/{f}")
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/target.qcow2", "64G"], check=True)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/twin.qcow2", "64G"], check=True)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/small.qcow2", "8G"], check=True)
     shutil.copy(OVMF_VARS, f"{W}/vars.fd")
     proxy = subprocess.Popen([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive_proxy.py"),
