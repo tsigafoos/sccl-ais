@@ -7,3 +7,16 @@ iwd.service
 snapper-timeline.timer
 snapper-cleanup.timer
 fstrim.timer
+# Enabled with the units above (their Also=) or by systemd's own presets at install; declared so that
+# `ais drift` reports only real changes. Seen on the T1 QEMU install (2026-12-27).
+getty@.service
+remote-fs.target
+systemd-network-generator.service
+systemd-networkd-wait-online.service
+systemd-networkd-resolve-hook.socket
+systemd-networkd-varlink-metrics.socket
+systemd-networkd-varlink.socket
+systemd-networkd.socket
+systemd-resolved-monitor.socket
+systemd-resolved-varlink.socket
+systemd-userdbd.socket
