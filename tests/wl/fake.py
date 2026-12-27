@@ -196,6 +196,12 @@ f.send(f.kb, 3, struct.pack("<IIII", 4, 0, 15, 1))
 f.send(f.kb, 3, struct.pack("<IIII", 5, 0, 15, 0))
 f.send(f.kb, 3, struct.pack("<IIII", 6, 0, 42, 0))
 f.send(f.kb, 3, struct.pack("<I", 7))                  # truncated key event: missing arguments read as 0
+# A key event cut after its key (no state) is no release: Shift held, a cut Shift event, then 'b' is 'B'.
+f.send(f.kb, 3, struct.pack("<IIII", 8, 0, 42, 1))
+f.send(f.kb, 3, struct.pack("<III", 9, 0, 42))
+f.send(f.kb, 3, struct.pack("<IIII", 10, 0, 48, 1))
+f.send(f.kb, 3, struct.pack("<IIII", 11, 0, 48, 0))
+f.send(f.kb, 3, struct.pack("<IIII", 12, 0, 42, 0))
 # Pointer: motion to (10.5, 20) in a scale-2 buffer, a left click, a wheel notch down.
 fx = lambda v: struct.pack("<i", int(v * 256))
 f.send(f.ptr, 2, struct.pack("<I", 0) + fx(10.5) + fx(20))
@@ -215,7 +221,9 @@ out = proc.communicate(timeout=10)[0].decode()
 keys = [l for l in out.splitlines() if l.startswith("KEY")]
 a_count = sum(l.split()[1:].count("61") for l in keys)
 ok("a key held 330 ms repeats (delay 100 ms, 25/s)", 4 <= a_count <= 9, keys)
-ok("Shift+Tab sends ESC [ Z", any(l.endswith("1b 5b 5a") for l in keys), keys)
+toks = sum((l.split()[1:] for l in keys), [])
+ok("a key event cut short is no release: Shift stays down (B, not b)", "42" in toks and "62" not in toks, keys)
+ok("Shift+Tab sends ESC [ Z", any("1b 5b 5a" in l for l in keys), keys)
 evs = [l for l in out.splitlines() if l.startswith("EV")]
 ok("pointer: absolute buffer pixels, then SYN", evs[:3] == ["EV 3 0 21", "EV 3 1 40", "EV 0 0 0"], evs)
 ok("pointer: left button down", "EV 1 272 1" in evs, evs)

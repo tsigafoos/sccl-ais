@@ -312,9 +312,11 @@ static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t word
         }
         else if (op == 2) { held = 0; super_reset(); repeat(0); }          // leave: nothing stays down
         else if (op == 3) {                                                 // key(serial, time, key, state)
-            PROBE(probe_key(a[2], a[3]);)
-            if (words >= 4) super_set(a[2], a[3] ? 1 : 0);
-            key_event(a[2], a[3]);
+            if (words >= 4) {  // a cut-short event has no state: it is no release
+                PROBE(probe_key(a[2], a[3]);)
+                super_set(a[2], a[3] ? 1 : 0);
+                key_event(a[2], a[3]);
+            }
         }
         else if (op == 5) {                                                 // repeat_info(rate, delay)
             rep_rate = a[0] > 1000 ? 1000 : a[0];        // 0 interval or a delay of 0 would stop the timer
