@@ -1,50 +1,41 @@
-// route.rt: where each allowed step runs (spec 2.3, 7).
-//
-// Root: an aisd request (req.rt), sent over its socket.
-// Mind: runs in ais-agent (uid aisgate), which holds the mail and memory the Mind may use.
-// Exec: runs in ais-exec as uid agent, which cannot read the vault.
-// NotHere: only the Controller runs it.
+//! Where an allowed Agent step runs (traditional-base spec 2.3, 6; plan T3 decision D-T3-8). Pure.
+//! - Root: an aisd request, sent by ais-agent with the token from the approval.
+//! - Mind: in ais-agent itself (uid aisgate, which holds the keys and the network): only views that
+//!   change nothing (`Class::Observe`), mail read/send (its password is a credential), and the Agent's
+//!   memory (/vault/agent). Other forms of those `ais` subcommands: NotHere.
+//! - Exec: everything else, in ais-exec as uid agent, which cannot read the vault at all.
+
 use crate::req::{parse_line, Request};
 
-#[derive(Debug, PartialEq, Drop)]
+#[derive(Clone, PartialEq, Debug, Drop)]
 pub enum Place {
     Exec,
     Mind,
     Root(Request),
-    /// The Mind may not run this: it changes the Controller's settings, keys or links, or writes files.
+    /// Refused with this reason: it cannot run anywhere yet.
     NotHere(&'static str),
 }
 
-/// The `ais` views the Mind reads (each is Observe in the gate).
-pub const MIND_VIEWS: [&str; 11] = [
-    "status", "orient", "whoami", "controller", "sphere", "standing-orders", "clearance", "papertrail", "sitrep",
-    "skills", "discretion",
-];
+/// `ais` views that run in the mind with no more words: each is `Class::Observe` in policy.rt (route_test checks).
+pub const MIND_VIEWS: [&str; 11] = ["status", "orient", "whoami", "controller", "sphere", "standing-orders",
+    "clearance", "papertrail", "sitrep", "skills", "discretion"];
 
-/// `ais` words whose read forms run in the Mind and whose other forms are the Controller's.
+/// `ais` subcommands that belong to the mind or the Controller: a form not listed in `mind` is NotHere.
 const MIND_OWNED: [&str; 5] = ["mail", "role", "orders", "link", "secret"];
+
 const MEMORY: [&str; 3] = ["remember", "recall", "forget"];
 
-/// Whether `ais SUB ...` (`words`, with SUB `sub`) is one of the Mind's own read forms.
 #[never_panics]
-fn mind(sub: &str, words: &[&str]) -> bool {
+fn mind(words: &[&str]) -> bool {
     let n = words.len();
-    let at = words.get(2).copied();
-    if MIND_VIEWS.contains(&sub) {
-        return n == 2;
-    }
-    match sub {
-        "role" => match at {
-            None | Some("list") => n <= 3,
-            Some("show") => n == 4,
-            _ => false,
-        },
-        "orders" | "mail" => match at {
-            None => n == 2,
-            Some("read") if sub == "mail" => n == 4,
-            Some("send") if sub == "mail" => true,
-            _ => false,
-        },
+    match (words.get(1).copied(), words.get(2).copied()) {
+        (Some(s), _) if MIND_VIEWS.contains(&s) => n == 2,
+        (Some("role"), None) | (Some("role"), Some("list")) => n <= 3,
+        (Some("role"), Some("show")) => n == 4,
+        (Some("orders"), None) => true,
+        (Some("mail"), None) => true,
+        (Some("mail"), Some("read")) => n == 4,
+        (Some("mail"), Some("send")) => true,
         _ => false,
     }
 }
@@ -58,14 +49,14 @@ pub fn place(words: &[&str]) -> Place {
         return Place::Root(r);
     }
     match (words.first().copied(), words.get(1).copied()) {
-        (Some("ais"), Some(sub)) if MIND_VIEWS.contains(&sub) || MIND_OWNED.contains(&sub) => {
-            if mind(sub, words) {
+        (Some("ais"), Some(s)) if MIND_VIEWS.contains(&s) || MIND_OWNED.contains(&s) => {
+            if mind(words) {
                 Place::Mind
             } else {
                 Place::NotHere("this ais command changes the Controller's settings, keys or links, or writes files from the mind: the Controller runs it")
             }
         }
-        (Some(c), _) if MEMORY.contains(&c) => Place::Mind,
+        (Some(w), _) if MEMORY.contains(&w) => Place::Mind,
         _ => Place::Exec,
     }
 }

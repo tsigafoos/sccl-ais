@@ -32,8 +32,12 @@ impl Context {
 /// Programs that need network or comms equipment, which is NOT YET ISSUED.
 const NETWORK: &[&str] = &["curl", "wget", "ssh", "scp", "sftp", "nc", "ping", "ftp", "telnet", "rsync", "git"];
 
-/// Privilege programs: never issued (spec 2.3), by basename.
+/// Programs that raise privilege: the Agent never runs them (traditional-base spec 7, "The gate").
+/// Root needs go through aisd requests with a token. Matched by basename (`/usr/bin/sudo` too).
 const PRIVILEGE: &[&str] = &["sudo", "su", "doas", "pkexec", "run0", "systemd-run", "machinectl"];
+
+/// `find` actions that run a program or write a file.
+const FIND_ACTIONS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"];
 
 /// Builtins that only read.
 const OBSERVE: &[&str] = &[
@@ -56,7 +60,10 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
     match *cmd {
         c if OBSERVE.contains(&c) => {
             // `watch` starts a background job that later runs commands: treat starting one as irreversible.
-            if c == "watch" && !args.is_empty() && args[0] != "--list" { Class::Irreversible } else { Class::Observe }
+            if c == "watch" && !args.is_empty() && args[0] != "--list" { Class::Irreversible }
+            // `find` runs programs or writes files with these actions.
+            else if c == "find" && args.iter().any(|a| FIND_ACTIONS.contains(a)) { Class::Irreversible }
+            else { Class::Observe }
         }
         "mkdir" => Class::Reversible,
         // write and edit: journaled like cp; a new file is reversible, replacing one is an overwrite.
