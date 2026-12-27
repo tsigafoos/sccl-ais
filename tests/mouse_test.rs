@@ -343,3 +343,15 @@ fn two_finger_click_still_pastes_and_drag_with_two_still_selects() {
     m.feed(ev(3, 1, i32::MAX));
     assert!(matches!(syn(&mut m), Action::Wheel { .. }));
 }
+
+#[test]
+fn place_sets_an_absolute_position_and_clamps() {
+    // A Wayland pointer gives where it is, not how far it moved (aisui under niri).
+    let mut m = Mouse::new(80, 25);
+    m.place(16 * 9 + 3, 16 * 4);
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 10, y: 5 }));
+    m.place(-50, 1 << 40);
+    assert!(matches!(syn(&mut m), Action::Pointer { x: 1, y: 25 }));
+    m.feed(ev(1, 0x110, 1));
+    assert!(matches!(syn(&mut m), Action::Select { xs: 1, ys: 25, xe: 1, ye: 25 }));
+}

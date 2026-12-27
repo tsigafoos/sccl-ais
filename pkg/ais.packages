@@ -19,7 +19,13 @@ snap-pac
 zram-generator
 # network (D-5)
 iwd
-# compositor (D-2: niri; the session arrives in T2)
+# the session (T2, spec 3.3): niri (D-2), greetd's one login after the unlock, the screen lock
+# (D-8), and foot for the Terminal window aisui falls back to (with a font for it)
 niri
+greetd
+swaylock
+swayidle
+foot
+ttf-dejavu
 # AIS (local package, built from pkg/ais)
 ais

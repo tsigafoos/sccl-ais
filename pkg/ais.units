@@ -7,6 +7,8 @@ iwd.service
 snapper-timeline.timer
 snapper-cleanup.timer
 fstrim.timer
+# the session (T2): greetd starts niri for the controller after the unlock
+greetd.service
 # Enabled with the units above (their Also=) or by systemd's own presets at install; declared so that
 # `ais drift` reports only real changes. Seen on the T1 QEMU install (2026-12-27).
 getty@.service

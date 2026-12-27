@@ -15,6 +15,7 @@ mod aesgcm;
 mod base_io;
 mod drift;
 mod install;
+mod session;
 mod snapboot;
 mod agent;
 mod ais;
@@ -577,6 +578,9 @@ struct Shell {
     next_watch: u32,
     /// PID 1's watch over aisui.
     sup: Sup,
+    /// A Terminal window's channel to PID 1 (the image); none on the installed base, where the
+    /// requests run here until aisd (T3).
+    chan: bool,
 }
 
 /// The time of day, UTC, as HH:MM:SS.
@@ -1214,6 +1218,14 @@ fn station_run(sh: &mut Shell, ui: Ui) -> Result<(), String> {
     let (cols, rows) = station_size(&st);
     let mut mice = Mice::new(cols, rows);
     mice.ui = true;
+    let wl = sys::wl_fds();
+    if !wl.is_empty() {
+        // Under Wayland the pointer comes from the compositor, in pixels: the grid's origin and pitch turn them into cells.
+        let (ox, oy) = ui::cell_px(st.ui.canvas.w, st.ui.canvas.h, &st.ui.font, 0, 0);
+        let (cw, ch) = ui::pitch(&st.ui.font);
+        mice.wl = Some((ox as i64, oy as i64, cw.max(1) as i64, ch.max(1) as i64));
+        for fd in wl { mice.fds.push(fd); mice.ns.push(31); }
+    }
     mice.rescan();
     // Restored instruments fill now; on their own, so only Observe commands run.
     for i in 0..st.insts.len() {
@@ -1387,10 +1399,17 @@ fn font_for(w: u32, h: u32, want: &str) -> Result<psf::Font, String> {
 
 /// Maps the framebuffer and loads the font (font_for, with ais.conf's font_size) and the theme.
 fn ui_open() -> Result<Ui, String> {
-    let (w, h) = sys::fb_open().map_err(|e| match e {
-        -95 => "aisui: /dev/fb0 is not 32 bits per pixel".to_string(),
-        e => format!("aisui: /dev/fb0: error {e}"),
-    })?;
+    // Under a Wayland compositor (the installed base's niri session): a fullscreen window.
+    let wl = env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let (w, h) = if !wl.is_empty() {
+        let path = if wl.starts_with('/') { wl } else { format!("{}/{wl}", env::var("XDG_RUNTIME_DIR").unwrap_or_default()) };
+        sys::wl_open(&path).map_err(|e| format!("aisui: Wayland compositor at {path}: error {e}"))?
+    } else {
+        sys::fb_open().map_err(|e| match e {
+            -95 => "aisui: /dev/fb0 is not 32 bits per pixel".to_string(),
+            e => format!("aisui: /dev/fb0: error {e}"),
+        })?
+    };
     let want = vault::read_conf().and_then(|c| c.get("font_size").cloned()).unwrap_or_default();
     let font = font_for(w, h, &want)?;
     let (theme, _, _) = ais::ui_theme();
@@ -1459,7 +1478,8 @@ fn ui_show(st: &mut Station, m: &Mice, panels: Panels, status: String, cursor: O
         }
         u.last = Some(scene);
     }
-    if !m.fds.is_empty() {
+    // Under Wayland the compositor draws the pointer.
+    if !m.fds.is_empty() && m.wl.is_none() {
         let (fx, fy) = m.pointer.at16();
         let (cw, ch) = ui::pitch(&u.font);
         let (ox, oy) = ui::cell_px(w, h, &u.font, 0, 0);
@@ -1601,6 +1621,7 @@ fn aisui() -> i32 {
         watches: Vec::new(),
         next_watch: 0,
         sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
+        chan: false,
     };
     u.sel = None;
     sys::vt_graphics(true);
@@ -1615,6 +1636,21 @@ fn aisui() -> i32 {
             0
         }
         Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+/// A shell that is neither PID 1 nor interactive: for one `ais` command from /usr/bin/ais.
+fn plain_shell() -> Shell {
+    let conf = vault::read_conf().unwrap_or_default();
+    Shell {
+        pid1: false,
+        ais: ais::Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() },
+        journal: undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }),
+        events: Vec::new(),
+        watches: Vec::new(),
+        next_watch: 0,
+        sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
+        chan: false,
     }
 }
 
@@ -3754,7 +3790,7 @@ fn talk_turns(sh: &mut Shell, t: &mut Talk, say: &mut Say) -> Result<bool, Strin
 fn run(sh: &mut Shell, words: &[&str]) -> i32 {
     let args = &words[1..];
     // A Terminal window's shell sends these to PID 1 only as typed at its prompt: `ais act` never does.
-    if !sh.pid1 && env::var_os("AIS_PTY").is_some() && req::parse(words).is_some() {
+    if !sh.pid1 && sh.chan && env::var_os("AIS_PTY").is_some() && req::parse(words).is_some() {
         eprintln!("rsh: {}: PID 1 does this, for Control only: type it at the prompt", words.join(" "));
         return 1;
     }
@@ -3846,6 +3882,10 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
         "ais" if args.first() == Some(&"act") => act(sh, &args[1..], &mut Say::Out),
         "ais" if args.first() == Some(&"ask") => ask(sh, &args[1..]),
         "ais" if args.first() == Some(&"mail") => ais::mail_cmd(args, &mut sh.journal, compose),
+        // The base's own (ais install, drift, snapboot, session, ui, approve): the same as /usr/bin/ais.
+        "ais" if args.first().is_some_and(|a| session::base_command(a)) => {
+            return base_io::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        }
         "ais" => ais::command(args, &mut sh.ais, &mut sh.journal),
         "orient" | "mission" | "sitrep" | "debrief" | "papertrail" | "discretion" | "standing-orders" | "inspect" | "transform" | "query" | "receipts"
         | "quartermaster" | "clearance" => ais::command(words, &mut sh.ais, &mut sh.journal),
@@ -3899,11 +3939,24 @@ fn sleep_main() -> i32 {
 }
 
 fn main() {
+    // Not PID 1 (an aisui under niri, a login shell, a Terminal window): the programs it starts get
+    // its environment (HOME, XDG_RUNTIME_DIR, WAYLAND_DISPLAY), not PID 1's fixed one.
+    if std::process::id() != 1 {
+        let _ = sys::set_env(&env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect::<Vec<_>>());
+    }
     // `ais install`, `ais drift`, `ais snapboot`: /usr/bin/ais is this program too (traditional base, T1).
     // Checked before the PID 1 test: under arch-chroot (unshare --pid) `ais` is PID 1 of its namespace.
+    // Any other `ais ...` is the station's command (ais.rt), run once as in rsh: niri's binds, bash and
+    // scripts reach it the same way.
     if env::args().next().map(|a| a.rsplit('/').next() == Some("ais")).unwrap_or(false) {
         let args: Vec<String> = env::args().skip(1).collect();
-        std::process::exit(base_io::main(&args));
+        if session::base_command(args.first().map(|a| a.as_str()).unwrap_or("")) {
+            std::process::exit(base_io::main(&args));
+        }
+        let mut sh = plain_shell();
+        let mut line: Vec<&str> = vec!["ais"];
+        line.extend(args.iter().map(|a| a.as_str()));
+        std::process::exit(run(&mut sh, &line));
     }
     // aisui is this program started again by PID 1 as `aisui --ui` (/proc/self/cmdline); never
     // as PID 1 itself (a kernel command line with --ui must not lose the shell).
@@ -3955,6 +4008,7 @@ fn main() {
         watches: Vec::new(),
         next_watch: 0,
         sup: Sup { crashes: Vec::new(), on_tty2: false, serial: false, browser: browser_io::State::new() },
+        chan: chan >= 0,
     };
     if pid1 {
         sh.journal.clean();
@@ -4052,7 +4106,8 @@ fn main() {
                 if words.iter().any(|w| !w.is_empty()) {
                     // In a Terminal window, PID 1's requests go to PID 1 (only as typed here).
                     status = match req::parse(&words) {
-                        Some(r) if pty => req_ask(chan, r),
+                        // No PID 1 (the installed base, until aisd in T3): the command runs here.
+                        Some(r) if pty && chan >= 0 => req_ask(chan, r),
                         _ => run(&mut sh, &words),
                     };
                     // `ais act` writes its own entry as the Agent.
@@ -4093,7 +4148,10 @@ fn parse_line(line: &str) -> Line {
 /// mice, when `wait_ev` gives its next tick, and when a lone ESC is the Esc key.
 /// `ptys` and `term`: while the station waits, its Terminal windows' masters (they wake it too) and
 /// the focused one's key mode (station::term_key reads the keys then).
-struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, scan: Instant, tick: Instant, esc: Instant, ptys: Vec<i32>, term: Option<(bool, bool, bool)> }
+/// `wl`: aisui under Wayland, its grid's origin and cell pitch in pixels (`fds` then holds the
+/// compositor's socket and the key-repeat timer, served by sys::wl_read); `abs` the pointer's last
+/// position in pixels.
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, scan: Instant, tick: Instant, esc: Instant, ptys: Vec<i32>, term: Option<(bool, bool, bool)>, wl: Option<(i64, i64, i64, i64)>, abs: (i64, i64) }
 
 /// How often to look for mice plugged in since.
 const SCAN: Duration = Duration::from_secs(2);
@@ -4103,13 +4161,13 @@ impl Mice {
         // A Terminal window's rsh (AIS_PTY) leaves the mice to aisui.
         let off = env::var_os("AIS_PTY").is_some();
         let now = Instant::now();
-        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off, no_paste: false, ui: false, moved: false, paste: false, scan: now + SCAN, tick: now, esc: now, ptys: Vec::new(), term: None }
+        Mice { fds: Vec::new(), ns: Vec::new(), pointer: mouse::Mouse::new(cols, rows), off, no_paste: false, ui: false, moved: false, paste: false, scan: now + SCAN, tick: now, esc: now, ptys: Vec::new(), term: None, wl: None, abs: (0, 0) }
     }
 
     /// Opens pointer devices plugged in since the last sweep. At most 8, all rsh_wait2 polls.
     fn rescan(&mut self) {
         // PID 1 leaves the mice to aisui while it runs.
-        if self.off || sys::ui_running() { return; }
+        if self.off || sys::ui_running() || self.wl.is_some() { return; }
         let mut skip = 0u32;
         for &n in &self.ns { skip |= 1u32 << (n & 31); }
         for (fd, n) in sys::mouse_open(skip, 8 - self.fds.len().min(8)) {
@@ -4125,13 +4183,18 @@ impl Mice {
     fn drain(&mut self) {
         let mut i = 0;
         while i < self.fds.len() {
-            match sys::read_fd(self.fds[i], 384) {
+            match self.read(i) {
                 Ok(b) if !b.is_empty() => {}
                 Ok(_) | Err(-11) => i += 1,
                 Err(_) => self.close(i), // unplugged
             }
         }
         self.pointer.reset();
+    }
+
+    /// What mouse `i` sent: evdev events (under Wayland, sys::wl_read turns the compositor's into them).
+    fn read(&self, i: usize) -> Result<Vec<u8>, i32> {
+        if self.wl.is_some() { sys::wl_read(self.fds[i]) } else { sys::read_fd(self.fds[i], 384) }
     }
 
     fn close(&mut self, i: usize) {
@@ -4195,7 +4258,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
     let away = m.ui && sys::vt_active() != 1;
     let mut i = 0;
     while i < m.fds.len() {
-        match sys::read_fd(m.fds[i], 384) {
+        match m.read(i) {
             Ok(b) => {
                 // evdev gives whole 24-byte events; a short tail is dropped.
                 let mut at = 0;
@@ -4204,6 +4267,17 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                     if away {
                         at += 24;
                         continue;
+                    }
+                    // Wayland: absolute pixels, applied as a position at the end of the frame.
+                    if let Some((ox, oy, cw, ch)) = m.wl {
+                        if e.kind == 3 {
+                            if e.code == 0 { m.abs.0 = e.value as i64; } else if e.code == 1 { m.abs.1 = e.value as i64; }
+                            at += 24;
+                            continue;
+                        }
+                        if e.kind == 0 && e.code == 0 {
+                            m.pointer.place((m.abs.0 - ox) * 16 / cw, (m.abs.1 - oy) * 16 / ch);
+                        }
                     }
                     let before = m.pointer.at16();
                     let act = m.pointer.feed(e);

@@ -10,6 +10,8 @@ url='https://github.com/tsigafoos/sccl-ais'
 license=(custom)
 depends=(glibc gcc-libs systemd mkinitcpio snapper snap-pac limine sudo btrfs-progs)
 options=(!strip !debug)
+# Adds /usr/bin/rsh to /etc/shells: the controller's login shell (D-9).
+install=ais.install
 backup=(
   etc/mkinitcpio.conf.d/ais.conf
   etc/snapper/configs/root etc/snapper/configs/home etc/snapper/configs/vault

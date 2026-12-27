@@ -1,0 +1,209 @@
+"""Host test of c/ais_wl.c's wire protocol: a fake compositor on a Unix socket runs the test client
+(client.c) and checks what it asks for and what it does with keys, repeats and the pointer.
+
+    python3 fake.py CLIENT
+"""
+import array, os, socket, struct, subprocess, sys, tempfile, threading, time
+
+client_bin = sys.argv[1]
+fails = []
+
+
+def ok(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"\n     {detail}"), flush=True)
+    if not cond:
+        fails.append(name)
+
+
+def s_arg(text):
+    b = text.encode() + b"\0"
+    return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+def read_str(a, i):
+    n = struct.unpack_from("<I", a, i)[0]
+    return a[i + 4:i + 4 + n - 1].decode(), i + 4 + n + (-n % 4)
+
+
+class Fake:
+    GLOBALS = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (3, "xdg_wm_base", 2), (4, "wl_seat", 7), (5, "wl_output", 4)]
+
+    def __init__(self, conn):
+        self.c = conn
+        self.iface = {1: "wl_display"}
+        self.log = []          # (interface, opcode, args bytes)
+        self.fds = []
+        self.app_id = None
+        self.fullscreen = False
+        self.scale_set = None
+        self.buffers = {}      # id -> (offset, w, h, stride, format)
+        self.attached = []
+        self.damage = []
+        self.commits = 0
+        self.acked = None
+        self.buf = b""
+
+    def send(self, obj, op, payload=b""):
+        self.c.sendall(struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload)
+
+    def handle(self, obj, op, a):
+        it = self.iface.get(obj, "?")
+        self.log.append((it, op, a))
+        if it == "wl_display" and op == 1:      # get_registry
+            reg = struct.unpack_from("<I", a)[0]
+            self.iface[reg] = "wl_registry"
+            for name, i, v in self.GLOBALS:
+                self.send(reg, 0, struct.pack("<I", name) + s_arg(i) + struct.pack("<I", v))
+        elif it == "wl_display" and op == 0:    # sync
+            cb = struct.unpack_from("<I", a)[0]
+            self.send(cb, 0, struct.pack("<I", 0))
+        elif it == "wl_registry" and op == 0:   # bind(name, interface, version, id)
+            name = struct.unpack_from("<I", a)[0]
+            i, at = read_str(a, 4)
+            ver, nid = struct.unpack_from("<II", a, at)
+            self.iface[nid] = i
+            self.bound = getattr(self, "bound", {})
+            self.bound[i] = (nid, ver)
+            if i == "wl_output":
+                self.send(nid, 3, struct.pack("<i", 2))        # scale 2
+                self.send(nid, 2)                              # done
+            if i == "wl_seat":
+                self.send(nid, 0, struct.pack("<I", 3))        # pointer + keyboard
+        elif it == "wl_compositor" and op == 0:
+            self.iface[struct.unpack_from("<I", a)[0]] = "wl_surface"
+        elif it == "xdg_wm_base" and op == 2:
+            self.iface[struct.unpack_from("<I", a)[0]] = "xdg_surface"
+        elif it == "xdg_surface" and op == 1:
+            self.toplevel = struct.unpack_from("<I", a)[0]
+            self.iface[self.toplevel] = "xdg_toplevel"
+            self.xsurf = obj
+        elif it == "xdg_surface" and op == 4:
+            self.acked = struct.unpack_from("<I", a)[0]
+        elif it == "xdg_toplevel" and op == 3:
+            self.app_id = read_str(a, 0)[0]
+        elif it == "xdg_toplevel" and op == 11:
+            self.fullscreen = True
+        elif it == "wl_shm" and op == 0:        # create_pool(id, fd, size)
+            pid, size = struct.unpack_from("<Ii", a)
+            self.iface[pid] = "wl_shm_pool"
+            self.pool_size = size
+            self.pool_fd = self.fds.pop(0) if self.fds else None
+        elif it == "wl_shm_pool" and op == 0:   # create_buffer(id, offset, w, h, stride, format)
+            bid, off, w, h, stride, fmt = struct.unpack_from("<Iiiiii", a)
+            self.iface[bid] = "wl_buffer"
+            self.buffers[bid] = (off, w, h, stride, fmt)
+        elif it == "wl_surface" and op == 8:
+            self.scale_set = struct.unpack_from("<i", a)[0]
+        elif it == "wl_surface" and op == 9:
+            self.damage.append(struct.unpack_from("<iiii", a))
+        elif it == "wl_surface" and op == 1:
+            self.attached.append(struct.unpack_from("<I", a)[0])
+        elif it == "wl_surface" and op == 6:
+            self.commits += 1
+            if self.commits == 1:               # the first commit asks for a configure
+                self.send(self.toplevel, 0, struct.pack("<ii", 400, 300) + struct.pack("<I", 0))
+                self.send(self.xsurf, 0, struct.pack("<I", 7))
+        elif it == "wl_seat" and op == 1:       # get_keyboard
+            kb = struct.unpack_from("<I", a)[0]
+            self.iface[kb] = "wl_keyboard"
+            self.kb = kb
+        elif it == "wl_seat" and op == 0:
+            ptr = struct.unpack_from("<I", a)[0]
+            self.iface[ptr] = "wl_pointer"
+            self.ptr = ptr
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        self.c.settimeout(0.05)
+        while time.time() < end:
+            try:
+                msg, anc, _, _ = self.c.recvmsg(65536, socket.CMSG_SPACE(16 * 4))
+            except socket.timeout:
+                continue
+            if not msg:
+                return
+            for level, typ, data in anc:
+                if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                    fa = array.array("i")
+                    fa.frombytes(data[:len(data) - len(data) % 4])
+                    self.fds.extend(fa)
+            self.buf += msg
+            while len(self.buf) >= 8:
+                obj, so = struct.unpack_from("<II", self.buf)
+                size = so >> 16
+                if len(self.buf) < size:
+                    break
+                self.handle(obj, so & 0xffff, self.buf[8:size])
+                self.buf = self.buf[size:]
+
+
+d = tempfile.mkdtemp()
+path = os.path.join(d, "wl-test")
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(path)
+srv.listen(1)
+env = dict(os.environ, XDG_RUNTIME_DIR=d, WAYLAND_DISPLAY="wl-test")
+proc = subprocess.Popen([client_bin, "3"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+f = Fake(conn)
+f.pump(1.0)
+ok("app id ais.aisui, fullscreen", f.app_id == "ais.aisui" and f.fullscreen, (f.app_id, f.fullscreen))
+ok("configure acknowledged", f.acked == 7, f.acked)
+ok("binds the seat at version 5 (frames, axis_discrete)", f.bound.get("wl_seat", (0, 0))[1] == 5, f.bound.get("wl_seat"))
+ok("buffer scale 2 from the output", f.scale_set == 2, f.scale_set)
+bufs = sorted(f.buffers.values())
+ok("two 800x600 XRGB8888 buffers in one pool, passed as an fd",
+   f.pool_fd is not None and bufs == [(0, 800, 600, 3200, 1), (800 * 600 * 4, 800, 600, 3200, 1)] and f.pool_size == 2 * 800 * 600 * 4,
+   (bufs, f.pool_fd))
+ok("first flush damages everything, second only its rectangle",
+   f.damage[:2] == [(0, 0, 800, 600), (10, 10, 20, 20)], f.damage)
+ok("the second flush uses the other buffer (the first is not released)",
+   len(f.attached) == 2 and f.attached[0] != f.attached[1], f.attached)
+if f.pool_fd is not None:
+    import mmap
+    m = mmap.mmap(f.pool_fd, f.pool_size)
+    first = struct.unpack_from("<I", m, 0)[0]
+    ok("the frame's pixels are in the buffer", first == 0xffffff, hex(first))
+# Keys: repeat_info (25/s after 100 ms), 'a' held 330 ms, then Shift+Tab.
+f.send(f.kb, 5, struct.pack("<ii", 25, 100))
+f.send(f.kb, 3, struct.pack("<IIII", 1, 0, 30, 1))
+f.pump(0.33)
+f.send(f.kb, 3, struct.pack("<IIII", 2, 0, 30, 0))
+f.send(f.kb, 3, struct.pack("<IIII", 3, 0, 42, 1))
+f.send(f.kb, 3, struct.pack("<IIII", 4, 0, 15, 1))
+f.send(f.kb, 3, struct.pack("<IIII", 5, 0, 15, 0))
+f.send(f.kb, 3, struct.pack("<IIII", 6, 0, 42, 0))
+# Pointer: motion to (10.5, 20) in a scale-2 buffer, a left click, a wheel notch down.
+fx = lambda v: struct.pack("<i", int(v * 256))
+f.send(f.ptr, 2, struct.pack("<I", 0) + fx(10.5) + fx(20))
+f.send(f.ptr, 5)
+f.send(f.ptr, 3, struct.pack("<IIII", 7, 0, 0x110, 1))
+f.send(f.ptr, 5)
+f.send(f.ptr, 8, struct.pack("<Ii", 0, 1))
+f.send(f.ptr, 4, struct.pack("<II", 0, 0) + fx(15))
+f.send(f.ptr, 5)
+f.pump(0.5)
+# Ping must be answered with pong.
+wm = f.bound["xdg_wm_base"][0]
+f.send(wm, 0, struct.pack("<I", 42))
+f.pump(0.3)
+ok("ping answered with pong", any(i == "xdg_wm_base" and op == 3 and struct.unpack_from("<I", a)[0] == 42 for i, op, a in f.log))
+out = proc.communicate(timeout=10)[0].decode()
+keys = [l for l in out.splitlines() if l.startswith("KEY")]
+a_count = sum(l.split()[1:].count("61") for l in keys)
+ok("a key held 330 ms repeats (delay 100 ms, 25/s)", 4 <= a_count <= 9, keys)
+ok("Shift+Tab sends ESC [ Z", any(l.endswith("1b 5b 5a") for l in keys), keys)
+evs = [l for l in out.splitlines() if l.startswith("EV")]
+ok("pointer: absolute buffer pixels, then SYN", evs[:3] == ["EV 3 0 21", "EV 3 1 40", "EV 0 0 0"], evs)
+ok("pointer: left button down", "EV 1 272 1" in evs, evs)
+ok("pointer: one wheel notch down is REL_WHEEL -1, once", evs.count("EV 2 8 -1") == 1 and not any(e.startswith("EV 2 8 ") and e != "EV 2 8 -1" for e in evs), evs)
+# The compositor going away ends the keyboard (EOF on fd 0) for a running client.
+proc = subprocess.Popen([client_bin, "5"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+g = Fake(conn)
+g.pump(0.8)
+conn.close()
+out = proc.communicate(timeout=10)[0].decode()
+ok("compositor gone: the client sees it", "GONE" in out or "END" in out, out[-300:])
+print(f"wl: {'all passed' if not fails else str(len(fails)) + ' failed'}")
+sys.exit(1 if fails else 0)

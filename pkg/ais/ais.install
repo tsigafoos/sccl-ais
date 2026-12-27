@@ -1,0 +1,10 @@
+# The controller's login shell is rsh (traditional-base spec D-9): listed in /etc/shells.
+post_install() {
+  grep -qxF /usr/bin/rsh etc/shells 2>/dev/null || echo /usr/bin/rsh >> etc/shells
+}
+post_upgrade() {
+  post_install
+}
+pre_remove() {
+  sed -i '\|^/usr/bin/rsh$|d' etc/shells
+}

@@ -38,7 +38,7 @@ def ok(name, cond, detail=""):
 
 
 class VM:
-    def __init__(self, tag, iso=None, dup=False):
+    def __init__(self, tag, iso=None, dup=False, extra=()):
         self.log = open(f"{W}/serial-{tag}.log", "wb")
         self.buf = b""
         ser, mon = f"{W}/serial.sock", f"{W}/monitor.sock"
@@ -65,6 +65,7 @@ class VM:
             cmd += ["-device", "pcie-root-port,id=rp1,chassis=1",
                     "-drive", f"file={W}/dup.qcow2,format=qcow2,if=none,id=dupdrive",
                     "-device", "virtio-blk-pci,drive=dupdrive,serial=AIST1,id=dup,bus=rp1"]
+        cmd += list(extra)
         self.mon = mon
         self.proc = subprocess.Popen(cmd)
         for _ in range(100):

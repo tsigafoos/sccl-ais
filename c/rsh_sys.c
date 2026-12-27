@@ -104,6 +104,35 @@ static const char *const ENVP[] = {"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/
                                    "DM_DISABLE_UDEV=1", 0};
 static const char *const SEARCH[] = {"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", 0};
 
+// rsh_set_env: the environment rsh's programs get when rsh is not PID 1 (its own, passed on), and
+// the Terminal windows' copy with TERM=linux and AIS_PTY=1. Until set, ENVP and PTY_ENVP.
+static char env_store[65536];
+static const char *env_vec[257], *pty_vec[260];
+static int env_set = 0;
+#define RUN_ENVP (env_set ? env_vec : ENVP)
+
+// `block` is NAME=VALUE entries each ending in NUL. Gives 0, or -7 (E2BIG) when it does not fit.
+int32_t rsh_set_env(const uint8_t *block, size_t len) {
+    if (len > sizeof env_store) return -7;
+    size_t n = 0, p = 0, at = 0;
+    for (size_t i = 0; i < len; i++) env_store[i] = (char)block[i];
+    while (at < len && n < 256) {
+        const char *e = env_store + at;
+        size_t l = 0;
+        while (at + l < len && e[l]) l++;
+        if (at + l >= len) break;  // no NUL: dropped
+        env_vec[n++] = e;
+        if (!(l >= 5 && e[0] == 'T' && e[1] == 'E' && e[2] == 'R' && e[3] == 'M' && e[4] == '=') && p < 256) pty_vec[p++] = e;
+        at += l + 1;
+    }
+    env_vec[n] = 0;
+    pty_vec[p++] = "TERM=linux";
+    pty_vec[p++] = "AIS_PTY=1";
+    pty_vec[p] = 0;
+    env_set = 1;
+    return 0;
+}
+
 // In the child: put signals back the way a new program expects them.
 static void reset_signals(void) {
     struct {
@@ -129,7 +158,7 @@ static __attribute__((noreturn)) void exec_stage(char **argv) {
 
     long err = -ENOENT;
     if (has_slash) {
-        err = sc3(SYS_execve, name, argv, ENVP);
+        err = sc3(SYS_execve, name, argv, RUN_ENVP);
     } else {
         char path[PATH_MAX_LEN];
         size_t nlen = len_of(name);
@@ -138,7 +167,7 @@ static __attribute__((noreturn)) void exec_stage(char **argv) {
             if (plen + nlen + 1 > sizeof path) break;
             for (size_t k = 0; k < plen; k++) path[k] = SEARCH[i][k];
             for (size_t k = 0; k <= nlen; k++) path[plen + k] = name[k];
-            long e = sc3(SYS_execve, path, argv, ENVP);
+            long e = sc3(SYS_execve, path, argv, RUN_ENVP);
             if (e != -ENOENT && e != -ENOTDIR) {
                 err = e;
                 break;
@@ -497,7 +526,13 @@ int32_t rsh_echo(uint32_t on) {
 // on=2 is raw too, after dropping unread input (TCSETSF): keys typed while the station's Terminal
 // ran a program must not reach the station as commands.
 // Gives 0, or -errno (e.g. -25 ENOTTY when stdin is not a terminal).
+// aisui under Wayland (ais_wl.c): fd 0 is its key pipe, already raw; the VT calls are no-ops and
+// rsh_fb_flush draws into the window.
+extern int ais_wl_on;
+int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len);
+
 int32_t rsh_raw(uint32_t on) {
+    if (ais_wl_on) return 0;
     uint32_t t[15] = {0};
     long r = sc3(SYS_ioctl, tty_in(), TCGETS, t);
     if (r < 0) return (int32_t)r;
@@ -1234,6 +1269,7 @@ int32_t rsh_fb_open(uint32_t *out, size_t out_len) {
 // Copies rectangles (x, y, w, h quads, already clipped by the caller and clipped again here) of the
 // w x h back buffer `px` (0x00RRGGBB, w per row) to the mapped screen. Gives 0, or -9 when not open.
 int32_t rsh_fb_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len) {
+    if (ais_wl_on) return ais_wl_flush(px, px_len, w, h, rects, rects_len);
     if (!fb_mem) return -9;
     if ((size_t)w * h > px_len) return -22;
     vt_flushing = 1;  // before the check, so a release from here on waits for the end
@@ -1326,6 +1362,7 @@ int32_t rsh_stop_signal(void) { return stop_sig; }
 // With 1 the terminal also goes to VT_PROCESS mode (above) so Ctrl+Alt+Fn still switches; with 0
 // back to VT_AUTO. Gives 0, or -errno.
 int32_t rsh_vt_graphics(uint32_t on) {
+    if (ais_wl_on) return 0;
     struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } sa = {
         (void *)vt_release, SA_RESTORER | SA_RESTART, (void *)rsh_sigreturn, 0};
     struct { char mode, waitv; short relsig, acqsig, frsig; } vm = {on ? 1 : 0, 0, 10, 12, 0};
@@ -1344,6 +1381,7 @@ int32_t rsh_vt_graphics(uint32_t on) {
 
 // The number of the foreground virtual terminal (1 = tty1), or -errno.
 int32_t rsh_vt_active(void) {
+    if (ais_wl_on) return 1;
     struct { uint16_t active, signal, state; } s = {0, 0, 0};
     if (open_tty0() < 0) return (int32_t)tty0;
     long r = sc3(SYS_ioctl, tty0, VT_GETSTATE, &s);
@@ -1758,8 +1796,8 @@ int32_t rsh_pty_spawn(uint32_t cols, uint32_t rows, int32_t *out, size_t out_len
         // The window's shell may ask PID 1 (rsh_req_send): aisui's channel as its fd 3.
         if (req_fd >= 0) sc2(SYS_dup2, req_fd, 3);
         char *argv[] = {"rsh", 0};
-        sc3(SYS_execve, "/bin/rsh", argv, PTY_ENVP);  // the initramfs's link to /init (ps shows rsh)
-        sc3(SYS_execve, "/proc/self/exe", argv, PTY_ENVP);
+        sc3(SYS_execve, "/bin/rsh", argv, env_set ? pty_vec : PTY_ENVP);  // the initramfs's link to /init (ps shows rsh)
+        sc3(SYS_execve, "/proc/self/exe", argv, env_set ? pty_vec : PTY_ENVP);
         die(126);
     }
     sc1(SYS_close, s);

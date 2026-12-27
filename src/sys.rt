@@ -116,6 +116,14 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_ui_signals();
     #[unconfined]
+    safe fn rsh_wl_open(path: &[u8], out: &mut [u32]) -> i32;
+    #[unconfined]
+    safe fn rsh_wl_read(fd: i32, out: &mut [u8]) -> i32;
+    #[unconfined]
+    safe fn rsh_wl_fd(i: i32) -> i32;
+    #[unconfined]
+    safe fn rsh_set_env(block: &[u8]) -> i32;
+    #[unconfined]
     safe fn rsh_stop_signals();
     #[unconfined]
     safe fn rsh_stop_signal() -> i32;
@@ -501,6 +509,48 @@ pub fn fb_open() -> Result<(u32, u32), i32> {
         0 => Ok((out[0], out[1])),
         e => Err(e),
     }
+}
+
+/// aisui as a Wayland client (../c/ais_wl.c) on the compositor socket `path`: (width, height) in
+/// pixels. From then on fb_flush draws into the window, fd 0 gives the keys, and `wl_fds` are the
+/// descriptors to poll and serve with `wl_read`. -2: the compositor lacks a needed global.
+pub fn wl_open(path: &str) -> Result<(u32, u32), i32> {
+    let mut out = [0u32; 4];
+    match rsh_wl_open(path.as_bytes(), &mut out) {
+        0 => Ok((out[0], out[1])),
+        e => Err(e),
+    }
+}
+
+/// The Wayland socket and the key-repeat timer, once wl_open succeeded (else empty).
+pub fn wl_fds() -> Vec<i32> {
+    [rsh_wl_fd(0), rsh_wl_fd(1)].into_iter().filter(|&fd| fd >= 0).collect()
+}
+
+/// Serves a readable `wl_fds` descriptor: keys go to fd 0; the pointer comes back as evdev events.
+/// Err when the compositor is gone (fd 0 then ends).
+pub fn wl_read(fd: i32) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; 24 * 64];
+    let n = rsh_wl_read(fd, &mut buf);
+    if n < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// The environment the programs rsh starts get, as NAME=VALUE entries, in place of PID 1's fixed one
+/// (PATH, HOME=/root, TERM=linux). Terminal windows still get TERM=linux and AIS_PTY=1.
+pub fn set_env(vars: &[(String, String)]) -> i32 {
+    let mut block: Vec<u8> = Vec::new();
+    for (k, v) in vars {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') || k == "AIS_PTY" { continue; }
+        block.extend_from_slice(k.as_bytes());
+        block.push(b'=');
+        block.extend_from_slice(v.as_bytes());
+        block.push(0);
+    }
+    rsh_set_env(&block)
 }
 
 /// Copies the damaged rectangles of the `w` x `h` back buffer to the mapped screen.

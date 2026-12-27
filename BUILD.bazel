@@ -1,10 +1,11 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
-# The trusted C edge: fork/execve/wait4, mounts, power off. Raw syscalls, no libc calls.
+# The trusted C edge: fork/execve/wait4, mounts, power off, and aisui's Wayland client
+# (c/ais_wl.c). Raw syscalls, no libc calls.
 cc_library(
     name = "rsh_sys",
-    srcs = ["c/rsh_sys.c"],
+    srcs = ["c/rsh_sys.c", "c/ais_wl.c"],
     copts = ["-O2", "-fno-stack-protector"],
 )
 

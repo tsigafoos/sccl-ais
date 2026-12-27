@@ -1,0 +1,49 @@
+//! The installed base's session (traditional-base spec 3.3): what `ais ui` does when aisui ends,
+//! and which `ais` commands are the base's own (base_io) rather than the station's. Pure.
+
+/// How long a crash counts, and how many in that time give up on aisui.
+pub const WINDOW: u64 = 60;
+pub const CRASHES: usize = 3;
+/// aisui's status when it cannot start here (main.rt's UI_CANNOT): no compositor, no font.
+pub const CANNOT: i32 = 3;
+
+/// What `ais ui` does next.
+#[derive(Drop)]
+pub enum Next {
+    /// Start aisui again.
+    Restart,
+    /// It was left on purpose (Ctrl+Q, y): stop; Super+A starts it again.
+    Stop,
+    /// Show a Terminal window instead (foot running the controller's shell, rsh).
+    Fallback,
+}
+
+/// After aisui ended with `status` at `now` (unix seconds), given the crash times kept so far:
+/// the crash times to keep and what to do. Status 0 is leaving; CANNOT falls back at once; any
+/// other status (128 + signal when killed) is a crash, and the CRASHES-th within WINDOW falls back.
+#[never_panics]
+pub fn after_exit(times: &[u64], now: u64, status: i32) -> (Vec<u64>, Next) {
+    if status == 0 {
+        return (Vec::new(), Next::Stop);
+    }
+    let mut kept: Vec<u64> = Vec::new();
+    for t in times.iter() {
+        // A time after `now` (the clock went back) is dropped too.
+        if *t <= now && now.saturating_sub(*t) < WINDOW {
+            kept.push(*t);
+        }
+    }
+    kept.push(now);
+    if status == CANNOT || kept.len() >= CRASHES {
+        (kept, Next::Fallback)
+    } else {
+        (kept, Next::Restart)
+    }
+}
+
+/// Whether `ais FIRST ...` is a base command (base_io.rt: the installer, drift, the boot menu,
+/// the session) rather than one of the station's (ais.rt).
+#[never_panics]
+pub fn base_command(first: &str) -> bool {
+    matches!(first, "install" | "drift" | "snapboot" | "session" | "ui" | "approve")
+}
