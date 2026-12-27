@@ -36,6 +36,8 @@ pub enum FromAgent {
     Ask(u32, String, Vec<u8>),
     Busy,
     Error(String),
+    /// To the approver: the mind stopped waiting for Ask `id` (timed out, or the Terminal left); drop its prompt.
+    Cancel(u32),
 }
 
 #[never_panics]
@@ -108,6 +110,7 @@ pub fn encode_from(m: &FromAgent) -> Vec<u8> {
         }
         FromAgent::Busy => b.push(b'B'),
         FromAgent::Error(t) => { b.push(b'X'); b.extend_from_slice(flat(t).as_bytes()); }
+        FromAgent::Cancel(id) => { b.push(b'C'); b.extend_from_slice(id.to_string().as_bytes()); }
     }
     b
 }
@@ -130,6 +133,7 @@ pub fn decode_from(m: &[u8]) -> Option<FromAgent> {
         }
         b'B' if rest.is_empty() => Some(FromAgent::Busy),
         b'X' => Some(FromAgent::Error(t)),
+        b'C' => Some(FromAgent::Cancel(num(&t)?)),
         _ => None,
     }
 }

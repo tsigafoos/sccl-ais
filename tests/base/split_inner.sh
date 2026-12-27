@@ -200,6 +200,37 @@ n0=$(grep -c "request=net-up" /w/aisd.err)
 ok "a root step with escalation=never still needs approval" 'sed -i "s/^escalation=.*/escalation=never/" /vault/ais.conf; echo | timeout 5 setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act ais net up > /w/root.out 2>&1; grep -q "Approval needed: open AIS" /w/root.out && [ "$(grep -c "request=net-up" /w/aisd.err)" = "$n0" ]; r=$?; sed -i "s/^escalation=.*/escalation=irreversible/" /vault/ais.conf; [ $r = 0 ]'
 ok "approvals never from stdin"          'echo yes | timeout 5 setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act write /home/agent/piped x > /w/piped.out 2>&1; [ ! -e /home/agent/piped ] && grep -q "Approval needed: open AIS" /w/piped.out'
 ok "  the mind serves on after a Terminal left mid-approval" 'sleep 0.3; echo | as 1000 /w/ais ask hi > /w/hi.out; grep -q "hi back" /w/hi.out'
+# Review 11b I1: a fake aisui approver (uid 1000). Ask A is left unanswered until its Terminal leaves:
+# the mind cancels it. A late "yes" to A, before and after Ask B, must not approve B (ids run on).
+# Ask C, answered, is carried out.
+cat > /w/approver.py <<'PY'
+import socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); s.connect("/run/ais/agent.sock"); s.send(b"P")
+log = open("/w/appr.log", "w")
+def ask():
+    while True:
+        m = s.recv(65536)
+        log.write(repr(m[:1]) + " " + m[1:].split(b"\0")[0].decode() + "\n"); log.flush()
+        if m[:1] == b"K": return m[1:].split(b"\0")[0]
+def cancel():
+    m = s.recv(65536); log.write("cancel " + m[1:].decode() + "\n"); log.flush(); return m[1:]
+yes = lambda i: s.send(b"N" + i + b"\0y\0")
+a = ask(); c = cancel(); yes(a)
+b = ask(); yes(a); cancel()
+yes(ask())
+log.write("ids %s %s\n" % (a.decode(), b.decode())); log.flush(); time.sleep(1)
+PY
+touch /w/appr.log; chmod 666 /w/appr.log   # /w is root's here
+as 1000 python3 -I /w/approver.py 2>> /w/appr.err & pa=$!
+sleep 0.5
+timeout 3 setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act write /home/agent/a1 x > /w/a1.out 2>&1
+timeout 3 setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act write /home/agent/b1 x > /w/b1.out 2>&1
+setpriv --reuid=1000 --regid=1000 --clear-groups /w/ais act write /home/agent/c1 x > /w/c1.out 2>&1
+wait $pa
+ok "approver: an Ask left is cancelled"   'grep -q "^cancel " /w/appr.log && [ "$(sed -n "s/^cancel //p" /w/appr.log | head -1)" = "$(grep -m1 "^b.K. " /w/appr.log | cut -d" " -f2)" ]'
+ok "  the next Ask has a new id"          'set -- $(sed -n "s/^ids //p" /w/appr.log); [ -n "${2:-}" ] && [ "${1:-}" != "$2" ]'
+ok "  a late yes to it approves nothing"  '[ ! -e /home/agent/a1 ] && [ ! -e /home/agent/b1 ]'
+ok "  an answered Ask is carried out"     '[ "$(stat -c %u /home/agent/c1)" = 1200 ] && grep -q "waiting for approval in AIS" /w/c1.out'
 kill $sg $sm 2> /dev/null
 kill $se 2> /dev/null
 kill $sa 2> /dev/null   # aisd runs until stopped

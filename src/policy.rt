@@ -38,6 +38,9 @@ const PRIVILEGE: &[&str] = &["sudo", "su", "doas", "pkexec", "run0", "systemd-ru
 
 /// Programs that run another command (given as words, or as a string for a shell): classed like `sh -c`,
 /// and what they run is checked again (review carry, T3 11b). Matched by basename.
+/// Advisory only (review 11b M4): the Exec sandbox (uid agent, no network, NoNewPrivileges) is the
+/// boundary; this list only decides whether the Controller is asked first. A wrapper not listed is
+/// Irreversible as any installed program, so it is asked about.
 const WRAPPERS: &[&str] = &[
     "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "busybox", "script", "unbuffer", "expect", "timeout",
     "nice", "ionice", "renice", "env", "xargs", "stdbuf", "nohup", "setsid", "flock", "chrt", "taskset", "time",

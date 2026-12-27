@@ -60,3 +60,15 @@ fn exec_words_and_results() {
     assert_eq!(st, 10);
     assert!(o.len() >= MAX_MSG - 5 && long.starts_with(&o));
 }
+
+/// Review 11b I1: the mind withdraws an Ask it stopped waiting for (timed out, or the Terminal left).
+#[test]
+fn cancel_names_the_ask_it_withdraws() {
+    for id in [1u32, 999_999_999] {
+        assert_eq!(decode_from(&encode_from(&FromAgent::Cancel(id))), Some(FromAgent::Cancel(id)));
+    }
+    assert_eq!(encode_from(&FromAgent::Cancel(42)), b"C42".to_vec());
+    assert_eq!(decode_from(b"C"), None);
+    assert_eq!(decode_from(b"Cx"), None);
+    assert_eq!(decode_from(b"C1234567890"), None);
+}

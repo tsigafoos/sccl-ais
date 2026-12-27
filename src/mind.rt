@@ -12,7 +12,8 @@ use wire::{FromAgent, ToAgent};
 
 pub const SOCK: &str = "/run/ais/agent.sock";
 pub const APPROVAL_WAIT_MS: u32 = 120_000;
-/// The mind's own change journal (memory in /vault/agent): never the vault's, nor the agent's (D-T3-10).
+/// The mind's own change journal (memory in /vault/agent): never the vault's, nor the agent's. aisgate
+/// writes it, so like /home/agent/.undo no controller-uid or root path ever replays it (D-T3-10).
 const UNDO_DIR: &str = "/vault/agent/.undo";
 
 /// The longest the mind waits for the Controller's reply in a conversation, and a client for the mind.
@@ -51,14 +52,17 @@ pub fn main() -> i32 {
     let Some(l) = sys::listen_fd() else { eprintln!("ais-agent: not socket-activated"); return 1 };
     let mut sh = crate::shell_with(crate::undo::Journal::open(UNDO_DIR));
     let mut approver: Option<i32> = None;
+    // Ask ids run on across conversations (review 11b I1): a late Answer to an earlier prompt never
+    // matches a later Ask.
+    let mut next_id: u32 = 1;
     loop {
         let Some(fd) = accept_controller(l, 60_000) else { continue };
         match recv(fd, 5000) {
             Some(ToAgent::Approver) => { if let Some(old) = approver.replace(fd) { sys::close(old); } }
-            Some(ToAgent::Task(t)) => { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id: 1 };
-                                         converse(&mut sh, &mut c, Some(t), None); approver = c.approver; sys::close(fd); }
-            Some(ToAgent::Act(w)) =>  { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id: 1 };
-                                         converse(&mut sh, &mut c, None, Some(w)); approver = c.approver; sys::close(fd); }
+            Some(ToAgent::Task(t)) => { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id };
+                                         converse(&mut sh, &mut c, Some(t), None); approver = c.approver; next_id = c.next_id; sys::close(fd); }
+            Some(ToAgent::Act(w)) =>  { let mut c = Conn { client: fd, approver, listen: l, token: None, next_id };
+                                         converse(&mut sh, &mut c, None, Some(w)); approver = c.approver; next_id = c.next_id; sys::close(fd); }
             _ => sys::close(fd),
         }
     }
@@ -78,7 +82,8 @@ pub fn accept_controller(l: i32, ms: u32) -> Option<i32> {
 /// place; anything else gets Busy and is closed.
 fn busy_others(c: &mut Conn) {
     let Some(fd) = accept_controller(c.listen, 0) else { return };
-    match recv(fd, 5000) {
+    // 1 s: a silent newcomer holds the conversation no longer (review 11b M3).
+    match recv(fd, 1000) {
         Some(ToAgent::Approver) => { if let Some(old) = c.approver.replace(fd) { sys::close(old); } }
         _ => { send(fd, &FromAgent::Busy); sys::close(fd); }
     }
@@ -212,8 +217,8 @@ pub fn approve(c: &mut Conn, head: &str, words: &[&str]) -> Result<bool, String>
             asked = Some(a);
         }
         match next(c, left(start, APPROVAL_WAIT_MS)) {
-            Ev::Timeout => return Err("not answered in 2 minutes".to_string()),
-            Ev::Client(None) => return Ok(false),
+            Ev::Timeout => { cancel(c, id); return Err("not answered in 2 minutes".to_string()); }
+            Ev::Client(None) => { cancel(c, id); return Ok(false); }
             // Conversation text is never an approval.
             Ev::Client(Some(_)) => {}
             Ev::Approver(None) => return Err("AIS closed while asking".to_string()),
@@ -227,6 +232,11 @@ pub fn approve(c: &mut Conn, head: &str, words: &[&str]) -> Result<bool, String>
             Ev::Approver(Some(_)) => {}
         }
     }
+}
+
+/// Tells the approver the mind stopped waiting for Ask `id`, so aisui drops its prompt (review 11b I1).
+fn cancel(c: &mut Conn, id: u32) {
+    if let Some(a) = c.approver { send(a, &FromAgent::Cancel(id)); }
 }
 
 /// D-3: a step that failed on a path in the Controller's home is told to have the folder shared.
@@ -335,7 +345,7 @@ fn talk(fd: i32, first: &ToAgent) -> i32 {
                 if !u.is_empty() { let _ = writeln!(io::stdout(), "\x1b[2m({u})\x1b[0m"); }
                 return 0;
             }
-            Some(FromAgent::Ask(..)) | None => { eprintln!("the Agent closed the conversation"); return 1; }
+            Some(FromAgent::Ask(..)) | Some(FromAgent::Cancel(_)) | None => { eprintln!("the Agent closed the conversation"); return 1; }
         }
     }
 }
