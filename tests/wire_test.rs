@@ -52,4 +52,11 @@ fn exec_words_and_results() {
     assert_eq!(decode_result(&encode_result("out\n", 2)), Some(("out\n".to_string(), 2)));
     assert_eq!(decode_result(&encode_result("", -9)), Some((String::new(), -9)));
     assert_eq!(decode_result(b"x\0out"), None);
+    // A long output is cut to one record, on a character boundary, never dropped.
+    let long = "\u{e9}".repeat(MAX_MSG);
+    let m = encode_result(&long, 10);
+    assert!(m.len() <= MAX_MSG);
+    let (o, st) = decode_result(&m).unwrap();
+    assert_eq!(st, 10);
+    assert!(o.len() >= MAX_MSG - 5 && long.starts_with(&o));
 }

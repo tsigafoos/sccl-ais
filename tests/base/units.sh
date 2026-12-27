@@ -13,4 +13,18 @@ has aisd.service "RuntimeDirectoryMode=0700"
 for k in UMask=0077 PrivateTmp=yes LockPersonality=yes RestrictRealtime=yes ProtectHostname=yes; do has aisd.service "$k"; done
 # Device limits would stop the rollback job mounting /dev/mapper/root (Task 9c).
 ! grep -qE "^(DeviceAllow|ProtectClock|PrivateDevices)=" "$u/aisd.service" || { echo "FAIL aisd.service: a device limit"; fails=$((fails+1)); }
+has ais-exec.socket "ListenSequentialPacket=/run/ais/exec.sock"
+has ais-exec.socket "SocketUser=aisgate"
+has ais-exec.socket "SocketMode=0600"
+has ais-exec.socket "Accept=yes"
+for l in "User=agent" "Group=agent" "SupplementaryGroups=ais-share" "Slice=ais-agent.slice" "NoNewPrivileges=yes" \
+  "RestrictSUIDSGID=yes" "ProtectSystem=strict" "ProtectHome=tmpfs" "BindPaths=/home/agent" "PrivateTmp=yes" \
+  "PrivateDevices=yes" "TemporaryFileSystem=/run" "InaccessiblePaths=/vault" "PrivateNetwork=yes" "PrivateIPC=yes" \
+  "ProtectKernelTunables=yes" "ProtectKernelModules=yes" "ProtectKernelLogs=yes" "ProtectControlGroups=yes" \
+  "ProtectProc=invisible" "IPAddressDeny=any" "RestrictAddressFamilies=AF_UNIX" "SystemCallFilter=@system-service" \
+  "SystemCallArchitectures=native" "CapabilityBoundingSet=" "ProtectClock=yes" "ProtectHostname=yes" \
+  "RestrictRealtime=yes" "RemoveIPC=yes" "LockPersonality=yes" "RestrictNamespaces=yes" "MemoryMax=768M" \
+  "MemorySwapMax=0" "TasksMax=192" "OOMPolicy=continue" "ExecStart=/usr/bin/rsh --exec"; do has ais-exec@.service "$l"; done
+! grep -q MemoryDenyWriteExecute "$u/ais-exec@.service" || { echo "FAIL ais-exec: no MemoryDenyWriteExecute (spec 7)"; fails=$((fails+1)); }
+for l in "MemoryMax=1G" "TasksMax=256" "CPUWeight=50" "MemorySwapMax=0"; do has ais-agent.slice "$l"; done
 echo "units: $fails failed"; exit $((fails > 0))

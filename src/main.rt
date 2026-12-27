@@ -15,6 +15,7 @@ mod aesgcm;
 mod aisd;
 mod base_io;
 mod drift;
+mod exec;
 mod install;
 mod session;
 mod snapboot;
@@ -1652,11 +1653,16 @@ fn aisui() -> i32 {
 
 /// A shell that is neither PID 1 nor interactive: for one `ais` command from /usr/bin/ais.
 fn plain_shell() -> Shell {
+    shell_with(undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }))
+}
+
+/// plain_shell with its journal given (ais-exec: the agent's own store).
+fn shell_with(journal: undo::Journal) -> Shell {
     let conf = vault::read_conf().unwrap_or_default();
     Shell {
         pid1: false,
         ais: ais::Session { agent: conf.get("agent").cloned(), sphere: conf.get("sphere").cloned() },
-        journal: undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR }),
+        journal,
         events: Vec::new(),
         watches: Vec::new(),
         next_watch: 0,
@@ -3984,6 +3990,8 @@ fn main() {
         b"--aisd" => std::process::exit(aisd::main()),
         b"--aisd-job" => std::process::exit(aisd::job_main()),
         b"--aisd-call" => std::process::exit(aisd::call_main(&env::args().skip(2).collect::<Vec<_>>())),
+        b"--exec" => std::process::exit(exec::main()),
+        b"--exec-call" => std::process::exit(exec::call_main(&env::args().skip(2).collect::<Vec<_>>())),
         _ => {}
     }
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.

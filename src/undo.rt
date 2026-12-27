@@ -15,6 +15,8 @@ use crate::files;
 use crate::json::{self, Json};
 
 pub const VAULT_DIR: &str = "/vault/.undo";
+/// The Agent's own store, written only by ais-exec as uid agent (plan D-T3-10).
+pub const AGENT_DIR: &str = "/home/agent/.undo";
 pub const TMP_DIR: &str = "/tmp/.rsh-undo";
 /// shortcut: only the newest 50 commands stay undoable (older backups are deleted) so the vault can't
 /// fill up; raise it, or cap by bytes, if 50 proves too few.

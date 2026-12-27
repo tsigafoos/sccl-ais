@@ -162,7 +162,11 @@ pub fn decode_words(m: &[u8]) -> Option<Vec<String>> {
 #[never_panics]
 pub fn encode_result(out: &str, status: i32) -> Vec<u8> {
     let mut b = format!("{status}\0").into_bytes();
-    b.extend_from_slice(out.as_bytes());
+    // One record holds at most MAX_MSG: a longer output is cut on a character boundary, never dropped.
+    let room = MAX_MSG.saturating_sub(b.len());
+    let mut end = if out.len() < room { out.len() } else { room };
+    while end > 0 && !out.is_char_boundary(end) { end = end.saturating_sub(1); }
+    b.extend_from_slice(out.get(..end).unwrap_or("").as_bytes());
     b
 }
 

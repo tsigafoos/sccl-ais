@@ -13,6 +13,8 @@ ais-snapshot-boot.service
 greetd.service
 # aisd, the root broker (T3): socket-activated on /run/ais/aisd.sock
 aisd.socket
+# ais-exec, the Agent's hands (T3): one ais-exec@ instance per step on /run/ais/exec.sock
+ais-exec.socket
 # Enabled with the units above (their Also=) or by systemd's own presets at install; declared so that
 # `ais drift` reports only real changes. Seen on the T1 QEMU install (2026-12-27).
 getty@.service

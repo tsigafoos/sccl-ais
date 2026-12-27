@@ -147,5 +147,32 @@ ok "a silent peer holds aisd at most 1 s" '( as 1000 python3 -Ic "import socket,
 ok "a trail symlink is refused and journaled" 'mv /vault/trail/papertrail.log /w/trail.keep; ln -s /w/elsewhere /vault/trail/papertrail.log; as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ ! -e /w/elsewhere ] && grep -q TRAIL-FAILED /w/aisd.err; r=$?; rm /vault/trail/papertrail.log; mv /w/trail.keep /vault/trail/papertrail.log; [ $r = 0 ]'
 # Request lines only (not TRAIL-FAILED, whose request has no trail line by design); \b keeps uid= out.
 ok "ids match one to one" 'diff <(grep "^aisd: id=" /w/aisd.err | grep -v TRAIL-FAILED | grep -vFf <(grep TRAIL-FAILED /w/aisd.err | grep -oE "^aisd: id=[0-9a-f]{8}"; echo NONE) | grep -oE "^aisd: id=[0-9a-f]{8}" | cut -c7- | sort) <(grep -oE "\bid=[0-9a-f]{8}\b" /vault/trail/papertrail.log | sort)'
+# ais-exec (Task 10): one connection per process, as systemd's Accept=yes. setpriv execs rsh in the same
+# process, so LISTEN_PID stays right.
+systemd-socket-activate --accept --seqpacket -l /run/ais/exec.sock setpriv --reuid=1200 --regid=1200 --clear-groups /w/rsh --exec 2>> /w/exec.err &
+se=$!
+sleep 0.5; chmod 666 /run/ais/exec.sock   # the uid check is ais-exec's, not the mode's
+mkdir -p /home/agent; /real-bin/chown 1200:1200 /home/agent; chmod 700 /home/agent; chmod 1777 /tmp   # PrivateTmp gives the unit a 1777 /tmp
+echo original > /home/tim/target; /real-bin/chown 1000:1000 /home/tim/target
+ok "exec: the gate's words run as agent"   'as 961 /w/rsh --exec-call touch /home/agent/made && [ "$(stat -c %u /home/agent/made)" = 1200 ]'
+ok "exec: output and status come back"     'as 961 /w/rsh --exec-call ls /home/agent | grep -q made'
+ok "exec: the controller is refused"       '[ "$(rc as 1000 /w/rsh --exec-call ls /)" != 0 ] && grep -q "exec: refused uid 1000" /w/exec.err'
+ok "exec: agent itself is refused"         '[ "$(rc as 1200 /w/rsh --exec-call ls /)" != 0 ]'
+ok "exec: a secret word is refused again"  'grep -q "secrets" <(as 961 /w/rsh --exec-call cat /vault/ais.conf)'   # <(): pipefail would see its status 1
+ok "exec: journaled in /home/agent/.undo"  'as 961 /w/rsh --exec-call write /home/agent/f hi && ls /home/agent/.undo | grep -q .'
+# Review I5: a step's background child dies with the step (here: the per-connection process exits; in
+# QEMU the instance's cgroup is killed, t3.py phase C).
+ok "exec: one process per step"            'as 961 /w/rsh --exec-call true; sleep 0.3; [ "$(pgrep -cu 1200 -f "rsh --exec")" = 0 ]'
+# The agent's store holds only its own changes: a later step (a new process) undoes an earlier one.
+ok "exec: undo reverts an earlier step"    'as 961 /w/rsh --exec-call write /home/agent/g x > /dev/null && as 961 /w/rsh --exec-call undo > /dev/null && [ ! -e /home/agent/g ] && [ -e /home/agent/f ]'
+ok "exec: a failed step's status comes back"   '[ "$(rc as 961 /w/rsh --exec-call cat /home/agent/none)" != 0 ]'
+# Review I11 (D-T3-10): a forged agent undo entry never writes outside what uid agent can write.
+# (`ais undo` is not an ais subcommand, so the first test and `ais undo` below change nothing either way;
+# the `undo` builtin is the one that replays a journal.) rsh has no -c: the controller's shell reads stdin.
+sed -i "s#/home/agent/f#/home/tim/target#g" /home/agent/.undo/*
+ok "undo: forged entry, replayed as agent: target untouched" 'as 961 /w/rsh --exec-call ais undo >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
+ok "undo: forged entry, the undo builtin as agent: target untouched" 'as 961 /w/rsh --exec-call undo >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
+ok "undo: the controller's ais undo never reads the agent's store" 'printf "ais undo\nundo\n" | as 1000 timeout 10 /w/rsh >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
+kill $se 2> /dev/null
 kill $sa 2> /dev/null   # aisd runs until stopped
 echo "split: $fails failed"; exit $((fails > 0))

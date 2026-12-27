@@ -1,0 +1,9 @@
+# The Agent's resources (spec 7; numbers to tune on device). Out of memory kills Agent commands, not the session.
+[Unit]
+Description=AIS Agent
+
+[Slice]
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=256
+CPUWeight=50

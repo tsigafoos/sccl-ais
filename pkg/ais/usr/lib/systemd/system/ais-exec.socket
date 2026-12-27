@@ -1,0 +1,16 @@
+# ais-exec's socket (spec 2.3): only aisgate (the gate) can connect; ais-exec checks SO_PEERCRED too.
+# Accept=yes (plan D-T3-19): each step runs in its own ais-exec@ instance; systemd kills its cgroup after.
+[Unit]
+Description=AIS Agent hands socket
+
+[Socket]
+ListenSequentialPacket=/run/ais/exec.sock
+SocketUser=aisgate
+SocketGroup=aisgate
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
