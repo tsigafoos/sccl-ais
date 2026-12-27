@@ -70,6 +70,8 @@ pub struct Answers {
 pub enum Step {
     /// Before anything is written: the disk at `by_id` must still have this serial and size.
     Verify { by_id: String, serial: String, bytes: u64 },
+    /// After partitioning: each of `parts` must be a partition of `disk` (sysfs parent, same major).
+    VerifyParts { disk: String, parts: Vec<String> },
     Run { argv: Vec<String>, input: String },
     Write { path: String, text: String },
 }
@@ -146,6 +148,37 @@ pub fn pick_by_id(name: &str, serial: &str, links: &[(String, String)]) -> Optio
         .or_else(|| ours.iter().find(|l| !generic(l)))
         .or_else(|| ours.first())?;
     Some(format!("/dev/disk/by-id/{pick}"))
+}
+
+/// Partition `n` of `disk` (a kernel name): `p` goes between when the name ends in a digit.
+/// Partitions are named from the verified kernel name, not by-id: two disks reporting one serial
+/// share by-id names, and udev gives each name to whichever disk had the last event.
+#[never_panics]
+pub fn part(disk: &str, n: u32) -> String {
+    if disk.ends_with(|c: char| c.is_ascii_digit()) { format!("{disk}p{n}") } else { format!("{disk}{n}") }
+}
+
+/// Refuses `d` when another disk (from (path, serial) of every disk) reports the same serial.
+#[never_panics]
+pub fn clash(d: &Disk, disks: &[(String, String)]) -> Result<(), String> {
+    match disks.iter().find(|(p, s)| *p != d.path && !s.trim().is_empty() && s.trim() == d.serial.trim()) {
+        Some((p, _)) => Err(format!("{p} reports the same serial as {} ({}); refusing. Unplug it and start again", d.path, d.serial.trim())),
+        None => Ok(()),
+    }
+}
+
+/// Whether `part` (its sysfs parent disk name, its MAJ:MIN, whether sysfs calls it a partition)
+/// is a partition of `disk` (MAJ:MIN `disk_dev`).
+#[never_panics]
+pub fn check_part(disk: &str, part: &str, parent: &str, disk_dev: &str, part_dev: &str, is_partition: bool) -> Result<(), String> {
+    let name = disk.strip_prefix("/dev/").unwrap_or(disk);
+    let major = |d: &str| d.split(':').next().filter(|m| !m.is_empty()).map(|m| m.to_string());
+    let same_major = matches!((major(disk_dev), major(part_dev)), (Some(a), Some(b)) if a == b);
+    if is_partition && parent == name && same_major {
+        Ok(())
+    } else {
+        Err(format!("{part} is not a partition of {disk} (parent {parent:?}, {part_dev:?} vs {disk_dev:?}); stopping"))
+    }
 }
 
 /// Whether `now` (read just before step 1) is still the disk the plan was made for.
@@ -324,16 +357,20 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
         return Err(format!("need {SEED} random bytes"));
     };
     let disk = d.by_id.as_str();
-    let esp = format!("{disk}-part1");
-    let crypt = format!("{disk}-part2");
+    let esp = part(&d.path, 1);
+    let crypt = part(&d.path, 2);
     let m = |p: &str| format!("{MNT}{p}");
     let mut s: Vec<Step> = Vec::new();
 
-    // Partitions, encryption, file systems (spec 10 steps 3 to 5), on the by-id path only.
-    s.push(Step::Verify { by_id: d.by_id.clone(), serial: d.serial.clone(), bytes: d.bytes });
+    // Partitions, encryption, file systems (spec 10 steps 3 to 5): the disk by its by-id path, checked
+    // before and after partitioning; its partitions by kernel name, checked to be its own.
+    let verify = || Step::Verify { by_id: d.by_id.clone(), serial: d.serial.clone(), bytes: d.bytes };
+    s.push(verify());
     run(&mut s, &["sgdisk", "--zap-all", disk]);
     run(&mut s, &["sgdisk", "-n", "1:0:+2G", "-t", "1:ef00", "-c", "1:AIS-ESP", "-n", "2:0:0", "-t", "2:8309", "-c", "2:AIS-ROOT", disk]);
     run(&mut s, &["udevadm", "settle"]);
+    s.push(verify());
+    s.push(Step::VerifyParts { disk: d.path.clone(), parts: vec![esp.clone(), crypt.clone()] });
     run(&mut s, &["mkfs.fat", "-F", "32", "-n", "AIS-ESP", "-i", &fat, &esp]);
     run(&mut s, &["cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
         "--pbkdf", "argon2id", "--label", "AIS-ROOT", "--uuid", &luks, "--key-file", KEY, &crypt]);
@@ -424,6 +461,7 @@ pub fn show(d: &Disk, steps: &[Step]) -> String {
                 t.push('\n');
             }
             Step::Write { path, .. } => t.push_str(&format!("{n:3}. write {path}\n")),
+            Step::VerifyParts { disk, parts } => t.push_str(&format!("{n:3}. check {} are partitions of {disk}\n", parts.join(" and "))),
             Step::Verify { by_id, serial, bytes } => {
                 let g = bytes.checked_div(GIB).unwrap_or(0);
                 t.push_str(&format!("{n:3}. check {by_id} is still serial {serial}, {g} GiB\n"));

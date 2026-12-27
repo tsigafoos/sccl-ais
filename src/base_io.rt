@@ -152,6 +152,26 @@ fn lsblk(column: &str, dev: &str) -> String {
     if st == 0 { out.trim().to_string() } else { String::new() }
 }
 
+/// Every disk's /dev path and serial (loop, ram and zram devices left out).
+fn all_serials() -> Vec<(String, String)> {
+    let names: Vec<String> = fs::read_dir("/sys/block").map(|d| d.filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with("loop") && !n.starts_with("ram") && !n.starts_with("zram")).collect()).unwrap_or_default();
+    names.iter().map(|n| (format!("/dev/{n}"), lsblk("SERIAL", &format!("/dev/{n}")))).collect()
+}
+
+/// `part` (a kernel partition name) checked against `disk` in sysfs (install::check_part).
+fn verify_part(disk: &str, part: &str) -> Result<(), String> {
+    let name = part.strip_prefix("/dev/").unwrap_or(part);
+    let dname = disk.strip_prefix("/dev/").unwrap_or(disk);
+    let sysp = format!("/sys/class/block/{name}");
+    let is_partition = fs::metadata(format!("{sysp}/partition")).is_ok();
+    let parent = fs::read_link(&sysp).ok().and_then(|t| t.parent().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string())).unwrap_or_default();
+    let part_dev = fs::read_to_string(format!("{sysp}/dev")).unwrap_or_default().trim().to_string();
+    let disk_dev = fs::read_to_string(format!("/sys/block/{dname}/dev")).unwrap_or_default().trim().to_string();
+    install::check_part(disk, part, &parent, &disk_dev, &part_dev, is_partition)
+}
+
 /// The disk `path` (a /dev name or a /dev/disk/by-id link) as it is now.
 fn describe(path: &str) -> Result<install::Disk, String> {
     let real = fs::canonicalize(path).map_err(|_| format!("{path}: no such disk"))?.to_string_lossy().to_string();
@@ -210,11 +230,22 @@ fn execute(d: &install::Disk, steps: &[install::Step], controller: &str, code: &
         let total = steps.len();
         for (i, st) in steps.iter().enumerate() {
             let n = i.saturating_add(1);
+            let sig = sys::stop_signal();
+            if sig != 0 {
+                return Err(format!("stopped by signal {sig} before step {n}"));
+            }
             match st {
+                install::Step::VerifyParts { disk, parts } => {
+                    println!("[{n}/{total}] check {} are partitions of {disk}", parts.join(" and "));
+                    for p in parts {
+                        verify_part(disk, p)?;
+                    }
+                }
                 install::Step::Verify { by_id, .. } => {
                     println!("[{n}/{total}] check {by_id}");
                     let now = describe(by_id)?;
                     install::same(d, &now)?;
+                    install::clash(&now, &all_serials())?;
                     if let Some(why) = in_use(&now.path) {
                         return Err(format!("{why}; nothing was written"));
                     }
@@ -265,13 +296,16 @@ fn install_run(args: &[&str]) -> Result<i32, String> {
     }
     let d = describe(&disk)?;
     install::check(&d, &boot_disk())?;
+    install::clash(&d, &all_serials())?;
     if let Some(why) = in_use(&d.path) {
         return Err(format!("{} is in use ({why}); refusing. After a stopped install: umount -R /mnt; cryptsetup close root", d.path));
     }
     if !plan_only {
         // Ctrl+C stops the tool that is running (it resets the signal), not this program, so the
-        // access code files are always removed and echo comes back.
+        // access code files are always removed and echo comes back. SIGTERM and SIGHUP stop the
+        // install between steps, through the same cleanup.
         sys::ui_signals();
+        sys::stop_signals();
     }
     println!("Current partitions of {}:", d.path);
     let _ = sys::run(&words(&["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MODEL,SERIAL,WWN", &d.path]), b"", b"", false);

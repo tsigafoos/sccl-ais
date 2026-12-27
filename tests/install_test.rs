@@ -150,7 +150,7 @@ fn the_plan_erases_partitions_encrypts_and_installs_in_order() {
     assert_eq!(r.first().unwrap(), &format!("sgdisk --zap-all {BYID}"));
     assert!(r.contains(&format!("sgdisk -n 1:0:+2G -t 1:ef00 -c 1:AIS-ESP -n 2:0:0 -t 2:8309 -c 2:AIS-ROOT {BYID}")));
     let luks = r.iter().find(|x| x.starts_with("cryptsetup luksFormat")).unwrap();
-    for w in ["--type luks2", "--cipher aes-xts-plain64", "--pbkdf argon2id", "--label AIS-ROOT", "--key-file /run/ais-install/key", "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_AIST1-part2"] {
+    for w in ["--type luks2", "--cipher aes-xts-plain64", "--pbkdf argon2id", "--label AIS-ROOT", "--key-file /run/ais-install/key", "/dev/nvme0n1p2"] {
         assert!(luks.contains(w), "{w}: {luks}");
     }
     assert!(pos("sgdisk --zap-all") < pos("cryptsetup luksFormat"));
@@ -161,7 +161,16 @@ fn the_plan_erases_partitions_encrypts_and_installs_in_order() {
     }
     assert!(r.contains(&"mount -o subvol=@vault,compress=zstd,noatime /dev/mapper/root /mnt/vault".to_string()));
     assert!(r.contains(&"mount -o subvol=@pkg,compress=zstd,noatime /dev/mapper/root /mnt/var/cache/pacman/pkg".to_string()));
-    assert!(r.contains(&format!("mount -o umask=0077 {BYID}-part1 /mnt/boot")));
+    assert!(r.contains(&"mount -o umask=0077 /dev/nvme0n1p1 /mnt/boot".to_string()));
+    // After partitioning: the disk again, then its partitions, before anything is formatted.
+    let at = |want: &Step| steps.iter().position(|x| x == want).unwrap();
+    let verify = Step::Verify { by_id: BYID.to_string(), serial: "AIST1".to_string(), bytes: 64 * GIB };
+    let parts = Step::VerifyParts { disk: "/dev/nvme0n1".to_string(), parts: vec!["/dev/nvme0n1p1".to_string(), "/dev/nvme0n1p2".to_string()] };
+    let settle = steps.iter().position(|x| matches!(x, Step::Run { argv, .. } if argv.first().map(|a| a.as_str()) == Some("udevadm"))).unwrap();
+    let mkfs = steps.iter().position(|x| matches!(x, Step::Run { argv, .. } if argv.first().map(|a| a.as_str()) == Some("mkfs.fat"))).unwrap();
+    assert_eq!(steps.iter().filter(|x| **x == verify).count(), 2);
+    assert!(settle < at(&parts) && at(&parts) < mkfs);
+    assert_eq!(steps.get(settle + 1), Some(&verify));
     // The declared list, without `ais` (a local package, installed from the file after).
     assert!(r.contains(&"pacstrap -K /mnt base linux".to_string()), "{r:#?}");
     assert!(r.contains(&"pacstrap -U /mnt /usr/share/ais-install/ais-1-1-x86_64.pkg.tar.zst".to_string()));
@@ -189,7 +198,7 @@ fn the_plan_erases_partitions_encrypts_and_installs_in_order() {
     for x in &r {
         for w in x.split(' ') {
             if w.starts_with("/dev/") && !w.starts_with("/dev/mapper/root") {
-                assert!(w.starts_with(BYID), "{x}");
+                assert!(w == BYID || w.starts_with("/dev/nvme0n1p"), "{x}");
             }
         }
     }
@@ -250,4 +259,29 @@ fn the_shown_plan_names_the_disk_and_says_it_erases_it() {
     assert!(shown.contains(&format!("check {BYID} is still serial AIST1, 64 GiB")), "{shown}");
     assert!(shown.contains("write /mnt/etc/fstab"));
     assert!(!shown.contains("access code: "));
+}
+
+#[test]
+fn another_disk_with_the_same_serial_is_refused() {
+    let d = disk("/dev/nvme0n1", 64, "M");
+    let v = |x: &[(&str, &str)]| -> Vec<(String, String)> { x.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+    assert_eq!(clash(&d, &v(&[("/dev/nvme0n1", "AIST1"), ("/dev/nvme1n1", "AIST2"), ("/dev/sda", "")])), Ok(()));
+    let e = clash(&d, &v(&[("/dev/nvme0n1", "AIST1"), ("/dev/sdb", " AIST1 ")])).unwrap_err();
+    assert!(e.contains("/dev/sdb") && e.contains("same serial"), "{e}");
+}
+
+#[test]
+fn partitions_are_named_as_the_kernel_names_them() {
+    assert_eq!(part("/dev/nvme0n1", 1), "/dev/nvme0n1p1");
+    assert_eq!(part("/dev/mmcblk0", 2), "/dev/mmcblk0p2");
+    assert_eq!(part("/dev/sda", 2), "/dev/sda2");
+}
+
+#[test]
+fn a_partition_must_belong_to_the_verified_disk() {
+    assert_eq!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "259:0", "259:2", true), Ok(()));
+    assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "sdb", "259:0", "259:2", true).unwrap_err().contains("not a partition of"));
+    assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "259:0", "8:18", true).is_err());
+    assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "259:0", "259:2", false).is_err());
+    assert!(check_part("/dev/nvme0n1", "/dev/nvme0n1p2", "nvme0n1", "", "", true).is_err());
 }

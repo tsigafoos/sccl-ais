@@ -38,7 +38,7 @@ def ok(name, cond, detail=""):
 
 
 class VM:
-    def __init__(self, tag, iso=None):
+    def __init__(self, tag, iso=None, dup=False):
         self.log = open(f"{W}/serial-{tag}.log", "wb")
         self.buf = b""
         ser, mon = f"{W}/serial.sock", f"{W}/monitor.sock"
@@ -59,6 +59,13 @@ class VM:
                "-display", "none"]
         if iso:
             cmd += ["-drive", f"file={iso},media=cdrom,readonly=on"]
+        if dup:
+            # Reports the target's serial: ais must refuse while it is there. On a root port so the
+            # test can unplug it (monitor `device_del dup`).
+            cmd += ["-device", "pcie-root-port,id=rp1,chassis=1",
+                    "-drive", f"file={W}/dup.qcow2,format=qcow2,if=none,id=dupdrive",
+                    "-device", "virtio-blk-pci,drive=dupdrive,serial=AIST1,id=dup,bus=rp1"]
+        self.mon = mon
         self.proc = subprocess.Popen(cmd)
         for _ in range(100):
             try:
@@ -89,6 +96,13 @@ class VM:
                 if self.proc.poll() is not None:
                     break
         return None, self.buf.decode(errors="replace")
+
+    def monitor(self, line):
+        m = socket.socket(socket.AF_UNIX)
+        m.connect(self.mon)
+        m.sendall((line + "\n").encode())
+        time.sleep(1)
+        m.close()
 
     def send(self, text):
         self.sock.sendall(text.encode())
@@ -142,7 +156,7 @@ def sudo(cmd):
 
 
 def phase_a(iso):
-    vm = VM("a-installer", iso)
+    vm = VM("a-installer", iso, dup=True)
     m, seen = vm.expect(r"archiso login: root \(automatic login\)", 600)
     if not ok("installer ISO boots to a root shell (serial)", m, seen):
         vm.proc.kill()
@@ -164,6 +178,14 @@ def phase_a(iso):
     ok("refuses a disk under 64 GiB", st == 1 and "AIS needs at least 64 GiB" in out, out)
     st, out = vm.sh("ais install --plan /dev/sr0")
     ok("refuses the installer's own medium", st == 1 and "not a whole disk" in out, out)
+    st, out = vm.sh(f"ais install --plan --serial --user {USER} --host ais {target}")
+    ok("a second disk reporting the same serial is refused", st == 1 and "reports the same serial" in out, out)
+    vm.monitor("device_del dup")
+    for _ in range(30):
+        st, out = vm.sh("lsblk -dno SERIAL | grep -c '^AIST1$'")
+        if re.search(r"^1\r?$", out, re.M):
+            break
+        time.sleep(1)
     st, out = vm.sh(f"ais install --plan --serial --user {USER} --host ais {target}")
     ok("plan mode shows the plan", st == 0 and "ERASES everything on /dev/nvme" in out and "Plan only: nothing was written." in out, out)
     # The by-id link ais picks may be another link to the same disk (udev makes several).
@@ -198,6 +220,8 @@ def phase_a(iso):
     vm.expect(re.escape(PS1), 10)
     installed = ok("install runs to the end", m and m.group(1) == b"0" and "AIS is installed on /dev/nvme" in out, out)
     ok("the disk was checked again before step 1", "] check /dev/disk/by-id/" in out, out)
+    ok("the disk is checked again after partitioning, and its partitions are its own",
+       out.count("] check /dev/disk/by-id/") == 2 and re.search(r"\] check (/dev/nvme\d+n1)p1 and \1p2 are partitions of \1\b", out), out)
     st, out = vm.sh(f"cmp -n 4194304 {twin} /dev/zero && echo TWIN-ZERO; ls /run/ais-install 2>&1")
     ok("the other disk is untouched; no secret files left", "TWIN-ZERO" in out and "No such file" in out, out)
     vm.line("poweroff")
@@ -249,12 +273,13 @@ def phase_c(vm, num):
 def main():
     iso = os.path.abspath(sys.argv[1])
     os.makedirs(W, exist_ok=True)
-    for f in ("target.qcow2", "twin.qcow2", "small.qcow2"):
+    for f in ("target.qcow2", "twin.qcow2", "small.qcow2", "dup.qcow2"):
         if os.path.exists(f"{W}/{f}"):
             os.unlink(f"{W}/{f}")
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/target.qcow2", "64G"], check=True)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/twin.qcow2", "64G"], check=True)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/small.qcow2", "8G"], check=True)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/dup.qcow2", "64G"], check=True)
     shutil.copy(OVMF_VARS, f"{W}/vars.fd")
     proxy = subprocess.Popen([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive_proxy.py"),
                               str(PROXY_PORT), f"{W}/cache"])
