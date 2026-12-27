@@ -88,11 +88,16 @@ ok "unshare whose walk fails: FAILED, drop-in updated" 'cp /usr/bin/setfacl /w/s
 # T3 13 ruling: a .git the Agent made (a folder, a symlink) is moved aside and stays the Agent's, so the
 # chown never hands its hooks or fsmonitor to the Controller; the Controller's own proj/.git stays.
 mkdir -p /home/tim/proj/sub/.git/hooks; /real-bin/chown -R 1200:1200 /home/tim/proj/sub/.git
+# Re-review N2: a hard link the Agent made to a Controller file; N1: names it took for the next seconds.
+echo all: > /home/tim/proj/Makefile; /real-bin/chown 1000:1000 /home/tim/proj/Makefile; ln /home/tim/proj/Makefile /home/tim/proj/sub/.git/hooks/mk
+s0=$(date +%s); for i in $(seq 0 30); do mkdir -p /home/tim/proj/sub/.git.agent-$((s0+i))-0/x; done; /real-bin/chown -R 1200:1200 /home/tim/proj/sub/.git.agent-*
 mkdir -p /home/tim/proj/sub2; /real-bin/chown 1000:1000 /home/tim/proj/sub2; ln -s /etc /home/tim/proj/sub2/.git; /real-bin/chown -h 1200:1200 /home/tim/proj/sub2/.git
 ok "unshare: done"                       'as 1000 /w/rsh --aisd-call unshare /home/tim/proj > /w/unshare.out 2>&1; [ $? = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
 ok "  chown -R -P, chmod g-rwxs"         'grep -qx "chown -R -P 1000:1000 /home/tim/proj" /w/log && [ $(( 0$(stat -c %a /home/tim/proj) & 02070 )) = 0 ]'
-ok "  the Agent's .git folder moved aside, still the Agent's" '[ ! -e /home/tim/proj/sub/.git ] && a=$(ls -d /home/tim/proj/sub/.git.agent-*) && [ "$(stat -c %u $a)" = 1200 ] && grep -qx "chown -R -P 1200:1200 $a" /w/log'
-ok "  the Agent's .git symlink moved aside, still the Agent's" '[ ! -L /home/tim/proj/sub2/.git ] && a=$(ls -d /home/tim/proj/sub2/.git.agent-*) && [ -L $a ] && [ "$(stat -c %u $a)" = 1200 ] && grep -qx "chown -R -P 1200:1200 $a" /w/log'
+ok "  the Agent's .git folder moved aside, still the Agent's" '[ ! -e /home/tim/proj/sub/.git ] && a=$(ls -d /home/tim/proj/sub/.git.agent-*-1) && [ -d $a/hooks ] && [ "$(stat -c %u $a)" = 1200 ] && grep "^chown -h 1200:1200 " /w/log | grep -q " $a/hooks\( \|$\)"'
+ok "  never over a name the Agent took (N1)" '[ "$(ls -d /home/tim/proj/sub/.git.agent-*-0 | wc -l)" = 31 ] && ( for d in /home/tim/proj/sub/.git.agent-*-0; do [ -d $d/x ] && [ ! -e $d/hooks ] || exit 1; done )'
+ok "  a hard link to a Controller file stays the Controller's (N2)" '! grep "^chown -h 1200:1200 " /w/log | grep -q "hooks/mk" && [ "$(stat -c %u /home/tim/proj/Makefile)" = 1000 ]'
+ok "  the Agent's .git symlink moved aside, still the Agent's" '[ ! -L /home/tim/proj/sub2/.git ] && a=$(ls -d /home/tim/proj/sub2/.git.agent-*) && [ -L $a ] && [ "$(stat -c %u $a)" = 1200 ] && grep -qx "chown -h 1200:1200 $a" /w/log'
 ok "  named in the answer"               'grep -q "The Agent made a .git there" /w/unshare.out && grep -q "sub2/.git.agent-" /w/unshare.out'
 ok "  the Controller's .git stays"       '[ -d /home/tim/proj/.git ] && [ "$(stat -c %u /home/tim/proj/.git)" = 1000 ] && ! ls -d /home/tim/proj/.git.agent-* 2>/dev/null'
 ok "ais share lists nothing"             'grep -q "nothing is shared with the Agent" <(as 1000 /w/ais share)'

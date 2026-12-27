@@ -572,9 +572,12 @@ fn unshare(p: &str, passwd: &str, id: &str) -> (u8, String) {
         // No step runs now: the Agent's `.git`s go aside before the chown would make them the Controller's.
         moved = agent_gits_aside(p)?;
         run_steps(&steps, id, t0)?;
-        // The chown walked them too: back to whoever made them, so they never run as the Controller.
+        // The chown walked them too: back to whoever made them, so they never run as the Controller. Only
+        // folders and single-link entries: a hard link the Agent made to a Controller file stays the
+        // Controller's (re-review N2).
         for (m, uid, gid) in moved.iter() {
-            run_steps(&[&["chown", "-R", "-P", &format!("{uid}:{gid}"), m.as_str()]], id, t0)?;
+            let og = format!("{uid}:{gid}");
+            run_steps(&[&["find", "-P", m.as_str(), "(", "-type", "d", "-o", "-links", "1", ")", "-exec", "chown", "-h", &og, "{}", "+"]], id, t0)?;
         }
         Ok(())
     });
@@ -586,7 +589,7 @@ fn unshare(p: &str, passwd: &str, id: &str) -> (u8, String) {
 }
 
 /// Every `.git` (folder, file or symlink) under `p` not owned by the Controller, renamed to
-/// `.git.agent-STAMP` in its folder (review T3 13): unshare's chown would otherwise hand the Agent's hooks,
+/// `.git.agent-STAMP-N` in its folder (never over an existing name: the next N; re-review N1) (review T3 13): unshare's chown would otherwise hand the Agent's hooks,
 /// fsmonitor or config to the Controller's git. A physical walk: lstat, no symlink followed; a `.git` is
 /// not entered. The Controller's own `.git` stays. Gives each new path with the owner it had.
 fn agent_gits_aside(p: &str) -> Result<Vec<(String, u32, u32)>, String> {
@@ -607,10 +610,18 @@ fn agent_gits_aside(p: &str) -> Result<Vec<(String, u32, u32)>, String> {
         }
     }
     let mut moved = Vec::new();
-    for (n, (d, path, uid, gid)) in found.iter().enumerate() {
-        let to = format!("{d}/.git.agent-{stamp}-{n}");
-        fs::rename(path, &to).map_err(|e| format!("could not move the Agent's {path} aside ({e}); nothing was handed over"))?;
-        moved.push((to, *uid, *gid));
+    for (d, path, uid, gid) in found.iter() {
+        let mut to = None;
+        for n in 0..1000 {
+            let t = format!("{d}/.git.agent-{stamp}-{n}");
+            match sys::rename_new(path, &t) {
+                0 => { to = Some(t); break; }
+                -17 => continue, // EEXIST: a name the Agent made; the next one
+                e => return Err(format!("could not move the Agent's {path} aside (errno {}); nothing was handed over", -e)),
+            }
+        }
+        let Some(t) = to else { return Err(format!("could not move the Agent's {path} aside (1000 names taken); nothing was handed over")) };
+        moved.push((t, *uid, *gid));
     }
     Ok(moved)
 }
