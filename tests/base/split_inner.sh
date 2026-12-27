@@ -13,16 +13,19 @@ sleep 0.5; chmod 666 /run/ais/aisd.sock   # the uid check is aisd's, not the mod
 T=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 U=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 V=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+W=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+X=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+H=$(printf "%064d" 0)
 
-ok "controller: net-up goes"            '[ "$(rc as 1000 /w/rsh --aisd-call net-up "")" = 0 ]'
-ok "  networkctl ran"                    'grep -q "^networkctl up --" /w/log'   # --: a name may start with -
-ok "gate without a token: refused"       '[ "$(rc as 961 /w/rsh --aisd-call net-up "")" = 2 ]'
+ok "controller: net-up goes"            '[ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ]'
+ok "  networkctl ran"                    'grep -q "^networkctl up -- eth0" /w/log'   # --: a name may start with -
+ok "gate without a token: refused"       '[ "$(rc as 961 /w/rsh --aisd-call net-up eth0)" = 2 ]'
 ok "agent uid: refused"                  '[ "$(rc as 1200 /w/rsh --aisd-call reboot)" = 2 ]'
-ok "gate cannot grant"                   '[ "$(rc as 961 /w/rsh --aisd-call grant $T net-up "")" = 2 ]'
-ok "controller grants"                   '[ "$(rc as 1000 /w/rsh --aisd-call grant $T net-up "")" = 0 ]'
-ok "gate with the token: done"           '[ "$(rc as 961 /w/rsh --aisd-call --token $T net-up "")" = 0 ]'
-ok "replay: refused"                     '[ "$(rc as 961 /w/rsh --aisd-call --token $T net-up "")" = 2 ]'
-ok "token for another request: refused" '[ "$(rc as 1000 /w/rsh --aisd-call grant $U net-up "")" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $U reboot)" = 2 ]'
+ok "gate cannot grant"                   '[ "$(rc as 961 /w/rsh --aisd-call grant $T net-up eth0)" = 2 ]'
+ok "controller grants"                   '[ "$(rc as 1000 /w/rsh --aisd-call grant $T net-up eth0)" = 0 ]'
+ok "gate with the token: done"           '[ "$(rc as 961 /w/rsh --aisd-call --token $T net-up eth0)" = 0 ]'
+ok "replay: refused"                     '[ "$(rc as 961 /w/rsh --aisd-call --token $T net-up eth0)" = 2 ]'
+ok "token for another request: refused" '[ "$(rc as 1000 /w/rsh --aisd-call grant $U net-up eth0)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $U reboot)" = 2 ]'
 ok "malformed: refused"                  '[ "$(printf "shell\0rm -rf /" | { as 1000 /w/rsh --aisd-call --raw > /dev/null 2>&1; echo $?; })" = 2 ]'
 ok "share outside the home: refused"     '[ "$(rc as 1000 /w/rsh --aisd-call share /home/agent/x)" = 2 ]'
 ok "browser: T5"                         'grep -q T5 <(as 1000 /w/rsh --aisd-call browser-show)'
@@ -31,10 +34,17 @@ ok "rekey: T4"                           'grep -q "(T4)" <(as 1000 /w/rsh --aisd
 ok "wifi passphrase never logged"        'as 1000 /w/rsh --aisd-call wifi-join home hunter2hunter2 > /dev/null; ! grep -q hunter2 /vault/trail/papertrail.log /w/aisd.err'
 ok "a long kind starts a job"            '[ "$(rc as 1000 /w/rsh --aisd-call update-plan)" = 1 ] && grep -q "Task 9c" <(as 1000 /w/rsh --aisd-call update-plan)'
 ok "  iwd's file, 0600"                  '[ "$(stat -c %a /var/lib/iwd/home.psk)" = 600 ] && grep -qx "Passphrase=hunter2hunter2" /var/lib/iwd/home.psk'
+# No /sys in this root, so "" (every interface but lo) finds none.
+ok "net-up with no interfaces: FAILED, nothing run" 'n=$(wc -l < /w/log); [ "$(rc as 1000 /w/rsh --aisd-call net-up "")" = 1 ] && [ "$(wc -l < /w/log)" = "$n" ]'
+ok "gate update with a token: refused"  '[ "$(rc as 1000 /w/rsh --aisd-call grant $X update $H)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $X update $H)" = 2 ]'
+# A job that runs 3 s (a fake rsh for aisd's /usr/bin/rsh): the gate's long request is refused, and its token still works after.
+ok "gate long kind while a job runs: refused, token kept" 'rm /usr/bin/rsh; printf "#!/usr/bin/bash\nexec sleep 3\n" > /usr/bin/rsh; chmod 755 /usr/bin/rsh; ( as 1000 /w/rsh --aisd-call update-plan > /dev/null 2>&1 & ); sleep 0.5; [ "$(rc as 1000 /w/rsh --aisd-call grant $W update-plan)" = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 2 ]; r=$?; rm /usr/bin/rsh; ln -s /w/rsh /usr/bin/rsh; sleep 3; [ $r = 0 ] && [ "$(rc as 961 /w/rsh --aisd-call --token $W update-plan)" = 1 ]'
+# A quick kind's command that hangs (tailscale up waiting for a login) is stopped at the cap, and aisd serves on.
+ok "a hung command is stopped (FAILED in < 22 s), aisd serves on" 'rm /usr/bin/tailscale; printf "#!/usr/bin/bash\nexec sleep 60\n" > /usr/bin/tailscale; chmod 755 /usr/bin/tailscale; s0=$(date +%s%N); o=$(as 1000 /w/rsh --aisd-call tailscale-up); c=$?; ms=$(( ($(date +%s%N) - s0) / 1000000 )); printf "#!/usr/bin/bash\necho \"tailscale \$*\" >> /w/log\n" > /usr/bin/tailscale; [ $c = 1 ] && [ $ms -lt 22000 ] && grep -q "was stopped" <<< "$o" && [ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ]'
 n_journal=$(grep -c "^aisd: id=" /w/aisd.err); n_trail=$(grep -c "	aisd " /vault/trail/papertrail.log)
 ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 14 ] && [ "$n_journal" -eq "$n_trail" ]'
-ok "a silent peer holds aisd at most 1 s" '( as 1000 python3 -Ic "import socket,time;s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);s.connect(\"/run/ais/aisd.sock\");time.sleep(5)" & ); sleep 0.2; s0=$(date +%s%N); as 1000 /w/rsh --aisd-call net-up "" > /dev/null; [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
-ok "a trail symlink is refused and journaled" 'mv /vault/trail/papertrail.log /w/trail.keep; ln -s /w/elsewhere /vault/trail/papertrail.log; as 1000 /w/rsh --aisd-call net-up "" > /dev/null; [ ! -e /w/elsewhere ] && grep -q TRAIL-FAILED /w/aisd.err; r=$?; rm /vault/trail/papertrail.log; mv /w/trail.keep /vault/trail/papertrail.log; [ $r = 0 ]'
+ok "a silent peer holds aisd at most 1 s" '( as 1000 python3 -Ic "import socket,time;s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);s.connect(\"/run/ais/aisd.sock\");time.sleep(5)" & ); sleep 0.2; s0=$(date +%s%N); as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
+ok "a trail symlink is refused and journaled" 'mv /vault/trail/papertrail.log /w/trail.keep; ln -s /w/elsewhere /vault/trail/papertrail.log; as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ ! -e /w/elsewhere ] && grep -q TRAIL-FAILED /w/aisd.err; r=$?; rm /vault/trail/papertrail.log; mv /w/trail.keep /vault/trail/papertrail.log; [ $r = 0 ]'
 # Request lines only (not TRAIL-FAILED, whose request has no trail line by design); \b keeps uid= out.
 ok "ids match one to one" 'diff <(grep "^aisd: id=" /w/aisd.err | grep -v TRAIL-FAILED | grep -vFf <(grep TRAIL-FAILED /w/aisd.err | grep -oE "^aisd: id=[0-9a-f]{8}"; echo NONE) | grep -oE "^aisd: id=[0-9a-f]{8}" | cut -c7- | sort) <(grep -oE "\bid=[0-9a-f]{8}\b" /vault/trail/papertrail.log | sort)'
 kill $sa 2> /dev/null   # aisd runs until stopped

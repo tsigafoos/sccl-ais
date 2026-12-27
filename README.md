@@ -81,6 +81,9 @@ Arch Linux system on the disk instead of the USB image:
 All of this passes its tests in QEMU. It has not been installed on a real machine, and the agent daemon, approvals
 (`ais approve`) and the rest of the spec come later (T3 and on). Nothing here is shipped.
 
+Known in T3: when the Agent asks `aisd` to join a Wi-Fi network, the approval shows `wifi-join SSID ***`. The model
+chooses both the SSID and the passphrase; the Controller approves by the network's name alone.
+
 ## Status
 
 - **Compiled with Rattle:** `boot/build-rattle.sh` builds the whole crate with the real Rattle compiler (needs `const_eval = True`). The binary boots as PID 1 in QEMU and on a Surface Pro 7: wizard, sealed vault, network, clock, QR pairing and `ais ask` (model calls over the native TLS client) all pass.

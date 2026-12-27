@@ -10,4 +10,5 @@ has aisd.socket "SocketMode=0660"
 has aisd.service "ExecStart=/usr/bin/rsh --aisd"
 has aisd.service "RuntimeDirectory=aisd"
 has aisd.service "RuntimeDirectoryMode=0700"
+for k in UMask=0077 PrivateTmp=yes LockPersonality=yes RestrictRealtime=yes ProtectClock=yes ProtectHostname=yes; do has aisd.service "$k"; done
 echo "units: $fails failed"; exit $((fails > 0))

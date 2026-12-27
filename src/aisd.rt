@@ -15,9 +15,14 @@ pub const LONG: [req::Kind; 3] = [req::Kind::UpdatePlan, req::Kind::Update, req:
 /// `start`'s answer when a job took the connection: the parent neither answers nor records.
 const JOB_STARTED: u8 = 255;
 
-/// How long a client waits for `kind`'s answer: an update downloads; everything else is quick.
+/// The most a quick kind's command may take (`timeout` kills it), so aisd's one loop never stalls
+/// behind it: approvals, grants and reboot keep being served (D-T3-18, review 9a).
+const CAP: &str = "18";
+
+/// How long a client waits for `kind`'s answer: an update downloads; a quick kind's command has
+/// CAP seconds (plus `timeout`'s 2 s kill grace), and the 1 s read before it.
 pub fn wait_for(kind: req::Kind) -> u32 {
-    if LONG.contains(&kind) { 30 * 60 * 1000 } else { 5000 }
+    if LONG.contains(&kind) { 30 * 60 * 1000 } else { 25_000 }
 }
 
 /// Wall time, for the paper trail only.
@@ -72,10 +77,10 @@ fn serve(fd: i32, uid: u32, grants: &mut token::Grants, job: &mut Option<i32>) {
                 // Busy before redeem: a request refused as busy must not burn its token (review M-r4).
                 _ if LONG.contains(&r.kind) && job.is_some() => (req::REFUSED, "an update or rollback is already running".to_string()),
                 token::Admit::Redeem => match grants.redeem(t.as_deref().unwrap_or(""), &req::encode(&r), clock()) {
-                    token::Redeemed::Ok => start(fd, uid, &r, grants, &passwd, &id, job),
+                    token::Redeemed::Ok => start(fd, &r, grants, &passwd, &id, job),
                     other => (req::REFUSED, format!("the approval token was not good ({other:?}); approve again with Super+Return")),
                 },
-                token::Admit::Go => start(fd, uid, &r, grants, &passwd, &id, job),
+                token::Admit::Go => start(fd, &r, grants, &passwd, &id, job),
             };
             if c == JOB_STARTED { return; } // the job answers and records, with the same id
             (c, x, logged)
@@ -109,20 +114,21 @@ fn record(id: &str, uid: u32, who: token::Asker, logged: &str, code: u8, text: &
     if let Err(err) = trail::append(trail::PATH, &e) {
         eprintln!("aisd: id={id} TRAIL-FAILED {err}");
     }
-    let cut: String = text.chars().take(200).collect();
+    // Flattened as the trail is: a tool's output cannot forge a journal line.
+    let cut: String = text.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }).collect();
     eprintln!("aisd: id={id} uid={uid} asker={} request={logged} answer={code} {cut}", who.name());
 }
 
-/// A quick kind: carried out here. A long kind: a job child gets the connection as its fd 3.
-fn start(fd: i32, uid: u32, r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &str, job: &mut Option<i32>) -> (u8, String) {
+/// A quick kind: carried out here. A long kind: a job child gets the connection as its fd 3 (and
+/// reads the asker's uid from it, SO_PEERCRED).
+fn start(fd: i32, r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &str, job: &mut Option<i32>) -> (u8, String) {
     if !LONG.contains(&r.kind) {
         return carry_out(r, grants, passwd, id);
     }
-    let uid_s = uid.to_string();
     let body = req::hex(&req::encode(r));
     // The job's stdout and stderr: aisd's own stderr. Under systemd that is the journal's socket,
     // which cannot be opened by path; the open then fails and the child keeps the inherited fd 2.
-    let pid = sys::spawn_fd(&tailscale::words(&["/usr/bin/rsh", "--aisd-job", id, &uid_s, &body]), "/proc/self/fd/2", fd);
+    let pid = sys::spawn_fd(&tailscale::words(&["/usr/bin/rsh", "--aisd-job", id, &body]), "/proc/self/fd/2", fd);
     if pid < 0 {
         return (req::FAILED, format!("could not start the job ({pid})"));
     }
@@ -130,12 +136,22 @@ fn start(fd: i32, uid: u32, r: &req::Request, grants: &mut token::Grants, passwd
     (JOB_STARTED, String::new())
 }
 
-/// `rsh --aisd-job ID UID HEX`: one long request, its connection on fd 3. Task 9c fills in the kinds.
+/// Whether this process's effective uid is root (/proc/self/status `Uid:` real, effective, ...).
+fn euid_root() -> bool {
+    fs::read_to_string("/proc/self/status").unwrap_or_default().lines()
+        .any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(2) == Some("0"))
+}
+
+/// `rsh --aisd-job ID HEX`: one long request, its connection on fd 3. Only as root, and only with a
+/// socket on fd 3, whose peer (SO_PEERCRED) is the asker. Task 9c fills in the kinds.
 pub fn job_main() -> i32 {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let (Some(id), Some(uid), Some(r)) = (a.first(), a.get(1).and_then(|u| u.parse::<u32>().ok()), a.get(2).and_then(|h| req::inner(h)))
-    else {
-        eprintln!("usage: rsh --aisd-job ID UID HEX");
+    let (Some(id), Some(r)) = (a.first(), a.get(1).and_then(|h| req::inner(h))) else {
+        eprintln!("usage: rsh --aisd-job ID HEX");
+        return 2;
+    };
+    let Some((uid, _)) = sys::peer_cred(3).filter(|_| euid_root()) else {
+        eprintln!("aisd job: only aisd starts it (root, with the connection on fd 3)");
         return 2;
     };
     let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
@@ -148,7 +164,9 @@ pub fn job_main() -> i32 {
 /// Runs `words` as root, output to aisd's 0700 scratch folder (review I3). Status and output.
 fn run_words(words: &[&str], id: &str) -> (i32, String) {
     let out = format!("{RUN}/out-{id}");
-    let st = sys::run_to(&tailscale::words(words), &out);
+    let mut w: Vec<&str> = vec!["timeout", "--kill-after=2", CAP];
+    w.extend_from_slice(words);
+    let st = sys::run_to(&tailscale::words(&w), &out);
     let text = fs::read_to_string(&out).unwrap_or_default();
     let _ = fs::remove_file(&out);
     (st, text.trim().to_string())
@@ -158,6 +176,7 @@ fn run_words(words: &[&str], id: &str) -> (i32, String) {
 fn tool(words: &[&str], id: &str, ok: &str) -> (u8, String) {
     match run_words(words, id) {
         (0, _) => (req::DONE, ok.to_string()),
+        (124 | 137, out) => (req::FAILED, format!("{} took over {CAP} s and was stopped: {out}", words.first().copied().unwrap_or(""))),
         (st, out) => (req::FAILED, format!("{} failed ({st}): {out}", words.first().copied().unwrap_or(""))),
     }
 }
@@ -183,6 +202,9 @@ fn carry_out(r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &st
             } else {
                 names.push(arg0(r).to_string());
             }
+            if names.is_empty() {
+                return (req::FAILED, "no network interfaces".to_string());
+            }
             // `--`: an interface name may start with '-'.
             let mut w: Vec<&str> = vec!["networkctl", if r.kind == K::NetUp { "up" } else { "down" }, "--"];
             w.extend(names.iter().map(|n| n.as_str()));
@@ -199,11 +221,11 @@ fn carry_out(r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &st
         K::TailscaleUp | K::TailscaleDown if !std::path::Path::new("/usr/bin/tailscale").exists() => {
             (req::FAILED, "tailscale is not installed on this base".to_string())
         }
-        K::TailscaleUp => tool(&["tailscale", "up", "--accept-dns=false"], id, "tailscale up"),
+        K::TailscaleUp => tool(&["tailscale", "up", "--accept-dns=false", "--timeout=15s"], id, "tailscale up"),
         K::TailscaleDown => tool(&["tailscale", "down"], id, "tailscale down"),
-        K::AgentStart => tool(&["systemctl", "start", "ais-agent.socket", "ais-exec.socket"], id, "the Agent may start"),
+        K::AgentStart => tool(&["systemctl", "--no-block", "start", "ais-agent.socket", "ais-exec.socket"], id, "the Agent may start"),
         // The sockets too, or socket activation would start the Agent again.
-        K::AgentStop => tool(&["systemctl", "stop", "ais-agent.socket", "ais-exec.socket", "ais-agent.service", "ais-exec@*.service"], id, "the Agent is stopped"),
+        K::AgentStop => tool(&["systemctl", "--no-block", "stop", "ais-agent.socket", "ais-exec.socket", "ais-agent.service", "ais-exec@*.service"], id, "the Agent is stopped"),
         K::Rekey => (req::FAILED, "arrives with ais reset (T4)".to_string()),
         K::ShareFolder | K::UnshareFolder => {
             let home = perms::passwd_home(passwd, token::CONTROLLER_UID).unwrap_or_default();
