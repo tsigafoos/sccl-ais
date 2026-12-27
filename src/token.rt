@@ -1,0 +1,134 @@
+//! Who may ask `aisd` for what, and the single-use approval tokens (traditional-base spec 2.2;
+//! the same mechanism as browser decision D7). Pure. The controller (uid 1000) is the human at the
+//! keyboard: its requests go. The gate (`aisgate`) asks only with a token that aisui minted when the
+//! Controller pressed Super+Return for exactly that request; a token works once, for 2 minutes.
+
+use crate::req::{hex_ok, Kind};
+
+pub const CONTROLLER_UID: u32 = 1000;
+pub const TTL: u64 = 120;
+pub const MAX_GRANTS: usize = 16;
+pub const TOKEN_BYTES: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Asker { Controller, Gate, Other }
+
+impl Asker {
+    /// The paper trail's actor.
+    #[never_panics]
+    pub fn name(self) -> &'static str {
+        match self { Asker::Controller => "controller", Asker::Gate => "agent", Asker::Other => "other" }
+    }
+}
+
+#[never_panics]
+pub fn asker(uid: u32, gate_uid: Option<u32>) -> Asker {
+    if uid == CONTROLLER_UID {
+        return Asker::Controller;
+    }
+    match gate_uid {
+        Some(g) if g == uid && g != 0 => Asker::Gate,
+        _ => Asker::Other,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Admit { Go, Redeem, Refused }
+
+/// Kinds only the controller may ask for, even with a token (plan D-T3-9).
+#[never_panics]
+pub fn controller_only(kind: Kind) -> bool {
+    matches!(kind, Kind::Grant | Kind::Rekey | Kind::Update)
+}
+
+#[never_panics]
+pub fn admit(a: Asker, kind: Kind, has_token: bool) -> Admit {
+    match a {
+        Asker::Controller => Admit::Go,
+        Asker::Gate if !controller_only(kind) && has_token => Admit::Redeem,
+        _ => Admit::Refused,
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Grant {
+    pub token: String,
+    /// `req::encode` of the one request it is for.
+    pub body: Vec<u8>,
+    pub until: u64,
+}
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Grants {
+    pub items: Vec<Grant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Redeemed { Ok, Unknown, Expired, Mismatch }
+
+/// Equal bytes, compared without stopping early.
+#[never_panics]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    let mut i = 0;
+    while i < n {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+        i += 1;
+    }
+    diff == 0
+}
+
+impl Grants {
+    #[never_panics]
+    pub fn default() -> Grants {
+        Grants { items: Vec::new() }
+    }
+
+    /// Drops grants whose time is up.
+    #[never_panics]
+    pub fn prune(&mut self, now: u64) {
+        let mut i = 0;
+        while i < self.items.len() {
+            let late = self.items.get(i).map(|g| g.until <= now).unwrap_or(false);
+            if late && i < self.items.len() {
+                self.items.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Keeps `token` for the request `body` until now + TTL. False: a bad token, no body, a token
+    /// already kept, or MAX_GRANTS waiting.
+    #[never_panics]
+    pub fn grant(&mut self, token: &str, body: &[u8], now: u64) -> bool {
+        self.prune(now);
+        if !hex_ok(token, TOKEN_BYTES.saturating_mul(2)) || body.is_empty() || self.items.len() >= MAX_GRANTS {
+            return false;
+        }
+        if self.items.iter().any(|g| same_bytes(g.token.as_bytes(), token.as_bytes())) {
+            return false;
+        }
+        self.items.push(Grant { token: token.to_string(), body: body.to_vec(), until: now.saturating_add(TTL) });
+        true
+    }
+
+    /// Uses `token` for `body`. A token that is found is gone afterwards, whatever the outcome.
+    #[never_panics]
+    pub fn redeem(&mut self, token: &str, body: &[u8], now: u64) -> Redeemed {
+        let mut i = 0;
+        while i < self.items.len() {
+            let hit = self.items.get(i).map(|g| same_bytes(g.token.as_bytes(), token.as_bytes())).unwrap_or(false);
+            if hit && i < self.items.len() {
+                let g = self.items.swap_remove(i);
+                if g.until <= now {
+                    return Redeemed::Expired;
+                }
+                return if same_bytes(&g.body, body) { Redeemed::Ok } else { Redeemed::Mismatch };
+            }
+            i += 1;
+        }
+        Redeemed::Unknown
+    }
+}
