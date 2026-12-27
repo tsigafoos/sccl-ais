@@ -45,4 +45,5 @@ RestrictRealtime=yes
 ProtectHostname=yes
 # ais-agent mounts no block device, so the clock limit's device rule costs nothing here.
 ProtectClock=yes
-UMask=0077
+# 0027: what the mind writes in /vault/agent stays readable by group ais, as that folder is (T3 11a review).
+UMask=0027
