@@ -4298,7 +4298,7 @@ fn input(m: &mut Mice, ms: u32) -> Input {
                             continue;
                         }
                         if e.kind == 0 && e.code == 0 {
-                            m.pointer.place((m.abs.0 - ox) * 16 / cw, (m.abs.1 - oy) * 16 / ch);
+                            m.pointer.place_px(m.abs.0, m.abs.1, ox, oy, cw, ch);
                         }
                     }
                     let before = m.pointer.at16();
