@@ -154,6 +154,13 @@ def wait_for(fn, secs, step=1.0):
     return fn()
 
 
+def instruments(vm):
+    """The `instruments=` entries of the saved layout (/vault/station.conf), one string per entry."""
+    _, o = vm.out("cat /vault/station.conf")
+    m = re.search(r"^instruments=(.*)$", o, re.M)
+    return [i.strip() for i in m.group(1).split(",")] if m else []
+
+
 def windows(vm):
     _, o = vm.out("niri msg -j windows")
     try:
@@ -237,8 +244,8 @@ def panel_checks(vm):
     vm.key("ctrl-p")
     vm.type("system down\n")
     time.sleep(5)
-    _, o = vm.out("cat /vault/station.conf")
-    ok("an instrument opens (system, in the saved layout)", "system" in o, o)
+    inst = instruments(vm)
+    ok("an instrument opens (system, in the saved layout)", any(re.fullmatch(r"system( down)?", i) for i in inst), inst)
     p = shot(vm, "2-panels")
     print("panels screenshot:", p, flush=True)
     # The Terminal window is the top right quadrant (terminal right of Agent, then nano below it, system
@@ -284,10 +291,10 @@ def probes(vm):
     _, o = vm.out("cat /tmp/probe-i.txt")
     print(o, flush=True)
     ok("inhibit probe: the inhibitor is active and Return reached the probe (KEY 28 1)",
-       "INHIBIT active" in o and re.search(r"^KEY 28 1$", o, re.M), o)
+       re.search(r"^INHIBIT active$", o, re.M) and re.search(r"^KEY 28 1$", o, re.M), o)
     ok("the probe got Super's press (KEY 125 1), so Super+Return was really pressed at it",
        re.search(r"^KEY 125 1$", o, re.M), o)
-    ok("Super+Return does not reach a client that inhibits shortcuts", "SUPER_RETURN no" in o and "EXIT=0" in o, o)
+    ok("Super+Return does not reach a client that inhibits shortcuts", re.search(r"^SUPER_RETURN no$", o, re.M) and re.search(r"^EXIT=0$", o, re.M), o)
     st, o = vm.out("/tmp/wl-probe restricted; echo EXIT=$?")
     print(o, flush=True)
     globs = re.findall(r"^GLOBAL (\S+) (\d+)$", o, re.M)
@@ -296,7 +303,7 @@ def probes(vm):
     print("spec-allowed but privileged extras offered: " + (", ".join(extras) or "none"), flush=True)
     bad = [g for g, _ in globs if any(f in g for f in FORBID)]
     ok("a security-context client sees no layer-shell, session-lock, screencopy, data-control or virtual input globals",
-       globs and not bad and "RESTRICTED ok" in o and "EXIT=0" in o, o)
+       globs and not bad and re.search(r"^RESTRICTED ok$", o, re.M) and re.search(r"^EXIT=0$", o, re.M), o)
     vm.sh("rm -f /tmp/probe-i.txt /tmp/wl-probe")
 
 
@@ -347,12 +354,17 @@ def crash_checks(vm):
     ok("Super+A brings aisui back", new and any(w.get("app_id") == "ais.aisui" for w in windows(vm)), str(first))
     # Focused, with the fallback foot still open: a key only aisui acts on (open the events instrument).
     _, o = vm.out("niri msg -j focused-window")
-    ok("... and it has the focus (the fallback foot still open)", '"app_id":"ais.aisui"' in o, o)
+    try:
+        focused = json.loads(o).get("app_id")
+    except ValueError:
+        focused = None
+    ok("... and it has the focus (the fallback foot still open)", focused == "ais.aisui", o)
+    before = instruments(vm)  # an `events` already in the layout must not count
     vm.key("ctrl-p")
     vm.type("events down\n")
     time.sleep(5)
-    _, o = vm.out("cat /vault/station.conf")
-    ok("... and takes keys: Ctrl+P opens the events instrument", "events" in o, o)
+    new = [i for i in instruments(vm) if i not in before]
+    ok("... and takes keys: Ctrl+P opens the events instrument", any(re.fullmatch(r"events( down)?", i) for i in new), (before, new))
     vm.sh("pkill -x foot")
 
 
