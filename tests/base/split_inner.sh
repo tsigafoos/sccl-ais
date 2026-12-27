@@ -85,8 +85,16 @@ mkdir -p /home/tim/proj/inner; /real-bin/chown 1000:1000 /home/tim/proj/inner; /
 ok "unshare a folder inside a live share: refused, nothing run" 'n=$(wc -l < /w/log); m=$(stat -c %a /home/tim/proj/inner); [ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj/inner)" = 2 ] && [ "$(wc -l < /w/log)" = "$n" ] && [ "$(stat -c %a /home/tim/proj/inner)" = "$m" ] && grep -qx "BindPaths=-/home/tim/proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
 # Review 9b I2: an unshare whose walk fails is retried to a clean state.
 ok "unshare whose walk fails: FAILED, drop-in updated" 'cp /usr/bin/setfacl /w/setfacl.keep; rm /usr/bin/setfacl; printf "#!/usr/bin/bash\nexit 1\n" > /usr/bin/setfacl; chmod 755 /usr/bin/setfacl; [ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 1 ]; r=$?; rm /usr/bin/setfacl; cp /w/setfacl.keep /usr/bin/setfacl; [ $r = 0 ] && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf && grep -qx "systemctl stop ais-exec@\*.service" /w/log'
-ok "unshare: done"                       '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
+# T3 13 ruling: a .git the Agent made (a folder, a symlink) is moved aside and stays the Agent's, so the
+# chown never hands its hooks or fsmonitor to the Controller; the Controller's own proj/.git stays.
+mkdir -p /home/tim/proj/sub/.git/hooks; /real-bin/chown -R 1200:1200 /home/tim/proj/sub/.git
+mkdir -p /home/tim/proj/sub2; /real-bin/chown 1000:1000 /home/tim/proj/sub2; ln -s /etc /home/tim/proj/sub2/.git; /real-bin/chown -h 1200:1200 /home/tim/proj/sub2/.git
+ok "unshare: done"                       'as 1000 /w/rsh --aisd-call unshare /home/tim/proj > /w/unshare.out 2>&1; [ $? = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
 ok "  chown -R -P, chmod g-rwxs"         'grep -qx "chown -R -P 1000:1000 /home/tim/proj" /w/log && [ $(( 0$(stat -c %a /home/tim/proj) & 02070 )) = 0 ]'
+ok "  the Agent's .git folder moved aside, still the Agent's" '[ ! -e /home/tim/proj/sub/.git ] && a=$(ls -d /home/tim/proj/sub/.git.agent-*) && [ "$(stat -c %u $a)" = 1200 ] && grep -qx "chown -R -P 1200:1200 $a" /w/log'
+ok "  the Agent's .git symlink moved aside, still the Agent's" '[ ! -L /home/tim/proj/sub2/.git ] && a=$(ls -d /home/tim/proj/sub2/.git.agent-*) && [ -L $a ] && [ "$(stat -c %u $a)" = 1200 ] && grep -qx "chown -R -P 1200:1200 $a" /w/log'
+ok "  named in the answer"               'grep -q "The Agent made a .git there" /w/unshare.out && grep -q "sub2/.git.agent-" /w/unshare.out'
+ok "  the Controller's .git stays"       '[ -d /home/tim/proj/.git ] && [ "$(stat -c %u /home/tim/proj/.git)" = 1000 ] && ! ls -d /home/tim/proj/.git.agent-* 2>/dev/null'
 ok "ais share lists nothing"             'grep -q "nothing is shared with the Agent" <(as 1000 /w/ais share)'
 # D-T3-18: a long kind runs in a job; quick kinds and grants do not wait behind it.
 rm -f /usr/bin/pacman
