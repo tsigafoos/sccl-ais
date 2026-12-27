@@ -104,6 +104,9 @@ Agent; setgid, mode 2770), `render` (GPU render node for Chromium). The controll
 audio) from logind ACLs, not from groups. `agent` is in no group that grants devices, `wheel`, `systemd-journal` or
 `render`.
 
+(T3: D-T3-16) At runtime the controller is uid 1000 (`ais install` fixes it); `aisgate`'s uid is looked up in
+`/etc/passwd` (sysusers picks it), never assumed.
+
 **Why two uids for the Agent (`aisgate` and `agent`).** If the gate and the commands it allows ran as the same
 uid, an allowed command could kill, trace or feed false input to the gate process and its approval socket. With
 two uids, nothing the model makes run can touch the gate, the paper trail or the API key. The cost is one small
@@ -121,22 +124,46 @@ socket protocol between them (`ais-exec`), which already exists in spirit: `act`
   | Request | Argument | Action |
   |---|---|---|
   | `Reboot`, `PowerOff` | none | `systemctl reboot` / `poweroff`, after the browser shutdown order of browser spec section 5 |
-  | `NetUp`, `NetDown` | interface index | `networkctl up/down` |
+  | `NetUp`, `NetDown` | interface **name** (1-15 bytes of letters, digits, `_`, `.`, `-`), or none for every interface but `lo` (T3: review M13; an index is no longer taken) | `networkctl up/down -- NAME...` (`--`, because a name may start with `-`). An empty list (no interface but `lo`) is FAILED "no network interfaces" |
   | `WifiJoin`, `WifiForget` | SSID (validated: 1–32 bytes), passphrase over the socket, never on a command line | writes `/var/lib/iwd/SSID.psk` 0600 |
   | `TailscaleUp`, `TailscaleDown` | none | `tailscale up --accept-dns=false` (flags from today's README) |
-  | `AgentStart`, `AgentStop` (standdown) | none | `systemctl start/stop ais-agent.service ais-exec.service` |
-  | `Update` | plan id from `UpdatePlan` | see section 8 |
-  | `UpdatePlan` | none | read-only: what `Update` would do, for the approval screen |
-  | `Rollback` | snapper snapshot number | `snapper rollback N` then reboot |
-  | `Rekey` | old and new code over the socket | `cryptsetup luksChangeKey`, `chpasswd` for the controller |
-  | `ShareFolder`, `UnshareFolder` | a path under the controller's home | set group `ais-share`, mode 2770, default ACL |
-  | `BrowserShow`, `BrowserHide`, `BrowserInstall` | none | kept from the browser spec, now on `aisd` |
+  | `AgentStart`, `AgentStop` (standdown) | none | `systemctl --no-block start/stop` the `ais-agent.socket` and `ais-exec.socket` (so socket activation cannot start the Agent again), `ais-agent.service` and the running `ais-exec@*.service` steps |
+  | `Update` | plan id from `UpdatePlan` | see section 8. **Controller-only** (T3: D-T3-9): an approval could show only `update <hex>`, not the plan |
+  | `UpdatePlan` | none | read-only: what `Update` would do, for the approval screen. Open to the gate: it changes nothing but a scratch copy of the package database (section 8.3) |
+  | `Rollback` | snapper snapshot number | swaps subvolumes on the top level, then reboots (T3: D-T3-4, section 8.3). Not `snapper rollback N`: `/` is mounted with `rootflags=subvol=@`, so snapper's change of the default subvolume would be ignored |
+  | `Rekey` | old and new code over the socket | `cryptsetup luksChangeKey`, `chpasswd` for the controller. **Controller-only** and **deferred to T4** (T3: D-T3-9): its T3 arm answers FAILED "arrives with ais reset (T4)". A model-chosen access code would lock the Controller out. When it lands, its scratch files go in `RuntimeDirectory=aisd` (0700), opened `O_CREAT\|O_EXCL` 0600 |
+  | `ShareFolder`, `UnshareFolder` | a path under the controller's home | set group `ais-share`, mode 2770, default ACL; the path rules are listed under the table (T3: D-T3-11) |
+  | `BrowserShow`, `BrowserHide`, `BrowserInstall` | none | kept from the browser spec, now on `aisd`. In T3 they parse and answer FAILED "the browser arrives on the new base in T5" (T3: D-T3-9) |
 
+- **Share and unshare rules** (T3: D-T3-11, reviews C1, 9b, 13). Each component under the home is 1-255 bytes of
+  `[A-Za-z0-9._+-]` and does not start with `.`, so `.git` and `.ssh` are refused; the path must be strictly under
+  the home (the home itself is refused; `/home/timX` is not under `/home/tim`). Every component from the home
+  down is a real folder (lstat, never followed: **no symlink components**) that the controller owns. A path is
+  refused if any folder between the home and it is group `ais-share`, if it has an `ais-share` ancestor, or if it
+  is under, or holds, a listed share (no share inside a share). A path with a world-writable entry (anyone could
+  swap it mid-walk) or a hard-linked file (its other names, outside the path, would change too) is refused with
+  nothing changed. Every recursive change is a physical walk (`-P`). The drop-in binds `BindPaths=-PATH` and
+  `ReadOnlyPaths=-PATH/.git`, so the Agent cannot plant git hooks or config in a shared checkout. Unshare first
+  drops the share from the drop-in, then **stops the running `ais-exec@` steps** (one still holds the bind), then
+  removes the ACLs and hands everything back to the controller. A `.git` the Agent made in the folder is **moved
+  aside** to `.git.agent-<secs>-<n>` (never over an existing name: the next `n`) and kept as the Agent's, so
+  git's hooks and settings never run as the Controller; the new names are listed in the DONE text. A hard link
+  the Agent made to a Controller file stays the Controller's. `/etc/gitconfig` sets `safe.bareRepository =
+  explicit`, so git never finds a bare repository the Agent planted.
+- **Concurrency and time limits** (T3: D-T3-18). Quick kinds (every kind but `UpdatePlan`, `Update` and
+  `Rollback`) are served in `aisd`'s own loop with a 1 s read timeout per connection, each command capped by
+  `timeout --kill-after=2 18` (18 s, plus 2 s to kill). `ShareFolder` and `UnshareFolder` share **one 18 s budget**
+  for all their steps. The client therefore waits 25 s for a quick kind and 30 minutes for a long one
+  (`aisd::wait_for`). The three long kinds run in a child (`rsh --aisd-job`) that gets the connection as fd 3 and
+  writes its own trail and journal lines with the same id; only one runs at a time, and a second answers REFUSED
+  "an update or rollback is already running". A `Grant`, `reboot` or `net up` never waits behind pacman.
 - **Who may ask.** `aisd` reads the peer's uid with `SO_PEERCRED`. Requests from `controller` are allowed (the
   Controller typed them, as today). Requests from `aisgate` are allowed only with a **single-use approval token**
   that `aisui` minted when the Controller pressed approve for exactly that request (the same mechanism as browser
   decision D7). `agent` cannot open the socket (not in group `ais`). Every request and its answer go to the paper
-  trail and the system journal.
+  trail and the system journal. (T3: D-T3-9) `Rekey` and `Update` accept the controller only (`token::admit`
+  refuses the gate with "only the Controller can ask for this"); the token's job is to keep `aisgate` from acting
+  as root on its own, not to bind a controller-uid program.
 - **Proof target.** The request parser and the token check (`req.rt`, a new `token.rt`) are `#[never_panics]`. What
   `aisd` runs (`systemctl`, `snapper`, `cryptsetup`, `pacman`) is not Rattle and is listed as trusted.
 
@@ -160,13 +187,34 @@ polkit stays installed because systemd, iwd and others use it, but **no polkit r
 2. `ais-agent` (uid `aisgate`) calls the model over AIS's native TLS. The API key reaches it as a systemd
    credential (`LoadCredential=`), readable only by that service. The model's reply is a list of `act` steps.
 3. For each step, `ais-agent` runs today's gate: `policy::classify`, `role::narrow`, `policy::decide`,
-   `undo::secret_path`. The paper trail is written by `ais-agent`, in a folder `agent` cannot write.
+   `undo::secret_path`. The paper trail is written by `ais-agent`, in a folder `agent` cannot write. (T3: review
+   I9) **Every root step needs the approval token, whatever `escalation` says**: `escalation` can ask less often
+   for steps that run as `agent`, never for a step that runs as root. Wrappers (`script -c`, `env`, `timeout`,
+   `nice`, `xargs`, `nohup`, `flock` and the like) are classified like `sh -c`: Irreversible, and Unissued if
+   they name a privilege or network program anywhere in their words. That list is advisory (review 11b M4): it
+   only decides whether the Controller is asked first. **The sandbox (uid `agent`, no network, `NoNewPrivileges`)
+   is the boundary**; a wrapper not listed is Irreversible as any installed program.
 4. A step that needs approval is sent to `aisui`, which shows it in the pinned approval overlay (section 5.3). The
    answer comes back on the same socket.
-5. An allowed step is sent to `ais-exec` (uid `agent`) as a word list over `/run/ais/exec.sock` (owner `aisgate`,
-   0600; `ais-exec` checks `SO_PEERCRED` is `aisgate`). `ais-exec` journals the files it will change
-   (`undo.rt`, store in `/home/agent/.undo` and in each shared folder), runs the command with `rsh` in non-PID-1 mode,
-   and returns the output, capped and wrapped as untrusted where policy says so.
+5. An allowed step goes to one of three places (T3: D-T3-8, `route.rt`). An `aisd` request goes to **Root**, with
+   the token. The **Mind** (in `ais-agent` itself, which holds the keys and the network) runs only the `Observe`
+   views (`status`, `orient`, `whoami`, `controller`, `sphere`, `standing-orders`, `clearance`, `papertrail`,
+   `sitrep`, `skills` and `discretion`, each with no more words; `ais role list`; `ais role show NAME`; `ais orders`
+   alone), `ais mail`, `ais mail read N`, `ais mail send ...`, and `remember`/`recall`/`forget` (the Agent's memory
+   in `/vault/agent`). Every other form of the `ais` subcommands `mail`, `role`, `orders`, `link` and `secret`
+   (`ais link ...` in every form, `ais role set`, `ais orders ...`, `ais mail save`) is refused with a reason: the
+   Controller runs it. Everything else goes to **Exec**: a word list sent to `ais-exec` (uid `agent`) over
+   `/run/ais/exec.sock` (owner `aisgate`, 0600; `ais-exec` checks `SO_PEERCRED` is `aisgate`). `ais-exec`
+   (T3: D-T3-19) is socket-activated with `Accept=yes`: each step runs in its own `ais-exec@.service` instance,
+   and systemd kills the instance's cgroup when the step ends, so a background child cannot outlive its step. The
+   instance journals the files it will change (`undo.rt`), runs the command with `rsh` in non-PID-1 mode, and
+   returns the output, capped and wrapped as untrusted where policy says so.
+   (T3: D-T3-10) The store is one, `/home/agent/.undo`, for every Agent change, shared folders included (the
+   per-folder store is deferred). The Agent can write it, so it can forge entries; therefore **Agent undo is
+   replayed only through `ais-exec`, as uid `agent`**, which can write nothing the Agent could not already
+   write. **No controller-uid or root path ever replays `/home/agent/.undo` or `/vault/agent/.undo`** (the
+   Mind's store, which `aisgate` writes and so can forge too). The Controller's `ais undo` reads only
+   `/vault/.undo`.
 6. A step that needs root becomes an `aisd` request plus the token from step 4. A step that needs a file the
    `agent` uid cannot write is refused with "share the folder first (`ais share PATH`)" (decision D-3).
 
@@ -308,7 +356,8 @@ between releases, which the pinned archive date and snapshots absorb. The first 
 - A small C file (`c/ais_wl.c`) wraps `libwayland-client`: connect, `xdg_toplevel` fullscreen, a `wl_shm` buffer the
   Rattle side draws into, `wl_surface.damage_buffer` from the existing damage tracker, keyboard (xkbcommon keysyms
   mapped to today's key codes), pointer and touch. This is new trusted code and new axioms; the goal is under 600
-  lines.
+  lines. (T3: D-T3-14) The wire probe moved to `tests/wl/probe.c`, which `#include`s `c/ais_wl.c` with
+  `AIS_WL_PROBE` defined: the shipped `rsh` has no `--wl-probe`, and `c/ais_wl.c` is under 600 lines.
 - Terminal windows run `rsh` as the controller on a pty, as today (`AIS_PTY=1`). PID 1's "routing" role is gone:
   `reboot`, `ais net up` and the rest become `aisd` requests from the controller.
 - HiDPI: the compositor scales by 2; `aisui` draws at the buffer scale it is given so the Terminus sizes (16/24/32)
@@ -324,6 +373,31 @@ a fake "Approve?" box, and any focused window gets keys. Rules:
   bound key to the focused client, so a web page or app cannot press it. Clicking a button is not enough.
   **UNVERIFIED** until T2: that no other niri binding or the keyboard-shortcuts-inhibit protocol (which a fullscreen
   client may ask for) lets a client receive Mod+Return; AIS's config sets `allow-inhibiting=false` on that bind.
+  (T3: D-T3-6) The inhibit is **mitigated**: `allow-inhibiting=false` also on Mod+A, Mod+T and Mod+1 (Mod+Return
+  and Mod+L already have it), so a fullscreen client can never trap the Controller. `drm_lease` (non-desktop
+  outputs only), `mutter_x11_interop` (X11 dialog parenting) and `idle_notifier` (an idle-time side channel)
+  stay available to restricted clients and are **accepted risks**; the T3 test pins the restricted global set
+  exactly.
+- (T3: D-T3-5) **What `aisui` checks before it approves.** `ais approve` is only the key's carrier; niri IPC
+  `spawn`, a virtual keyboard from an unrestricted controller client, or a bare `ais approve` must not approve by
+  themselves. `aisui` approves only if all hold: the peer is `aisui`'s own uid; the peer has **no controlling
+  terminal**; Super is **held, or was released at most 300 ms ago** (niri spawns the Super+Return command after the
+  press, so not 0 ms) and went down at most 1500 ms ago; **the press came after the prompt was drawn**; the prompt
+  has been shown for at least 300 ms; and **one approval per press** (a held Super needs a new press). Super
+  already held when `aisui` gets keyboard focus counts as pressed at that moment. **The first refused attempt
+  cancels the approval**, so a script that retries loses at once. The Mind can also withdraw a prompt with
+  `Cancel(id)`; an unanswered prompt expires after **120 s**. A second program that connects as the approver
+  replaces the first: the replaced one is told (`Error REPLACED`) and `aisui` takes the place back. `aisui` is
+  **single-instance**: its exe link is compared with `" (deleted)"` stripped, so a package update that replaced
+  `/usr/bin/rsh` does not lock it out.
+- (T3: D-T3-5, residual) **Any program running as uid 1000 (the controller) can approve, or take the approver's
+  place.** It can connect to `agent.sock` as the approver and answer yes, mint its own Grant, or inject Super with
+  a virtual keyboard and then run `ais approve` without a tty. The checks stop only a naive `ais approve` (a typed
+  command, niri IPC spawn, a piped `yes`). This is accepted because a controller-uid program can ask `aisd`
+  directly anyway (section 2.2: controller requests need no token). The token keeps **aisgate** (the Agent) from
+  acting as root on its own; it does not bind the Controller's own uid. The README states this.
+- (T3: D-T3-12) In T3 the approval is drawn inside `aisui`'s own pinned panel, as today; a Terminal `ais ask`
+  prints "approve in AIS: Super+A, then Super+Return". The layer-shell overlay and its spoof test belong to T5.
 - `aisui` is a normal xdg toplevel (app id `ais.aisui`) that a niri window rule opens fullscreen on workspace 1
   (`window-rule { match app-id="^ais\\.aisui$"; open-on-workspace "1"; open-fullscreen true; }`).
 - The overlay is drawn by `aisui` as a layer-shell overlay. Chromium and `app`-uid clients connect through a
@@ -341,11 +415,11 @@ read what. The path `/vault` stays, as a subvolume, so `undo::secret_path` and t
 
 | Path | Owner:group, mode | Readable by `agent`? | Notes |
 |---|---|---|---|
-| `/vault` | root:ais 0750 | No | |
+| `/vault` | controller:ais 2750 (T3: D-T3-1, pending Tim's confirmation; earlier text: root:ais 0750) | No | The controller writes `ais.conf`, `station.conf` and `theme.conf` with temp-then-rename, which needs write access to the folder. The setgid bit keeps group `ais` on files it makes. `agent` is not in `ais` and others get no access |
 | `/vault/ais.conf` | controller:ais 0640 | No | `aisgate` reads it through group `ais` |
-| `/vault/intel/*.key`, `/vault/secrets/` | root:root 0600 | No | Given to `ais-agent.service` with `LoadCredential=`; not even `aisgate` can read the files directly |
+| `/vault/intel/*.key`, `/vault/secrets/` | controller:controller 0700 folders, files 0600 (T3: D-T3-2, pending Tim's confirmation; earlier text: root:root 0600) | No | `ais link setup` and `ais secret add` run as the controller and no `aisd` request saves a key. Given to `ais-agent.service` with `LoadCredential=` (systemd reads them as root); `aisgate` and `agent` cannot read the files directly |
 | `/vault/mail/` | aisgate:aisgate 0700 | No | mail runs in `ais-agent` |
-| `/vault/trail/`, journal of approvals | aisgate:ais 0750 | No | Append-only from the Agent's side: `agent` cannot write it |
+| `/vault/trail/`, journal of approvals | aisgate:ais 0750 | No | Append-only from the Agent's side: `agent` cannot write it. (T3: D-T3-3) One file, `/vault/trail/papertrail.log`, `aisgate:ais 0660` with the append-only attribute (`chattr +a`, set by tmpfiles `h`): `aisgate`, the controller (group `ais`) and `aisd` (root) append, nobody rewrites it. Every writer opens it `O_WRONLY\|O_APPEND\|O_NOFOLLOW` (`trail::append`, one path constant `trail::PATH`). A failed append is not silent: `aisd` writes `aisd: id=... TRAIL-FAILED errno` to the journal. Accepted: the controller can append lines that claim actor `agent`; the journal's `aisd:` lines (root-written) are the cross-check |
 | `/vault/roles/`, `/vault/orders` | controller:ais 0640 | No | Controller-only edits, as today |
 | `/vault/missions/NAME/` | controller:ais-share 2770 when shared | Only shared missions | |
 | `/vault/station.conf`, `theme.conf` | controller 0600 | No | |
@@ -365,17 +439,23 @@ Layers, from outside in. Every row has a test in the confinement suite (section 
 | Layer | Mechanism |
 |---|---|
 | Identity | Separate uids `aisgate` (mind) and `agent` (hands). `agent` has `nologin`, no password, not in `wheel`, `ais`, `render`, `audio`, `video`, `input`, `systemd-journal`. |
-| No privilege gain | No sudoers entry; no polkit rule; `NoNewPrivileges=yes` on both units, so setuid binaries (`sudo`, `su`, `pkexec`, `passwd`, `mount`…) cannot raise privilege. `RestrictSUIDSGID=yes`. |
+| No privilege gain | No sudoers entry; no polkit rule; `NoNewPrivileges=yes` on both units, so setuid binaries (`sudo`, `su`, `pkexec`, `passwd`, `mount`…) cannot raise privilege. `RestrictSUIDSGID=yes`. (T3: D-T3-7) `pkexec` is refused at three layers (the gate classifies it Unissued; the two flags above; no polkit rule); its setuid bit stays, because stripping it would make `ais drift` report polkit as changed. |
 | The gate | `sudo`, `su`, `doas`, `pkexec`, `run0`, `systemd-run`, `machinectl` classified Unissued (never run). Root needs go through `aisd` requests with a token. |
-| Filesystem | `ais-exec.service`: `ProtectSystem=strict`, `ProtectHome=tmpfs` + `BindPaths=/home/agent` + each shared folder, `PrivateTmp=yes`, `PrivateDevices=yes`, `InaccessiblePaths=/vault /run/ais/aisd.sock`, `ProtectKernelTunables/Modules/Logs=yes`, `ProtectControlGroups=yes`, `ProtectProc=invisible` (cannot see other users' processes). |
-| Resources | `ais-agent.slice`: `MemoryMax=1G`, `TasksMax=256`, `CPUWeight=50` (numbers to tune on device). Out of memory kills Agent commands, not the session (today: OOM is a kernel panic). |
-| Network | `ais-exec.service`: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`. Network programs are "not yet issued" in `policy.rt` already. `ais-agent.service` (mind) may reach the internet for model, mail and Tailscale peers; an nftables `meta skuid` rule as a second lock (D-5 on narrowing it). |
+| Filesystem | `ais-exec@.service` instances (T3: D-T3-13, D-T3-19; `Accept=yes`, one instance per step): `ProtectSystem=strict`, `ProtectHome=tmpfs` + `BindPaths=/home/agent` + each shared folder, `PrivateTmp=yes`, `PrivateDevices=yes`, **`TemporaryFileSystem=/run`** (a step needs nothing in `/run`: this hides `/run/ais`, `/run/credentials`, D-Bus, resolved's varlink socket and tailscaled's socket), `InaccessiblePaths=/vault`, **`PrivateIPC=yes`**, `ProtectKernelTunables/Modules/Logs=yes`, `ProtectControlGroups=yes`, `ProtectProc=invisible` (cannot see other users' processes). |
+| Resources | `ais-agent.slice`: `MemoryMax=1G`, `TasksMax=256`, `CPUWeight=50` (numbers to tune on device), and (T3: D-T3-17) **`MemorySwapMax=0`**, so zram cannot carry an Agent command past `MemoryMax`. Each `ais-exec@` instance also has its own lower limits (`MemoryMax=768M`, `MemorySwapMax=0`, `TasksMax=192`) and **`RuntimeMaxSec=10min`**, so a fork bomb or a 4 GiB command hits the instance limit first and leaves the mind (`ais-agent`, same slice) room to answer. Out of memory kills Agent commands, not the session (today: OOM is a kernel panic). |
+| Network | `ais-exec@.service`: `IPAddressDeny=any`, **`PrivateNetwork=yes`** (T3: D-T3-13; it also cuts abstract sockets such as `@/tmp/.X11-unix/X0`), `RestrictAddressFamilies=AF_UNIX`. `ais-exec@` and `ais-agent` both **`Requires=ais-nft.service`**, so stopping the lock stops them (review I1). Network programs are "not yet issued" in `policy.rt` already. `ais-agent.service` (mind) may reach the internet for model, mail and Tailscale peers; an nftables `meta skuid` rule as a second lock (D-5 on narrowing it). (T3: D-T3-15) `ais-nft.service` loads `/usr/share/ais/agent.nft`, which drops every packet uid `agent` sends; the `nftables` package is in the declared list and its own `/etc/nftables.conf` is left alone, so drift stays clean. |
 | Kernel calls | `SystemCallFilter=@system-service`, `LockPersonality`, `MemoryDenyWriteExecute` on `ais-agent` (not on `ais-exec`: interpreters need W^X exceptions), `RestrictNamespaces=yes` on both. |
+| `aisd` itself (T3) | `aisd.service` has **no `ProtectClock=`, `DeviceAllow=` or `PrivateDevices=`**: `ProtectClock=` implies `DeviceAllow=char-rtc`, which would close the device list, and the rollback job mounts `/dev/mapper/root`. Its other hardening stays (`PrivateTmp`, `ProtectHostname`, `UMask=0077`, `LockPersonality`, `RestrictRealtime`) |
 | Other users | `ptrace` blocked by Yama `ptrace_scope=1` plus different uids. The controller's Wayland and PipeWire sockets live in `/run/user/1000` (0700), so `agent` cannot reach the screen, keyboard or microphone. |
 | Display, browser | The Agent touches the browser only through the CDP broker's fixed subset (browser spec section 4 and M4), each non-Observe action with a token (D7). |
 
 What this does **not** stop: the Agent reading or changing anything in folders the Controller shared, or asking
 for (and getting, if approved) any `aisd` request. That is by design: those are the Controller's choices.
+(T3: review I2) The shared-folder risk in particular: code in a shared folder (a Makefile, a script, a git
+hook the Controller did not read) can be changed by the Agent and then run by the Controller with the
+Controller's rights. `.git` is read-only for the Agent (`ReadOnlyPaths=`) and `ais share` says so, but the
+Controller must read what the Agent wrote before running it. A program's socket file inside a shared folder is
+reachable by the Agent too.
 
 ---
 
@@ -406,14 +486,34 @@ approval, then removes extras and installs missing packages through `aisd Update
 ### 8.3 `ais update` and rollback
 
 1. The Controller (or the Agent, with approval) moves `pkg/archive.date` forward, normally by pulling the repo.
-2. `ais update` asks `aisd UpdatePlan`: the package diff, the download size, and the kernel change if any. The
-   approval overlay shows it.
-3. On approval, `aisd Update`: `snapper` pre snapshot (via `snap-pac`) → `pacman -Syu` against the pinned date and
-   the declared list → post snapshot → `limine-snapper-sync` writes a boot entry for the pre snapshot → `mkinitcpio`
-   (pacman hook) → `ais drift` must be clean.
-4. If any step fails, `aisd` reports it and does not reboot. The Controller can `ais rollback`.
-5. `ais rollback [N]`: `aisd Rollback` runs `snapper rollback N` (the default is the last pre-update snapshot) and
-   reboots. From an unbootable system: pick the snapshot entry in Limine, then `ais rollback` from it.
+2. `ais update` asks `aisd UpdatePlan` (T3: D-T3-9, D-T3-18): the package diff, the download size, and the kernel
+   change if any. The approval overlay shows it. The plan is ordered by risk (remove, kernel, install, upgrade)
+   and capped at about 3800 bytes; what does not fit is counted ("… and K more upgrades"), never dropped silently.
+   The plan id is a hash of the shown text, so what is approved is what runs. The download size is the sum of
+   what is still to download. `UpdatePlan` works on a **scratch `--dbpath`** (`/run/aisd/db-ID`, with only
+   `local` linked to the real `/var/lib/pacman/local`, removed first afterwards), so the real sync database is
+   untouched until the Controller approves.
+3. On approval, `aisd Update` (controller-only, a long job): runs the real `pacman -Sy`, then `-Sup` for the
+   plan, and **checks the id** (a changed plan is REFUSED "the plan changed; run ais update again"); then `snapper`
+   pre snapshot (via `snap-pac`) → `pacman -Su --noconfirm` against the pinned date → the declared packages
+   still missing (`-S --needed`) → post snapshot → `limine-snapper-sync` writes a boot entry for the pre snapshot
+   → `mkinitcpio` (pacman hook) → `ais drift` must be clean.
+4. If any step fails, `aisd` reports it (FAILED, with the end of the tool's output) and does not reboot. The
+   Controller can `ais rollback`.
+5. `ais rollback [N]` (T3: D-T3-4): `aisd Rollback` (the default is the last pre-update snapshot) does **not** run
+   `snapper rollback N`: `/` is mounted with `rootflags=subvol=@`, so snapper's change of the default subvolume
+   would be ignored. It swaps subvolumes on the top level (`rollback.rt::steps`): snapshot `@snapshots/N/snapshot`
+   → `@rollback-new` (with `db.lck` deleted there), the old `@` kept as `@rollback-STAMP`, N's kernel and
+   initramfs copied back over the ESP's (keeping `.old` copies), `ais snapboot`, then reboot. **Every step has an
+   undo**: on a failure `aisd` runs the undos of the steps done, newest first, so the disk always has an `@`
+   and a matching kernel and initramfs; a failed undo is reported as FAILED, naming the step. A rollback to a
+   snapshot with **no snapboot record** is refused (FAILED "snapshot N has no boot record"), because its kernel
+   is unknown. A leftover `@rollback-new` from an earlier try is **renamed** to a fresh `@rollback-STAMP`, never
+   deleted (it may be all that is left). After a success, `aisd` deletes all but the newest two `@rollback-*`.
+   The rollback text says that **`/var/lib` goes back with `/`** (iwd's networks, tailscale state, `aisgate`'s
+   home); `@vault`, `@home` and `@log` do not. Tested from a normal boot (the default) and from a snapshot boot,
+   and with a step failing in the middle. From an unbootable system: pick the snapshot entry in Limine, then
+   `ais rollback` from it.
 
 Snapshot policy: `snap-pac` pre/post on every pacman run; keep the last 10 pairs (`NUMBER_LIMIT=10`); no timeline on
 `@`. `@vault` and `@home` follow D-7. Rollback of `/` never touches `@vault`, `@home` or `@log`.
