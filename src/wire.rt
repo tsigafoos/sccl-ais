@@ -1,0 +1,179 @@
+//! The Agent's sockets (traditional-base spec 2.3). Pure.
+//! - `/run/ais/agent.sock`: a Terminal's `ais ask`/`ais act` or aisui's Agent panel talks to `ais-agent`,
+//!   and aisui's approver connection gets each step that needs approval (`Ask`) and answers it.
+//! - `/run/ais/exec.sock`: `ais-agent` hands one allowed step's words to `ais-exec` (uid `agent`) and
+//!   gets its output and status.
+//! Each message is one SOCK_SEQPACKET record: a tag byte, then NUL-separated fields.
+
+use crate::req::{hex, unhex};
+
+pub const MAX_MSG: usize = 65536;
+pub const MAX_WORDS: usize = 4096;
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub enum ToAgent {
+    /// Start a conversation on this task.
+    Task(String),
+    /// One action through the gate (`ais act WORDS`).
+    Act(Vec<String>),
+    /// The Controller's answer in the conversation.
+    Reply(String),
+    End,
+    /// This connection shows approvals (aisui).
+    Approver,
+    /// The approver's answer to Ask `id`; the token is "" when none (no root, or denied).
+    Answer(u32, bool, String),
+}
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub enum FromAgent {
+    Say(String),
+    /// The conversation waits for the Controller's Reply (or End).
+    Wait,
+    /// The conversation is over; the usage line.
+    Done(String),
+    /// To the approver: approval `id`, the report to show, and the aisd request it covers (empty: none).
+    Ask(u32, String, Vec<u8>),
+    Busy,
+    Error(String),
+}
+
+#[never_panics]
+fn flat(s: &str) -> String {
+    s.replace('\0', " ")
+}
+
+#[never_panics]
+fn text(b: &[u8]) -> Option<String> {
+    if b.len() > MAX_MSG { return None; }
+    std::str::from_utf8(b).ok().map(|s| s.to_string())
+}
+
+#[never_panics]
+fn num(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 9 || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    s.parse().ok()
+}
+
+#[never_panics]
+pub fn encode_to(m: &ToAgent) -> Vec<u8> {
+    let mut b = Vec::new();
+    match m {
+        ToAgent::Task(t) => { b.push(b'T'); b.extend_from_slice(flat(t).as_bytes()); }
+        ToAgent::Act(w) => { b.push(b'A'); b.extend_from_slice(&encode_words(w).unwrap_or_default()); }
+        ToAgent::Reply(t) => { b.push(b'R'); b.extend_from_slice(flat(t).as_bytes()); }
+        ToAgent::End => b.push(b'E'),
+        ToAgent::Approver => b.push(b'P'),
+        ToAgent::Answer(id, yes, token) => {
+            b.push(b'N');
+            b.extend_from_slice(format!("{id}\0{}\0{}", if *yes { "y" } else { "n" }, flat(token)).as_bytes());
+        }
+    }
+    b
+}
+
+#[never_panics]
+pub fn decode_to(m: &[u8]) -> Option<ToAgent> {
+    if m.len() > MAX_MSG { return None; }
+    let (tag, rest) = m.split_first()?;
+    let t = text(rest)?;
+    match tag {
+        b'T' => Some(ToAgent::Task(t)),
+        b'A' => Some(ToAgent::Act(decode_words(rest)?)),
+        b'R' => Some(ToAgent::Reply(t)),
+        b'E' if rest.is_empty() => Some(ToAgent::End),
+        b'P' if rest.is_empty() => Some(ToAgent::Approver),
+        b'N' => {
+            let mut f = t.split('\0');
+            let id = num(f.next()?)?;
+            let yes = match f.next()? { "y" => true, "n" => false, _ => return None };
+            let token = f.next()?.to_string();
+            if f.next().is_some() { return None; }
+            Some(ToAgent::Answer(id, yes, token))
+        }
+        _ => None,
+    }
+}
+
+#[never_panics]
+pub fn encode_from(m: &FromAgent) -> Vec<u8> {
+    let mut b = Vec::new();
+    match m {
+        FromAgent::Say(t) => { b.push(b'S'); b.extend_from_slice(flat(t).as_bytes()); }
+        FromAgent::Wait => b.push(b'W'),
+        FromAgent::Done(t) => { b.push(b'D'); b.extend_from_slice(flat(t).as_bytes()); }
+        FromAgent::Ask(id, report, root) => {
+            b.push(b'K');
+            b.extend_from_slice(format!("{id}\0{}\0{}", hex(root), flat(report)).as_bytes());
+        }
+        FromAgent::Busy => b.push(b'B'),
+        FromAgent::Error(t) => { b.push(b'X'); b.extend_from_slice(flat(t).as_bytes()); }
+    }
+    b
+}
+
+#[never_panics]
+pub fn decode_from(m: &[u8]) -> Option<FromAgent> {
+    if m.len() > MAX_MSG { return None; }
+    let (tag, rest) = m.split_first()?;
+    let t = text(rest)?;
+    match tag {
+        b'S' => Some(FromAgent::Say(t)),
+        b'W' if rest.is_empty() => Some(FromAgent::Wait),
+        b'D' => Some(FromAgent::Done(t)),
+        b'K' => {
+            let mut f = t.splitn(3, '\0');
+            let id = num(f.next()?)?;
+            let root = unhex(f.next()?)?;
+            let report = f.next()?.to_string();
+            Some(FromAgent::Ask(id, report, root))
+        }
+        b'B' if rest.is_empty() => Some(FromAgent::Busy),
+        b'X' => Some(FromAgent::Error(t)),
+        _ => None,
+    }
+}
+
+/// One step's words for ais-exec. None: no words, or a word holding NUL.
+#[never_panics]
+pub fn encode_words(words: &[String]) -> Option<Vec<u8>> {
+    if words.is_empty() || words.len() > MAX_WORDS || words.iter().any(|w| w.contains('\0')) {
+        return None;
+    }
+    let mut b = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 { b.push(0); }
+        b.extend_from_slice(w.as_bytes());
+    }
+    if b.len() > MAX_MSG { None } else { Some(b) }
+}
+
+#[never_panics]
+pub fn decode_words(m: &[u8]) -> Option<Vec<String>> {
+    let t = text(m)?;
+    let mut out = Vec::new();
+    for w in t.split('\0') {
+        if out.len() >= MAX_WORDS { return None; }
+        out.push(w.to_string());
+    }
+    if out.first().map(|w| w.is_empty()).unwrap_or(true) { None } else { Some(out) }
+}
+
+#[never_panics]
+pub fn encode_result(out: &str, status: i32) -> Vec<u8> {
+    let mut b = format!("{status}\0").into_bytes();
+    b.extend_from_slice(out.as_bytes());
+    b
+}
+
+#[never_panics]
+pub fn decode_result(m: &[u8]) -> Option<(String, i32)> {
+    let t = text(m)?;
+    let (st, out) = t.split_once('\0')?;
+    let neg = st.starts_with('-');
+    let digits = if neg { st.get(1..)? } else { st };
+    let u = num(digits)?;
+    if u > 999_999_999 { return None; } // num caps digits, but the prover only knows u32
+    let n = u as i32;
+    Some((out.to_string(), if neg { n.saturating_neg() } else { n }))
+}

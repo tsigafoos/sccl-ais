@@ -88,6 +88,7 @@ mod vault;
 mod wifi;
 mod wizard;
 mod x25519;
+mod wire;
 mod x509;
 mod zones;
 mod fb;
