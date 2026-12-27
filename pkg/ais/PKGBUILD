@@ -13,7 +13,7 @@ options=(!strip !debug)
 backup=(
   etc/mkinitcpio.conf.d/ais.conf
   etc/snapper/configs/root etc/snapper/configs/home etc/snapper/configs/vault
-  etc/snap-pac.ini etc/sudoers.d/ais etc/vconsole.conf etc/locale.conf
+  etc/sudoers.d/ais etc/vconsole.conf etc/locale.conf
   etc/systemd/zram-generator.conf
   etc/systemd/network/20-wired.network etc/systemd/network/25-wireless.network
 )

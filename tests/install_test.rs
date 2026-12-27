@@ -183,6 +183,10 @@ fn the_written_files_match_the_layout() {
     assert!(fstab.contains(&format!("UUID={a}-{b} /boot vfat umask=0077 0 2")), "{fstab}");
     assert_eq!(text(&steps, "/mnt/etc/kernel/cmdline").trim(), "root=/dev/mapper/root rootflags=subvol=@,compress=zstd,noatime rw");
     assert_eq!(text(&steps, "/mnt/etc/hostname"), "ais\n");
+    // Owned by snapper and snap-pac, so written here, not by the ais package.
+    assert_eq!(text(&steps, "/mnt/etc/conf.d/snapper"), "SNAPPER_CONFIGS=\"root home vault\"\n");
+    let sp = text(&steps, "/mnt/etc/snap-pac.ini");
+    assert!(sp.contains("[root]\nsnapshot = yes") && sp.contains("[home]\nsnapshot = no") && sp.contains("[vault]\nsnapshot = no"), "{sp}");
 }
 
 #[test]

@@ -328,6 +328,8 @@ pub fn plan(a: &Answers, d: &Disk) -> Result<Vec<Step>, String> {
     write(&mut s, &m("/etc/kernel/cmdline"), cmdline(a.serial));
     write(&mut s, &m("/etc/hostname"), format!("{}\n", a.hostname));
     write(&mut s, &m("/etc/conf.d/snapper"), "SNAPPER_CONFIGS=\"root home vault\"\n".to_string());
+    // pacman snapshots of / only; /home and /vault get daily ones (D-7). snap-pac owns this file.
+    write(&mut s, &m("/etc/snap-pac.ini"), "[root]\nsnapshot = yes\n\n[home]\nsnapshot = no\n\n[vault]\nsnapshot = no\n".to_string());
     run(&mut s, &["btrfs", "subvolume", "create", &m("/home/.snapshots")]);
     run(&mut s, &["btrfs", "subvolume", "create", &m("/vault/.snapshots")]);
     run(&mut s, &["arch-chroot", MNT, "mkinitcpio", "-P"]);

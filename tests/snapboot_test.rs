@@ -31,9 +31,12 @@ fn reads_snappers_info_xml() {
 
 #[test]
 fn blob_names_come_from_the_hash() {
-    let d: Vec<u8> = (0u8..32).collect();
-    assert_eq!(blob("k-", &d), "k-0001020304050607");
-    assert_eq!(blob("i-", &[0xab; 4]), "i-abababab");
+    let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    assert_eq!(blob("k-", hex), Some("k-0001020304050607".to_string()));
+    assert_eq!(blob("i-", &format!("{hex}  /boot/initramfs-linux.img\n")), Some("i-0001020304050607".to_string()));
+    assert_eq!(blob("k-", "abc"), None);
+    assert_eq!(blob("k-", "000102030405060G08090a0b0c0d0e0f"), None);
+    assert_eq!(blob("k-", ""), None);
 }
 
 #[test]

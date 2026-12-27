@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, Write};
 
-use crate::{drift, install, setup, sha2, snapboot, sys};
+use crate::{drift, install, setup, snapboot, sys};
 
 /// What the ais package installs: the declared lists and the pinned date (spec 8.1).
 const SHARE: &str = "/usr/share/ais";
@@ -326,12 +326,11 @@ fn snapshots() -> Vec<snapboot::Snap> {
 
 /// Copies `src` into /boot/ais under its content name (once); gives that name.
 fn keep_blob(prefix: &str, src: &str) -> Result<String, String> {
-    let data = fs::read(src).map_err(|e| format!("{src}: {e}"))?;
-    let name = snapboot::blob(prefix, &sha2::sha256(&data));
+    let name = snapboot::blob(prefix, &checked(&["sha256sum", src])?).ok_or(format!("{src}: no checksum"))?;
     let dest = format!("{ESP}/ais/{name}");
     if fs::metadata(&dest).is_err() {
         let tmp = format!("{dest}.new");
-        fs::write(&tmp, &data).map_err(|e| format!("{tmp}: {e}"))?;
+        fs::copy(src, &tmp).map_err(|e| format!("{tmp}: {e}"))?;
         fs::rename(&tmp, &dest).map_err(|e| format!("{dest}: {e}"))?;
     }
     Ok(name)

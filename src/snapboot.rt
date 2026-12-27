@@ -4,7 +4,7 @@
 //!
 //! A snapshot boots its own kernel: just before pacman changes anything (after snap-pac's pre
 //! snapshot), `ais snapboot pre` copies the ESP's current kernel and initramfs to
-//! `/boot/ais/k-HASH` and `/boot/ais/i-HASH` (named by content, so equal copies are kept once)
+//! `/boot/ais/k-HASH` and `/boot/ais/i-HASH` (named by SHA-256, so equal copies are kept once)
 //! and records them for that snapshot in `/boot/ais/snap/N`. The menu lists every snapshot that
 //! has a record, newest first. A snapshot entry mounts `@snapshots/N/snapshot` (read-only) as `/`
 //! with `systemd.volatile=overlay`, so the system runs on a RAM overlay and the snapshot stays
@@ -45,14 +45,16 @@ pub fn info(xml: &str) -> Option<Snap> {
     Some(Snap { num, kind, date, desc })
 }
 
-/// A blob's file name: `prefix` and the first 8 bytes of its hash in hex.
+/// A blob's file name: `prefix` and the first 16 hex digits of its SHA-256, from `sha256sum`'s
+/// output (hashing in sha2.rt took minutes for a kernel and initramfs, so the tool does it).
 #[never_panics]
-pub fn blob(prefix: &str, digest: &[u8]) -> String {
-    let mut s = prefix.to_string();
-    for b in digest.iter().take(8) {
-        s.push_str(&format!("{b:02x}"));
+pub fn blob(prefix: &str, sha256sum: &str) -> Option<String> {
+    let hex = sha256sum.split_whitespace().next()?;
+    let head = hex.get(0..16)?;
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+        return None;
     }
-    s
+    Some(format!("{prefix}{head}"))
 }
 
 /// A blob name `ais snapboot` itself made: `k-` or `i-`, then hex.
