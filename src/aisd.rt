@@ -335,13 +335,19 @@ fn unshare(p: &str, passwd: &str, id: &str) -> (u8, String) {
     use std::os::unix::fs::MetadataExt;
     let shares = shares_now();
     let listed = shares.iter().any(|s| s == p);
-    let left_over = share_gid().is_some_and(|g| fs::symlink_metadata(p).map(|m| m.gid() == g).unwrap_or(false));
+    let gid = share_gid().unwrap_or(u32::MAX);
+    let left_over = fs::symlink_metadata(p).map(|m| m.gid() == gid).unwrap_or(false);
     if !listed && !left_over {
         return (req::REFUSED, format!("{p} is not shared"));
     }
+    // A leftover must not sit in (or hold) a live share: the Agent could swap it mid-walk (re-review N1).
+    if !listed && shares.iter().any(|s| p.starts_with(&format!("{s}/")) || s.starts_with(&format!("{p}/"))) {
+        return (req::REFUSED, format!("{p} is not shared (it is inside or holds a shared folder)"));
+    }
     let gone = matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     if !gone {
-        if let Err(e) = share_checks(p, &home, token::CONTROLLER_UID, u32::MAX) {
+        // A listed share's own parent may be ais-share-free only by share's rules; a leftover gets them all.
+        if let Err(e) = share_checks(p, &home, token::CONTROLLER_UID, if listed { u32::MAX } else { gid }) {
             return (req::REFUSED, format!("{e} ({p})"));
         }
     }

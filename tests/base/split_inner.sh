@@ -79,6 +79,9 @@ ok "share below a cp -a copy in a share: refused" '[ "$(rc as 1000 /w/rsh --aisd
 mkdir -p /home/tim/left/c/d; /real-bin/chown -R 1000:1000 /home/tim/left; /real-bin/chgrp 951 /home/tim/left
 ok "  and under any ais-share folder, listed or not" '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/left/c/d)" = 2 ] && ! grep -q "/home/tim/left" /w/log'
 ok "unshare what is not shared: refused" '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/real)" = 2 ]'
+# Re-review N1: a controller-made ais-share folder inside a live share is not a leftover to unshare.
+mkdir -p /home/tim/proj/inner; /real-bin/chown 1000:1000 /home/tim/proj/inner; /real-bin/chgrp 951 /home/tim/proj/inner
+ok "unshare a folder inside a live share: refused, nothing run" 'n=$(wc -l < /w/log); m=$(stat -c %a /home/tim/proj/inner); [ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj/inner)" = 2 ] && [ "$(wc -l < /w/log)" = "$n" ] && [ "$(stat -c %a /home/tim/proj/inner)" = "$m" ] && grep -qx "BindPaths=-/home/tim/proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
 # Review 9b I2: an unshare whose walk fails is retried to a clean state.
 ok "unshare whose walk fails: FAILED, drop-in updated" 'cp /usr/bin/setfacl /w/setfacl.keep; rm /usr/bin/setfacl; printf "#!/usr/bin/bash\nexit 1\n" > /usr/bin/setfacl; chmod 755 /usr/bin/setfacl; [ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 1 ]; r=$?; rm /usr/bin/setfacl; cp /w/setfacl.keep /usr/bin/setfacl; [ $r = 0 ] && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf && grep -qx "systemctl stop ais-exec@\*.service" /w/log'
 ok "unshare: done"                       '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
