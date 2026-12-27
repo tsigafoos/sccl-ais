@@ -122,6 +122,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_wl_fd(i: i32) -> i32;
     #[unconfined]
+    safe fn rsh_wl_probe(mode: u32, path: &[u8], secs: u32) -> i32;
+    #[unconfined]
     safe fn rsh_set_env(block: &[u8]) -> i32;
     #[unconfined]
     safe fn rsh_stop_signals();
@@ -520,6 +522,12 @@ pub fn wl_open(path: &str) -> Result<(u32, u32), i32> {
         0 => Ok((out[0], out[1])),
         e => Err(e),
     }
+}
+
+/// `rsh --wl-probe` (c/ais_wl.c rsh_wl_probe): mode b'r' prints the compositor's globals, b'i' asks
+/// it to inhibit shortcuts and prints the keys for `secs` seconds. Prints to stdout; gives 0 or an error.
+pub fn wl_probe(mode: u8, path: &str, secs: u32) -> i32 {
+    rsh_wl_probe(mode as u32, path.as_bytes(), secs)
 }
 
 /// The Wayland socket and the key-repeat timer, once wl_open succeeded (else empty).

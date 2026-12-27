@@ -11,11 +11,18 @@
 int32_t rsh_wl_open(const uint8_t *path, size_t path_len, uint32_t *out, size_t out_len);
 int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len);
 int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len);
+int32_t rsh_wl_probe(uint32_t mode, const uint8_t *path, size_t path_len, uint32_t secs);
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 2;
     const char *d = getenv("WAYLAND_DISPLAY"), *r = getenv("XDG_RUNTIME_DIR");
     char path[200];
     snprintf(path, sizeof path, "%s/%s", r ? r : "/tmp", d ? d : "wayland-0");
+    // `client probe r|i SECS`: rsh --wl-probe's C side.
+    if (argc > 3 && !strcmp(argv[1], "probe")) {
+        int e = rsh_wl_probe((uint8_t)argv[2][0], (const uint8_t *)path, strlen(path), (uint32_t)atoi(argv[3]));
+        printf("PROBE %d\n", e);
+        return e ? 1 : 0;
+    }
     uint32_t o[4];
     int e = rsh_wl_open((const uint8_t *)path, strlen(path), o, 4);
     if (e) { printf("OPEN %d\n", e); return 1; }

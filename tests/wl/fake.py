@@ -26,7 +26,8 @@ def read_str(a, i):
 
 
 class Fake:
-    GLOBALS = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (3, "xdg_wm_base", 2), (4, "wl_seat", 7), (5, "wl_output", 4)]
+    GLOBALS = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (3, "xdg_wm_base", 2), (4, "wl_seat", 7), (5, "wl_output", 4),
+               (6, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1)]
 
     def __init__(self, conn):
         self.c = conn
@@ -110,6 +111,9 @@ class Fake:
             kb = struct.unpack_from("<I", a)[0]
             self.iface[kb] = "wl_keyboard"
             self.kb = kb
+        elif it == "zwp_keyboard_shortcuts_inhibit_manager_v1" and op == 1:  # inhibit_shortcuts(id, surface, seat)
+            self.inhibitor = struct.unpack_from("<III", a)
+            self.send(self.inhibitor[0], 0)                              # active
         elif it == "wl_seat" and op == 0:
             ptr = struct.unpack_from("<I", a)[0]
             self.iface[ptr] = "wl_pointer"
@@ -241,6 +245,31 @@ out = proc.communicate(timeout=10)[0].decode()
 keys = [l for l in out.splitlines() if l.startswith("KEY")]
 b_count = sum(l.split()[1:].count("62") for l in keys)
 ok("held through a stall: one repeat for the stall, then 25/s again", 6 <= b_count <= 13, keys)
+# rsh --wl-probe restricted: every global, by name and version.
+proc = subprocess.Popen([client_bin, "probe", "r", "0"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+p = Fake(conn)
+p.pump(0.3)
+conn.close()
+out = proc.communicate(timeout=10)[0].decode()
+ok("probe restricted: lists the globals", [l for l in out.splitlines() if l.startswith("GLOBAL")] ==
+   [f"GLOBAL {i} {v}" for _, i, v in Fake.GLOBALS] and "PROBE 0" in out, out)
+# rsh --wl-probe inhibit: asks to inhibit on its surface and seat, then reports whether Super+Return came.
+for keys_sent, want in (([125, 28], "SUPER_RETURN yes"), ([28], "SUPER_RETURN no")):
+    proc = subprocess.Popen([client_bin, "probe", "i", "1"], env=env, stdout=subprocess.PIPE)
+    conn, _ = srv.accept()
+    p = Fake(conn)
+    p.pump(0.5)
+    for k in keys_sent:
+        p.send(p.kb, 3, struct.pack("<IIII", 1, 0, k, 1))
+    for k in reversed(keys_sent):
+        p.send(p.kb, 3, struct.pack("<IIII", 2, 0, k, 0))
+    p.pump(0.8)
+    out = proc.communicate(timeout=10)[0].decode()
+    conn.close()
+    inh = getattr(p, "inhibitor", None)
+    ok(f"probe inhibit, keys {keys_sent}: {want}", inh is not None and p.iface.get(inh[1]) == "wl_surface" and
+       inh[2] == p.bound["wl_seat"][0] and "INHIBIT active" in out and want in out and "PROBE 0" in out, (inh, out))
 # The compositor going away ends the keyboard (EOF on fd 0) for a running client.
 proc = subprocess.Popen([client_bin, "5"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()

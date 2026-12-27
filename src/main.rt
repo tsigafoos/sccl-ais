@@ -1397,12 +1397,33 @@ fn font_for(w: u32, h: u32, want: &str) -> Result<psf::Font, String> {
     font.ok_or(why)
 }
 
+/// The Wayland compositor's socket (WAYLAND_DISPLAY, under XDG_RUNTIME_DIR unless absolute), if any.
+fn wl_path() -> Option<String> {
+    let wl = env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    if wl.is_empty() { return None; }
+    Some(if wl.starts_with('/') { wl } else { format!("{}/{wl}", env::var("XDG_RUNTIME_DIR").unwrap_or_default()) })
+}
+
+/// `rsh --wl-probe inhibit|restricted` (QEMU acceptance, niri properties; c/ais_wl.c rsh_wl_probe):
+/// restricted prints the globals the compositor offers on WAYLAND_DISPLAY's socket; inhibit opens a
+/// window that asks to inhibit shortcuts and, after 10 s, prints whether Super+Return reached it.
+fn wl_probe_main() -> i32 {
+    let mode = match env::args().nth(2).as_deref() {
+        Some("restricted") => b'r',
+        Some("inhibit") => b'i',
+        _ => { eprintln!("usage: rsh --wl-probe inhibit|restricted"); return 2; }
+    };
+    let Some(path) = wl_path() else { eprintln!("rsh --wl-probe: WAYLAND_DISPLAY is not set"); return 2; };
+    match sys::wl_probe(mode, &path, 10) {
+        0 => 0,
+        e => { eprintln!("rsh --wl-probe: {path}: error {e}"); 1 }
+    }
+}
+
 /// Maps the framebuffer and loads the font (font_for, with ais.conf's font_size) and the theme.
 fn ui_open() -> Result<Ui, String> {
     // Under a Wayland compositor (the installed base's niri session): a fullscreen window.
-    let wl = env::var("WAYLAND_DISPLAY").unwrap_or_default();
-    let (w, h) = if !wl.is_empty() {
-        let path = if wl.starts_with('/') { wl } else { format!("{}/{wl}", env::var("XDG_RUNTIME_DIR").unwrap_or_default()) };
+    let (w, h) = if let Some(path) = wl_path() {
         sys::wl_open(&path).map_err(|e| format!("aisui: Wayland compositor at {path}: error {e}"))?
     } else {
         sys::fb_open().map_err(|e| match e {
@@ -3969,6 +3990,7 @@ fn main() {
         b"--login" => std::process::exit(login_main()),
         b"--setup" => std::process::exit(setup_main()),
         b"--req" => std::process::exit(req_main()),
+        b"--wl-probe" => std::process::exit(wl_probe_main()),
         _ => {}
     }
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.

@@ -30,7 +30,7 @@ static long wsc6(long n, long a, long b, long c, long d, long e, long f) {
 #define W6(n, a, b, c, d, e, f) wsc6((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
 enum { S_READ = 0, S_WRITE = 1, S_CLOSE = 3, S_POLL = 7, S_MMAP = 9, S_DUP2 = 33, S_SOCKET = 41, S_CONNECT = 42,
        S_SENDMSG = 46, S_RECVMSG = 47, S_FTRUNCATE = 77, S_TIMERFD_CREATE = 283, S_TIMERFD_SETTIME = 286,
-       S_PIPE2 = 293, S_MEMFD_CREATE = 319 };
+       S_CLOCK_GETTIME = 228, S_PIPE2 = 293, S_MEMFD_CREATE = 319 };
 
 int ais_wl_on = 0;            // set once the window is configured (rsh_sys.c reads it)
 static int sock = -1, key_w = -1, rep_fd = -1, dead = 0;
@@ -40,9 +40,9 @@ static int sock = -1, key_w = -1, rep_fd = -1, dead = 0;
 enum { O_DISPLAY = 1 };
 static uint32_t next_id = 2;
 static uint32_t O_REGISTRY, O_COMPOSITOR, O_SHM, O_WM, O_SEAT, O_SURFACE, O_XSURF, O_TOPLEVEL, O_POOL, O_BUF0,
-    O_BUF1, O_KEYBOARD, O_POINTER, O_OUTPUT[4];
+    O_BUF1, O_KEYBOARD, O_POINTER, O_OUTPUT[4], O_INHIBITOR;
 static uint32_t newid(void) { return next_id++; }
-// Globals wanted (and in probe mode, seen): registry name and version, 0 when not offered.
+// Globals wanted: registry name and version, 0 when not offered.
 enum { G_COMPOSITOR, G_SHM, G_WM, G_SEAT, G_N };
 static const char *const G_NAME[G_N] = {"wl_compositor", "wl_shm", "xdg_wm_base", "wl_seat"};
 static uint32_t g_name[G_N], g_ver[G_N];
@@ -231,10 +231,16 @@ static int take_fd(void) {
     return fd;
 }
 
-#ifdef AIS_WL_PROBE
-static void probe_event(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t words);
-static void probe_global(uint32_t name, const uint8_t *iface, uint32_t len, uint32_t ver);
-#endif
+// rsh --wl-probe (rsh_wl_probe): 'r' prints the globals, 'i' the inhibitor's state and the keys.
+static int probe = 0;
+static uint32_t inh_name = 0, super_down = 0, super_ret = 0;
+static void say(const char *s) { W3(S_WRITE, 1, s, sstrlen(s)); }
+static void say_u(uint32_t v) {
+    char b[10];
+    int i = 10;
+    do b[--i] = (char)('0' + v % 10); while (v /= 10);
+    W3(S_WRITE, 1, b + i, 10 - i);
+}
 
 static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t words) {
     if (obj == O_DISPLAY && op == 0) {  // error(object, code, message)
@@ -248,9 +254,8 @@ static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t word
         uint32_t ver = a[2 + (len + 3) / 4];
         for (int g = 0; g < G_N; g++) if (sstreq(s, len, G_NAME[g])) { g_name[g] = a[0]; g_ver[g] = ver; }
         if (sstreq(s, len, "wl_output") && out_n < 4) out_name[out_n++] = a[0];
-#ifdef AIS_WL_PROBE
-        probe_global(a[0], s, len, ver);
-#endif
+        if (sstreq(s, len, "zwp_keyboard_shortcuts_inhibit_manager_v1")) inh_name = a[0];
+        if (probe == 'r' && len > 0) { say("GLOBAL "); W3(S_WRITE, 1, s, len - 1); say(" "); say_u(ver); say("\n"); }
     } else if (obj && obj == sync_id && op == 0) {
         synced = 1;
     } else if (obj && obj == rep_cb && op == 0) {  // the repeat's sync: done
@@ -279,8 +284,17 @@ static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t word
     } else if (obj && obj == O_KEYBOARD) {
         if (op == 0) { int fd = take_fd(); if (fd >= 0) W1(S_CLOSE, fd); }  // keymap: not read (US table)
         else if (op == 2) { held = 0; repeat(0); }                         // leave: nothing stays down
-        else if (op == 3) key_event(a[2], a[3]);                           // key(serial, time, key, state)
+        else if (op == 3) {                                                 // key(serial, time, key, state)
+            if (probe == 'i') {
+                say("KEY "); say_u(a[2]); say(a[3] ? " 1\n" : " 0\n");
+                if (a[2] == 125 || a[2] == 126) super_down = a[3];
+                if (a[2] == 28 && a[3] && super_down) super_ret = 1;
+            }
+            key_event(a[2], a[3]);
+        }
         else if (op == 5) { rep_rate = a[0]; rep_delay = a[1]; }           // repeat_info
+    } else if (obj && obj == O_INHIBITOR && op <= 1) {
+        say(op == 0 ? "INHIBIT active\n" : "INHIBIT inactive\n");
     } else if (obj && obj == O_POINTER) {
         // Positions are surface-local wl_fixed (24.8); evdev gets buffer pixels.
         if (op == 0 || op == 2) {  // enter(serial, surface, x, y), motion(time, x, y)
@@ -304,9 +318,6 @@ static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t word
             ev(0, 0, 0);
         }
     }
-#ifdef AIS_WL_PROBE
-    probe_event(obj, op, a, words);
-#endif
 }
 
 // Reads what the socket has (blocking when `wait`), and dispatches every whole message.
@@ -497,5 +508,38 @@ int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, 
     begin(O_SURFACE, 1); u32(b ? O_BUF1 : O_BUF0); u32(0); u32(0); send0();
     begin(O_SURFACE, 6); send0();
     busy[b] = 1;
+    return dead ? -104 : 0;
+}
+
+// rsh --wl-probe, for the QEMU acceptance test's niri properties (plan T2 task 8). Mode 'r': connects to
+// `path` and prints "GLOBAL interface version" for each global offered (a restricted, security-context
+// client must see no privileged ones). Mode 'i': opens the window, asks the compositor to inhibit its
+// shortcuts, and for `secs` seconds prints "INHIBIT active|inactive" and "KEY code 1|0"; then
+// "SUPER_RETURN yes|no": whether Super+Return reached it. Gives 0, 3 (no inhibit protocol) or -errno.
+static long now_ms(void) {
+    long ts[2] = {0, 0};
+    W2(S_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, ts);
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+int32_t rsh_wl_probe(uint32_t mode, const uint8_t *path, size_t path_len, uint32_t secs) {
+    probe = (int)mode;
+    if (mode == 'r') return wl_connect(path, path_len);
+    uint32_t o[4];
+    int32_t r = rsh_wl_open(path, path_len, o, 4);
+    if (r) return r;
+    // A frame maps the window, so it can have the keyboard.
+    begin(O_SURFACE, 1); u32(O_BUF0); u32(0); u32(0); send0();
+    begin(O_SURFACE, 9); u32(0); u32(0); u32(bw); u32(bh); send0();
+    begin(O_SURFACE, 6); send0();
+    if (!inh_name) { say("INHIBIT unsupported\n"); return 3; }
+    uint32_t mgr = newid();
+    bind_global(inh_name, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1, mgr);
+    O_INHIBITOR = newid();
+    begin(mgr, 1); u32(O_INHIBITOR); u32(O_SURFACE); u32(O_SEAT); send0();  // inhibit_shortcuts
+    for (long end = now_ms() + (long)secs * 1000, left; !dead && (left = end - now_ms()) > 0;) {
+        struct { int32_t fd; int16_t events, revents; } p = {sock, 1, 0};
+        if (W3(S_POLL, &p, 1, left) > 0) pump(0);
+    }
+    say(super_ret ? "SUPER_RETURN yes\n" : "SUPER_RETURN no\n");
     return dead ? -104 : 0;
 }
