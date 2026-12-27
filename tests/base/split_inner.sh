@@ -56,6 +56,11 @@ ok "share the home itself: refused"      '[ "$(rc as 1000 /w/rsh --aisd-call sha
 ok "share .ssh: refused"                 '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/.ssh)" = 2 ]'
 ok "share a .git: refused"               '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj/.git)" = 2 ]'
 ok "share in /home/timX: refused"        '[ "$(rc as 1000 /w/rsh --aisd-call share /home/timX/a)" = 2 ]'
+# Review 9b M2, M3: a world-writable entry or a hard-linked file is refused, and nothing changes.
+mkdir -p /home/tim/ww/open /home/tim/hl; chmod 777 /home/tim/ww/open; echo x > /home/tim/hl/f; ln /home/tim/hl/f /home/tim/f2; /real-bin/chown -R 1000:1000 /home/tim/ww /home/tim/hl /home/tim/f2
+ok "share with a world-writable folder inside: refused" '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/ww)" = 2 ] && ! grep -q "/home/tim/ww" /w/log && [ "$(stat -c %a /home/tim/ww)" = 755 ]'
+ok "share with a hard-linked file inside: refused" '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/hl)" = 2 ] && ! grep -q "/home/tim/hl" /w/log && [ "$(stat -c %a /home/tim/hl/f)" = 644 ]'
+mkdir -m 700 /etc/systemd/system/ais-exec@.service.d   # review 9b M6: an existing drop-in folder gets 0755
 ok "share in the home: done"             '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj)" = 0 ]'
 ok "  physical walks only"               'grep -q "^setfacl -R -P -m g:ais-share:rwX /home/tim/proj" /w/log && grep -q "^chgrp -R -P ais-share /home/tim/proj" /w/log && ! grep -q "chmod.*-R" /w/log'
 ok "  the symlink's target untouched"    '[ "$(stat -c %a /etc)" != 2770 ]'
@@ -68,7 +73,14 @@ ok "share it again: refused"             '[ "$(rc as 1000 /w/rsh --aisd-call sha
 ok "share the home's folder holding a share: refused" 'mkdir -p /home/tim/top/in; /real-bin/chown -R 1000:1000 /home/tim/top; ed=/etc/systemd/system/ais-exec@.service.d/shares.conf; cp $ed /w/dropin.keep; printf "BindPaths=-/home/tim/top/in\n" >> $ed; [ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/top)" = 2 ]; r=$?; cp /w/dropin.keep $ed; [ $r = 0 ]'
 /real-bin/chgrp 951 /home/tim/proj   # what the real chgrp did (the fake only logged)
 ok "share inside a share: refused"       '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj/sub)" = 2 ]'
+# Review 9b I1: `cp -a` into a share keeps gid 1000, so the parent is not ais-share; refused all the same.
+mkdir -p /home/tim/proj/copy/systemd; /real-bin/chown -R 1000:1000 /home/tim/proj/copy
+ok "share below a cp -a copy in a share: refused" '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/proj/copy/systemd)" = 2 ] && ! grep -q "copy" /w/log'
+mkdir -p /home/tim/left/c/d; /real-bin/chown -R 1000:1000 /home/tim/left; /real-bin/chgrp 951 /home/tim/left
+ok "  and under any ais-share folder, listed or not" '[ "$(rc as 1000 /w/rsh --aisd-call share /home/tim/left/c/d)" = 2 ] && ! grep -q "/home/tim/left" /w/log'
 ok "unshare what is not shared: refused" '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/real)" = 2 ]'
+# Review 9b I2: an unshare whose walk fails is retried to a clean state.
+ok "unshare whose walk fails: FAILED, drop-in updated" 'cp /usr/bin/setfacl /w/setfacl.keep; rm /usr/bin/setfacl; printf "#!/usr/bin/bash\nexit 1\n" > /usr/bin/setfacl; chmod 755 /usr/bin/setfacl; [ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 1 ]; r=$?; rm /usr/bin/setfacl; cp /w/setfacl.keep /usr/bin/setfacl; [ $r = 0 ] && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf && grep -qx "systemctl stop ais-exec@\*.service" /w/log'
 ok "unshare: done"                       '[ "$(rc as 1000 /w/rsh --aisd-call unshare /home/tim/proj)" = 0 ] && grep -q "^setfacl -R -P -b /home/tim/proj" /w/log && ! grep -q "proj" /etc/systemd/system/ais-exec@.service.d/shares.conf'
 ok "  chown -R -P, chmod g-rwxs"         'grep -qx "chown -R -P 1000:1000 /home/tim/proj" /w/log && [ $(( 0$(stat -c %a /home/tim/proj) & 02070 )) = 0 ]'
 ok "ais share lists nothing"             'grep -q "nothing is shared with the Agent" <(as 1000 /w/ais share)'

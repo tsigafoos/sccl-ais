@@ -218,9 +218,10 @@ fn share_gid() -> Option<u32> {
 /// Plan D-T3-11, review C1, carried finding N1: root changes a tree the Agent will write, so `p` must
 /// be strictly under `home` (compared with the `/`: /home/timX is not under /home/tim), with no dot
 /// component (.git, .ssh: `req::home_path_ok`), and every component from `home` down to `p` a real
-/// folder (lstat, never followed) the controller owns. `p`'s parent must not be group `share_gid`
-/// (no share inside a share; the Agent can then never rename `p` or a folder above it). Unshare passes
-/// u32::MAX (no group has it): its `p` is a share.
+/// folder (lstat, never followed) the controller owns. No folder between `home` and `p` may be group
+/// `share_gid` (review 9b I1: a gid-1000 folder copied with `cp -a` into a share is still in it, and the
+/// Agent could swap it for a symlink mid-walk); the Agent can then never rename `p` or a folder above
+/// it. Unshare passes u32::MAX (no group has it): its `p` is a share.
 pub fn share_checks(p: &str, home: &str, controller: u32, share_gid: u32) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
     let under = format!("{home}/");
@@ -242,7 +243,8 @@ pub fn share_checks(p: &str, home: &str, controller: u32, share_gid: u32) -> Res
         }
         gids.push(m.gid());
     }
-    if gids.iter().rev().nth(1) == Some(&share_gid) {
+    // gids: home, the folders between, p. Both ends excluded.
+    if gids.iter().skip(1).rev().skip(1).any(|g| *g == share_gid) {
         return Err("a folder inside a shared folder cannot be shared on its own");
     }
     Ok(())
@@ -253,7 +255,9 @@ pub fn share_checks(p: &str, home: &str, controller: u32, share_gid: u32) -> Res
 fn write_dropin(shares: &[String], id: &str, t0: Instant) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = perms::DROPIN.rsplit_once('/').map(|(d, _)| d).unwrap_or("/");
+    use std::os::unix::fs::PermissionsExt;
     let _ = fs::DirBuilder::new().mode(0o755).create(dir); // already there: fine
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755)); // and its mode fixed (review 9b M6)
     let tmp = format!("{dir}/.aisd-{id}.tmp");
     let res = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)
         .and_then(|mut f| f.write_all(perms::shares_dropin(shares).as_bytes()).and_then(|_| f.sync_all()))
@@ -288,6 +292,22 @@ fn share(p: &str, passwd: &str, id: &str) -> (u8, String) {
     if shares.iter().any(|s| s.starts_with(&format!("{p}/"))) {
         return (req::REFUSED, format!("{p} holds a shared folder; unshare it first"));
     }
+    if shares.iter().any(|s| p.starts_with(&format!("{s}/"))) {
+        return (req::REFUSED, format!("{p} is inside a shared folder; a folder inside a shared folder cannot be shared on its own"));
+    }
+    // Review 9b M2: a world-writable entry is anyone's to swap mid-walk. M3: a hard-linked file's other
+    // names (outside p) would change too: refused, not skipped, so the Controller sees which.
+    let guards: [(&[&str], &str); 2] = [
+        (&["find", "-P", p, "!", "-type", "l", "-perm", "/o+w", "-print", "-quit"], "is writable by anyone (chmod o-w it first)"),
+        (&["find", "-P", p, "!", "-type", "d", "-links", "+1", "-print", "-quit"], "has other hard links (copy it instead)"),
+    ];
+    for (w, why) in guards.iter() {
+        match run_for(CAP.saturating_sub(t0.elapsed().as_secs()).max(1), w, id) {
+            (0, out) if out.is_empty() => {}
+            (0, out) => return (req::REFUSED, format!("{out} {why}; nothing was changed")),
+            (st, out) => return (req::FAILED, failed(w, st, &out)),
+        }
+    }
     let steps: [&[&str]; 6] = [
         &["chgrp", "-R", "-P", "ais-share", p],
         &["find", "-P", p, "-type", "d", "-exec", "chmod", "g+rwxs", "{}", "+"],
@@ -303,14 +323,20 @@ fn share(p: &str, passwd: &str, id: &str) -> (u8, String) {
     }
 }
 
-/// UnshareFolder: the drop-in first (the Agent loses the folder), then ACLs off, everything back to the
-/// controller (`chown -R -P`; fs.protected_hardlinks stops a hard link to a file the Agent did not
-/// own), and the folder's group bits off. A share whose folder is gone only leaves the drop-in.
+/// UnshareFolder: the drop-in first (the Agent loses the folder) and the running ais-exec@ steps
+/// stopped (review 9b M1: one still has the bind), then ACLs off, everything back to the controller
+/// (`chown -R -P`; fs.protected_hardlinks stops a hard link to a file the Agent did not own), and the
+/// folder's group bits off. A share whose folder is gone only leaves the drop-in. A folder no longer
+/// listed but still group ais-share (a share or unshare that failed partway, review 9b I2) gets the
+/// walks again, so it can always be brought back to clean.
 fn unshare(p: &str, passwd: &str, id: &str) -> (u8, String) {
     let t0 = Instant::now();
     let home = perms::passwd_home(passwd, token::CONTROLLER_UID).unwrap_or_default();
+    use std::os::unix::fs::MetadataExt;
     let shares = shares_now();
-    if !shares.iter().any(|s| s == p) {
+    let listed = shares.iter().any(|s| s == p);
+    let left_over = share_gid().is_some_and(|g| fs::symlink_metadata(p).map(|m| m.gid() == g).unwrap_or(false));
+    if !listed && !left_over {
         return (req::REFUSED, format!("{p} is not shared"));
     }
     let gone = matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -321,12 +347,14 @@ fn unshare(p: &str, passwd: &str, id: &str) -> (u8, String) {
     }
     let rest: Vec<String> = shares.into_iter().filter(|s| s != p).collect();
     let owner = format!("{0}:{0}", token::CONTROLLER_UID);
-    let steps: [&[&str]; 3] = [
+    let steps: [&[&str]; 4] = [
+        &["systemctl", "stop", "ais-exec@*.service"],
         &["setfacl", "-R", "-P", "-b", p],
         &["chown", "-R", "-P", &owner, p],
         &["chmod", "g-rwxs", p],
     ];
-    let res = write_dropin(&rest, id, t0).and_then(|_| if gone { Ok(()) } else { run_steps(&steps, id, t0) });
+    let dropin = if listed { write_dropin(&rest, id, t0) } else { Ok(()) };
+    let res = dropin.and_then(|_| if gone { Ok(()) } else { run_steps(&steps, id, t0) });
     match res {
         Ok(()) => (req::DONE, format!("{p} is no longer shared")),
         Err(e) => (req::FAILED, e),
