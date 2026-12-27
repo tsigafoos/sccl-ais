@@ -8,7 +8,7 @@ pkgdesc='AIS: the Rattle shell, its commands, and the base configuration'
 arch=(x86_64)
 url='https://github.com/tsigafoos/sccl-ais'
 license=(LicenseRef-AIS)
-depends=(glibc gcc-libs systemd mkinitcpio snapper snap-pac limine sudo btrfs-progs)
+depends=(glibc gcc-libs systemd mkinitcpio snapper snap-pac limine sudo btrfs-progs nftables)
 options=(!strip !debug)
 # Adds /usr/bin/rsh to /etc/shells: the controller's login shell (D-9).
 install=ais.install

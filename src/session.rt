@@ -47,3 +47,9 @@ pub fn after_exit(times: &[u64], now: u64, status: i32) -> (Vec<u64>, Next) {
 pub fn base_command(first: &str) -> bool {
     matches!(first, "install" | "drift" | "snapboot" | "session" | "ui" | "approve" | "share" | "unshare" | "rollback" | "update")
 }
+
+/// Whether stdin (its /proc/self/fd/0 link) is a terminal: only then may `Approve?` be read from it.
+#[never_panics]
+pub fn console_link_ok(link: &str) -> bool {
+    link.starts_with("/dev/pts/") || (link.starts_with("/dev/tty") && link.len() > 8)
+}

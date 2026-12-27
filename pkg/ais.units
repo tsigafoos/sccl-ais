@@ -15,6 +15,10 @@ greetd.service
 aisd.socket
 # ais-exec, the Agent's hands (T3): one ais-exec@ instance per step on /run/ais/exec.sock
 ais-exec.socket
+# ais-agent, the Agent's mind (T3): socket-activated on /run/ais/agent.sock
+ais-agent.socket
+# the second network lock (T3, spec 7): nft drops what uid agent sends
+ais-nft.service
 # Enabled with the units above (their Also=) or by systemd's own presets at install; declared so that
 # `ais drift` reports only real changes. Seen on the T1 QEMU install (2026-12-27).
 getty@.service

@@ -27,4 +27,14 @@ for l in "User=agent" "Group=agent" "SupplementaryGroups=ais-share" "Slice=ais-a
   "MemorySwapMax=0" "TasksMax=192" "OOMPolicy=continue" "RuntimeMaxSec=10min" "ExecStart=/usr/bin/rsh --exec"; do has ais-exec@.service "$l"; done
 ! grep -q MemoryDenyWriteExecute "$u/ais-exec@.service" || { echo "FAIL ais-exec: no MemoryDenyWriteExecute (spec 7)"; fails=$((fails+1)); }
 for l in "MemoryMax=1G" "TasksMax=256" "CPUWeight=50" "MemorySwapMax=0"; do has ais-agent.slice "$l"; done
+has ais-agent.socket "ListenSequentialPacket=/run/ais/agent.sock"
+has ais-agent.socket "SocketUser=aisgate"
+has ais-agent.socket "SocketGroup=ais"
+has ais-agent.socket "SocketMode=0660"
+for l in "User=aisgate" "Group=aisgate" "SupplementaryGroups=ais" "Slice=ais-agent.slice" "NoNewPrivileges=yes" \
+  "RestrictSUIDSGID=yes" "MemoryDenyWriteExecute=yes" "SystemCallFilter=@system-service" "LockPersonality=yes" \
+  "RestrictNamespaces=yes" "ProtectProc=invisible" "ProtectSystem=strict" "ReadWritePaths=/vault/trail /vault/mail /vault/agent" \
+  "LoadCredential=intel:/vault/intel" "LoadCredential=secrets:/vault/secrets" "Environment=AIS_MIND=1" \
+  "ExecStart=/usr/bin/rsh --agent"; do has ais-agent.service "$l"; done
+grep -q 'meta skuid "agent" drop' "$u/../../../share/ais/agent.nft" || { echo "FAIL agent.nft"; fails=$((fails+1)); }
 echo "units: $fails failed"; exit $((fails > 0))

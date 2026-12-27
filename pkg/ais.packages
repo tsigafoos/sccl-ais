@@ -19,6 +19,8 @@ snap-pac
 zram-generator
 # network (D-5)
 iwd
+# the second network lock (spec 7): ais-nft.service drops everything uid agent sends
+nftables
 # polkit (spec 2.2: systemd, iwd and others use it; no rule grants anything). Without it logind
 # refuses the session's VT switch, so Ctrl+Alt+F2 cannot reach the tty2 rescue console.
 polkit

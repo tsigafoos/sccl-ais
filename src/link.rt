@@ -30,6 +30,13 @@ pub fn key_path(id: &str) -> String {
 
 /// The saved key for provider `id`, if any.
 pub fn key(id: &str) -> Option<String> {
+    // In ais-agent the key is a systemd credential (spec 2.3): LoadCredential=intel:/vault/intel.
+    if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
+        if let Ok(k) = fs::read_to_string(format!("{dir}/intel_{id}.key")) {
+            let k = k.trim().to_string();
+            if !k.is_empty() { return Some(k); }
+        }
+    }
     fs::read_to_string(key_path(id)).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
 }
 

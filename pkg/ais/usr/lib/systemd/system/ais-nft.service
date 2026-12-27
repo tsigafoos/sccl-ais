@@ -1,0 +1,15 @@
+# The second network lock (spec 7, D-5): nothing uid agent sends leaves the machine, whatever a unit says.
+[Unit]
+Description=AIS: no network for uid agent
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /usr/share/ais/agent.nft
+ExecStop=/usr/bin/nft delete table inet ais
+
+[Install]
+WantedBy=multi-user.target

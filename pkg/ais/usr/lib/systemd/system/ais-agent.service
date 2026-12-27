@@ -1,0 +1,36 @@
+# ais-agent (spec 2.3, 7): the Agent's mind, uid aisgate. The model loop, the gate, mail. Never runs a
+# command the model wrote: allowed steps go to ais-exec (uid agent) or, with a token, to aisd.
+# The provider key and secrets are credentials: readable by this service only.
+[Unit]
+Description=AIS Agent mind
+Requires=ais-agent.socket ais-exec.socket
+After=ais-agent.socket network-online.target ais-nft.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/rsh --agent
+User=aisgate
+Group=aisgate
+SupplementaryGroups=ais
+Slice=ais-agent.slice
+Environment=AIS_MIND=1
+LoadCredential=intel:/vault/intel
+LoadCredential=secrets:/vault/secrets
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+LockPersonality=yes
+RestrictNamespaces=yes
+# aisgate cannot read the controller's processes' command lines (review M10)
+ProtectProc=invisible
+ProtectSystem=strict
+ReadWritePaths=/vault/trail /vault/mail /vault/agent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

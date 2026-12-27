@@ -63,3 +63,12 @@ fn t3_base_commands() {
     for c in ["share", "unshare", "rollback", "update", "approve"] { assert!(base_command(c), "{c}"); }
     assert!(!base_command("ask"));
 }
+
+#[test]
+fn stdin_approvals_only_from_a_terminal() {
+    assert!(console_link_ok("/dev/pts/3"));
+    assert!(console_link_ok("/dev/tty1"));
+    assert!(!console_link_ok("pipe:[12345]"));
+    assert!(!console_link_ok("/dev/null"));
+    assert!(!console_link_ok("/home/tim/answers.txt"));
+}

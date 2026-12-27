@@ -56,6 +56,7 @@ mod vault {
     pub fn partitions() -> Vec<String> { Vec::new() }
 }
 use std::fs;
+use link::key;
 
 fn dir(name: &str) -> String {
     let d = std::env::temp_dir().join(format!("ais-link-{name}-{}", std::process::id()));
@@ -229,4 +230,16 @@ fn a_key_is_not_saved_when_the_mark_cannot_be_cleared() {
     link::save_key_at("conf", &path, "ollama", "new").unwrap();
     assert!(std::fs::read_to_string(&path).unwrap().starts_with("new"));
     assert!(vault::MAP.with(|m| !m.borrow().contains_key("link_verified")));
+}
+
+#[test]
+fn keys_come_from_credentials_first() {
+    let d = std::env::temp_dir().join(format!("ais-cred-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("intel_custom.key"), "t3-fake-key\n").unwrap();
+    // Edition 2024: the environment is shared with the other test threads; their ids have no file here.
+    unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", &d); }
+    assert_eq!(key("custom").as_deref(), Some("t3-fake-key"));
+    unsafe { std::env::remove_var("CREDENTIALS_DIRECTORY"); }
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -1,0 +1,7 @@
+# AIS (spec 7): uid agent sends nothing, loopback included. ais-exec's IPAddressDeny=any is the first lock.
+table inet ais {
+    chain out {
+        type filter hook output priority 0; policy accept;
+        meta skuid "agent" drop
+    }
+}

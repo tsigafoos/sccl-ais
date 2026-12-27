@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::inspect;
 use crate::skills;
 use crate::link;
+use crate::session;
 use crate::login::Phase;
 use crate::login_io::Login;
 use crate::setup_io;
@@ -974,7 +975,7 @@ pub fn discretion_for(words: &[&str], agent: bool) -> (Disposition, String) {
 
 /// Asks `question` at the console; only y or yes is yes. Where stdin is /dev/null (a station
 /// panel) the answer is no.
-fn ask_yes(question: &str) -> bool {
+pub(crate) fn ask_yes(question: &str) -> bool {
     print!("{question}");
     let _ = io::stdout().flush();
     let mut line = String::new();
@@ -984,6 +985,15 @@ fn ask_yes(question: &str) -> bool {
 
 /// Asks the Controller `Approve? [y/N]`. Only y or yes approves.
 pub fn approve() -> bool {
+    // Approvals are typed at the console, never piped (T2 review M-d: `echo yes | ais act X`).
+    // Any pty passes console_link_ok (`script -qc 'ais act X' /dev/null <<< y`). That matters only on
+    // the stick image: on the installed base `ais act` goes to the mind, which never reads stdin for an
+    // approval (review M7).
+    let link = fs::read_link("/proc/self/fd/0").map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    if !session::console_link_ok(&link) {
+        println!("Approve? (not asked: stdin is not a terminal)");
+        return false;
+    }
     print!("Approve? [y/N] ");
     let _ = io::stdout().flush();
     let mut line = String::new();
@@ -1927,6 +1937,12 @@ fn save_secret(name: &str, value: &str) -> Result<(), String> {
 /// A sealed secret's value, for AIS's own use (never shown).
 pub fn secret(name: &str) -> Option<String> {
     if !pair::name_ok(name) { return None; }
+    // In ais-agent the secrets are a systemd credential (spec 2.3): LoadCredential=secrets:/vault/secrets.
+    if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
+        if let Ok(v) = fs::read_to_string(format!("{dir}/secrets_{name}")) {
+            if !v.is_empty() { return Some(v); }
+        }
+    }
     fs::read_to_string(format!("{SECRETS}/{name}")).ok().filter(|v| !v.is_empty())
 }
 
