@@ -24,7 +24,7 @@ for l in "User=agent" "Group=agent" "SupplementaryGroups=ais-share" "Slice=ais-a
   "ProtectProc=invisible" "IPAddressDeny=any" "RestrictAddressFamilies=AF_UNIX" "SystemCallFilter=@system-service" \
   "SystemCallArchitectures=native" "CapabilityBoundingSet=" "ProtectClock=yes" "ProtectHostname=yes" \
   "RestrictRealtime=yes" "RemoveIPC=yes" "LockPersonality=yes" "RestrictNamespaces=yes" "MemoryMax=768M" \
-  "MemorySwapMax=0" "TasksMax=192" "OOMPolicy=continue" "ExecStart=/usr/bin/rsh --exec"; do has ais-exec@.service "$l"; done
+  "MemorySwapMax=0" "TasksMax=192" "OOMPolicy=continue" "RuntimeMaxSec=10min" "ExecStart=/usr/bin/rsh --exec"; do has ais-exec@.service "$l"; done
 ! grep -q MemoryDenyWriteExecute "$u/ais-exec@.service" || { echo "FAIL ais-exec: no MemoryDenyWriteExecute (spec 7)"; fails=$((fails+1)); }
 for l in "MemoryMax=1G" "TasksMax=256" "CPUWeight=50" "MemorySwapMax=0"; do has ais-agent.slice "$l"; done
 echo "units: $fails failed"; exit $((fails > 0))

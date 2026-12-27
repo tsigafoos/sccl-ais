@@ -43,3 +43,5 @@ MemoryMax=768M
 MemorySwapMax=0
 TasksMax=192
 OOMPolicy=continue
+# A hung step is killed at 10 minutes; exec::call waits a little longer, so it sees the kill (review I1).
+RuntimeMaxSec=10min

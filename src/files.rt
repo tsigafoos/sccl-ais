@@ -25,10 +25,12 @@ pub fn lock(path: &str) -> Result<Lock, String> {
     lock_for(path, WAIT_MS)
 }
 
-/// `lock`, trying for `ms`. The lock file is /tmp/.ais-lock+PATH: `undo::secret_path` keeps the Agent
+/// `lock`, trying for `ms`. The lock file is /tmp/.ais-lock+PATH (the agent's store: /home/agent/.ais-lock.undo): `undo::secret_path` keeps the Agent
 /// off /tmp/.ais*, and it is made once and never removed, so every process locks the same file.
 pub fn lock_for(path: &str, ms: u64) -> Result<Lock, String> {
-    let name = format!("{}/.ais-lock{}", std::env::temp_dir().display(), path.replace('/', "+")); // /tmp in AIS
+    // ais-exec's /tmp is private to each instance (PrivateTmp), so the agent's store locks in its home.
+    let name = if path == "/home/agent/.undo" { "/home/agent/.ais-lock.undo".to_string() }
+        else { format!("{}/.ais-lock{}", std::env::temp_dir().display(), path.replace('/', "+")) }; // /tmp in AIS
     let file = fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK).open(name.as_str())
         .map_err(|e| format!("{path}: can't lock it ({name}: {e}); nothing was changed"))?;

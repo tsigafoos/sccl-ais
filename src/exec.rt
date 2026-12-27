@@ -43,9 +43,9 @@ pub fn call(words: &[String]) -> Result<(String, i32), String> {
     let fd = sys::unix_connect(SOCK);
     if fd < 0 { return Err(format!("ais-exec is not reachable ({fd})")); }
     let sent = sys::msg_send(fd, &msg);
-    let got = if sent < 0 { Err(sent) } else { sys::msg_recv(fd, wire::MAX_MSG, 10 * 60 * 1000) };
+    let got = if sent < 0 { Err(sent) } else { sys::msg_recv(fd, wire::MAX_MSG, 10 * 60 * 1000 + 30 * 1000) };
     sys::close(fd);
-    got.ok().and_then(|m| wire::decode_result(&m)).ok_or_else(|| "ais-exec gave no answer (the step was killed, or ran out of memory or tasks)".to_string())
+    got.ok().and_then(|m| wire::decode_result(&m)).ok_or_else(|| "ais-exec gave no answer (the step was killed: it ran 10 minutes, or out of memory or tasks)".to_string())
 }
 
 pub fn call_main(args: &[String]) -> i32 {

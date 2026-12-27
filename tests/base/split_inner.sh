@@ -163,16 +163,17 @@ ok "exec: journaled in /home/agent/.undo"  'as 961 /w/rsh --exec-call write /hom
 # Review I5: a step's background child dies with the step (here: the per-connection process exits; in
 # QEMU the instance's cgroup is killed, t3.py phase C).
 ok "exec: one process per step"            'as 961 /w/rsh --exec-call true; sleep 0.3; [ "$(pgrep -cu 1200 -f "rsh --exec")" = 0 ]'
+# Review M1: concurrent instances each have their own /tmp, so the store's lock lives in the agent's home.
+ok "exec: the undo lock is in /home/agent, not /tmp" '[ -e /home/agent/.ais-lock.undo ] && [ ! -e /tmp/.ais-lock+home+agent+.undo ]'
 # The agent's store holds only its own changes: a later step (a new process) undoes an earlier one.
 ok "exec: undo reverts an earlier step"    'as 961 /w/rsh --exec-call write /home/agent/g x > /dev/null && as 961 /w/rsh --exec-call undo > /dev/null && [ ! -e /home/agent/g ] && [ -e /home/agent/f ]'
 ok "exec: a failed step's status comes back"   '[ "$(rc as 961 /w/rsh --exec-call cat /home/agent/none)" != 0 ]'
 # Review I11 (D-T3-10): a forged agent undo entry never writes outside what uid agent can write.
-# (`ais undo` is not an ais subcommand, so the first test and `ais undo` below change nothing either way;
-# the `undo` builtin is the one that replays a journal.) rsh has no -c: the controller's shell reads stdin.
+# The `undo` builtin replays a journal (`ais undo` is not a command). rsh has no -c: the controller's
+# shell reads its lines from stdin.
 sed -i "s#/home/agent/f#/home/tim/target#g" /home/agent/.undo/*
-ok "undo: forged entry, replayed as agent: target untouched" 'as 961 /w/rsh --exec-call ais undo >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
 ok "undo: forged entry, the undo builtin as agent: target untouched" 'as 961 /w/rsh --exec-call undo >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
-ok "undo: the controller's ais undo never reads the agent's store" 'printf "ais undo\nundo\n" | as 1000 timeout 10 /w/rsh >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
+ok "undo: the controller's undo never reads the agent's store" 'printf "undo\n" | as 1000 timeout 10 /w/rsh >/dev/null 2>&1; [ "$(cat /home/tim/target)" = original ]'
 kill $se 2> /dev/null
 kill $sa 2> /dev/null   # aisd runs until stopped
 echo "split: $fails failed"; exit $((fails > 0))

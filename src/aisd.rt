@@ -523,7 +523,7 @@ fn share(p: &str, passwd: &str, id: &str) -> (u8, String) {
     ];
     shares.push(p.to_string());
     match run_steps(&steps, id, t0).and_then(|_| write_dropin(&shares, id, t0)) {
-        Ok(()) => (req::DONE, format!("shared {p} with the Agent: it can read and write there. Code in a shared folder (a Makefile, scripts) can be changed by the Agent: read it before you run it. `.git` stays read-only for the Agent.")),
+        Ok(()) => (req::DONE, format!("shared {p} with the Agent: it can read and write there. Code in a shared folder (a Makefile, scripts) can be changed by the Agent: read it before you run it. `.git` stays read-only for the Agent. A program's socket file in it stays reachable by the Agent too.")),
         Err(e) => (req::FAILED, e),
     }
 }
