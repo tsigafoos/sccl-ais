@@ -115,7 +115,7 @@ rsh:/# exit
 | `src/setup.rt`: first-boot setup's screens and fields and every answer's check, shared by the text wizard and aisui's setup pages | **Proven never to panic**: all 19 functions are `#[never_panics]`. Check it: `boot/prove.sh setup` (it brings provider). |
 | `src/setup_ui.rt`: aisui's setup pages: Guided and Form, keys, PID 1's messages to the drawing process (secrets as dots), the picture | **Proven never to panic**: all 32 functions are `#[never_panics]`. Check it: `boot/prove.sh setup_ui` (it brings setup, editor, ui and what ui uses). |
 | `src/req.rt`: what a Terminal window may ask PID 1 (reboot, power off, network up/down, Tailscale up) | **Proven never to panic**: all 9 functions are `#[never_panics]`. Check it: `boot/prove.sh req`. |
-| `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 50 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
+| `src/vt.rt`: aisui's Terminal emulator (an xterm subset): bytes in, a screen of cells, scrollback and fixed replies out | **Proven never to panic**: all 52 functions are `#[never_panics]`. Check it: `boot/prove.sh vt`. |
 | `src/p256.rt`: ECDSA signature verification on P-256 and P-384 (FIPS 186-5) | **Proven never to panic**: all 14 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh p256 bignum`. Tested against Wycheproof (988 cases) and Python-made signatures. Variable time: verifies public values only. |
 | `src/provider.rt`: Intelligence providers | **Proven never to panic**: all 12 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh provider`. |
 | `src/qr.rt`: QR codes (ISO/IEC 18004) | **Proven never to panic**: all 28 functions are `#[never_panics]`, so every index is in bounds and nothing overflows. Check it: `boot/prove.sh qr`. |
@@ -495,7 +495,7 @@ others, each on the side of the active panel that you choose. At most 9 panels a
 | Ctrl+Up / Ctrl+Down | the same with rows, only among the rows that the focused panel is one of |
 | Ctrl+Q | leave the UI (it asks first); with unsaved changes in Nano it then asks "Save Nano's changes? (y/n/Esc)" |
 | PgUp / PgDn (Shift too), mouse wheel | Agent panel: scroll back / forward a page (the wheel: 3 rows, over the panel); the title says `[N rows back, more below: PgDn]` meanwhile. Left/Right/Home stay the input line's; End, typing, Backspace, Delete and Enter go back to the bottom |
-| PgUp / PgDn (Shift too), mouse wheel | Terminal window: scroll back / forward. In a full-screen program (`edit`, the alternate screen) plain PgUp/PgDn are the program's and only Shift+PgUp/PgDn scroll |
+| PgUp / PgDn (Shift too), mouse wheel | Terminal window: scroll back / forward. Plain PgUp/PgDn scroll only while the window's shell is at its prompt; while any program runs there (`edit`, `more`, a full-screen or readline program) they are the program's, and Shift+PgUp/PgDn scroll |
 
 A panel is at least 16 columns by 3 rows inside. One at that size gives no more, and when nothing can be given the
 status bar says so. An edge that comes within one step of another edge of the layout (a column border in another row,
@@ -706,7 +706,7 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
 | Alt+arrows | focus the panel on that side (Ctrl+O cycles) |
 | Alt+Shift+arrows | swap the active panel with the one on that side |
 | Alt+W | word wrap on or off in Nano and in `edit` |
-| PgUp/PgDn, wheel | scroll the Agent panel back (End or typing returns to the bottom); PgUp/PgDn (Shift+PgUp/PgDn in a full-screen program) or the wheel in a Terminal window |
+| PgUp/PgDn, wheel | scroll the Agent panel back (End or typing returns to the bottom); PgUp/PgDn at the shell's prompt (Shift+PgUp/PgDn always) or the wheel in a Terminal window |
 | Ctrl+Alt+F2 | the rescue console: PID 1's own prompt on tty2 (Ctrl+Alt+F1 goes back) |
 | `ui` / `ui off` | at PID 1's prompt: start aisui / keep it from starting at boot |
 | `ais theme` / `ais theme NAME` | show the theme / switch to `teal`, `amber` or `mono` (at a prompt) |
@@ -752,7 +752,8 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
 - **Themes:** `teal` (default), `amber`, `mono`. `ais theme` shows the theme in use; `ais theme NAME` sets `theme=NAME`
   in ais.conf, journaled (`undo` puts back the old theme, and only the theme key). It is Control's: the Agent may only look, and a station
   panel refuses it. The login page is drawn before the vault opens, so the theme's name (one word, not a secret)
-  is also kept in `ais-theme.txt` at the top of the boot partition: written by `ais theme NAME` and at every
+  is also kept in `ais-theme.txt` at the top of each FAT partition of the stick (the boot partition, on a stick
+  written by `write-stick.sh`): written by `ais theme NAME` and at every
   unlock when it differs from ais.conf (so after an `undo` or the first boot with this file it is right from the
   next boot). The login page and the text prompt (cyan for teal, yellow for amber, plain for mono) use it;
   anything but `teal`, `amber` or `mono`, or no file, means teal. theme.conf's colours are not copied there.
@@ -780,7 +781,7 @@ default on Enter) or **Form** (every question on one page); the theme comes firs
   Keys go to the window as xterm's (arrows, Home/End, PgUp/PgDn, F1-F12, Delete, Ctrl+letters, Alt as an ESC
   prefix). Alt+arrows and Alt+Shift+arrows are always the station's. Ctrl+O, W, P, X, Q and Ctrl+arrows stay the station's, except while a full-screen program (the
   alternate screen, as `edit` uses) runs there: then they are the program's, and Ctrl+Shift+O, W, P, X, Q and
-  Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first when anything runs in the window, a full-screen program or a command (rsh's own, such as a long `cp`, too), and Ctrl+Q says so in its question; a program that puts the terminal in raw mode without the alternate screen is not noticed. PgUp and PgDn (Shift+PgUp and Shift+PgDn while a full-screen program runs there) scroll back (2,000
+  Ctrl+Shift+arrows are the station's (the status bar says so). Ctrl+W asks first when anything runs in the window, a full-screen program or a command (rsh's own, such as a long `cp`, too), and Ctrl+Q says so in its question; a program that puts the terminal in raw mode without the alternate screen is not noticed. PgUp and PgDn at the shell's prompt, and Shift+PgUp and Shift+PgDn always, scroll back (the window's rsh marks its prompt with OSC 133;A and the start of each command with OSC 133;C; while a command runs, plain PgUp/PgDn go to it) (2,000
   lines or 1 MiB of memory per window). A paste goes to the window, between `ESC[200~` and `ESC[201~` when its program
   asks; at most 64 KiB waits for a program that doesn't read, and a longer paste is cut between characters.
   The window's size is sent with `TIOCSWINSZ` when it opens and whenever it changes. `exit` ends the
@@ -1034,7 +1035,11 @@ neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, 
   `/vault/secrets`. Policy: en-US only, no saved passwords, no extensions, no `file://`, DevTools allowed, one
   profile (`--profile-directory=Default`; no "Who's using Chromium?" picker, no adding people, no guest mode).
 - **Uploading files:** a web page's "attach file" opens GTK's file chooser. Put files in `/vault/uploads`
-  (root's, 0755): Chromium sees it read-only as `/home/web/Uploads`, next to `/home/web/Downloads`.
+  (root's, 0755): Chromium sees it read-only as `/home/web/Uploads`, next to `/home/web/Downloads`. Anything in
+  `/vault/uploads` can be read by the browser at any time, by any page or a compromised browser process, not
+  only through "attach file": put only what may leave the machine there. The Agent's writes there follow its
+  usual rules (they are not Control's alone). PID 1 never follows a link where the profile's `Downloads` or
+  `Uploads` folder should be: it removes the link and makes the folder.
 - **Limits:** it needs 2.5 GiB of memory and 256 MiB free in the vault, or it does not start and says why. Its
   cgroup has `memory.max` 2 GiB and no `memory.high`: with no swap, throttling at `memory.high` can stall the
   browser, while at `memory.max` the kernel's OOM killer ends a process in the cgroup (usually a tab's renderer,
@@ -1063,15 +1068,17 @@ neither are cage, seatd, mesa or any library in the bundle. Rattle code starts, 
   through `/dev/dri/renderD128` (group `render`, 0660; the jail's uid 1100 is in that group). PID 1 falls back to
   software (cage `WLR_RENDERER=pixman`, Chromium `--disable-gpu`) only when cage's log says it could not make its
   GLES2 renderer; Chromium crashes never take the GPU away, and `ais browser show` tries the GPU again.
-  `ais browser status` shows a `renderer:` line: the GPU cage found (`GL renderer: ...` in the log) or software,
-  and whether Chromium's GPU process gave up. `chrome://gpu` shows the rest. Checked in QEMU with virgl
+  `ais browser status` shows a `renderer:` line: the GPU cage found (`GL renderer: ...` in the log; shown only
+  when it is at most 48 characters of letters, digits, spaces and `._()/-`, else `GPU (name hidden)`, because
+  the log is also Chromium's output) or software, and whether Chromium's GPU process gave up. `chrome://gpu` shows the rest. Checked in QEMU with virgl
   (`virtio-gpu-gl-pci`): cage `GL renderer: virgl (...)`, Chromium "Hardware accelerated" on ANGLE/mesa. Not
   checked on i915.
 - **Log:** seatd's, cage's and Chromium's output goes to `/run/ais/log/browser.log`, on a 2 MiB tmpfs of its own
   (RAM only: emptied by `ais browser show`, cut back past 1 MiB, gone at power off). `ais browser log` shows rsh's
   own lines (up to 8, such as `rsh: browser scale ...`, which says which scale was used and why), then the
-  last 60 lines, in any shell, with control characters as `?`. Web pages
-  can put text in it, so it is Control's alone: the Agent may not run it.
+  last 60 lines, in any shell, with control characters as `?`. Web pages can put text in it: the Agent may
+  run it only with Control's approval, and its output reaches the model between untrusted markers with a fresh
+  nonce, as mail does.
 - **Shutdown:** `poweroff` and `reboot` ask Chromium to close (`Browser.close` on its debugging pipe; there is
   no TCP debugging port), wait up to 5 s, then stop it, and only then sync the disks and power off. The vault is not unmounted or
   locked: its data is synced like the rest.

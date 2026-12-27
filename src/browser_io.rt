@@ -357,6 +357,10 @@ fn vault_folders() -> Result<(), String> {
     // The mount points for the downloads and uploads binds, inside the profile.
     for name in ["Downloads", "Uploads"] {
         let mnt = format!("{PROFILE}/{name}");
+        // The web user owns the profile: a link (or file) left here is taken away, never followed.
+        if fs::symlink_metadata(&mnt).map(|m| !m.is_dir()).unwrap_or(false) {
+            fs::remove_file(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
+        }
         fs::create_dir_all(&mnt).map_err(|e| format!("{mnt}: {e}"))?;
         let r = sys::chown(&mnt, WEB, WEB, 0o700);
         if r != 0 { return Err(format!("{mnt}: error {r}")); }

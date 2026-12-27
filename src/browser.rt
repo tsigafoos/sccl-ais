@@ -512,8 +512,11 @@ pub fn renderer_text(level: Level, log: &str) -> String {
                     gpu = Some(n.trim());
                 }
             }
+            // The log is also Chromium's stderr, and `ais browser status` is the Agent's to run: only a
+            // short name of plain characters is shown, never free text from a page (fix3 review I1).
             match gpu {
-                Some(n) => format!("renderer: GPU ({n})"),
+                Some(n) if n.len() <= 48 && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '(' | ')' | '/' | '-')) => format!("renderer: GPU ({n})"),
+                Some(_) => "renderer: GPU (name hidden)".to_string(),
                 None => "renderer: GPU (GLES2; cage has not named it yet)".to_string(),
             }
         }

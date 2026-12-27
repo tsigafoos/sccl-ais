@@ -470,3 +470,19 @@ fn random_bytes_never_panic() {
         assert!(s.back_len() <= vt::MAX_LINES && s.back_bytes() <= vt::MAX_BYTES);
     }
 }
+
+#[test]
+fn prompt_marks_say_when_the_shell_is_at_its_prompt() {
+    let mut v = Screen::new(20, 4);
+    assert!(!v.at_prompt());
+    v.feed(b"\x1b]133;A\x07agent@sph:/# ");
+    assert!(v.at_prompt());
+    v.feed(b"\x1b]133;C\x07");
+    assert!(!v.at_prompt());
+    v.feed(b"\x1b]133;A\x1b\\"); // ST ends it too
+    assert!(v.at_prompt());
+    // Other strings, and longer ones, change nothing; nothing is printed.
+    v.feed(b"\x1b]133;C;x\x07\x1b]0;title\x07\x1bP133;C\x1b\\");
+    assert!(v.at_prompt());
+    assert_eq!(text(&v.shown(0)[0]).trim_end(), "agent@sph:/#");
+}

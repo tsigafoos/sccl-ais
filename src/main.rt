@@ -878,8 +878,8 @@ fn wait_ev(m: &mut Mice, pend: &mut Vec<u8>, tick: bool) -> Option<Ev> {
             pend.drain(..COPY_KEY.len());
             return Some(Ev::Copy);
         }
-        if let Some((alt, app)) = m.term {
-            if let Some((k, n)) = station::term_key(pend, alt, app) {
+        if let Some((alt, app, prompt)) = m.term {
+            if let Some((k, n)) = station::term_key(pend, alt, app, prompt) {
                 pend.drain(..n.min(pend.len()));
                 return Some(match k {
                     station::TermKey::Send(b) => Ev::Send(b),
@@ -2400,13 +2400,14 @@ fn term_back(st: &mut Station, i: usize, up: bool) {
     t.scroll = if up { t.scroll.saturating_add(page).min(t.vt.back_len()) } else { t.scroll.saturating_sub(page) };
 }
 
-/// The focused Terminal window's key mode, while its keys go to it: (full-screen program, ESC O arrows).
-fn term_keys(st: &Station) -> Option<(bool, bool)> {
+/// The focused Terminal window's key mode, while its keys go to it: (full-screen program, ESC O arrows,
+/// shell at its prompt).
+fn term_keys(st: &Station) -> Option<(bool, bool, bool)> {
     if st.ask.is_some() || st.asking.is_some() { return None; }
     let station::Slot::Term(i) = st.layout.focus else { return None };
     let t = st.terms.get(i as usize)?;
     if t.end.is_some() { return None; }
-    Some((t.vt.alt(), t.vt.app_cursor()))
+    Some((t.vt.alt(), t.vt.app_cursor(), t.vt.at_prompt()))
 }
 
 /// Every Terminal window's output since the last frame (at most TERM_FRAME and TERM_TIME each) into its screen,
@@ -3447,9 +3448,10 @@ fn agent_act(sh: &mut Shell, words: &[&str], say: &mut Say) -> (String, bool) {
     sh.journal.agent = false;
     say.text(&out);
     ais::log("agent", words, tag, &status.to_string());
-    // Mail text is from strangers: the model is told so around it, between markers with a fresh
-    // nonce. Clipped first, below agent.rt's own clip, so the end marker always reaches the model.
-    let told = if policy::is_mail_read(words) {
+    // Mail text is from strangers, and the browser log holds text web pages can write: the model is
+    // told so around it, between markers with a fresh nonce. Clipped first, below agent.rt's own
+    // clip, so the end marker always reaches the model.
+    let told = if policy::is_untrusted(words) {
         let nonce = sys::random(8).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())
             .unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
         policy::untrusted(words, &agent::clip(&out, agent::MAX_OUTPUT - 512), &nonce)
@@ -3996,7 +3998,12 @@ fn main() {
                 // Keep 3 blank lines under the prompt: at the bottom row this scrolls up, elsewhere it is a no-op.
                 // Not in a short Terminal window, where they would push the last output out of view.
                 if sys::rows() >= 12 { out("\r\n\r\n\r\n\x1b[3A"); }
-                lineedit::read_line(&prompt, &sys::columns, &mut history, &mut next, &mut out, &mut || { let _ = sys::console_paste(); })
+                // aisui's Terminal window: the prompt marks (OSC 133) tell it the shell is at its prompt,
+                // where plain PgUp/PgDn scroll the window (station::term_key). The console would print them.
+                if pty { out("\x1b]133;A\x07"); }
+                let r = lineedit::read_line(&prompt, &sys::columns, &mut history, &mut next, &mut out, &mut || { let _ = sys::console_paste(); });
+                if pty { out("\x1b]133;C\x07"); }
+                r
             };
             sys::raw(false);
             match read {
@@ -4076,7 +4083,7 @@ fn parse_line(line: &str) -> Line {
 /// mice, when `wait_ev` gives its next tick, and when a lone ESC is the Esc key.
 /// `ptys` and `term`: while the station waits, its Terminal windows' masters (they wake it too) and
 /// the focused one's key mode (station::term_key reads the keys then).
-struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, scan: Instant, tick: Instant, esc: Instant, ptys: Vec<i32>, term: Option<(bool, bool)> }
+struct Mice { fds: Vec<i32>, ns: Vec<u32>, pointer: mouse::Mouse, off: bool, no_paste: bool, ui: bool, moved: bool, paste: bool, scan: Instant, tick: Instant, esc: Instant, ptys: Vec<i32>, term: Option<(bool, bool, bool)> }
 
 /// How often to look for mice plugged in since.
 const SCAN: Duration = Duration::from_secs(2);

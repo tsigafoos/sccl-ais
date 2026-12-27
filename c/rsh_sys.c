@@ -1828,6 +1828,8 @@ int32_t rsh_wait3(int32_t fd_a, const int32_t *mice, size_t n, const int32_t *pt
 #define SYS_mknodat 259
 #define SYS_fchownat 260
 #define SYS_fchmodat 268
+#define SYS_fchmodat2 452
+#define AT_SYMLINK_NOFOLLOW 0x100
 #define SYS_close_range 436
 #define SYS_clone 56
 #define SYS_pivot_root 155
@@ -1889,8 +1891,10 @@ int32_t rsh_loop_mount(const uint8_t *file, size_t file_len, const uint8_t *targ
 int32_t rsh_chown(const uint8_t *path, size_t path_len, uint32_t uid, uint32_t gid, uint32_t mode) {
     char p[PATH_MAX_LEN];
     if (!to_path(p, path, path_len)) return -22;
-    long r = sc5(SYS_fchownat, AT_FDCWD, p, uid, gid, 0);
-    if (r == 0) r = sc4(SYS_fchmodat, AT_FDCWD, p, mode, 0);
+    // Never through a symbolic link (fix3 review M1): the web user owns the profile, and could leave a
+    // link where a folder was for PID 1 to hand the target over. On a link: lchown, then EOPNOTSUPP.
+    long r = sc5(SYS_fchownat, AT_FDCWD, p, uid, gid, AT_SYMLINK_NOFOLLOW);
+    if (r == 0) r = sc4(SYS_fchmodat2, AT_FDCWD, p, mode, AT_SYMLINK_NOFOLLOW);
     return (int32_t)r;
 }
 
