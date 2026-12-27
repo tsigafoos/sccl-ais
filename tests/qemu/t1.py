@@ -152,8 +152,8 @@ def phase_a(iso):
     time.sleep(1)
     vm.shell_ready()
     target, twin = "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_AIST1", "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_AIST2"
-    _, models = vm.sh(f"cat /sys/block/$(basename $(readlink -f {target}))/device/model /sys/block/$(basename $(readlink -f {twin}))/device/model")
-    models = [l.strip() for l in models.splitlines() if l.strip() and "RC=" not in l and "cat " not in l and "AISPS" not in l]
+    _, models = vm.sh(f"for d in {target} {twin}; do echo \"MODEL=$(cat /sys/block/$(basename $(readlink -f $d))/device/model)\"; done")
+    models = [m.strip() for m in re.findall(r"^MODEL=(.+)$", models, re.M)]
     model = models[0] if models else ""
     ok("two disks with the same model", len(models) == 2 and models[0] == models[1] and model, str(models))
     # Test only: the live system's pacman tries the host's caching proxy first (the plan's archive
@@ -166,8 +166,10 @@ def phase_a(iso):
     ok("refuses the installer's own medium", st == 1 and "not a whole disk" in out, out)
     st, out = vm.sh(f"ais install --plan --serial --user {USER} --host ais {target}")
     ok("plan mode shows the plan", st == 0 and "ERASES everything on /dev/nvme" in out and "Plan only: nothing was written." in out, out)
-    ok("the plan shows serial, WWN and the by-id path", "serial AIST1" in out and "WWN " in out and f"sgdisk --zap-all {target}" in out
-       and f"check {target} is still serial AIST1, 64 GiB" in out, out)
+    # The by-id link ais picks may be another link to the same disk (udev makes several).
+    link = re.search(r"check (/dev/disk/by-id/\S+) is still serial AIST1, 64 GiB", out)
+    ok("the plan shows serial, WWN and the by-id path", "serial AIST1" in out and "WWN " in out and link
+       and f"sgdisk --zap-all {link.group(1)}" in out and "AIST1" in link.group(1), out)
     zero = f"cmp -n 4194304 {target} /dev/zero && cmp -n 4194304 {twin} /dev/zero && echo DISK-ZERO"
     st, out = vm.sh(zero)
     ok("plan mode wrote nothing", "DISK-ZERO" in out, out)
@@ -195,7 +197,7 @@ def phase_a(iso):
     m, out = vm.expect(r"RC=(\d+)\r?\n", 5400)
     vm.expect(re.escape(PS1), 10)
     installed = ok("install runs to the end", m and m.group(1) == b"0" and "AIS is installed on /dev/nvme" in out, out)
-    ok("the disk was checked again before step 1", f"check {target}" in out, out)
+    ok("the disk was checked again before step 1", "] check /dev/disk/by-id/" in out, out)
     st, out = vm.sh(f"cmp -n 4194304 {twin} /dev/zero && echo TWIN-ZERO; ls /run/ais-install 2>&1")
     ok("the other disk is untouched; no secret files left", "TWIN-ZERO" in out and "No such file" in out, out)
     vm.line("poweroff")
