@@ -1,0 +1,396 @@
+//! The commands of AIS's installed Arch base (traditional-base spec, milestone T1), run as
+//! `/usr/bin/ais` (a link to rsh) from any shell: `ais install`, `ais drift`, `ais snapboot`.
+//! The decisions are pure and proven (install.rt, drift.rt, snapboot.rt); this file reads the
+//! system, runs the tools and writes files.
+
+use std::fs;
+use std::io::{BufRead, Write};
+
+use crate::{drift, install, setup, sha2, snapboot, sys};
+
+/// What the ais package installs: the declared lists and the pinned date (spec 8.1).
+const SHARE: &str = "/usr/share/ais";
+/// Where the installer image keeps the ais package file.
+const INSTALL_PKG_DIR: &str = "/usr/share/ais-install";
+const ESP: &str = "/boot";
+
+const USAGE: &str = "usage: ais install [--plan] [--serial] [--user NAME] [--host NAME] DISK | ais drift | ais snapboot [pre]";
+
+fn words(args: &[&str]) -> Vec<u8> {
+    let mut w = Vec::new();
+    for a in args {
+        w.extend_from_slice(a.as_bytes());
+        w.push(0);
+    }
+    w.push(0);
+    w
+}
+
+/// Runs `args` with stdout and stderr captured; gives (status, output).
+fn output(args: &[&str]) -> (i32, String) {
+    let path = format!("/tmp/.ais-out-{}", std::process::id());
+    let st = sys::run_to(&words(args), &path);
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let _ = fs::remove_file(&path);
+    (st, text)
+}
+
+fn read_line() -> Option<String> {
+    let mut s = String::new();
+    match std::io::stdin().lock().read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim_end_matches(|c: char| c == '\n' || c == '\r').to_string()),
+    }
+}
+
+fn ask(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    read_line()
+}
+
+/// The `ais` command's entry: `args` are its words after `ais`.
+pub fn main(args: &[String]) -> i32 {
+    let rest: Vec<&str> = args.iter().skip(1).map(|s| s.as_str()).collect();
+    match args.first().map(|s| s.as_str()) {
+        Some("install") => install_main(&rest),
+        Some("drift") if rest.is_empty() => drift_main(),
+        Some("snapboot") if rest.is_empty() || rest == ["pre"] => match snapboot_main(rest == ["pre"]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("ais snapboot: {e}");
+                1
+            }
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            eprintln!("(the other ais commands run inside rsh)");
+            2
+        }
+    }
+}
+
+// ---- ais install ---------------------------------------------------------------------------
+
+/// The whole disk a block device belongs to ("/dev/sr0" for itself, "/dev/sdb" for /dev/sdb1).
+fn whole_disk_of(dev: &str) -> Option<String> {
+    let name = dev.strip_prefix("/dev/")?;
+    let sys = format!("/sys/class/block/{name}");
+    if fs::metadata(format!("{sys}/partition")).is_err() {
+        return fs::metadata(&sys).ok().map(|_| dev.to_string());
+    }
+    let target = fs::read_link(&sys).ok()?;
+    Some(format!("/dev/{}", target.parent()?.file_name()?.to_string_lossy()))
+}
+
+/// The source device of the mount at `dir`, from /proc/mounts.
+fn mount_source(dir: &str) -> Option<String> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    mounts.lines().filter_map(|l| {
+        let mut w = l.split_whitespace();
+        let (src, at) = (w.next()?, w.next()?);
+        if at == dir { Some(src.to_string()) } else { None }
+    }).last()
+}
+
+/// The disk the installer started from: the archiso boot medium, else the disk holding `/`. "" when unknown.
+fn boot_disk() -> String {
+    let src = mount_source("/run/archiso/bootmnt").or_else(|| mount_source("/"));
+    src.and_then(|s| whole_disk_of(&s)).unwrap_or_default()
+}
+
+/// Whether any partition of `disk` is mounted (or the disk itself).
+fn in_use(disk: &str) -> bool {
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    mounts.lines().filter_map(|l| l.split_whitespace().next()).any(|src| whole_disk_of(src).as_deref() == Some(disk))
+}
+
+fn describe(path: &str) -> Result<install::Disk, String> {
+    let name = path.strip_prefix("/dev/").ok_or(format!("{path}: give a disk as /dev/NAME"))?;
+    let sectors: u64 = fs::read_to_string(format!("/sys/block/{name}/size")).map_err(|_| format!("{path}: no such disk"))?
+        .trim().parse().map_err(|_| format!("{path}: unreadable size"))?;
+    let model = fs::read_to_string(format!("/sys/block/{name}/device/model")).unwrap_or_default().trim().to_string();
+    Ok(install::Disk { path: path.to_string(), bytes: sectors.saturating_mul(512), model })
+}
+
+fn ais_pkg() -> Result<String, String> {
+    let mut found: Vec<String> = fs::read_dir(INSTALL_PKG_DIR).map_err(|e| format!("{INSTALL_PKG_DIR}: {e}"))?
+        .filter_map(|e| e.ok()).map(|e| e.path().to_string_lossy().to_string())
+        .filter(|p| p.ends_with(".pkg.tar.zst")).collect();
+    found.sort();
+    found.pop().ok_or(format!("{INSTALL_PKG_DIR}: no ais package"))
+}
+
+fn share(name: &str) -> Result<String, String> {
+    fs::read_to_string(format!("{SHARE}/{name}")).map_err(|e| format!("{SHARE}/{name}: {e}"))
+}
+
+fn is_root() -> bool {
+    fs::read_to_string("/proc/self/status").unwrap_or_default().lines()
+        .any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0"))
+}
+
+fn install_main(args: &[&str]) -> i32 {
+    match install_run(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("ais install: {e}");
+            eprintln!("Nothing was written.");
+            1
+        }
+    }
+}
+
+/// Writes the secret files, runs `steps`, removes the files. Err names the step that failed.
+fn execute(steps: &[install::Step], controller: &str, code: &str) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = std::path::Path::new(install::KEY).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir);
+    let secret = |path: &str, text: &str| -> Result<(), String> {
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| format!("{path}: {e}"))?;
+        f.write_all(text.as_bytes()).map_err(|e| format!("{path}: {e}"))
+    };
+    let r = secret(install::KEY, code).and_then(|_| secret(install::PASSWD, &format!("{controller}:{code}\n"))).and_then(|_| {
+        let total = steps.len();
+        for (i, st) in steps.iter().enumerate() {
+            let n = i.saturating_add(1);
+            match st {
+                install::Step::Run { argv, input } => {
+                    println!("[{n}/{total}] {}", argv.join(" "));
+                    let a: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                    let status = sys::run(&words(&a), input.as_bytes(), b"", false);
+                    if status != 0 {
+                        return Err(format!("step {n} failed (status {status}): {}", argv.join(" ")));
+                    }
+                }
+                install::Step::Write { path, text } => {
+                    println!("[{n}/{total}] write {path}");
+                    if let Some(parent) = std::path::Path::new(path).parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(path, text).map_err(|e| format!("step {n} failed: {path}: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    });
+    let _ = fs::remove_file(install::KEY);
+    let _ = fs::remove_file(install::PASSWD);
+    r
+}
+
+fn install_run(args: &[&str]) -> Result<i32, String> {
+    let mut plan_only = false;
+    let mut serial = false;
+    let mut user: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut disk: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--plan" => plan_only = true,
+            "--serial" => serial = true,
+            "--user" => user = it.next().map(|s| s.to_string()),
+            "--host" => host = it.next().map(|s| s.to_string()),
+            d if !d.starts_with('-') && disk.is_none() => disk = Some(d.to_string()),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let disk = disk.ok_or(USAGE.to_string())?;
+    if !plan_only && !is_root() {
+        return Err("run it as root (the plan alone: ais install --plan DISK)".to_string());
+    }
+    let d = describe(&disk)?;
+    install::check(&d, &boot_disk())?;
+    if in_use(&d.path) {
+        return Err(format!("{} has mounted partitions; refusing", d.path));
+    }
+    println!("Current partitions of {}:", d.path);
+    let _ = sys::run(&words(&["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MODEL", &d.path]), b"", b"", false);
+    println!();
+    let controller = match user {
+        Some(u) => u,
+        None => ask("Your user name (lower case, for example tim): ").ok_or("no answer")?,
+    };
+    let hostname = match host {
+        Some(h) => h,
+        None => {
+            let h = ask("Computer name [ais]: ").ok_or("no answer")?;
+            if h.is_empty() { "ais".to_string() } else { h }
+        }
+    };
+    let answers = install::Answers {
+        controller: controller.clone(),
+        hostname,
+        date: share("archive.date")?.trim().to_string(),
+        packages: drift::list(&share("ais.packages")?),
+        units: drift::list(&share("ais.units")?),
+        ais_pkg: ais_pkg()?,
+        serial,
+        seed: sys::random(install::SEED).ok_or("no random bytes")?,
+    };
+    let steps = install::plan(&answers, &d)?;
+    println!("{}", install::show(&d, &steps));
+    if plan_only {
+        println!("Plan only: nothing was written.");
+        return Ok(0);
+    }
+    let code = loop {
+        sys::echo(false);
+        let first = ask("Access code (unlocks the disk; also your password): ");
+        println!();
+        let second = ask("Access code again: ");
+        println!();
+        sys::echo(true);
+        let (Some(first), Some(second)) = (first, second) else { return Err("no answer".to_string()) };
+        match setup::code_check(&first, &second) {
+            Ok(()) => break first,
+            Err(e) => println!("{e}"),
+        }
+    };
+    let typed = ask(&format!("This ERASES everything on {}. To go on, type the disk's model name ({}): ", d.path, d.model.trim())).unwrap_or_default();
+    if !install::confirmed(&typed, &d.model) {
+        println!("Not confirmed. Nothing was written.");
+        return Ok(1);
+    }
+    match execute(&steps, &controller, &code) {
+        Ok(()) => {
+            println!("AIS is installed on {}. Remove the installer and reboot.", d.path);
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("ais install: {e}");
+            eprintln!("The install stopped; {} is partly written. Run ais install again to start over.", d.path);
+            Ok(1)
+        }
+    }
+}
+
+// ---- ais drift -----------------------------------------------------------------------------
+
+/// Runs `args`; its output, or Err when it fails.
+fn checked(args: &[&str]) -> Result<String, String> {
+    let (st, out) = output(args);
+    if st == 0 { Ok(out) } else { Err(format!("{} failed (status {st}): {}", args.join(" "), out.trim())) }
+}
+
+fn drift_seen() -> Result<drift::Seen, String> {
+    Ok(drift::Seen {
+        declared: drift::list(&share("ais.packages")?),
+        explicit: drift::list(&checked(&["pacman", "-Qqe"])?),
+        sl: checked(&["pacman", "-Sl"])?,
+        // Exit status 1 means "altered files": that is what this check reports.
+        qkk: output(&["pacman", "-Qkk", "ais"]).1,
+        units_declared: drift::list(&share("ais.units")?),
+        units_enabled: drift::units(&checked(&["systemctl", "list-unit-files", "--state=enabled", "--no-legend", "--no-pager"])?),
+    })
+}
+
+fn drift_main() -> i32 {
+    let seen = drift_seen();
+    match seen {
+        Err(e) => {
+            eprintln!("ais drift: {e}");
+            2
+        }
+        Ok(s) => {
+            let r = drift::report(&s);
+            if r.is_empty() {
+                println!("drift: clean");
+                0
+            } else {
+                for line in &r {
+                    println!("drift: {line}");
+                }
+                1
+            }
+        }
+    }
+}
+
+// ---- ais snapboot --------------------------------------------------------------------------
+
+/// Snapper's root snapshots.
+fn snapshots() -> Vec<snapboot::Snap> {
+    let mut v: Vec<snapboot::Snap> = Vec::new();
+    if let Ok(dir) = fs::read_dir("/.snapshots") {
+        for e in dir.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if let Some(s) = fs::read_to_string(p.join("info.xml")).ok().and_then(|x| snapboot::info(&x)) {
+                v.push(s);
+            }
+        }
+    }
+    v
+}
+
+/// Copies `src` into /boot/ais under its content name (once); gives that name.
+fn keep_blob(prefix: &str, src: &str) -> Result<String, String> {
+    let data = fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    let name = snapboot::blob(prefix, &sha2::sha256(&data));
+    let dest = format!("{ESP}/ais/{name}");
+    if fs::metadata(&dest).is_err() {
+        let tmp = format!("{dest}.new");
+        fs::write(&tmp, &data).map_err(|e| format!("{tmp}: {e}"))?;
+        fs::rename(&tmp, &dest).map_err(|e| format!("{dest}: {e}"))?;
+    }
+    Ok(name)
+}
+
+fn snapboot_main(pre: bool) -> Result<(), String> {
+    let snaps = snapshots();
+    let recs = format!("{ESP}/ais/snap");
+    fs::create_dir_all(&recs).map_err(|e| format!("{recs}: {e}"))?;
+    if pre {
+        // The newest snapshot is the one snap-pac (or ais install) just made: it gets the kernel
+        // that is on the ESP now, before pacman changes it.
+        let mut newest: Option<&snapboot::Snap> = None;
+        for s in snaps.iter() {
+            if newest.map(|n| s.num > n.num).unwrap_or(true) {
+                newest = Some(s);
+            }
+        }
+        if let Some(s) = newest {
+            let rec = format!("{recs}/{}", s.num);
+            if fs::metadata(&rec).is_err() {
+                let k = keep_blob("k-", &format!("{ESP}/vmlinuz-linux"))?;
+                let i = keep_blob("i-", &format!("{ESP}/initramfs-linux.img"))?;
+                fs::write(&rec, snapboot::record(&k, &i)).map_err(|e| format!("{rec}: {e}"))?;
+            }
+        }
+    }
+    // Entries for snapshots that still exist; records and blobs of the others go.
+    let mut entries: Vec<(snapboot::Snap, String, String)> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    for e in fs::read_dir(&recs).map_err(|e| format!("{recs}: {e}"))?.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().to_string();
+        let snap = snaps.iter().find(|s| s.num.to_string() == name);
+        let rec = fs::read_to_string(e.path()).ok().and_then(|t| snapboot::parse_record(&t));
+        match (snap, rec) {
+            (Some(s), Some((k, i))) => {
+                used.push(k.clone());
+                used.push(i.clone());
+                entries.push((s.clone(), k, i));
+            }
+            _ => {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    if let Ok(dir) = fs::read_dir(format!("{ESP}/ais")) {
+        for e in dir.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().to_string();
+            if (name.starts_with("k-") || name.starts_with("i-")) && !used.contains(&name) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let base = fs::read_to_string("/etc/kernel/cmdline").map_err(|e| format!("/etc/kernel/cmdline: {e}"))?;
+    let conf = snapboot::conf(base.trim(), &entries);
+    let path = format!("{ESP}/limine.conf");
+    let tmp = format!("{path}.new");
+    fs::write(&tmp, conf).map_err(|e| format!("{tmp}: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("{path}: {e}"))?;
+    println!("ais snapboot: {} snapshot entries", entries.len());
+    Ok(())
+}

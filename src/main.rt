@@ -12,6 +12,10 @@
 #![dialect(Rust)]
 
 mod aesgcm;
+mod base_io;
+mod drift;
+mod install;
+mod snapboot;
 mod agent;
 mod ais;
 mod bignum;
@@ -3911,6 +3915,11 @@ fn main() {
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.
     if std::process::id() != 1 && env::args().next().map(|a| a.rsplit('/').next() == Some("sleep")).unwrap_or(false) {
         std::process::exit(sleep_main());
+    }
+    // `ais install`, `ais drift`, `ais snapboot`: /usr/bin/ais is this program too (traditional base, T1).
+    if std::process::id() != 1 && env::args().next().map(|a| a.rsplit('/').next() == Some("ais")).unwrap_or(false) {
+        let args: Vec<String> = env::args().skip(1).collect();
+        std::process::exit(base_io::main(&args));
     }
     let pid1 = sys::init();
     // A Terminal window's rsh (aisui started it on a pseudo-terminal): Ctrl+C and Ctrl+\ are for
