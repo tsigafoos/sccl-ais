@@ -116,11 +116,18 @@ fn session_main() -> i32 {
 /// crash, left stopped after Ctrl+Q (Super+A starts it again), and after the third crash in a
 /// minute a Terminal window (foot running rsh) instead. One at a time: a second `ais ui` only says so.
 fn ui_main() -> i32 {
-    let run_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let Ok(run_dir) = std::env::var("XDG_RUNTIME_DIR") else {
+        // pam_systemd always sets it in a session; without it there is no private place for the pid file.
+        eprintln!("ais ui: XDG_RUNTIME_DIR is not set");
+        return 1;
+    };
     let pid_file = format!("{run_dir}/ais-ui.pid");
     let me = std::process::id();
     if let Some(n) = fs::read_to_string(&pid_file).ok().and_then(|p| p.trim().parse::<u32>().ok()) {
-        let alive = fs::read(format!("/proc/{n}/cmdline")).map(|c| c.split(|b| *b == 0).any(|a| a == b"ui")).unwrap_or(false);
+        // A reused pid is not aisui's watcher: argv[0] must be ais or rsh, and its argument `ui`.
+        let args: Vec<Vec<u8>> = fs::read(format!("/proc/{n}/cmdline")).map(|c| c.split(|b| *b == 0).map(|a| a.to_vec()).collect()).unwrap_or_default();
+        let prog = args.first().map(|a| a.rsplit(|b| *b == b'/').next().unwrap_or(&[]).to_vec()).unwrap_or_default();
+        let alive = (prog == b"ais" || prog == b"rsh") && args.get(1).map(|a| a.as_slice()) == Some(b"ui");
         if n != me && alive {
             eprintln!("ais ui: aisui is already running");
             return 0;
@@ -142,7 +149,7 @@ fn ui_main() -> i32 {
             }
             session::Next::Fallback => {
                 let _ = fs::remove_file(&pid_file);
-                eprintln!("ais ui: aisui ended (status {status}), {} times in a minute; a Terminal window instead (Super+A tries aisui again)", crashes.len());
+                eprintln!("ais ui: aisui ended (status {status}), {} {} in a minute; a Terminal window instead (Super+A tries aisui again)", crashes.len(), if crashes.len() == 1 { "time" } else { "times" });
                 // rsh named, not foot's default ($SHELL), so the fallback is rsh whatever the session's environment;
                 // AIS_PTY=1 as in every Terminal window (spec 5.2).
                 return sys::run(&words(&["foot", "env", "AIS_PTY=1", "rsh"]), b"", b"", false);

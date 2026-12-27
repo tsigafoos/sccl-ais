@@ -68,7 +68,8 @@ fresh 1 0
 out=$(box /w/ais ui) && st=0 || st=$?
 [ $st = 0 ] || fail "restart then stop: status $st"
 expect_log $'aisui --ui\naisui --ui' "restart then stop"
-grep -q "ended (status 1); starting it again" <<<"$out" || fail "restart message: $out"
+grep -qx "ais ui: aisui ended (status 1); starting it again" <<<"$out" || fail "restart message: $out"
+msgs="$out"
 [ ! -e "$t/w/ais-ui.pid" ] || fail "pid file left after stop"
 ok
 
@@ -76,7 +77,8 @@ ok
 fresh kill kill kill 0
 out=$(box /w/ais ui) || true
 expect_log $'aisui --ui\naisui --ui\naisui --ui\nfoot env AIS_PTY=1 rsh' "third crash"
-grep -q "3 times in a minute; a Terminal window instead" <<<"$out" || fail "fallback message: $out"
+grep -qx "ais ui: aisui ended (status 137), 3 times in a minute; a Terminal window instead (Super+A tries aisui again)" <<<"$out" || fail "fallback message: $out"
+msgs="$msgs$out"
 [ ! -e "$t/w/ais-ui.pid" ] || fail "pid file left at fallback"
 ok
 
@@ -84,6 +86,8 @@ ok
 fresh 3 0
 out=$(box /w/ais ui) || true
 expect_log $'aisui --ui\nfoot env AIS_PTY=1 rsh' "status 3"
+msgs="$msgs$out"
+grep -qx "ais ui: aisui ended (status 3), 1 time in a minute; a Terminal window instead (Super+A tries aisui again)" <<<"$out" || fail "status 3 message: $out"
 ok
 
 # One instance: a second `ais ui` while aisui runs only says so.
@@ -92,9 +96,30 @@ box /w/ais ui > "$t/first.out" &
 first=$!
 for _ in $(seq 100); do [ -s "$t/w/ais-ui.pid" ] && grep -q aisui "$t/w/log" && break; sleep 0.05; done
 out=$(box /w/ais ui) && st=0 || st=$?
-[ $st = 0 ] && grep -q "already running" <<<"$out" || fail "second instance: status $st: $out"
+[ $st = 0 ] && grep -qx "ais ui: aisui is already running" <<<"$out" || fail "second instance: status $st: $out"
 touch "$t/w/release"; wait $first
 expect_log 'aisui --ui' "one instance"
+ok
+
+# A pid file naming a live process that is not `ais ui` (a reused pid): `ais ui` starts.
+# The process is `bash waiter ui`: an argument `ui`, but not argv[0] ais or rsh.
+fresh 0
+printf '%s\n' '#!/usr/bin/bash' 'while [ ! -e "$RELEASE" ]; do sleep 0.05; done' > "$t/waiter"
+chmod +x "$t/waiter"
+RELEASE="$t/w/release" "$t/waiter" ui &
+other=$!
+echo "$other" > "$t/w/ais-ui.pid"
+out=$(box /w/ais ui) && st=0 || st=$?
+touch "$t/w/release"; wait $other
+[ $st = 0 ] && ! grep -q "already running" <<<"$out" || fail "reused pid: status $st: $out"
+expect_log 'aisui --ui' "reused pid"
+ok
+
+# XDG_RUNTIME_DIR unset: exit 1, a message, and nothing written under /tmp.
+fresh 0
+out=$(box --unsetenv XDG_RUNTIME_DIR /usr/bin/bash -c '/w/ais ui; echo "status $?"; ls -A /tmp') || true
+[ "$out" = $'ais ui: XDG_RUNTIME_DIR is not set\nstatus 1' ] || fail "no runtime dir: $out"
+expect_log '' "no runtime dir"
 ok
 
 # After the fallback, Super+A (`ais ui`) starts aisui again while the Terminal window is open.
@@ -116,7 +141,7 @@ ok
 fresh hold
 touch "$t/w/release"
 out=$(printf 'ais approve\nais ui\nais session\nais drift\nais snapboot extra\nais install\n' | box /w/rsh)
-grep -q "approvals by Super+Return arrive with aisd (T3)" <<<"$out" || fail "rsh: ais approve: $out"
+grep -qx "rsh:/w# ais approve: approvals by Super+Return arrive with aisd (T3); approve in the panel for now" <<<"$out" || fail "rsh: ais approve: $out"
 grep -q "usage: ais install" <<<"$out" || fail "rsh: ais snapboot extra / install give base_io's usage: $out"
 grep -q "^drift" <<<"$out" || grep -q "drift:" <<<"$out" || fail "rsh: ais drift: $out"
 ! grep -q "unknown subcommand" <<<"$out" || fail "rsh: a base command went to the station: $out"
@@ -149,6 +174,13 @@ ok
 
 # Nothing above started `ais` through the search path.
 [ ! -e "$t/w/loop" ] || fail "an ais exec loop: $(cat "$t/w/loop")"
+ok
+
+# No message says "1 times".
+! grep -q "1 times" <<<"$msgs" || fail "1 times: $msgs"
+ok
+
+bash "$here/ais_install.sh"
 ok
 
 echo "base: $pass checks pass"

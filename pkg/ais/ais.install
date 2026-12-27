@@ -1,6 +1,10 @@
 # The controller's login shell is rsh (traditional-base spec D-9): listed in /etc/shells.
 post_install() {
-  grep -qxF /usr/bin/rsh etc/shells 2>/dev/null || echo /usr/bin/rsh >> etc/shells
+  if ! grep -qxF /usr/bin/rsh etc/shells 2>/dev/null; then
+    # Arch's file ends in a newline; one edited by hand may not.
+    [ -s etc/shells ] && [ -n "$(tail -c1 etc/shells)" ] && echo >> etc/shells
+    echo /usr/bin/rsh >> etc/shells
+  fi
 }
 post_upgrade() {
   post_install
