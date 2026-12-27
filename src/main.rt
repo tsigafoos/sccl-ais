@@ -1153,8 +1153,9 @@ struct Station {
     ctl: i32,
     approver: i32,
     approver_tried: Option<Instant>,
-    /// The Ask on screen: its id, the root request's bytes (empty: not a root step) and when it appeared.
-    pending: Option<(u32, Vec<u8>, Instant)>,
+    /// The Ask: its id, the root request's bytes (empty: not a root step), when it came, and when the
+    /// prompt was first drawn on screen (None: not yet; approve_check's clock starts there).
+    pending: Option<(u32, Vec<u8>, Instant, Option<Instant>)>,
     /// An approved root request's Grant, run in a thread so aisui keeps drawing: the Ask id, the token,
     /// the `ais approve` connection waiting for the answer, and the call.
     granting: Option<(u32, String, i32, thread::JoinHandle<(u8, String)>)>,
@@ -1639,6 +1640,15 @@ const UI_CANNOT: i32 = 3;
 /// (status 0: PID 1 leaves it stopped, tty2 comes to the front). UI_CANNOT when it cannot start;
 /// any other end is another non-zero status, which PID 1 restarts.
 fn aisui() -> i32 {
+    // One aisui: a second would take the control socket and the approver's place from the first (M3).
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        let fd = sys::unix_connect(&format!("{dir}/{}", session::UI_SOCK));
+        if fd >= 0 {
+            sys::close(fd);
+            eprintln!("aisui: another aisui is running");
+            return 0;
+        }
+    }
     // Ctrl+C and Ctrl+\ are for the command the Terminal runs (it leads tty1's foreground group).
     sys::ui_signals();
     // The channel to PID 1 (fd 3), close-on-exec at once: only the Terminal windows' shells get it.
@@ -2152,8 +2162,10 @@ fn station_draw(st: &mut Station, m: &Mice) {
                     _ => scroll_lines(&st.agent, &[], "> ", &st.agent_in, st.agent_cur, st.working.as_deref(), w, h, st.agent_back),
                 };
                 st.agent_back = back;
-                if let (Some((_, root, _)), Some((station::Slot::Agent, _, _, head))) = (&st.pending, &st.asking) {
+                if let (Some((_, root, _, shown)), Some((station::Slot::Agent, _, _, head))) = (&mut st.pending, &st.asking) {
                     cells.push((panels.len(), approval_cells(&l, head, !root.is_empty(), w)));
+                    // The prompt is on screen from this frame (aisui's console in front; under Wayland always).
+                    if shown.is_none() && head_fits_in(head, w, h) && sys::vt_active() == 1 { *shown = Some(Instant::now()); }
                 }
                 let title = if back > 0 { format!("Agent  [{back} rows back, more below: PgDn]") } else { "Agent".to_string() };
                 (title, l, (c.saturating_add(1), h))
@@ -2681,12 +2693,23 @@ fn ui_approvals(st: &mut Station, m: &mut Mice) {
         }
     }
     let late = st.pending.as_ref().is_some_and(|p| p.2.elapsed() >= Duration::from_millis(mind::APPROVAL_WAIT_MS as u64));
-    let small = st.pending.is_some() && !st.asking.as_ref().is_some_and(|a| head_fits(st, station::Slot::Agent, &a.3));
+    let head = st.asking.as_ref().map(|a| a.3.clone());
+    let small = st.pending.is_some() && !head.is_some_and(|h| agent_show(st, &h));
     if late {
         ui_deny(st, m, "(not approved in 2 minutes: denied)");
     } else if small {
         ui_deny(st, m, PANEL_SMALL);
     }
+}
+
+/// Brings the Agent panel on screen for an approval with `head`: focused (another panel maximized
+/// is shown no longer), then maximized if `head` still does not fit. Whether it fits now.
+fn agent_show(st: &mut Station, head: &str) -> bool {
+    if head_fits(st, station::Slot::Agent, head) { return true; }
+    let (cols, rows) = station_size(st);
+    let _ = st.layout.open(station::Slot::Agent, tile::Dir::Right, cols, rows);
+    if !head_fits(st, station::Slot::Agent, head) { st.layout.max = Some(station::Slot::Agent); }
+    head_fits(st, station::Slot::Agent, head)
 }
 
 fn approver_answer(st: &Station, id: u32, yes: bool, tok: &str) {
@@ -2703,7 +2726,7 @@ fn ui_drop(st: &mut Station, m: &mut Mice, why: &str) {
 
 /// Denies the approval on screen (Esc, n, Ctrl+Q, too small, too late, a refused `ais approve`).
 fn ui_deny(st: &mut Station, m: &mut Mice, why: &str) {
-    if let Some((id, _, _)) = st.pending { approver_answer(st, id, false, ""); }
+    if let Some((id, _, _, _)) = st.pending { approver_answer(st, id, false, ""); }
     ui_drop(st, m, why);
 }
 
@@ -2738,14 +2761,17 @@ fn ui_ask(st: &mut Station, m: &mut Mice) {
                 }
             }
             for l in head.lines().filter(|l| !l.starts_with("Root request")) { full.push_str(l); full.push('\n'); }
-            if !head_fits(st, station::Slot::Agent, &full) {
+            // An Ask comes unasked: the Agent panel is brought on screen for it (I1); only a screen too
+            // small even with the panel maximized denies it.
+            if !agent_show(st, &full) {
                 approver_answer(st, id, false, "");
                 st.agent.push(PANEL_SMALL);
                 return;
             }
             ask_quiet(m);
             st.asking = Some((station::Slot::Agent, APPROVE_Q.to_string(), String::new(), full));
-            st.pending = Some((id, root, Instant::now()));
+            st.pending = Some((id, root, Instant::now(), None));
+            st.msg = Some("approval waiting in the Agent panel: Super+Return approves, Esc denies".to_string());
         }
         Some(FromAgent::Cancel(id)) => {
             if st.pending.as_ref().is_some_and(|p| p.0 == id) { ui_drop(st, m, "(the Agent stopped waiting: the approval is gone)"); }
@@ -2783,15 +2809,22 @@ fn ui_control(st: &mut Station, m: &mut Mice) {
     // One approval per Super press: the press is used up by this attempt, whatever its outcome.
     let super_ms = sys::wl_super_ms();
     sys::wl_super_take();
-    let shown = st.pending.as_ref().map(|p| p.2.elapsed().as_millis() as u64).unwrap_or(0);
+    let shown = st.pending.as_ref().and_then(|p| p.3).map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
     let v = session::approve_check(st.pending.is_some(), shown, own_uid(), uid, tty, super_ms);
     if v == session::Approve::Yes {
-        if let Some((id, root, _)) = st.pending.take() {
+        if let Some((id, root, _, _)) = st.pending.take() {
             st.asking = None;
             m.no_paste = false;
             if root.is_empty() {
                 approver_answer(st, id, true, "");
                 st.agent.push("(approved)");
+            } else if st.granting.is_some() {
+                // One Grant at a time (M2): the running one keeps its peer; this one is denied.
+                approver_answer(st, id, false, "");
+                st.agent.push("(not approved: an earlier grant is still running; ask again)");
+                let _ = sys::msg_send(fd, b"refused: an earlier grant is still running");
+                sys::close(fd);
+                return;
             } else {
                 let Some(b) = sys::random(token::TOKEN_BYTES) else {
                     approver_answer(st, id, false, "");
@@ -3970,6 +4003,10 @@ fn panel_size(st: &Station, slot: station::Slot) -> (u16, u16) {
 /// Whether `head` (wrapped) and the question line fit in the panel `slot`.
 fn head_fits(st: &Station, slot: station::Slot, head: &str) -> bool {
     let (w, h) = panel_size(st, slot);
+    head_fits_in(head, w, h)
+}
+
+fn head_fits_in(head: &str, w: u16, h: u16) -> bool {
     w > 0 && station::hang(head, w as usize, HANG).len() < h as usize
 }
 

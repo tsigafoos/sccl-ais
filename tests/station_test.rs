@@ -576,3 +576,27 @@ fn input_at_keeps_the_cursor_in_view() {
     assert_eq!((s.as_str(), c), ("> abcdef", 5));
     assert_eq!(input_at("> ", "abcdefghijkl", 12, 8), input_line("> ", "abcdefghijkl", 8));
 }
+
+#[test]
+fn an_approval_brings_the_agent_panel_on_screen() {
+    // As aisui's agent_show: whether `head_rows` rows and the question fit in the Agent panel.
+    let fits = |l: &Layout, cols: u16, rows: u16, head_rows: usize| rects(l, cols, rows).iter()
+        .find(|(s, _)| *s == Slot::Agent)
+        .map(|(_, r)| inner(*r, cols))
+        .is_some_and(|(w, h)| w > 0 && head_rows < h as usize);
+    let mut l = Layout::first_run();
+    l.open(Slot::Nano, Dir::Down, 100, 31).unwrap();
+    // Another panel maximized: the Agent panel is not on screen.
+    l.max = Some(Slot::Nano);
+    assert!(!fits(&l, 100, 31, 5));
+    // Opening it focuses and shows it.
+    l.open(Slot::Agent, Dir::Right, 100, 31).unwrap();
+    assert_eq!((l.focus, l.max), (Slot::Agent, None));
+    assert!(fits(&l, 100, 31, 5));
+    // Still too small for a long head: maximized, it fits.
+    assert!(!fits(&l, 100, 31, 20));
+    l.max = Some(Slot::Agent);
+    assert!(fits(&l, 100, 31, 20));
+    // A screen too small even then: the approval is denied.
+    assert!(!fits(&l, 100, 8, 20));
+}

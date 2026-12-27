@@ -88,7 +88,8 @@ pub fn main(args: &[String]) -> i32 {
             let fd = sys::unix_connect(&format!("{dir}/{}", session::UI_SOCK));
             if fd < 0 { eprintln!("ais approve: aisui is not running"); return 1; }
             let _ = sys::msg_send(fd, b"approve");
-            let ans = sys::msg_recv(fd, 512, 5000).unwrap_or_default();
+            // 30 s: aisui answers once aisd has granted a root request (a quick kind, 25 s at most: D-T3-18).
+            let ans = sys::msg_recv(fd, 512, 30_000).unwrap_or_default();
             sys::close(fd);
             let text = String::from_utf8_lossy(&ans).to_string();
             println!("ais approve: {text}");

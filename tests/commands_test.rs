@@ -310,6 +310,16 @@ fn aisui_approves_only_by_ais_approve_and_mints_for_the_bytes_shown() {
     let a = between(MAIN, "fn ui_ask(", "\n}\n");
     assert!(a.contains("req::inner(&req::hex(&root)).filter(|r| req::encode(r) == root)"));
     assert!(a.contains(".filter(|l| !l.starts_with(\"Root request\"))"));
+    // An Ask brings the Agent panel on screen before "too small" can deny it (review I1); the
+    // approval's clock starts when the prompt is drawn, not when the Ask came.
+    assert!(a.find("if !agent_show(st, &full)").unwrap() < a.find("PANEL_SMALL").unwrap());
+    let show = between(MAIN, "fn agent_show(", "\n}\n");
+    assert!(show.contains("st.layout.open(station::Slot::Agent") && show.contains("st.layout.max = Some(station::Slot::Agent)"));
+    assert!(a.contains("st.pending = Some((id, root, Instant::now(), None))"));
+    assert!(between(MAIN, "fn station_draw(", "\n}\n").contains("*shown = Some(Instant::now())"));
+    assert!(c.contains("and_then(|p| p.3).map(|t| t.elapsed()"));
+    // One Grant at a time (review M2).
+    assert!(c.find("st.granting.is_some()").unwrap() < c.find("st.granting = Some(").unwrap());
     // A Cancel drops only its own prompt.
     assert!(a.contains("is_some_and(|p| p.0 == id)"));
     // Typed keys only deny.
