@@ -185,15 +185,25 @@ pub fn stale(rollbacks: &[String], keep: usize) -> Vec<String> {
     rollbacks.iter().take(n).cloned().collect()
 }
 
-/// `NAME VERSION` lines with exactly two words (pacman's other output is skipped).
+/// `NAME VERSION` or `NAME VERSION SIZE` (bytes, `%s`) lines; pacman's other output is skipped.
 #[never_panics]
-fn name_version(l: &str) -> Option<(&str, &str)> {
+fn name_version_size(l: &str) -> Option<(&str, &str, u64)> {
     let mut t = l.split_whitespace();
     let (n, v) = (t.next()?, t.next()?);
+    let size = match t.next() {
+        None => 0,
+        Some(x) if !x.is_empty() && x.len() <= 19 && x.bytes().all(|b| b.is_ascii_digit()) => x.parse::<u64>().ok()?,
+        Some(_) => return None,
+    };
     if t.next().is_some() || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b)) {
         return None;
     }
-    Some((n, v))
+    Some((n, v, size))
+}
+
+#[never_panics]
+fn name_version(l: &str) -> Option<(&str, &str)> {
+    name_version_size(l).map(|x| (x.0, x.1))
 }
 
 /// The (X, N) pairs for `update_plan`: each `Replaces` entry X of package N in `pacman -Si` output
@@ -235,44 +245,83 @@ pub fn replaces(si: &str, sup: &str) -> Vec<(String, String)> {
     out
 }
 
-/// What `aisd Update` would do, for the approval screen. `sup`: every package `pacman -Su` would
-/// install (`pacman -Sup --print-format '%n %v'`, so new dependencies and replacements show);
-/// `q`: what is installed (`pacman -Q`); `missing`: declared packages not installed. An installed
-/// package is an upgrade (the kernel is named as such), any other an install. `replaced`: (X, N),
-/// installed X that new package N replaces; `--noconfirm` removes X silently, so the plan (and its
-/// id) names it. aisd's plan() fills it from `pacman -Si N`'s "Replaces" for each install line,
-/// kept to installed packages; here an X not in `q` is skipped too.
+/// The most bytes of plan text: with its `plan ID` line it fits aisd's answer (MAX_ANSWER 4096).
+pub const PLAN_MAX: usize = 3800;
+
+/// What `aisd Update` would do: the text the Controller approves, exactly (its id is hashed from
+/// it). `sup`: every package `pacman -Su` would install (`pacman -Sup --print-format '%n %v %s'`,
+/// so new dependencies and replacements show); `q`: what is installed (`pacman -Q`); `missing`:
+/// declared packages not installed. An installed package is an upgrade (the kernel is named as
+/// such), any other an install. `replaced`: (X, N), installed X that new package N replaces;
+/// `--noconfirm` removes X silently, so the plan (and its id) names it. aisd's plan() fills it
+/// from `pacman -Si N`'s "Replaces" for each install line; here an X not in `q` is skipped too.
+/// Lines go by risk (remove, kernel, install, upgrade), at most PLAN_MAX bytes: what does not fit
+/// is counted ("… and K more upgrades"), never dropped silently (review 9c I1). Then the download
+/// size, the sum of `%s`.
 #[never_panics]
 pub fn update_plan(sup: &str, q: &str, missing: &[String], replaced: &[(String, String)]) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    // [remove, kernel, install, upgrade]
+    let mut groups: [Vec<String>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut size: u64 = 0;
     for l in sup.lines() {
-        let Some((n, v)) = name_version(l) else { continue };
+        let Some((n, v, sz)) = name_version_size(l) else { continue };
         let old = q.lines().filter_map(name_version).find(|x| x.0 == n).map(|x| x.1);
         match old {
             Some(o) if o == v => {}
-            Some(o) => {
-                let head = if n == "linux" { "kernel" } else { "upgrade" };
-                lines.push(format!("{head} {n} {o} -> {v}"));
+            Some(o) if n == "linux" => {
+                size = size.saturating_add(sz);
+                if let Some(g) = groups.get_mut(1) { g.push(format!("kernel {n} {o} -> {v}")); }
             }
-            None => lines.push(format!("install {n} {v}")),
+            Some(o) => {
+                size = size.saturating_add(sz);
+                if let Some(g) = groups.get_mut(3) { g.push(format!("upgrade {n} {o} -> {v}")); }
+            }
+            None => {
+                size = size.saturating_add(sz);
+                if let Some(g) = groups.get_mut(2) { g.push(format!("install {n} {v}")); }
+            }
         }
     }
     for (x, n) in replaced.iter() {
         if q.lines().filter_map(name_version).any(|y| y.0 == x.as_str()) {
-            lines.push(format!("remove {x} (replaced by {n})"));
+            if let Some(g) = groups.get_mut(0) { g.push(format!("remove {x} (replaced by {n})")); }
         }
     }
     for m in missing.iter() {
         if !sup.lines().filter_map(name_version).any(|x| x.0 == m.as_str()) {
-            lines.push(format!("install {m}"));
+            if let Some(g) = groups.get_mut(2) { g.push(format!("install {m}")); }
         }
     }
-    lines.sort();
-    if lines.is_empty() {
+    if groups.iter().all(|g| g.is_empty()) {
         return "nothing to do\n".to_string();
     }
-    let mut p = lines.join("\n");
-    p.push('\n');
+    // Room kept for the counts (at most 4 lines) and the size line.
+    let budget = PLAN_MAX.saturating_sub(200);
+    let names = ["removes", "kernels", "installs", "upgrades"];
+    let mut p = String::new();
+    let mut left: [usize; 4] = [0, 0, 0, 0];
+    let mut gi = 0;
+    for g in groups.iter_mut() {
+        g.sort();
+        for l in g.iter() {
+            if p.len().saturating_add(l.len()).saturating_add(1) <= budget {
+                p.push_str(l);
+                p.push('\n');
+            } else if let Some(c) = left.get_mut(gi) {
+                *c = c.saturating_add(1);
+            }
+        }
+        gi = gi.saturating_add(1);
+    }
+    for (c, name) in left.iter().zip(names.iter()) {
+        if *c > 0 {
+            p.push_str(&format!("\u{2026} and {c} more {name}\n"));
+        }
+    }
+    if size > 0 {
+        let tenths = size.saturating_mul(10).checked_div(1_048_576).unwrap_or(0);
+        p.push_str(&format!("download size: {}.{} MiB\n", tenths.checked_div(10).unwrap_or(0), tenths.checked_rem(10).unwrap_or(0)));
+    }
     p
 }
 

@@ -161,7 +161,7 @@ pub fn job_main() -> i32 {
         (req::REFUSED, "an update or rollback is already running".to_string())
     } else {
         match r.kind {
-            req::Kind::UpdatePlan => match plan(id) {
+            req::Kind::UpdatePlan => match plan_scratch(id) {
                 Ok((text, pid, _)) => (req::DONE, format!("plan {pid}\n{text}")),
                 Err(e) => (req::FAILED, e),
             },
@@ -205,7 +205,24 @@ fn share_file(env: &str, name: &str) -> Result<String, String> {
 }
 
 /// The update plan, its id, and the declared packages not installed (spec 8.3; review I6).
-fn plan(id: &str) -> Result<(String, String, Vec<String>), String> {
+/// UpdatePlan's plan: against a scratch sync database (/run/aisd/db-ID, its `local` the system's),
+/// as `checkupdates` does, so a declined plan leaves the system's database as it was: a later
+/// `pacman -S` is then no partial upgrade (review 9c I2). Removed afterwards.
+fn plan_scratch(id: &str) -> Result<(String, String, Vec<String>), String> {
+    let db = format!("{RUN}/db-{id}");
+    let res = fs::create_dir(&db)
+        .and_then(|_| std::os::unix::fs::symlink("/var/lib/pacman/local", format!("{db}/local")))
+        .map_err(|e| format!("{db}: {e}"))
+        .and_then(|_| plan(id, Some(&db)));
+    // The link first: removing the folder must never reach the system's database through it.
+    let _ = fs::remove_file(format!("{db}/local"));
+    let _ = fs::remove_dir_all(&db);
+    res
+}
+
+/// The update plan, its id, and the declared packages not installed (spec 8.3; review I6), with
+/// the sync database at `db` (None: the system's, refreshed: Update, once approved).
+fn plan(id: &str, db: Option<&str>) -> Result<(String, String, Vec<String>), String> {
     use std::os::unix::fs::PermissionsExt;
     let date = share_file("AIS_ARCHIVE_DATE_FILE", "archive.date")?;
     let ml = "/etc/pacman.d/mirrorlist";
@@ -213,21 +230,29 @@ fn plan(id: &str) -> Result<(String, String, Vec<String>), String> {
     fs::write(ml, install::mirrorlist(date.trim()))
         .and_then(|_| fs::set_permissions(ml, fs::Permissions::from_mode(0o644)))
         .map_err(|e| format!("{ml}: {e}"))?;
-    must(&["pacman", "-Sy"], id)?;
-    // --noconfirm: the answers -Su --noconfirm will give (a replacement is taken).
-    let sup = must(&["pacman", "-Sup", "--noconfirm", "--print-format", "%n %v"], id)?;
+    let dbw: Vec<&str> = match db { Some(d) => vec!["--dbpath", d], None => Vec::new() };
+    let mut sy = vec!["pacman", "-Sy"];
+    sy.extend(dbw.iter().copied());
+    if db.is_some() { sy.extend_from_slice(&["--logfile", "/dev/null"]); }
+    must(&sy, id)?;
+    // --noconfirm: the answers -Su --noconfirm will give (a replacement is taken). %s: download size.
+    let mut supw = vec!["pacman", "-Sup"];
+    supw.extend(dbw.iter().copied());
+    supw.extend_from_slice(&["--noconfirm", "--print-format", "%n %v %s"]);
+    let sup = must(&supw, id)?;
     let q = must(&["pacman", "-Q"], id)?;
     let declared = share_file("AIS_PACKAGES_FILE", "ais.packages")?;
     let missing = drift::sets(&drift::list(&declared), &drift::list(&must(&["pacman", "-Qqe"], id)?)).1;
     // New packages' Replaces: pacman -Su --noconfirm removes those silently, so the plan names them.
     let installed: Vec<&str> = q.lines().filter_map(|l| l.split_whitespace().next()).collect();
-    // `NAME VERSION` lines only (as update_plan reads them).
-    let new: Vec<&str> = sup.lines().filter(|l| l.split_whitespace().count() == 2).filter_map(|l| l.split_whitespace().next())
+    // `NAME VERSION SIZE` lines only (as update_plan reads them).
+    let new: Vec<&str> = sup.lines().filter(|l| matches!(l.split_whitespace().count(), 2 | 3)).filter_map(|l| l.split_whitespace().next())
         .filter(|n| !installed.contains(n) && !n.starts_with('-')).collect();
     let replaced = if new.is_empty() {
         Vec::new()
     } else {
         let mut w = vec!["env", "LC_ALL=C", "pacman", "-Si"];
+        w.extend(dbw.iter().copied());
         w.extend(new.iter().copied());
         rollback::replaces(&must(&w, id)?, &sup)
     };
@@ -241,7 +266,8 @@ fn update(want: &str, who: token::Asker, id: &str) -> (u8, String) {
     if who != token::Asker::Controller {
         return (req::REFUSED, "only the Controller can ask for this (D-T3-9)".to_string());
     }
-    let (text, pid, missing) = match plan(id) {
+    // The system's database refreshed now: the Controller has approved an update.
+    let (text, pid, missing) = match plan(id, None) {
         Ok(p) => p,
         Err(e) => return (req::FAILED, e),
     };
@@ -304,6 +330,7 @@ fn roll_back(arg: &str, id: &str) -> (u8, String) {
     let Some(steps) = rollback::steps(n, &k, &i, stamp, &stale, boot_ro) else {
         return (req::FAILED, format!("snapshot {n}'s boot record names no kernel this can restore"));
     };
+    let mut late = 0;
     for (j, s) in steps.iter().enumerate() {
         let w: Vec<&str> = s.run.iter().map(|x| x.as_str()).collect();
         let (st, out) = job_run(&w, id);
@@ -312,6 +339,7 @@ fn roll_back(arg: &str, id: &str) -> (u8, String) {
         if s.after_commit {
             // The new root and kernel are in place: log it and go on.
             eprintln!("aisd job {id}: after the swap, {cmd} failed ({st}): {}", out.replace('\n', " "));
+            late += 1;
             continue;
         }
         let mut undo_failed: Option<String> = None;
@@ -328,7 +356,9 @@ fn roll_back(arg: &str, id: &str) -> (u8, String) {
             Some(u) => format!("rollback stopped at: {cmd}; undo also failed at: {u}; the Limine snapshot entries still boot"),
         });
     }
-    (req::DONE, format!("rolled back to snapshot {n}; rebooting. Settings kept in /var/lib (Wi-Fi networks, Tailscale, the Agent's gate) also went back to that snapshot; your vault did not."))
+    // Review 9c M1: a step after the swap that failed is named, not only journaled.
+    let late = if late > 0 { format!(" {late} steps after the swap failed (see the journal).") } else { String::new() };
+    (req::DONE, format!("rolled back to snapshot {n}; rebooting. Settings kept in /var/lib (Wi-Fi networks, Tailscale, the Agent's gate) also went back to that snapshot; your vault did not.{late}"))
 }
 
 /// Runs `words` as root, output to aisd's 0700 scratch folder (review I3). Status and output.
@@ -695,9 +725,19 @@ pub fn client(words: &[&str]) -> Option<i32> {
             return Some(if code == req::DONE { 1 } else { code as i32 });
         };
         print!("{plan}");
+        // The id is of the text shown, exactly (review 9c I1): anything else is not what is approved.
+        if rollback::plan_id(plan) != id {
+            println!("the plan shown is not the plan aisd hashed; not updating");
+            return Some(1);
+        }
         if plan == "nothing to do\n" { return Some(0); }
         // The controller's own console: the Agent cannot answer this (it has no Update, D-T3-9).
-        if !ais::ask_yes("Update now? Type yes: ") {
+        // Only "yes", as the prompt says (review 9c M2).
+        print!("Update now? Type yes: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if line.trim() != "yes" {
             println!("not updated");
             return Some(1);
         }

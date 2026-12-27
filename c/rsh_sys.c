@@ -46,6 +46,9 @@
 #define SYS_statfs 137
 #define SYS_clock_settime 227
 #define SYS_close_range 436
+#define SYS_flock 73
+#define LOCK_EX 2
+#define LOCK_NB 4
 
 static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     long ret;
@@ -2377,7 +2380,7 @@ int32_t rsh_lock(const uint8_t *path, size_t len) {
     p[len] = 0;
     long fd = sc4(SYS_openat, AT_FDCWD, p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return (int32_t)fd;
-    long r = sc2(73 /* SYS_flock */, fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */);
+    long r = sc2(SYS_flock, fd, LOCK_EX | LOCK_NB);
     if (r < 0) { sc1(SYS_close, fd); return (int32_t)r; }
     return (int32_t)fd;
 }

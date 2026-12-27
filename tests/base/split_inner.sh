@@ -94,8 +94,8 @@ cat > /usr/bin/pacman <<'FAKE'
 #!/usr/bin/bash
 echo "pacman $*" >> /w/log
 case "$1" in
-  -Sup) printf 'linux 6.17.4.arch1-1\npipewire-jack 1.4-1\n';;
-  -Q) printf 'linux 6.17.1.arch1-1\njack2 1.9-1\n';;
+  -Sup) printf 'linux 6.17.4.arch1-1 157286400\npipewire-jack 1.4-1 1048576\n'; for i in $(seq -w 1 200); do echo "libzz$i 2.0-1 1048576"; done;;
+  -Q) printf 'linux 6.17.1.arch1-1\njack2 1.9-1\n'; for i in $(seq -w 1 200); do echo "libzz$i 1.0-1"; done;;
   -Qqe) echo base;;
   -Si) printf 'Name            : pipewire-jack\nReplaces        : jack2<1.9\n\n';;
   -Sy) sleep 3;;
@@ -103,6 +103,7 @@ esac
 FAKE
 chmod 755 /usr/bin/pacman
 ok "update-plan from the gate: allowed with a token" '[ "$(rc as 1000 /w/rsh --aisd-call grant $Y update-plan)" = 0 ]'
+n0=$(wc -l < /w/log)
 ( as 961 /w/rsh --aisd-call --token $Y update-plan > /w/plan.out ) & pj=$!
 sleep 0.5
 ok "a second long request: refused while one runs" 'grep -q "already running" <(as 1000 /w/rsh --aisd-call update-plan)'
@@ -110,11 +111,15 @@ s0=$(date +%s%N)
 ok "net-up answers during the job"       '[ "$(rc as 1000 /w/rsh --aisd-call net-up eth0)" = 0 ] && [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
 wait $pj   # not bare wait: aisd is a child too
 ok "the plan id comes first"             'head -1 /w/plan.out | grep -Eq "^plan [0-9a-f]{64}$" && grep -q "^kernel linux" /w/plan.out'
-ok "  replaced and missing packages named" 'grep -qx "remove jack2 (replaced by pipewire-jack)" /w/plan.out && grep -qx "install nftables" /w/plan.out && grep -qx "pacman -Sup --noconfirm --print-format %n %v" /w/log'
+ok "  replaced and missing packages named" 'grep -qx "remove jack2 (replaced by pipewire-jack)" /w/plan.out && grep -qx "install nftables" /w/plan.out && grep -Eqx "pacman -Sup --dbpath /run/aisd/db-[0-9a-f]{8} --noconfirm --print-format %n %v %s" /w/log'
+# Review 9c I1: 200 upgrades: the plan fits the answer, removes first, the rest counted, the id is of the text shown.
+ok "  a long plan: capped, remove first, the rest counted, id of the shown text" '[ $(wc -c < /w/plan.out) -le 3900 ] && [ "$(sed -n 2p /w/plan.out)" = "remove jack2 (replaced by pipewire-jack)" ] && n=$(grep -c "^upgrade libzz" /w/plan.out) && grep -qx "… and $((200 - n)) more upgrades" /w/plan.out && grep -qx "download size: 351.0 MiB" /w/plan.out && [ "$(tail -n +2 /w/plan.out | head -c -1 | sha256sum | cut -c1-64)" = "$(head -1 /w/plan.out | cut -c6-)" ]'
+# Review 9c I2: UpdatePlan syncs a scratch database, never the system's, and removes it.
+ok "  the system's sync database untouched" 'tail -n +$((n0 + 1)) /w/log | grep "^pacman -S" > /w/plan.cmds; grep -Eqx "pacman -Sy --dbpath /run/aisd/db-[0-9a-f]{8} --logfile /dev/null" /w/plan.cmds && ! grep -v -- "--dbpath /run/aisd/db-" /w/plan.cmds | grep -q . && ! ls -d /run/aisd/db-* 2> /dev/null'
 ok "  the mirrorlist from the archive date, 0644" 'grep -q "/repos/20260101/" /etc/pacman.d/mirrorlist && [ "$(stat -c %a /etc/pacman.d/mirrorlist)" = 644 ]'
 ok "the gate cannot update"              '[ "$(rc as 961 /w/rsh --aisd-call --token $Y update $(head -1 /w/plan.out | cut -d" " -f2))" = 2 ]'
 ok "update with an old plan id: refused" '[ "$(rc as 1000 /w/rsh --aisd-call update $H)" = 2 ] && ! grep -q "^pacman -Su --noconfirm" /w/log'
-ok "update: done, missing ones installed, drift checked" 'o=$(as 1000 /w/rsh --aisd-call update $(head -1 /w/plan.out | cut -d" " -f2)); [ $? = 0 ] && grep -q "kernel changed" <<< "$o" && grep -A2 -x "pacman -Su --noconfirm" /w/log | tr "\n" "|" | grep -qx "pacman -Su --noconfirm|pacman -S --needed --noconfirm nftables|ais drift|"'
+ok "update: done, missing ones installed, drift checked, the real database synced" 'grep -qx "pacman -Sy" /w/log && o=$(as 1000 /w/rsh --aisd-call update $(head -1 /w/plan.out | cut -d" " -f2)); [ $? = 0 ] && grep -q "kernel changed" <<< "$o" && grep -A2 -x "pacman -Su --noconfirm" /w/log | tr "\n" "|" | grep -qx "pacman -Su --noconfirm|pacman -S --needed --noconfirm nftables|ais drift|"'
 ok "N3: a held job lock refuses the job" '( flock /run/aisd/job.lock sleep 2 & ); sleep 0.3; grep -q "already running" <(as 1000 /w/rsh --aisd-call update-plan); r=$?; sleep 2; [ $r = 0 ]'
 # Review C4: a rollback whose step after the swap fails is undone: the disk keeps an @.
 mkdir -p /boot/ais/snap; printf 'kernel=k-0123abcd\ninitrd=i-4567ef01\n' > /boot/ais/snap/7
@@ -126,6 +131,9 @@ ok "rollback: keeping the old root fails, FAILED" '[ "$(rc as 1000 /w/rsh --aisd
 ok "  @ put back first"                  'grep -A1 -E "^mv -T /run/ais/top/@rollback-new /run/ais/top/@rollback-[0-9]+$" /w/log | tail -1 | grep -qx "mv --exchange -T /run/ais/top/@rollback-new /run/ais/top/@"'
 ok "  the new snapshot deleted, then unmounted" 'grep -q "^btrfs subvolume delete /run/ais/top/@rollback-new" /w/log && tail -3 /w/log | grep -q "^umount /run/ais/top"'
 ok "  no reboot"                         '! grep -q "systemctl reboot" /w/log'
+# Review 9c M3: the undo's swap back fails too: FAILED, and the answer says so.
+printf '#!/usr/bin/bash\necho "mv $*" >> /w/log\n[ "$1" = -T ] && [ "$2" = /run/ais/top/@rollback-new ] && exit 1\nif [ "$1" = --exchange ]; then c=$(( $(cat /w/xc 2> /dev/null || echo 0) + 1 )); echo $c > /w/xc; [ $c -ge 2 ] && exit 1; fi\nexit 0\n' > /usr/bin/mv
+ok "rollback whose undo fails: FAILED, the state named" 'o=$(as 1000 /w/rsh --aisd-call rollback 7); [ $? = 1 ] && grep -q "undo also failed at: mv --exchange -T /run/ais/top/@rollback-new /run/ais/top/@; the Limine snapshot entries still boot" <<< "$o" && ! grep -q "systemctl reboot" /w/log'
 # A leftover @rollback-new is kept aside under a fresh stamp, never deleted; then the rollback goes through.
 printf '#!/usr/bin/bash\necho "mv $*" >> /w/log\n' > /usr/bin/mv
 rm -f /usr/bin/btrfs; printf '#!/usr/bin/bash\necho "btrfs $*" >> /w/log\n[ "$2" = list ] && echo "ID 300 gen 9 top level 5 path @rollback-new"\nexit 0\n' > /usr/bin/btrfs; chmod 755 /usr/bin/btrfs
@@ -134,7 +142,7 @@ ok "rollback with a leftover @rollback-new: done, rebooting" 'o=$(as 1000 /w/rsh
 ok "  the leftover renamed, not deleted" 'a=$(grep -m1 -oE "^mv -T /run/ais/top/@rollback-new /run/ais/top/@rollback-[0-9]+$" /w/log); b=$(grep -oE "^mv -T /run/ais/top/@rollback-new /run/ais/top/@rollback-[0-9]+$" /w/log | tail -1); [ -n "$a" ] && [ "$a" != "$b" ] && [ "$(grep -n "^mv -T /run/ais/top/@rollback-new" /w/log | head -1 | cut -d: -f1)" -lt "$(grep -n "^btrfs subvolume snapshot" /w/log | cut -d: -f1)" ] && ! grep -q "^btrfs subvolume delete /run/ais/top/@rollback-new" /w/log'
 rm -f /usr/bin/mv /usr/bin/btrfs; ln -s /real-bin/mv /usr/bin/mv; printf '#!/usr/bin/bash\necho "btrfs $*" >> /w/log\n' > /usr/bin/btrfs; chmod 755 /usr/bin/btrfs
 n_journal=$(grep -c "^aisd: id=" /w/aisd.err); n_trail=$(grep -c "	aisd " /vault/trail/papertrail.log)
-ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 30 ] && [ "$n_journal" -eq "$n_trail" ]'
+ok "every request in the trail ($n_journal)" '[ "$n_journal" -ge 31 ] && [ "$n_journal" -eq "$n_trail" ]'
 ok "a silent peer holds aisd at most 1 s" '( as 1000 python3 -Ic "import socket,time;s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);s.connect(\"/run/ais/aisd.sock\");time.sleep(5)" & ); sleep 0.2; s0=$(date +%s%N); as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ $(( ($(date +%s%N) - s0) / 1000000 )) -lt 1500 ]'
 ok "a trail symlink is refused and journaled" 'mv /vault/trail/papertrail.log /w/trail.keep; ln -s /w/elsewhere /vault/trail/papertrail.log; as 1000 /w/rsh --aisd-call net-up eth0 > /dev/null; [ ! -e /w/elsewhere ] && grep -q TRAIL-FAILED /w/aisd.err; r=$?; rm /vault/trail/papertrail.log; mv /w/trail.keep /vault/trail/papertrail.log; [ $r = 0 ]'
 # Request lines only (not TRAIL-FAILED, whose request has no trail line by design); \b keeps uid= out.

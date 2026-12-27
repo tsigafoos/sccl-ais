@@ -154,7 +154,8 @@ fn update_plans_name_the_kernel_and_have_a_stable_id() {
     let sup = ":: Starting full system upgrade...\nlinux 6.17.4.arch1-1\nniri 26.04-2\nlibnew 1.0-1\nbash 5.3-1\n";
     let q = "bash 5.3-1\nlinux 6.17.1.arch1-1\nniri 26.04-1\nfoo 1-1\n";
     let p = update_plan(sup, q, &["nftables".to_string(), "libnew".to_string()], &[]);
-    assert_eq!(p, "install libnew 1.0-1\ninstall nftables\nkernel linux 6.17.1.arch1-1 -> 6.17.4.arch1-1\nupgrade niri 26.04-1 -> 26.04-2\n");
+    // By risk, not alphabet (review 9c I1): remove, kernel, install, upgrade.
+    assert_eq!(p, "kernel linux 6.17.1.arch1-1 -> 6.17.4.arch1-1\ninstall libnew 1.0-1\ninstall nftables\nupgrade niri 26.04-1 -> 26.04-2\n");
     assert!(kernel_change(&p));
     assert!(!kernel_change(&update_plan("niri 26.04-2\n", q, &[], &[])));
     assert_eq!(plan_id(&p).len(), 64);
@@ -171,7 +172,7 @@ fn replaced_packages_are_named_in_the_plan() {
     let q = "jack2 1.9-1\nniri 26.04-1\n";
     let r = vec![("jack2".to_string(), "pipewire-jack".to_string()), ("notinstalled".to_string(), "pipewire-jack".to_string())];
     let p = update_plan(sup, q, &[], &r);
-    assert_eq!(p, "install pipewire-jack 1.4-1\nremove jack2 (replaced by pipewire-jack)\n");
+    assert_eq!(p, "remove jack2 (replaced by pipewire-jack)\ninstall pipewire-jack 1.4-1\n");
     assert_ne!(plan_id(&p), plan_id(&update_plan(sup, q, &[], &[])));
 }
 
@@ -190,4 +191,35 @@ Name            : notinsup\nReplaces        : bash\n\nName            : bad\nRep
     ]);
     assert!(replaces("", sup).is_empty());
     assert!(replaces("Replaces        : bash\n", sup).is_empty()); // no Name before it
+}
+
+/// Review 9c I1: the plan is what is shown (at most PLAN_MAX bytes), removes first; the rest is counted.
+#[test]
+fn a_long_plan_is_capped_removes_first_and_counted() {
+    let mut sup = String::from("pipewire-jack 1.4-1 1048576\n");
+    let mut q = String::from("jack2 1.9-1\n");
+    for i in 0..200 {
+        sup.push_str(&format!("libzz{i:03} 2.0-1 1048576\n"));
+        q.push_str(&format!("libzz{i:03} 1.0-1\n"));
+    }
+    let r = vec![("jack2".to_string(), "pipewire-jack".to_string())];
+    let p = update_plan(&sup, &q, &[], &r);
+    assert!(p.len() <= PLAN_MAX, "{}", p.len());
+    let lines: Vec<&str> = p.lines().collect();
+    assert_eq!(lines[0], "remove jack2 (replaced by pipewire-jack)");
+    assert_eq!(lines[1], "install pipewire-jack 1.4-1");
+    let shown = lines.iter().filter(|l| l.starts_with("upgrade ")).count();
+    assert!(shown > 10 && shown < 200);
+    assert_eq!(lines[lines.len() - 2], format!("\u{2026} and {} more upgrades", 200 - shown));
+    assert_eq!(lines[lines.len() - 1], "download size: 201.0 MiB");
+    // deterministic: the same inputs, the same text and id
+    assert_eq!(plan_id(&p), plan_id(&update_plan(&sup, &q, &[], &r)));
+}
+
+/// Review 9c M6: the download size (pacman's %s, bytes) is part of the plan.
+#[test]
+fn the_plan_names_the_download_size() {
+    let p = update_plan("niri 26.04-2 3670016\n", "niri 26.04-1\n", &[], &[]);
+    assert_eq!(p, "upgrade niri 26.04-1 -> 26.04-2\ndownload size: 3.5 MiB\n");
+    assert_eq!(update_plan("niri 26.04-2 x\n", "niri 26.04-1\n", &[], &[]), "nothing to do\n");
 }
