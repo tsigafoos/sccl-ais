@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Milestone T1 acceptance in QEMU (traditional-base spec section 14), end to end:
+
+  python3 -I tests/qemu/t1.py out/ais-installer-DATE-x86_64.iso
+
+QEMU q35 + OVMF, 3 GiB RAM. Disks are image FILES under /tmp/ais-t1-qemu only: a 64 GiB qcow2 on an
+emulated NVMe controller (the target; NVMe has a model name to confirm with, as the Surface's SSD) and
+an 8 GiB virtio qcow2 (must be refused: too small). Nothing here opens a real drive.
+
+Phase A, booted from the installer ISO: refusals, the plan-only mode writes nothing, a wrong typed model
+name writes nothing, then a real install. Phase B, the installed disk: stock text LUKS prompt, tty login,
+`ais drift` clean, `pacman -S` makes a pre/post pair and a Limine entry. Phase C: that entry boots (on
+its RAM overlay) and the package is not there. Serial logs go to /tmp/ais-t1-qemu/serial-*.log.
+"""
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+W = "/tmp/ais-t1-qemu"
+CODE = "ais-test-code-1"
+USER = "tim"
+OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+PS1 = "AISPS> "
+PROXY_PORT = 8723
+DATE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "pkg", "archive.date")).read().strip()
+results = []
+
+
+def ok(name, cond, detail=""):
+    results.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else "\n     " + detail[-1500:]), flush=True)
+    return cond
+
+
+class VM:
+    def __init__(self, tag, iso=None):
+        self.log = open(f"{W}/serial-{tag}.log", "wb")
+        self.buf = b""
+        ser, mon = f"{W}/serial.sock", f"{W}/monitor.sock"
+        for s in (ser, mon):
+            if os.path.exists(s):
+                os.unlink(s)
+        cmd = ["qemu-system-x86_64", "-enable-kvm", "-machine", "q35", "-cpu", "host", "-m", "3072", "-smp", "4",
+               "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+               "-drive", f"if=pflash,format=raw,file={W}/vars.fd",
+               "-drive", f"file={W}/target.qcow2,format=qcow2,if=none,id=target",
+               "-device", "nvme,drive=target,serial=AIST1",
+               "-drive", f"file={W}/small.qcow2,format=qcow2,if=virtio",
+               "-nic", "user,model=virtio-net-pci",
+               "-serial", f"unix:{ser},server=on,wait=on", "-monitor", f"unix:{mon},server=on,wait=off",
+               "-display", "none"]
+        if iso:
+            cmd += ["-drive", f"file={iso},media=cdrom,readonly=on"]
+        self.proc = subprocess.Popen(cmd)
+        for _ in range(100):
+            try:
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.connect(ser)
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.sock.settimeout(0.5)
+
+    def expect(self, pattern, timeout):
+        """Waits for `pattern` (regex, bytes) in output since the last match; gives the match."""
+        rx = re.compile(pattern.encode() if isinstance(pattern, str) else pattern)
+        end = time.time() + timeout
+        while time.time() < end:
+            m = rx.search(self.buf)
+            if m:
+                seen, self.buf = self.buf[:m.end()], self.buf[m.end():]
+                return m, seen.decode(errors="replace")
+            try:
+                d = self.sock.recv(65536)
+                if not d:
+                    break
+                self.log.write(d)
+                self.log.flush()
+                self.buf += d
+            except socket.timeout:
+                if self.proc.poll() is not None:
+                    break
+        return None, self.buf.decode(errors="replace")
+
+    def send(self, text):
+        self.sock.sendall(text.encode())
+
+    def line(self, text):
+        self.send(text + "\r")
+
+    def sh(self, cmd, timeout=120):
+        """Runs `cmd` at the shell prompt; gives (status, output)."""
+        self.line(f"{cmd}; echo RC=$?")
+        m, seen = self.expect(r"RC=(\d+)\r?\n", timeout)
+        self.expect(re.escape(PS1), 10)
+        if not m:
+            return -1, seen
+        return int(m.group(1)), seen
+
+    def shell_ready(self):
+        self.line(f"PS1='{PS1}'; PROMPT_COMMAND=; bind 'set enable-bracketed-paste off' 2>/dev/null; stty cols 250 rows 50")
+        self.expect(re.escape(PS1), 30)
+        self.expect(re.escape(PS1), 2)
+
+    def wait_off(self, timeout=180):
+        try:
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.log.close()
+
+
+def unlock_and_login(vm):
+    m, seen = vm.expect(r"[Pp]assphrase for", 300)
+    if not ok("stock text LUKS prompt", m, seen):
+        return False
+    time.sleep(1)
+    vm.line(CODE)
+    m, seen = vm.expect(r"login: ", 300)
+    if not ok("tty login prompt after unlock", m, seen):
+        return False
+    vm.line(USER)
+    vm.expect(r"Password: ", 30)
+    vm.line(CODE)
+    m, seen = vm.expect(r"\$ ", 60)
+    if not ok("controller logs in with the access code", m, seen):
+        return False
+    vm.shell_ready()
+    return True
+
+
+def sudo(cmd):
+    return f"printf '%s\\n' '{CODE}' | sudo -S -p '' {cmd}"
+
+
+def phase_a(iso):
+    vm = VM("a-installer", iso)
+    m, seen = vm.expect(r"archiso login: root \(automatic login\)", 600)
+    if not ok("installer ISO boots to a root shell (serial)", m, seen):
+        vm.proc.kill()
+        return False
+    time.sleep(3)
+    vm.line("exec bash")  # the live shell is zsh with a coloured prompt
+    time.sleep(1)
+    vm.shell_ready()
+    _, model = vm.sh("cat /sys/block/nvme0n1/device/model")
+    model = [l for l in model.splitlines() if l.strip() and "RC=" not in l and "cat " not in l]
+    model = model[-1].strip() if model else ""
+    ok("target has a model name", model, model)
+    # Test only: the live system's pacman tries the host's caching proxy first (the plan's archive
+    # mirrorlist, which the installed system gets, is unchanged).
+    date = DATE
+    vm.sh(f"sed -i 's|^Include = /etc/pacman.d/mirrorlist|Server = http://10.0.2.2:{PROXY_PORT}/repos/{date.replace('-', '/')}/$repo/os/$arch\\n&|' /etc/pacman.conf")
+    st, out = vm.sh("ais install --plan /dev/vda")
+    ok("refuses a disk under 64 GiB", st == 1 and "AIS needs at least 64 GiB" in out, out)
+    st, out = vm.sh("ais install --plan /dev/sr0")
+    ok("refuses the installer's own medium", st == 1 and "not a whole disk" in out, out)
+    st, out = vm.sh(f"ais install --plan --serial --user {USER} --host ais /dev/nvme0n1")
+    ok("plan mode shows the plan", st == 0 and "ERASES everything on /dev/nvme0n1" in out and "Plan only: nothing was written." in out, out)
+    st, out = vm.sh("cmp -n 4194304 /dev/nvme0n1 /dev/zero && echo DISK-ZERO")
+    ok("plan mode wrote nothing", "DISK-ZERO" in out, out)
+
+    def start_install(typed):
+        vm.line(f"ais install --serial --user {USER} --host ais /dev/nvme0n1; echo RC=$?")
+        vm.expect(r"Access code \(", 60)
+        vm.line(CODE)
+        vm.expect(r"Access code again: ", 30)
+        vm.line(CODE)
+        m, seen = vm.expect(r"type the disk's model name \([^)]*\): ", 30)
+        vm.line(typed)
+        return m, seen
+
+    start_install("yes")
+    m, out = vm.expect(r"RC=(\d+)\r?\n", 60)
+    vm.expect(re.escape(PS1), 10)
+    ok("a wrong typed model name is refused", m and m.group(1) == b"1" and "Not confirmed. Nothing was written." in out, out)
+    st, out = vm.sh("cmp -n 4194304 /dev/nvme0n1 /dev/zero && echo DISK-ZERO")
+    ok("refused confirmation wrote nothing", "DISK-ZERO" in out, out)
+
+    m, seen = start_install(model)
+    ok("the confirmation prompt names the model", m and model in seen, seen)
+    m, out = vm.expect(r"RC=(\d+)\r?\n", 5400)
+    vm.expect(re.escape(PS1), 10)
+    installed = ok("install runs to the end", m and m.group(1) == b"0" and "AIS is installed on /dev/nvme0n1" in out, out)
+    vm.line("poweroff")
+    vm.wait_off()
+    return installed
+
+
+def phase_b():
+    vm = VM("b-installed")
+    if not unlock_and_login(vm):
+        vm.proc.kill()
+        return None
+    st, out = vm.sh(sudo("ais drift"), 120)
+    ok("ais drift is clean on the fresh install", st == 0 and "drift: clean" in out, out)
+    st, out = vm.sh(sudo("snapper list"), 60)
+    ok("first snapshot `install` exists", "install" in out, out)
+    st, out = vm.sh(sudo("pacman -S --noconfirm tree"), 900)
+    ok("pacman -S tree", st == 0, out)
+    st, out = vm.sh(sudo("snapper --csvout list --columns number,type,description"), 60)
+    pre = re.search(r"^(\d+),pre,.*tree", out, re.M)
+    post = re.search(r"^(\d+),post,.*tree", out, re.M)
+    ok("pacman -S made a pre/post snapshot pair", pre and post, out)
+    num = pre.group(1) if pre else "0"
+    st, out = vm.sh(sudo("cat /boot/limine.conf"), 30)
+    ok("Limine has an entry for the pre snapshot", f"//{num} " in out and f"subvol=@snapshots/{num}/snapshot" in out, out)
+    st, out = vm.sh(sudo("ais drift"), 120)
+    ok("ais drift reports the extra package", st == 1 and "drift: extra package: tree" in out, out)
+    # Pick the snapshot entry for the next boot: menu order is AIS, Snapshots, newest snapshot.
+    vm.sh(sudo("sed -i 's/^timeout: 5$/timeout: 5\\ndefault_entry: 3/' /boot/limine.conf"), 30)
+    vm.line(sudo("systemctl reboot"))
+    return vm, num
+
+
+def phase_c(vm, num):
+    # Same VM: the reboot goes through OVMF and Limine again.
+    if not unlock_and_login(vm):
+        vm.proc.kill()
+        return
+    st, out = vm.sh("cat /proc/cmdline; findmnt -no FSTYPE /")
+    ok("the snapshot entry booted", f"subvol=@snapshots/{num}/snapshot" in out and "overlay" in out, out)
+    st, out = vm.sh("pacman -Q tree")
+    ok("the snapshot is from before the install of tree", st == 1, out)
+    st, out = vm.sh("systemctl --failed --no-legend --no-pager")
+    print("failed units in the snapshot boot:\n" + out, flush=True)
+    vm.line(sudo("poweroff"))
+    vm.wait_off()
+
+
+def main():
+    iso = os.path.abspath(sys.argv[1])
+    os.makedirs(W, exist_ok=True)
+    for f in ("target.qcow2", "small.qcow2"):
+        if os.path.exists(f"{W}/{f}"):
+            os.unlink(f"{W}/{f}")
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/target.qcow2", "64G"], check=True)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{W}/small.qcow2", "8G"], check=True)
+    shutil.copy(OVMF_VARS, f"{W}/vars.fd")
+    proxy = subprocess.Popen([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive_proxy.py"),
+                              str(PROXY_PORT), f"{W}/cache"])
+    if phase_a(iso):
+        b = phase_b()
+        if b:
+            phase_c(*b)
+    proxy.kill()
+    failed = [n for n, good in results if not good]
+    print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
