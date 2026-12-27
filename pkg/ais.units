@@ -11,6 +11,8 @@ fstrim.timer
 ais-snapshot-boot.service
 # the session (T2): greetd starts niri for the controller after the unlock
 greetd.service
+# aisd, the root broker (T3): socket-activated on /run/ais/aisd.sock
+aisd.socket
 # Enabled with the units above (their Also=) or by systemd's own presets at install; declared so that
 # `ais drift` reports only real changes. Seen on the T1 QEMU install (2026-12-27).
 getty@.service

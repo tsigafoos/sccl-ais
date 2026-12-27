@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{BufRead, Write};
 
-use crate::{drift, install, session, setup, snapboot, sys};
+use crate::{aisd, drift, install, session, setup, snapboot, sys};
 
 /// What the ais package installs: the declared lists and the pinned date (spec 8.1).
 const SHARE: &str = "/usr/share/ais";
@@ -15,7 +15,7 @@ const SHARE: &str = "/usr/share/ais";
 const INSTALL_PKG_DIR: &str = "/usr/share/ais-install";
 const ESP: &str = "/boot";
 
-const USAGE: &str = "usage: ais install [--plan] [--serial] [--user NAME] [--host NAME] DISK | ais drift | ais snapboot [pre] | ais session | ais ui | ais approve";
+const USAGE: &str = "usage: ais install [--plan] [--serial] [--user NAME] [--host NAME] DISK | ais drift | ais snapboot [pre] | ais session | ais ui | ais approve | ais share PATH | ais unshare PATH | ais rollback [N] | ais update";
 /// AIS's niri configuration (pkg/ais/usr/share/ais/niri.kdl).
 const NIRI_CONFIG: &str = "/usr/share/ais/niri.kdl";
 
@@ -86,6 +86,15 @@ pub fn main(args: &[String]) -> i32 {
             // Super+Return (niri's reserved bind) is wired to the approval prompt with aisd's tokens (T3).
             eprintln!("ais approve: approvals by Super+Return arrive with aisd (T3); approve in the panel for now");
             1
+        }
+        // As root, through aisd (spec 2.2).
+        Some("share" | "unshare" | "rollback" | "update") => {
+            let mut w: Vec<&str> = vec!["ais"];
+            w.extend(args.iter().map(|s| s.as_str()));
+            aisd::client(&w).unwrap_or_else(|| {
+                eprintln!("{USAGE}");
+                2
+            })
         }
         _ => {
             eprintln!("{USAGE}");

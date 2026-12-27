@@ -45,5 +45,5 @@ pub fn after_exit(times: &[u64], now: u64, status: i32) -> (Vec<u64>, Next) {
 /// the session) rather than one of the station's (ais.rt).
 #[never_panics]
 pub fn base_command(first: &str) -> bool {
-    matches!(first, "install" | "drift" | "snapboot" | "session" | "ui" | "approve")
+    matches!(first, "install" | "drift" | "snapboot" | "session" | "ui" | "approve" | "share" | "unshare" | "rollback" | "update")
 }

@@ -12,6 +12,7 @@
 #![dialect(Rust)]
 
 mod aesgcm;
+mod aisd;
 mod base_io;
 mod drift;
 mod install;
@@ -3834,6 +3835,7 @@ fn run(sh: &mut Shell, words: &[&str]) -> i32 {
             println!("          ais discretion CMD..   ais act CMD..   ais standdown | resume-ops   ais status|sitrep|reset");
             println!("          ais link [pair|setup|model|verify|import|forget]   ais secret [add NAME|forget NAME]   ais ask WHAT YOU NEED  (the Agent, through discretion)");
             println!("network:  ais net [status] | up [IF] | down | time | resolve HOST | get URL | scan | join | forget NAME | tailscale [status|up|..]");
+            println!("base:     ais share PATH | unshare PATH | rollback [N] | update  (as root, through aisd)");
             println!("mail:     ais mail (newest 20) | mail setup | mail read N | mail save N K [PATH] [--replace] | mail send TO  (IMAP and SMTP over TLS)");
             println!("other:    schema [CMD] help exit; any other word runs a program from /bin");
             Ok(())
@@ -3979,6 +3981,9 @@ fn main() {
         b"--login" => std::process::exit(login_main()),
         b"--setup" => std::process::exit(setup_main()),
         b"--req" => std::process::exit(req_main()),
+        b"--aisd" => std::process::exit(aisd::main()),
+        b"--aisd-job" => std::process::exit(aisd::job_main()),
+        b"--aisd-call" => std::process::exit(aisd::call_main(&env::args().skip(2).collect::<Vec<_>>())),
         _ => {}
     }
     // `sleep N` is this program too (/bin/sleep), run as a child, so Ctrl+C ends it like any program.
@@ -4118,6 +4123,11 @@ fn main() {
                     status = match req::parse(&words) {
                         // No PID 1 (the installed base, until aisd in T3): the command runs here.
                         Some(r) if pty && chan >= 0 => req_ask(chan, r),
+                        // The installed base (no PID-1 channel): a line that is an aisd request goes to aisd (spec 5.2).
+                        _ if !(pty && chan >= 0) && std::path::Path::new(aisd::SOCK).exists() => match aisd::client(&words) {
+                            Some(code) => code,
+                            None => run(&mut sh, &words),
+                        },
                         _ => run(&mut sh, &words),
                     };
                     // `ais act` writes its own entry as the Agent.

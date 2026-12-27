@@ -57,3 +57,9 @@ fn base_commands_belong_to_base_io() {
         assert!(!base_command(c), "{c}");
     }
 }
+
+#[test]
+fn t3_base_commands() {
+    for c in ["share", "unshare", "rollback", "update", "approve"] { assert!(base_command(c), "{c}"); }
+    assert!(!base_command("ask"));
+}

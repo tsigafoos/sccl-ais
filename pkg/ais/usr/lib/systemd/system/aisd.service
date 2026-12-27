@@ -1,0 +1,15 @@
+# aisd (traditional-base spec 2.2): the only way the session or the Agent gets anything done as root.
+# A closed request set (req.rt), each checked against SO_PEERCRED and, from aisgate, a single-use token.
+[Unit]
+Description=AIS root broker
+Requires=aisd.socket
+After=aisd.socket local-fs.target
+
+[Service]
+ExecStart=/usr/bin/rsh --aisd
+StandardError=journal
+# Scratch files (command output; T4's rekey codes): root only, never /run/ais (review I3).
+RuntimeDirectory=aisd
+RuntimeDirectoryMode=0700
+# Grants live in memory: aisd stays up once started.
+Restart=on-failure

@@ -1,0 +1,343 @@
+//! `aisd`, the root broker (traditional-base spec 2.2), and the client every `ais` command that needs
+//! root uses. Socket-activated on /run/ais/aisd.sock; one request per connection. Each request and its
+//! answer go to the paper trail and the journal (stderr), with the same random id.
+
+use crate::{ais, perms, req, sys, tailscale, token, trail, undo};
+use std::fs;
+use std::io::{Read, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SOCK: &str = "/run/ais/aisd.sock";
+const RUN: &str = "/run/aisd";
+const IWD: &str = "/var/lib/iwd";
+/// The long kinds run in a child (`rsh --aisd-job`), one at a time, so quick kinds never wait behind pacman (D-T3-18).
+pub const LONG: [req::Kind; 3] = [req::Kind::UpdatePlan, req::Kind::Update, req::Kind::Rollback];
+/// `start`'s answer when a job took the connection: the parent neither answers nor records.
+const JOB_STARTED: u8 = 255;
+
+/// How long a client waits for `kind`'s answer: an update downloads; everything else is quick.
+pub fn wait_for(kind: req::Kind) -> u32 {
+    if LONG.contains(&kind) { 30 * 60 * 1000 } else { 5000 }
+}
+
+/// Wall time, for the paper trail only.
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Seconds since boot (CLOCK_BOOTTIME, counting suspend), for grant expiry: a wall-clock step back
+/// must not extend an approval. Unreadable: u64::MAX, so every grant is already expired (fail closed).
+fn clock() -> u64 {
+    let up = fs::read_to_string("/proc/uptime").unwrap_or_default();
+    up.split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(u64::MAX)
+}
+
+/// The asker `uid` is, by the passwd text (aisgate's uid is sysusers', D-T3-16).
+fn who_is(uid: u32, passwd: &str) -> token::Asker {
+    token::asker(uid, perms::passwd_uid(passwd, perms::GATE))
+}
+
+pub fn main() -> i32 {
+    // main() already gave set_env this process's environment without LISTEN_*, so no child sees them.
+    let Some(l) = sys::listen_fd() else {
+        eprintln!("aisd: not socket-activated (no LISTEN_FDS)");
+        return 1;
+    };
+    let mut grants = token::Grants::default();
+    let mut job: Option<i32> = None; // the pid of the running long job
+    loop {
+        let Some((fd, uid, _pid)) = sys::unix_accept(l, 60_000) else { continue };
+        if let Some(p) = job {
+            if !sys::alive(p) { job = None; }
+        }
+        serve(fd, uid, &mut grants, &mut job);
+        sys::close(fd);
+    }
+}
+
+fn serve(fd: i32, uid: u32, grants: &mut token::Grants, job: &mut Option<i32>) {
+    let id = sys::random(4).map(|b| req::hex(&b)).unwrap_or_else(|| format!("{:08x}", now() & 0xffff_ffff));
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let who = who_is(uid, &passwd);
+    // 1 s: a peer that connects and sends nothing does not hold aisd (review I4).
+    let msg = sys::msg_recv(fd, req::MAX_MSG, 1000).unwrap_or_default();
+    let mut kind: Option<req::Kind> = None;
+    let (code, text, logged) = match req::decode_msg(&msg) {
+        None => (req::REFUSED, "not one of aisd's requests".to_string(), "(malformed)".to_string()),
+        Some((r, t)) => {
+            kind = Some(r.kind);
+            let logged = req::logged(&r);
+            let (c, x) = match token::admit(who, r.kind, t.is_some()) {
+                token::Admit::Refused => (req::REFUSED, refusal(who, &r)),
+                // Busy before redeem: a request refused as busy must not burn its token (review M-r4).
+                _ if LONG.contains(&r.kind) && job.is_some() => (req::REFUSED, "an update or rollback is already running".to_string()),
+                token::Admit::Redeem => match grants.redeem(t.as_deref().unwrap_or(""), &req::encode(&r), clock()) {
+                    token::Redeemed::Ok => start(fd, uid, &r, grants, &passwd, &id, job),
+                    other => (req::REFUSED, format!("the approval token was not good ({other:?}); approve again with Super+Return")),
+                },
+                token::Admit::Go => start(fd, uid, &r, grants, &passwd, &id, job),
+            };
+            if c == JOB_STARTED { return; } // the job answers and records, with the same id
+            (c, x, logged)
+        }
+    };
+    record(&id, uid, who, &logged, code, &text);
+    let _ = sys::msg_send(fd, &req::answer(code, &text));
+    after(kind, code); // Reboot/PowerOff: only after the answer is sent
+}
+
+fn refusal(who: token::Asker, r: &req::Request) -> String {
+    match who {
+        token::Asker::Gate if token::controller_only(r.kind) => "only the Controller can ask for this (D-T3-9)".to_string(),
+        token::Asker::Gate => "needs the Controller's approval (Super+Return)".to_string(),
+        // The controller is never refused by admit; Other is anyone else.
+        _ => "aisd answers only the controller and the Agent's gate".to_string(),
+    }
+}
+
+/// The paper trail line and the journal line for one request, with the same id. A lost trail line is
+/// journaled (review M1), never silent.
+fn record(id: &str, uid: u32, who: token::Asker, logged: &str, code: u8, text: &str) {
+    let actor = if who == token::Asker::Other { format!("uid {uid}") } else { who.name().to_string() };
+    let disposition = match code {
+        req::DONE => "AISD/DONE",
+        req::REFUSED => "AISD/REFUSED",
+        _ => "AISD/FAILED",
+    };
+    let e = trail::Entry { time: now(), actor, mission: String::new(), disposition: disposition.to_string(),
+        status: format!("id={id}"), command: format!("aisd {logged}") };
+    if let Err(err) = trail::append(trail::PATH, &e) {
+        eprintln!("aisd: id={id} TRAIL-FAILED {err}");
+    }
+    let cut: String = text.chars().take(200).collect();
+    eprintln!("aisd: id={id} uid={uid} asker={} request={logged} answer={code} {cut}", who.name());
+}
+
+/// A quick kind: carried out here. A long kind: a job child gets the connection as its fd 3.
+fn start(fd: i32, uid: u32, r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &str, job: &mut Option<i32>) -> (u8, String) {
+    if !LONG.contains(&r.kind) {
+        return carry_out(r, grants, passwd, id);
+    }
+    let uid_s = uid.to_string();
+    let body = req::hex(&req::encode(r));
+    // The job's stdout and stderr: aisd's own stderr. Under systemd that is the journal's socket,
+    // which cannot be opened by path; the open then fails and the child keeps the inherited fd 2.
+    let pid = sys::spawn_fd(&tailscale::words(&["/usr/bin/rsh", "--aisd-job", id, &uid_s, &body]), "/proc/self/fd/2", fd);
+    if pid < 0 {
+        return (req::FAILED, format!("could not start the job ({pid})"));
+    }
+    *job = Some(pid);
+    (JOB_STARTED, String::new())
+}
+
+/// `rsh --aisd-job ID UID HEX`: one long request, its connection on fd 3. Task 9c fills in the kinds.
+pub fn job_main() -> i32 {
+    let a: Vec<String> = std::env::args().skip(2).collect();
+    let (Some(id), Some(uid), Some(r)) = (a.first(), a.get(1).and_then(|u| u.parse::<u32>().ok()), a.get(2).and_then(|h| req::inner(h)))
+    else {
+        eprintln!("usage: rsh --aisd-job ID UID HEX");
+        return 2;
+    };
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let (code, text) = (req::FAILED, format!("{} arrives in Task 9c", r.kind.name()));
+    record(id, uid, who_is(uid, &passwd), &req::logged(&r), code, &text);
+    let _ = sys::msg_send(3, &req::answer(code, &text));
+    0
+}
+
+/// Runs `words` as root, output to aisd's 0700 scratch folder (review I3). Status and output.
+fn run_words(words: &[&str], id: &str) -> (i32, String) {
+    let out = format!("{RUN}/out-{id}");
+    let st = sys::run_to(&tailscale::words(words), &out);
+    let text = fs::read_to_string(&out).unwrap_or_default();
+    let _ = fs::remove_file(&out);
+    (st, text.trim().to_string())
+}
+
+/// DONE with `ok` when `words` succeed; FAILED with the tool's output otherwise.
+fn tool(words: &[&str], id: &str, ok: &str) -> (u8, String) {
+    match run_words(words, id) {
+        (0, _) => (req::DONE, ok.to_string()),
+        (st, out) => (req::FAILED, format!("{} failed ({st}): {out}", words.first().copied().unwrap_or(""))),
+    }
+}
+
+fn arg0(r: &req::Request) -> &str {
+    r.args.first().map(|s| s.as_str()).unwrap_or("")
+}
+
+fn carry_out(r: &req::Request, grants: &mut token::Grants, passwd: &str, id: &str) -> (u8, String) {
+    use req::Kind as K;
+    match r.kind {
+        K::Reboot => (req::DONE, "rebooting".to_string()),
+        K::PowerOff => (req::DONE, "powering off".to_string()),
+        K::NetUp | K::NetDown => {
+            let mut names: Vec<String> = Vec::new();
+            if arg0(r).is_empty() {
+                if let Ok(dir) = fs::read_dir("/sys/class/net") {
+                    for e in dir.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n != "lo" { names.push(n); }
+                    }
+                }
+            } else {
+                names.push(arg0(r).to_string());
+            }
+            // `--`: an interface name may start with '-'.
+            let mut w: Vec<&str> = vec!["networkctl", if r.kind == K::NetUp { "up" } else { "down" }, "--"];
+            w.extend(names.iter().map(|n| n.as_str()));
+            tool(&w, id, if r.kind == K::NetUp { "network up" } else { "network down" })
+        }
+        K::WifiJoin => match wifi_save(arg0(r), r.args.get(1).map(|s| s.as_str()).unwrap_or(""), id) {
+            Ok(()) => (req::DONE, "saved; iwd joins it when it is in range".to_string()),
+            Err(e) => (req::FAILED, e),
+        },
+        K::WifiForget => match fs::remove_file(format!("{IWD}/{}", req::iwd_file(arg0(r)))) {
+            Ok(()) => (req::DONE, "forgotten".to_string()),
+            Err(e) => (req::FAILED, format!("no saved network {}: {e}", arg0(r))),
+        },
+        K::TailscaleUp | K::TailscaleDown if !std::path::Path::new("/usr/bin/tailscale").exists() => {
+            (req::FAILED, "tailscale is not installed on this base".to_string())
+        }
+        K::TailscaleUp => tool(&["tailscale", "up", "--accept-dns=false"], id, "tailscale up"),
+        K::TailscaleDown => tool(&["tailscale", "down"], id, "tailscale down"),
+        K::AgentStart => tool(&["systemctl", "start", "ais-agent.socket", "ais-exec.socket"], id, "the Agent may start"),
+        // The sockets too, or socket activation would start the Agent again.
+        K::AgentStop => tool(&["systemctl", "stop", "ais-agent.socket", "ais-exec.socket", "ais-agent.service", "ais-exec@*.service"], id, "the Agent is stopped"),
+        K::Rekey => (req::FAILED, "arrives with ais reset (T4)".to_string()),
+        K::ShareFolder | K::UnshareFolder => {
+            let home = perms::passwd_home(passwd, token::CONTROLLER_UID).unwrap_or_default();
+            if home.is_empty() || !arg0(r).starts_with(&format!("{home}/")) {
+                (req::REFUSED, format!("only a folder in the controller's home ({home}) can be shared"))
+            } else {
+                (req::FAILED, "arrives in Task 9b".to_string())
+            }
+        }
+        K::BrowserShow | K::BrowserHide | K::BrowserInstall => (req::FAILED, "the browser arrives on the new base in T5".to_string()),
+        K::Grant => {
+            let ok = match req::inner(r.args.get(1).map(|s| s.as_str()).unwrap_or("")) {
+                Some(i) => grants.grant(arg0(r), &req::encode(&i), clock()),
+                None => false,
+            };
+            if ok { (req::DONE, "granted".to_string()) } else { (req::REFUSED, "not granted (bad, repeated, or too many waiting)".to_string()) }
+        }
+        // LONG kinds never reach here (start sends them to a job).
+        K::UpdatePlan | K::Update | K::Rollback => (req::FAILED, "a long request outside its job".to_string()),
+    }
+}
+
+/// iwd's file for `ssid`, 0600, written whole: a new temp file (O_CREAT|O_EXCL, 0600) then rename.
+/// The passphrase goes only into the file, never onto a command line.
+fn wifi_save(ssid: &str, pass: &str, id: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = format!("{IWD}/.aisd-{id}.tmp");
+    let res = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+        .and_then(|mut f| f.write_all(req::iwd_psk(pass).as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| fs::rename(&tmp, format!("{IWD}/{}", req::iwd_file(ssid))));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not save the network: {e}"));
+    }
+    Ok(())
+}
+
+/// After the answer is sent: the power actions.
+fn after(kind: Option<req::Kind>, code: u8) {
+    if code != req::DONE { return; }
+    match kind {
+        Some(req::Kind::Reboot) => { let _ = sys::run_quiet(&tailscale::words(&["systemctl", "reboot"])); }
+        Some(req::Kind::PowerOff) => { let _ = sys::run_quiet(&tailscale::words(&["systemctl", "poweroff"])); }
+        _ => {}
+    }
+}
+
+/// Sends `msg` to aisd and waits `ms` for the answer.
+fn exchange(msg: &[u8], ms: u32) -> (u8, String) {
+    let fd = sys::unix_connect(SOCK);
+    if fd < 0 {
+        return (req::FAILED, format!("aisd is not running ({fd})"));
+    }
+    let got = if sys::msg_send(fd, msg) < 0 { Err(0) } else { sys::msg_recv(fd, req::MAX_ANSWER, ms) };
+    sys::close(fd);
+    match got {
+        Ok(a) if !a.is_empty() => req::read_reply(&a),
+        Ok(_) => (req::FAILED, "aisd closed the connection".to_string()),
+        Err(-110) => (req::FAILED, format!("aisd did not answer in {} s", ms / 1000)),
+        Err(e) => (req::FAILED, format!("aisd: error {e}")),
+    }
+}
+
+/// Asks aisd for `r`, with an approval token if given.
+pub fn call(r: &req::Request, token: Option<&str>) -> (u8, String) {
+    exchange(&req::encode_with(r, token), wait_for(r.kind))
+}
+
+/// `rsh --aisd-call [--token HEX] [--raw] NAME ARG...`; `grant TOKEN NAME ARG...` builds the Grant's body.
+/// `--raw` sends stdin's bytes as they are. Exit 0 DONE, 1 FAILED, 2 REFUSED.
+pub fn call_main(args: &[String]) -> i32 {
+    let mut i = 0;
+    let mut tok: Option<&str> = None;
+    let mut raw = false;
+    loop {
+        match args.get(i).map(|s| s.as_str()) {
+            Some("--token") => { tok = args.get(i + 1).map(|s| s.as_str()); i += 2; }
+            Some("--raw") => { raw = true; i += 1; }
+            _ => break,
+        }
+    }
+    let (code, text) = if raw {
+        let mut m = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut m);
+        exchange(&m, 5000)
+    } else {
+        let rest: Vec<String> = args.iter().skip(i).cloned().collect();
+        let Some(kind) = rest.first().and_then(|n| req::kind_named(n)) else {
+            eprintln!("usage: rsh --aisd-call [--token HEX] NAME ARG...   (grant TOKEN NAME ARG...)");
+            return 2;
+        };
+        let mut a: Vec<String> = rest.iter().skip(1).cloned().collect();
+        if kind == req::Kind::Grant && a.len() >= 2 {
+            let inner_kind = req::kind_named(&a[1]).unwrap_or(req::Kind::Grant);
+            let inner = req::Request { kind: inner_kind, args: a.iter().skip(2).cloned().collect() };
+            a = vec![a[0].clone(), req::hex(&req::encode(&inner))];
+        }
+        call(&req::Request { kind, args: a }, tok)
+    };
+    println!("{text}");
+    code as i32
+}
+
+/// The controller's typed line (or `ais share|unshare|rollback|update`): Some(exit status) if it is an
+/// aisd request, None if not.
+pub fn client(words: &[&str]) -> Option<i32> {
+    if words.len() == 2 && words.starts_with(&["ais", "update"]) {
+        println!("ais update arrives in Task 9c");
+        return Some(1);
+    }
+    if words.starts_with(&["ais", "net", "join"]) {
+        // Never a hint that puts a passphrase on a command line (spec 2.2).
+        println!("Wi-Fi setup on this base arrives in T4.");
+        return Some(1);
+    }
+    let abs;
+    let mut w: Vec<&str> = words.to_vec();
+    if w.len() == 3 && w[0] == "ais" && (w[1] == "share" || w[1] == "unshare") {
+        abs = undo::absolute(w[2]);
+        w[2] = &abs;
+    }
+    let r = req::parse_line(&w)?;
+    // The station's own flag first (ais.conf `standdown`), as the station's commands set it.
+    if r.kind == req::Kind::AgentStop || r.kind == req::Kind::AgentStart {
+        let sub = if r.kind == req::Kind::AgentStop { "standdown" } else { "resume-ops" };
+        let mut session = ais::Session { agent: None, sphere: None };
+        let mut journal = undo::Journal::open(if ais::configured() { undo::VAULT_DIR } else { undo::TMP_DIR });
+        if let Err(e) = ais::command(&[sub], &mut session, &mut journal) {
+            eprintln!("ais {sub}: {e}");
+            // A failed resume (no login) starts nothing; a stand-down stops the Agent anyway.
+            if r.kind == req::Kind::AgentStart { return Some(1); }
+        }
+    }
+    let (code, text) = call(&r, None);
+    println!("{text}");
+    Some(code as i32)
+}

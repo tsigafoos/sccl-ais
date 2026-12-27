@@ -1,0 +1,14 @@
+# aisd's socket (traditional-base spec 2.2): the controller (group ais) and aisgate may connect; agent may not.
+[Unit]
+Description=AIS root broker socket
+
+[Socket]
+ListenSequentialPacket=/run/ais/aisd.sock
+SocketUser=root
+SocketGroup=ais
+SocketMode=0660
+DirectoryMode=0755
+PassCredentials=no
+
+[Install]
+WantedBy=sockets.target

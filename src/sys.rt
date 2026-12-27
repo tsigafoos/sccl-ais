@@ -746,6 +746,11 @@ pub fn waitpid(pid: i32) -> Option<i32> {
     }
 }
 
+/// Whether child `pid` still runs; a child that ended is reaped here (aisd's job, D-T3-18).
+pub fn alive(pid: i32) -> bool {
+    waitpid(pid).is_none()
+}
+
 /// As wait2, also waiting on Terminal windows' masters. 0: timeout, -1: error; else bits: 1 `fd`
 /// is readable, 2 a mouse, 4 a master; or 8 alone: aisui's console came back (see `vt_back`).
 pub fn wait3(fd: i32, mice: &[i32], ptys: &[i32], ms: u32) -> i32 {
