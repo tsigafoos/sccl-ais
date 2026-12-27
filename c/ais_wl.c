@@ -359,11 +359,14 @@ static int pump(int wait) {
     while (r == -4);
     if (r == -11) return -11;
     if (r <= 0) { dead = 1; return r ? (int)r : -104; }
-    // SCM_RIGHTS: queue the fds (only wl_keyboard.keymap sends one).
+    // SCM_RIGHTS: queue the fds (only wl_keyboard.keymap sends one); close any that do not fit.
     if (mh.ctllen >= 16) {
         size_t clen = *(size_t *)ctl;
         int *fds = (int *)(ctl + 16);
-        for (size_t i = 0; 16 + (i + 1) * 4 <= clen && nfds_in < 16; i++) fds_in[nfds_in++] = fds[i];
+        for (size_t i = 0; 16 + (i + 1) * 4 <= clen; i++) {
+            if (nfds_in < 16) fds_in[nfds_in++] = fds[i];
+            else W1(S_CLOSE, fds[i]);
+        }
     }
     rlen += (uint32_t)r;
     uint32_t at = 0;
@@ -374,6 +377,7 @@ static int pump(int wait) {
         dispatch(obj, so & 0xffff, (const uint32_t *)(rbuf + at + 8), (size - 8) / 4);
         at += size;
     }
+    while (nfds_in) W1(S_CLOSE, fds_in[--nfds_in]);  // the keymap handler took its fd; the rest came with an event that takes none
     for (uint32_t i = at; i < rlen; i++) rbuf[i - at] = rbuf[i];
     rlen -= at;
     return 0;

@@ -2,7 +2,9 @@
 // `secs` seconds: "KEY <hex>" for bytes on fd 0, "EV <type> <code> <value>" for pointer events.
 // `client SECS super` also prints "SUPER <ms>" (ais_wl_super_ms) and `client SECS repeat` prints
 // "REPEAT <interval us> <next us>" (the key-repeat timer, when armed), after each read of the socket.
+// `client SECS fds` prints "FDS <open fds after the window opened> <open fds at the end>".
 // Used by fake.py (host) and by hand against niri in QEMU.
+#include <dirent.h>
 #include <poll.h>
 #include <sys/timerfd.h>
 #include <stdint.h>
@@ -15,6 +17,13 @@ int32_t rsh_wl_open(const uint8_t *path, size_t path_len, uint32_t *out, size_t 
 int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len);
 int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len);
 int32_t ais_wl_super_ms(void);
+static int open_fds(void) {
+    int n = 0;
+    DIR *d = opendir("/proc/self/fd");
+    while (d && readdir(d)) n++;
+    if (d) closedir(d);
+    return n;
+}
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 2;
     const char *mode = argc > 2 ? argv[2] : "";
@@ -25,6 +34,7 @@ int main(int argc, char **argv) {
     int e = rsh_wl_open((const uint8_t *)path, strlen(path), o, 4);
     if (e) { printf("OPEN %d\n", e); return 1; }
     printf("SIZE %u %u\n", o[0], o[1]);
+    int fds0 = open_fds();
     fflush(stdout);
     uint32_t w = o[0], h = o[1], *px = malloc((size_t)w * h * 4);
     for (uint32_t y = 0; y < h; y++)
@@ -56,7 +66,12 @@ int main(int argc, char **argv) {
         for (int i = 1; i < 3; i++) if (p[i].revents) {
             uint8_t b[24 * 64];
             int n = rsh_wl_read((int)(i == 1 ? o[2] : o[3]), b, sizeof b);
-            if (n < 0 && n != -11) { printf("GONE %d\n", n); fflush(stdout); return 2; }
+            if (n < 0 && n != -11) {
+                printf("GONE %d\n", n);
+                if (!strcmp(mode, "fds")) printf("FDS %d %d\n", fds0, open_fds());
+                fflush(stdout);
+                return 2;
+            }
             if (i == 1 && !strcmp(mode, "super")) printf("SUPER %d\n", ais_wl_super_ms());
             if (i == 1 && !strcmp(mode, "repeat")) {
                 struct itimerspec its;
@@ -71,6 +86,7 @@ int main(int argc, char **argv) {
         }
         fflush(stdout);
     }
+    if (!strcmp(mode, "fds")) printf("FDS %d %d\n", fds0, open_fds());
     fflush(stdout);
     return 0;
 }

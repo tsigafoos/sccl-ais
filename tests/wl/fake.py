@@ -353,6 +353,29 @@ def run_mode(mode, script, secs=4):
     return proc.communicate(timeout=10)[0].decode().splitlines()
 
 
+def t_fds(f):
+    # Three fds ride on a wl_shm.format (an event that takes none): the client must close them.
+    shm = f.bound["wl_shm"][0]
+    keep = [os.open("/dev/null", os.O_RDONLY) for _ in range(3)]
+    f.c.sendmsg([struct.pack("<II", shm, (12 << 16) | 0) + struct.pack("<I", 0)],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", keep).tobytes())])
+    for k in keep: os.close(k)
+    f.pump(0.3)
+    f.send(f.bound["xdg_wm_base"][0], 0, struct.pack("<I", 1))   # makes the client read the socket again
+    f.pump(0.1)
+
+
+def t_nofds(f):
+    f.send(f.bound["xdg_wm_base"][0], 0, struct.pack("<I", 1))
+    f.pump(0.4)
+
+
+base = [l for l in run_mode("fds", t_nofds, 1.5) if l.startswith("FDS")]
+fd_lines = [l for l in run_mode("fds", t_fds, 1.5) if l.startswith("FDS")]
+ok("fds that came with an event that takes none are closed (same count at the end as with none sent)",
+   len(base) == 1 and len(fd_lines) == 1 and base[0].split()[2] == fd_lines[0].split()[2], (base, fd_lines))
+
+
 def ping(f, wait):
     f.send(f.bound["xdg_wm_base"][0], 0, struct.pack("<I", 1))   # makes the client read the socket (and print)
     f.pump(wait)
