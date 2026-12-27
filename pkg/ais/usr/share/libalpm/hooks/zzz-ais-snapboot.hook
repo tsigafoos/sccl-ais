@@ -1,0 +1,13 @@
+# AIS (package ais): after snap-pac's post snapshot (zz-), rewrite Limine's menu and drop the
+# kernels of snapshots snapper has cleaned up.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = AIS: Limine menu...
+When = PostTransaction
+Exec = /usr/bin/ais snapboot

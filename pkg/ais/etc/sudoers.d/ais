@@ -1,0 +1,2 @@
+# AIS (package ais), D-4: the controller is in wheel; sudo asks for its password (the access code).
+%wheel ALL=(ALL:ALL) ALL

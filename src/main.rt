@@ -12,6 +12,10 @@
 #![dialect(Rust)]
 
 mod aesgcm;
+mod base_io;
+mod drift;
+mod install;
+mod snapboot;
 mod agent;
 mod ais;
 mod bignum;
@@ -3895,6 +3899,12 @@ fn sleep_main() -> i32 {
 }
 
 fn main() {
+    // `ais install`, `ais drift`, `ais snapboot`: /usr/bin/ais is this program too (traditional base, T1).
+    // Checked before the PID 1 test: under arch-chroot (unshare --pid) `ais` is PID 1 of its namespace.
+    if env::args().next().map(|a| a.rsplit('/').next() == Some("ais")).unwrap_or(false) {
+        let args: Vec<String> = env::args().skip(1).collect();
+        std::process::exit(base_io::main(&args));
+    }
     // aisui is this program started again by PID 1 as `aisui --ui` (/proc/self/cmdline); never
     // as PID 1 itself (a kernel command line with --ui must not lose the shell).
     // Only as the first argument: `sleep --req ..` or `rsh FILE --ui` must stay what they are.

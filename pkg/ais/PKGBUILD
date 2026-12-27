@@ -1,0 +1,32 @@
+# AIS's own files on the installed Arch base (traditional-base spec 8.1): pacman owns every file AIS
+# installs, so `pacman -Qkk ais` (in `ais drift`) finds any that changed. Built by boot/build-ais-pkg.sh,
+# which puts rsh (boot/build-rattle.sh) and the declared lists next to this file first.
+pkgname=ais
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='AIS: the Rattle shell, its commands, and the base configuration'
+arch=(x86_64)
+url='https://github.com/tsigafoos/sccl-ais'
+license=(custom)
+depends=(glibc gcc-libs systemd mkinitcpio snapper snap-pac limine sudo btrfs-progs)
+options=(!strip !debug)
+backup=(
+  etc/mkinitcpio.conf.d/ais.conf
+  etc/snapper/configs/root etc/snapper/configs/home etc/snapper/configs/vault
+  etc/sudoers.d/ais etc/vconsole.conf etc/locale.conf
+  etc/systemd/zram-generator.conf
+  etc/systemd/network/20-wired.network etc/systemd/network/25-wireless.network
+)
+
+package() {
+  cd "$startdir"
+  install -Dm755 rsh "$pkgdir/usr/bin/rsh"
+  ln -s rsh "$pkgdir/usr/bin/ais"
+  install -Dm644 -t "$pkgdir/usr/share/ais" ais.packages ais.units archive.date
+  local f
+  while IFS= read -r f; do
+    install -Dm644 "$f" "$pkgdir/$f"
+  done < <(find etc usr -type f | sort)
+  chmod 0440 "$pkgdir/etc/sudoers.d/ais"
+  chmod 0750 "$pkgdir/etc/sudoers.d"
+}

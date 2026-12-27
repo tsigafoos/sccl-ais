@@ -1,0 +1,11 @@
+# AIS (package ais): Limine's package does not install itself; copy the new EFI binary to the ESP.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = limine
+
+[Action]
+Description = AIS: Limine to the ESP...
+When = PostTransaction
+Exec = /usr/bin/cp /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# AIS (package ais): systemd-volatile-root in the initramfs, so `systemd.volatile=overlay` (used by
+# the snapshot entries `ais snapboot` writes) mounts the read-only snapshot under a RAM overlay.
+build() {
+    add_module overlay
+    add_systemd_unit systemd-volatile-root.service
+}
+
+help() {
+    echo "Adds systemd-volatile-root (systemd.volatile=overlay) to a systemd initramfs."
+}

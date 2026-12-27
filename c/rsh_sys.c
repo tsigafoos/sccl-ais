@@ -1309,6 +1309,19 @@ int32_t rsh_vt_back(void) {
 void rsh_sigreturn(void);
 __asm__(".text\n.globl rsh_sigreturn\nrsh_sigreturn:\n\tmov $15, %rax\n\tsyscall\n");
 
+// ais install: SIGTERM and SIGHUP (a closed session) only note the signal, so the installer stops
+// between steps and removes its secret files; the tool running then gets them as usual (reset in
+// the child). rsh_stop_signal gives the signal noted, or 0.
+static volatile int stop_sig = 0;
+static void note_stop(int sig) { stop_sig = sig; }
+void rsh_stop_signals(void) {
+    struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } sa = {
+        (void *)note_stop, SA_RESTORER | SA_RESTART, (void *)rsh_sigreturn, 0};
+    sc4(SYS_rt_sigaction, 1 /* SIGHUP */, &sa, 0, 8);
+    sc4(SYS_rt_sigaction, 15 /* SIGTERM */, &sa, 0, 8);
+}
+int32_t rsh_stop_signal(void) { return stop_sig; }
+
 // KD_GRAPHICS (1) or KD_TEXT (0) on stdin's virtual terminal: fbcon stops or starts drawing there.
 // With 1 the terminal also goes to VT_PROCESS mode (above) so Ctrl+Alt+Fn still switches; with 0
 // back to VT_AUTO. Gives 0, or -errno.

@@ -1,0 +1,25 @@
+# AIS's declared package list (traditional-base spec 8.1). `pacman -Qqe` must equal it; `ais drift`
+# reports the difference. Versions come from the Arch Linux Archive date in archive.date.
+
+# base
+base
+mkinitcpio
+sudo
+# kernel (D-1: stock Arch kernel only; rollback is a Btrfs snapshot entry, not a second kernel)
+linux
+linux-firmware-intel
+intel-ucode
+# disk, boot and snapshots
+btrfs-progs
+dosfstools
+cryptsetup
+limine
+snapper
+snap-pac
+zram-generator
+# network (D-5)
+iwd
+# compositor (D-2: niri; the session arrives in T2)
+niri
+# AIS (local package, built from pkg/ais)
+ais

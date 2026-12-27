@@ -116,6 +116,10 @@ unsafe extern "C" {
     #[unconfined]
     safe fn rsh_ui_signals();
     #[unconfined]
+    safe fn rsh_stop_signals();
+    #[unconfined]
+    safe fn rsh_stop_signal() -> i32;
+    #[unconfined]
     safe fn rsh_stdin_vt() -> i32;
     #[unconfined]
     safe fn rsh_pty_spawn(cols: u32, rows: u32, out: &mut [i32]) -> i32;
@@ -554,6 +558,16 @@ pub fn kill(pid: i32, sig: i32) -> i32 {
 /// aisui ignores Ctrl+C and Ctrl+\\ itself; the commands it runs still get them.
 pub fn ui_signals() {
     rsh_ui_signals()
+}
+
+/// SIGTERM and SIGHUP are noted, not fatal: `stop_signal` gives the one that came (ais install).
+pub fn stop_signals() {
+    rsh_stop_signals()
+}
+
+/// The SIGTERM or SIGHUP noted since `stop_signals`, or 0.
+pub fn stop_signal() -> i32 {
+    rsh_stop_signal()
 }
 
 /// True if stdin is a virtual terminal (not a serial line).
