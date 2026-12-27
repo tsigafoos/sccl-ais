@@ -1,0 +1,71 @@
+// route.rt: where each allowed step runs (spec 2.3, 7).
+//
+// Root: an aisd request (req.rt), sent over its socket.
+// Mind: runs in ais-agent (uid aisgate), which holds the mail and memory the Mind may use.
+// Exec: runs in ais-exec as uid agent, which cannot read the vault.
+// NotHere: only the Controller runs it.
+use crate::req::{parse_line, Request};
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum Place {
+    Exec,
+    Mind,
+    Root(Request),
+    /// The Mind may not run this: it changes the Controller's settings, keys or links, or writes files.
+    NotHere(&'static str),
+}
+
+/// The `ais` views the Mind reads (each is Observe in the gate).
+pub const MIND_VIEWS: [&str; 11] = [
+    "status", "orient", "whoami", "controller", "sphere", "standing-orders", "clearance", "papertrail", "sitrep",
+    "skills", "discretion",
+];
+
+/// `ais` words whose read forms run in the Mind and whose other forms are the Controller's.
+const MIND_OWNED: [&str; 5] = ["mail", "role", "orders", "link", "secret"];
+const MEMORY: [&str; 3] = ["remember", "recall", "forget"];
+
+/// Whether `ais SUB ...` (`words`, with SUB `sub`) is one of the Mind's own read forms.
+#[never_panics]
+fn mind(sub: &str, words: &[&str]) -> bool {
+    let n = words.len();
+    let at = words.get(2).copied();
+    if MIND_VIEWS.contains(&sub) {
+        return n == 2;
+    }
+    match sub {
+        "role" => match at {
+            None | Some("list") => n <= 3,
+            Some("show") => n == 4,
+            _ => false,
+        },
+        "orders" | "mail" => match at {
+            None => n == 2,
+            Some("read") if sub == "mail" => n == 4,
+            Some("send") if sub == "mail" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[never_panics]
+pub fn place(words: &[&str]) -> Place {
+    if words.contains(&"|") {
+        return Place::Exec;
+    }
+    if let Some(r) = parse_line(words) {
+        return Place::Root(r);
+    }
+    match (words.first().copied(), words.get(1).copied()) {
+        (Some("ais"), Some(sub)) if MIND_VIEWS.contains(&sub) || MIND_OWNED.contains(&sub) => {
+            if mind(sub, words) {
+                Place::Mind
+            } else {
+                Place::NotHere("this ais command changes the Controller's settings, keys or links, or writes files from the mind: the Controller runs it")
+            }
+        }
+        (Some(c), _) if MEMORY.contains(&c) => Place::Mind,
+        _ => Place::Exec,
+    }
+}

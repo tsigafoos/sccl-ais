@@ -32,6 +32,9 @@ impl Context {
 /// Programs that need network or comms equipment, which is NOT YET ISSUED.
 const NETWORK: &[&str] = &["curl", "wget", "ssh", "scp", "sftp", "nc", "ping", "ftp", "telnet", "rsync", "git"];
 
+/// Privilege programs: never issued (spec 2.3), by basename.
+const PRIVILEGE: &[&str] = &["sudo", "su", "doas", "pkexec", "run0", "systemd-run", "machinectl"];
+
 /// Builtins that only read.
 const OBSERVE: &[&str] = &[
     "hello", "echo", "ls", "find", "cat", "pwd", "cd", "plan", "uptime", "mem", "ps", "health", "schema", "why",
@@ -137,6 +140,7 @@ pub fn classify(words: &[&str], exists: fn(&str) -> bool, installed: fn(&str) ->
         // Starting or turning off aisui is Control's, at PID 1's prompt.
         "ui" => Class::Unknown,
         "kill" => Class::Unknown,
+        c if PRIVILEGE.contains(&c.rsplit('/').next().unwrap_or(c)) => Class::Unissued,
         c if NETWORK.contains(&c) => Class::Unissued,
         c if installed(c) => Class::Irreversible,
         _ => Class::Unknown,

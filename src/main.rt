@@ -95,6 +95,7 @@ mod fb;
 mod files;
 mod notes;
 mod psf;
+mod route;
 mod theme;
 mod tile;
 mod ui;
