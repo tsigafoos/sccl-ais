@@ -36,5 +36,12 @@ for l in "User=aisgate" "Group=aisgate" "SupplementaryGroups=ais" "Slice=ais-age
   "RestrictNamespaces=yes" "ProtectProc=invisible" "ProtectSystem=strict" "ReadWritePaths=/vault/trail /vault/mail /vault/agent" \
   "LoadCredential=intel:/vault/intel" "LoadCredential=secrets:/vault/secrets" "Environment=AIS_MIND=1" \
   "ExecStart=/usr/bin/rsh --agent"; do has ais-agent.service "$l"; done
+for f in ais-exec@.service ais-agent.service; do has $f "Requires=ais-nft.service"; done
+has ais-exec@.service "After=ais-nft.service"
+has ais-agent.service "RequiresMountsFor=/vault"
+for l in "CapabilityBoundingSet=" "SystemCallArchitectures=native" "PrivateIPC=yes" "RestrictRealtime=yes" \
+  "ProtectHostname=yes" "ProtectClock=yes" "UMask=0077"; do has ais-agent.service "$l"; done
+# Arch's nftables.service flushes the whole ruleset, ais's table with it (review M4).
+{ [ -f "$u/../../../../../ais.units" ] && ! grep -qx "nftables.service" "$u/../../../../../ais.units"; } || { echo "FAIL ais.units: nftables.service enabled"; fails=$((fails+1)); }
 grep -q 'meta skuid "agent" drop' "$u/../../../share/ais/agent.nft" || { echo "FAIL agent.nft"; fails=$((fails+1)); }
 echo "units: $fails failed"; exit $((fails > 0))

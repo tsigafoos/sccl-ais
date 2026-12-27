@@ -4,6 +4,10 @@
 [Unit]
 Description=AIS Agent mind
 Requires=ais-agent.socket ais-exec.socket
+# No mind without the second network lock (review I1).
+Requires=ais-nft.service
+# /vault is the @vault subvolume (fstab): LoadCredential= reads /vault/intel and /vault/secrets.
+RequiresMountsFor=/vault
 After=ais-agent.socket network-online.target ais-nft.service
 Wants=network-online.target
 
@@ -34,3 +38,11 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+PrivateIPC=yes
+RestrictRealtime=yes
+ProtectHostname=yes
+# ais-agent mounts no block device, so the clock limit's device rule costs nothing here.
+ProtectClock=yes
+UMask=0077

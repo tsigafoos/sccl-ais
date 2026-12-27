@@ -1,4 +1,6 @@
 # The second network lock (spec 7, D-5): nothing uid agent sends leaves the machine, whatever a unit says.
+# nftables.service must stay disabled: Arch's /etc/nftables.conf starts with `flush ruleset`, which would
+# delete table inet ais while ais-exec and ais-agent keep running (tests/base/units.sh checks ais.units).
 [Unit]
 Description=AIS: no network for uid agent
 DefaultDependencies=no

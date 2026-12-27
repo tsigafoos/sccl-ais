@@ -46,8 +46,17 @@ pub fn save_key(id: &str, key: &str) -> Result<(), String> {
         return Err("no vault to keep the key in".to_string());
     }
     fs::create_dir_all(KEY_DIR).map_err(|e| format!("{KEY_DIR}: {e}"))?;
-    save_key_at(vault::CONF, &key_path(id), id, key)
+    save_key_at(vault::CONF, &key_path(id), id, key)?;
+    // ais-agent gets keys as credentials, copied when it starts (review M2). No restart here: aisd's
+    // agent-stop and agent-start are --no-block jobs and would also undo a standdown.
+    if fs::metadata(AGENT_UNIT).is_ok() {
+        println!("The Agent sees the new key after a restart: ais standdown, then ais resume-ops.");
+    }
+    Ok(())
 }
+
+/// ais-agent's unit on the installed base (absent on the stick image).
+const AGENT_UNIT: &str = "/usr/lib/systemd/system/ais-agent.service";
 
 /// `save_key` to `path`, with the config at `conf`. A link that uses `id` loses its verified mark; if
 /// that fails the key is not saved, so the mark never stands for a key that was not tried.

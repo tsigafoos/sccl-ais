@@ -3,6 +3,10 @@
 # /run is empty here (TemporaryFileSystem): no aisd, no D-Bus, no resolver, no credentials (plan D-T3-13).
 [Unit]
 Description=AIS Agent hands (one step)
+# The second network lock (spec 7) is required, not only ordered: no step runs without it, and
+# stopping ais-nft stops every step (review I1).
+Requires=ais-nft.service
+After=ais-nft.service
 
 [Service]
 ExecStart=/usr/bin/rsh --exec
