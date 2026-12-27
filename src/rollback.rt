@@ -2,10 +2,13 @@
 //!
 //! `/` is mounted with `rootflags=subvol=@`, so snapper's rollback (which changes the default
 //! subvolume) would be ignored. Rollback instead makes a writable snapshot of the target as
-//! `@rollback-new`, removes snap-pac's stale pacman lock from it, keeps the current `@` as
-//! `@rollback-STAMP`, and puts the target in its place; the ESP gets back the kernel and initramfs
-//! that snapshot booted (`ais snapboot`'s copies), so a rollback across a kernel update boots.
+//! `@rollback-new`, removes snap-pac's stale pacman lock from it, swaps it with the current `@` in
+//! one rename (`mv --exchange`, renameat2 RENAME_EXCHANGE: there is always an `@`), keeps the old
+//! root as `@rollback-STAMP`, and the ESP gets back the kernel and initramfs that snapshot booted
+//! (`ais snapboot`'s copies), so a rollback across a kernel update boots.
 //! `/boot` is remounted read-write first: a snapshot boot keeps it read-only (ais-snapshot-boot.service).
+//! Power loss between the swap and the kernel move boots the target root with the old kernel; the
+//! Limine snapshot entries still boot then.
 
 use crate::req::hex;
 use crate::sha2::sha256;
@@ -57,68 +60,101 @@ fn w(v: &[&str]) -> Vec<String> {
 }
 
 /// One rollback step and how to undo it (empty: nothing to undo).
+/// `after_commit`: the swap is complete; if this step fails, log it and go on, never unwind
+/// (`unwind` returns nothing for it).
 #[derive(Clone, PartialEq, Debug, Drop)]
 pub struct Step {
     pub run: Vec<String>,
     pub undo: Vec<String>,
+    pub after_commit: bool,
 }
 
 #[never_panics]
 fn st(run: &[&str], undo: &[&str]) -> Step {
-    Step { run: w(run), undo: w(undo) }
+    Step { run: w(run), undo: w(undo), after_commit: false }
+}
+
+#[never_panics]
+fn post(run: &[&str]) -> Step {
+    Step { run: w(run), undo: Vec::new(), after_commit: true }
+}
+
+/// The stamp for the new `@rollback-STAMP`: `now`, or one past the newest existing stamp if that
+/// is not older (the RTC can read 1970 until timesyncd runs).
+#[never_panics]
+pub fn fresh_stamp(now: u64, rollbacks: &[String]) -> u64 {
+    let mut s = now;
+    for r in rollbacks.iter() {
+        if let Some(t) = r.strip_prefix("@rollback-").and_then(|t| t.parse::<u64>().ok()) {
+            if t >= s {
+                s = t.saturating_add(1);
+            }
+        }
+    }
+    s
 }
 
 /// The commands, in order, that roll `/` back to snapshot `n`, whose record (snapboot) names `kernel` and
-/// `initrd`; `stale` are old `@rollback-*` subvolumes to delete once the swap is done. aisd runs them and,
-/// at the first failure, runs `unwind` (review C4); it reboots after the last. Works from a normal boot
-/// (the mounted `@` is renamed; btrfs allows it) and from a snapshot boot.
+/// `initrd`; `stale` are old `@rollback-*` subvolumes to delete once the swap is done; `boot_ro`: /boot
+/// is read-only now (a snapshot boot) and goes back to that on unwind. aisd runs them and, at the first
+/// failure before the commit point, runs `unwind` (review C4); a failure after it is logged and the rest
+/// run. It reboots after the last. Works from a normal boot (the mounted `@` is renamed; btrfs allows
+/// it) and from a snapshot boot. A leftover `@rollback-new` or `@rollback-STAMP` stops it (fail closed).
 #[never_panics]
-pub fn steps(n: u32, kernel: &str, initrd: &str, stamp: u64, stale: &[String]) -> Option<Vec<Step>> {
+pub fn steps(n: u32, kernel: &str, initrd: &str, stamp: u64, stale: &[String], boot_ro: bool) -> Option<Vec<Step>> {
     if !blob_name(kernel) || !blob_name(initrd) || !kernel.starts_with("k-") || !initrd.starts_with("i-") {
         return None;
     }
-    let top = |p: &str| format!("{TOP}/{p}");
+    let top = |p: &str| -> String { format!("{TOP}/{p}") };
     let new = top("@rollback-new");
     let at = top("@");
     let kept = top(&format!("@rollback-{stamp}"));
     let (kn, ko) = (format!("{KERNEL}.new"), format!("{KERNEL}.old"));
     let (inn, io) = (format!("{INITRD}.new"), format!("{INITRD}.old"));
+    let ro: &[&str] = if boot_ro { &["mount", "-o", "remount,ro", "/boot"] } else { &[] };
     let mut v = vec![
-        st(&["mount", "-o", "remount,rw", "/boot"], &[]),
+        st(&["mount", "-o", "remount,rw", "/boot"], ro),
         st(&["mkdir", "-p", TOP], &[]),
         st(&["mount", "-o", "subvolid=5", ROOT_DEV, TOP], &["umount", TOP]),
+        st(&["test", "!", "-e", &new], &[]),
+        st(&["test", "!", "-e", &kept], &[]),
         st(&["btrfs", "subvolume", "snapshot", &top(&format!("@snapshots/{n}/snapshot")), &new], &["btrfs", "subvolume", "delete", &new]),
         st(&["rm", "-f", &format!("{new}/var/lib/pacman/db.lck")], &[]),
         st(&["cp", &format!("/boot/ais/{kernel}"), &kn], &["rm", "-f", &kn]),
         st(&["cp", &format!("/boot/ais/{initrd}"), &inn], &["rm", "-f", &inn]),
         st(&["cp", KERNEL, &ko], &["rm", "-f", &ko]),
         st(&["cp", INITRD, &io], &["rm", "-f", &io]),
-        st(&["mv", &at, &kept], &["mv", &kept, &at]),
-        st(&["mv", &new, &at], &["mv", &at, &new]),
+        st(&["mv", "--exchange", "-T", &new, &at], &["mv", "--exchange", "-T", &new, &at]),
+        st(&["mv", "-T", &new, &kept], &["mv", "-T", &kept, &new]),
         st(&["mv", &kn, KERNEL], &["cp", &ko, KERNEL]),
         st(&["mv", &inn, INITRD], &["cp", &io, INITRD]),
     ];
+    // The commit point: from here on the new root and its kernel are in place.
     for old in stale.iter() {
         if old.starts_with("@rollback-") && !old.contains('/') {
-            v.push(st(&["btrfs", "subvolume", "delete", &top(old)], &[]));
+            v.push(post(&["btrfs", "subvolume", "delete", &top(old)]));
         }
     }
-    v.push(st(&["umount", TOP], &["mount", "-o", "subvolid=5", ROOT_DEV, TOP]));
-    v.push(st(&["ais", "snapboot"], &[]));
-    v.push(st(&["rm", "-f", &ko, &io], &[]));
-    v.push(st(&["sync"], &[]));
+    v.push(post(&["umount", TOP]));
+    v.push(post(&["ais", "snapboot"]));
+    v.push(post(&["sync"]));
+    v.push(post(&["rm", "-f", &ko, &io]));
     Some(v)
 }
 
-/// The undo commands for the first `done` steps (those that succeeded), newest first.
+/// The undo commands after step `done` failed (steps before it succeeded), newest first; none when
+/// the failed step is after the commit point.
 #[never_panics]
 pub fn unwind(steps: &[Step], done: usize) -> Vec<Vec<String>> {
     let mut out = Vec::new();
+    if steps.get(done).map(|s| s.after_commit).unwrap_or(false) {
+        return out;
+    }
     let mut i = if done < steps.len() { done } else { steps.len() };
     while i > 0 {
-        i -= 1;
+        i = i.saturating_sub(1);
         if let Some(s) = steps.get(i) {
-            if !s.undo.is_empty() {
+            if !s.undo.is_empty() && !s.after_commit {
                 out.push(s.undo.clone());
             }
         }
@@ -147,22 +183,40 @@ pub fn stale(rollbacks: &[String], keep: usize) -> Vec<String> {
     rollbacks.iter().take(n).cloned().collect()
 }
 
-/// What `aisd Update` would do, for the approval screen: `pacman -Qu` lines ("NAME OLD -> NEW";
-/// `[ignored]` ones are left out) and the declared packages not installed. The kernel is named as such.
+/// `NAME VERSION` lines with exactly two words (pacman's other output is skipped).
 #[never_panics]
-pub fn update_plan(qu: &str, missing: &[String]) -> String {
+fn name_version(l: &str) -> Option<(&str, &str)> {
+    let mut t = l.split_whitespace();
+    let (n, v) = (t.next()?, t.next()?);
+    if t.next().is_some() || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b)) {
+        return None;
+    }
+    Some((n, v))
+}
+
+/// What `aisd Update` would do, for the approval screen. `sup`: every package `pacman -Su` would
+/// install (`pacman -Sup --print-format '%n %v'`, so new dependencies and replacements show);
+/// `q`: what is installed (`pacman -Q`); `missing`: declared packages not installed. An installed
+/// package is an upgrade (the kernel is named as such), any other an install.
+#[never_panics]
+pub fn update_plan(sup: &str, q: &str, missing: &[String]) -> String {
     let mut lines: Vec<String> = Vec::new();
-    for l in qu.lines() {
-        let t: Vec<&str> = l.split_whitespace().collect();
-        if t.len() != 4 || t.get(2) != Some(&"->") {
-            continue;
+    for l in sup.lines() {
+        let Some((n, v)) = name_version(l) else { continue };
+        let old = q.lines().filter_map(name_version).find(|x| x.0 == n).map(|x| x.1);
+        match old {
+            Some(o) if o == v => {}
+            Some(o) => {
+                let head = if n == "linux" { "kernel" } else { "upgrade" };
+                lines.push(format!("{head} {n} {o} -> {v}"));
+            }
+            None => lines.push(format!("install {n} {v}")),
         }
-        let (n, o, v) = (t.first().copied().unwrap_or(""), t.get(1).copied().unwrap_or(""), t.get(3).copied().unwrap_or(""));
-        let head = if n == "linux" { "kernel" } else { "upgrade" };
-        lines.push(format!("{head} {n} {o} -> {v}"));
     }
     for m in missing.iter() {
-        lines.push(format!("install {m}"));
+        if !sup.lines().filter_map(name_version).any(|x| x.0 == m.as_str()) {
+            lines.push(format!("install {m}"));
+        }
     }
     lines.sort();
     if lines.is_empty() {
