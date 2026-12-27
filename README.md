@@ -195,7 +195,7 @@ src/records.rt          JSON/JSONL records to a table (partly proven)
 src/browser.rt          the browser's lock file, commands, restart policy, status (proven)
 src/browser_io.rt       PID 1's browser supervisor: install, squashfs mount, jail, seatd and cage on tty3
 c/rsh_sys.c             raw syscalls: run a program, PID 1 setup, reap, power off
-c/ais_wl.c              aisui's Wayland client (raw wire protocol), rsh --wl-probe
+c/ais_wl.c              aisui's Wayland client (raw wire protocol)
 next/main.rt            fuller shell, parked
 boot/build-initramfs.sh rsh as /init in a cpio.gz [--busybox] [--modules KVER]
 boot/run-qemu.sh        boot kernel + initramfs on this terminal

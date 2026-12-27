@@ -1,7 +1,10 @@
 // Test client for c/ais_wl.c: opens the window, draws one frame, then prints what arrives for
 // `secs` seconds: "KEY <hex>" for bytes on fd 0, "EV <type> <code> <value>" for pointer events.
+// `client SECS super` also prints "SUPER <ms>" (ais_wl_super_ms) and `client SECS repeat` prints
+// "REPEAT <interval us> <next us>" (the key-repeat timer, when armed), after each read of the socket.
 // Used by fake.py (host) and by hand against niri in QEMU.
 #include <poll.h>
+#include <sys/timerfd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,18 +14,13 @@
 int32_t rsh_wl_open(const uint8_t *path, size_t path_len, uint32_t *out, size_t out_len);
 int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len);
 int32_t ais_wl_flush(const uint32_t *px, size_t px_len, uint32_t w, uint32_t h, const int32_t *rects, size_t rects_len);
-int32_t rsh_wl_probe(uint32_t mode, const uint8_t *path, size_t path_len, uint32_t secs);
+int32_t ais_wl_super_ms(void);
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 2;
+    const char *mode = argc > 2 ? argv[2] : "";
     const char *d = getenv("WAYLAND_DISPLAY"), *r = getenv("XDG_RUNTIME_DIR");
     char path[200];
     snprintf(path, sizeof path, "%s/%s", r ? r : "/tmp", d ? d : "wayland-0");
-    // `client probe r|i SECS`: rsh --wl-probe's C side.
-    if (argc > 3 && !strcmp(argv[1], "probe")) {
-        int e = rsh_wl_probe((uint8_t)argv[2][0], (const uint8_t *)path, strlen(path), (uint32_t)atoi(argv[3]));
-        printf("PROBE %d\n", e);
-        return e ? 1 : 0;
-    }
     uint32_t o[4];
     int e = rsh_wl_open((const uint8_t *)path, strlen(path), o, 4);
     if (e) { printf("OPEN %d\n", e); return 1; }
@@ -59,6 +57,13 @@ int main(int argc, char **argv) {
             uint8_t b[24 * 64];
             int n = rsh_wl_read((int)(i == 1 ? o[2] : o[3]), b, sizeof b);
             if (n < 0 && n != -11) { printf("GONE %d\n", n); fflush(stdout); return 2; }
+            if (i == 1 && !strcmp(mode, "super")) printf("SUPER %d\n", ais_wl_super_ms());
+            if (i == 1 && !strcmp(mode, "repeat")) {
+                struct itimerspec its;
+                if (timerfd_gettime((int)o[3], &its) == 0 && (its.it_value.tv_sec || its.it_value.tv_nsec))
+                    printf("REPEAT %ld %ld\n", its.it_interval.tv_sec * 1000000 + its.it_interval.tv_nsec / 1000,
+                           its.it_value.tv_sec * 1000000 + its.it_value.tv_nsec / 1000);
+            }
             for (int a = 0; a + 24 <= n; a += 24) {
                 int32_t v; memcpy(&v, b + a + 20, 4);
                 printf("EV %u %u %d\n", b[a + 16] | b[a + 17] << 8, b[a + 18] | b[a + 19] << 8, v);

@@ -7,7 +7,7 @@
 T1's install flow and checks (tests/qemu/t1.py phase A), on fresh qcow2 files under /tmp/ais-t2-qemu. Then the
 installed disk boots with a GPU niri can use (virtio-vga-gl on the host's render node; niri skips software
 EGL) and the T2 checks run: the session after the LUKS code alone, aisui's panels under Wayland with keys and a
-pointer sent by QEMU (QMP), the crash rule, the screen lock, tty2, and niri's two properties (rsh --wl-probe).
+pointer sent by QEMU (QMP), the crash rule, the screen lock, tty2, and niri's two properties (tests/wl/probe.c, built on the host).
 Then T1's phases B and C again (drift clean with the new packages and units, snapshots, the snapshot boot).
 The serial console is a second login (the controller's shell is rsh; `bash` is typed there). Screenshots
 are taken by niri in the guest and uploaded to tests/qemu/fileserver.py: QEMU's screendump has no surface
@@ -270,7 +270,8 @@ def super_t(vm):
 def probes(vm):
     # Super+Return reaches no client, not one that inhibits shortcuts (allow-inhibiting=false). Return
     # alone must reach the probe, so "no Super+Return" cannot mean "no focus".
-    vm.sh("(rsh --wl-probe inhibit > /tmp/probe-i.txt 2>&1; echo EXIT=$? >> /tmp/probe-i.txt) & true")
+    vm.sh(f"curl -sf -o /tmp/wl-probe http://10.0.2.2:{FILE_PORT}/wl-probe && chmod +x /tmp/wl-probe")
+    vm.sh("(/tmp/wl-probe inhibit > /tmp/probe-i.txt 2>&1; echo EXIT=$? >> /tmp/probe-i.txt) & true")
     time.sleep(2)
     # niri does not focus a new window opened over the fullscreen aisui: focus the probe's (the newest).
     newest = max((w["id"] for w in windows(vm)), default=0)
@@ -287,7 +288,7 @@ def probes(vm):
     ok("the probe got Super's press (KEY 125 1), so Super+Return was really pressed at it",
        re.search(r"^KEY 125 1$", o, re.M), o)
     ok("Super+Return does not reach a client that inhibits shortcuts", "SUPER_RETURN no" in o and "EXIT=0" in o, o)
-    st, o = vm.out("rsh --wl-probe restricted; echo EXIT=$?")
+    st, o = vm.out("/tmp/wl-probe restricted; echo EXIT=$?")
     print(o, flush=True)
     globs = re.findall(r"^GLOBAL (\S+) (\d+)$", o, re.M)
     print("niri 26.04 security-context client's globals: " + ", ".join(f"{g} v{v}" for g, v in globs), flush=True)
@@ -296,7 +297,7 @@ def probes(vm):
     bad = [g for g, _ in globs if any(f in g for f in FORBID)]
     ok("a security-context client sees no layer-shell, session-lock, screencopy, data-control or virtual input globals",
        globs and not bad and "RESTRICTED ok" in o and "EXIT=0" in o, o)
-    vm.sh("rm -f /tmp/probe-i.txt")
+    vm.sh("rm -f /tmp/probe-i.txt /tmp/wl-probe")
 
 
 def lock_checks(vm):
@@ -415,6 +416,8 @@ def main():
     reuse = sys.argv[1] == "--reuse"
     os.makedirs(f"{W}/www/up", exist_ok=True)
     here = os.path.dirname(os.path.abspath(__file__))
+    # The niri probe (not part of the shipped rsh): built here, static, and fetched by probes().
+    subprocess.run(["gcc", "-O1", "-static", "-o", f"{W}/www/wl-probe", f"{here}/../wl/probe.c"], check=True)
     proxy = subprocess.Popen([sys.executable, "-I", f"{here}/archive_proxy.py", str(t1.PROXY_PORT), f"{W}/cache"])
     files = subprocess.Popen([sys.executable, "-I", f"{here}/fileserver.py", str(FILE_PORT), f"{W}/www"])
     try:

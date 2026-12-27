@@ -1,11 +1,12 @@
 """Host test of c/ais_wl.c's wire protocol: a fake compositor on a Unix socket runs the test client
 (client.c) and checks what it asks for and what it does with keys, repeats and the pointer.
 
-    python3 fake.py CLIENT
+    python3 fake.py CLIENT PROBE
 """
 import array, os, socket, struct, subprocess, sys, tempfile, threading, time
 
 client_bin = sys.argv[1]
+probe_bin = sys.argv[2]
 fails = []
 
 
@@ -30,9 +31,10 @@ class Fake:
                (6, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
                (7, "wp_security_context_manager_v1", 1)]
 
-    def __init__(self, conn, globals=None, bad=False, cfg=(400, 300)):
+    def __init__(self, conn, globals=None, bad=False, cfg=(400, 300), scale=2):
         self.c = conn
         self.cfg = cfg         # the size the first configure asks for
+        self.out_scale = scale  # the scale every wl_output reports
         self.globals = globals or self.GLOBALS
         self.bad = bad         # also send malformed events (a string longer than its message)
         self.iface = {1: "wl_display"}
@@ -76,7 +78,7 @@ class Fake:
             self.bound = getattr(self, "bound", {})
             self.bound[i] = (nid, ver)
             if i == "wl_output":
-                self.send(nid, 3, struct.pack("<i", 2))        # scale 2
+                self.send(nid, 3, struct.pack("<i", self.out_scale))
                 self.send(nid, 2)                              # done
             if i == "wl_seat":
                 self.send(nid, 0, struct.pack("<I", 3))        # pointer + keyboard
@@ -259,7 +261,7 @@ out = proc.communicate(timeout=10)[0].decode()
 keys = [l for l in out.splitlines() if l.startswith("KEY")]
 b_count = sum(l.split()[1:].count("62") for l in keys)
 ok("held through a stall: one repeat for the stall, then 25/s again", 6 <= b_count <= 13, keys)
-# rsh --wl-probe restricted: makes a security-context listener, connects through it, and lists that
+# tests/wl/probe restricted: makes a security-context listener, connects through it, and lists that
 # client's globals; a privileged one fails it. Malformed registry events (bad string lengths) are skipped.
 SAFE = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (4, "wl_seat", 7)]
 # Injected input (input-method) and control of other windows (wlr foreign-toplevel management) are forbidden;
@@ -269,7 +271,7 @@ for restricted, want in ((SAFE, 0), (SAFE + [(8, "zwlr_layer_shell_v1", 4)], 4),
                          (SAFE + ALLOWED, 0), (SAFE + [(13, "zwlr_screencopy_manager_v1", 3)], 4),
                          (SAFE + [(10, "zwp_input_method_manager_v2", 1)], 4),
                          (SAFE + [(14, "zwlr_foreign_toplevel_manager_v1", 3)], 4)):
-    proc = subprocess.Popen([client_bin, "probe", "r", "0"], env=env, stdout=subprocess.PIPE)
+    proc = subprocess.Popen([probe_bin, "restricted"], env=env, stdout=subprocess.PIPE)
     conn, _ = srv.accept()
     p = Fake(conn, bad=True)
     p.pump(0.3)
@@ -285,10 +287,10 @@ for restricted, want in ((SAFE, 0), (SAFE + [(8, "zwlr_layer_shell_v1", 4)], 4),
     close_ok = hasattr(p, "close_fd") and getattr(p, "sc_committed", False)
     ok(f"probe restricted ({restricted[-1][1]}): listener made, restricted client's globals listed, exit {want}",
        q is not None and close_ok and [l for l in out.splitlines() if l.startswith("GLOBAL")] ==
-       [f"GLOBAL {i} {v}" for _, i, v in restricted] and f"PROBE {want}" in out, out)
-# rsh --wl-probe inhibit: asks to inhibit on its surface and seat, then reports whether Super+Return came.
+       [f"GLOBAL {i} {v}" for _, i, v in restricted] and proc.returncode == want, (proc.returncode, out))
+# tests/wl/probe inhibit: asks to inhibit on its surface and seat, then reports whether Super+Return came.
 for keys_sent, want in (([125, 28], "SUPER_RETURN yes"), ([28], "SUPER_RETURN no")):
-    proc = subprocess.Popen([client_bin, "probe", "i", "1"], env=env, stdout=subprocess.PIPE)
+    proc = subprocess.Popen([probe_bin, "inhibit", "1"], env=env, stdout=subprocess.PIPE)
     conn, _ = srv.accept()
     p = Fake(conn)
     p.pump(0.5)
@@ -301,9 +303,9 @@ for keys_sent, want in (([125, 28], "SUPER_RETURN yes"), ([28], "SUPER_RETURN no
     conn.close()
     inh = getattr(p, "inhibitor", None)
     ok(f"probe inhibit, keys {keys_sent}: {want}", inh is not None and p.iface.get(inh[1]) == "wl_surface" and
-       inh[2] == p.bound["wl_seat"][0] and "INHIBIT active" in out and want in out and "PROBE 0" in out, (inh, out))
-# A compositor asking for a huge window: the buffer is clamped to 16384 pixels a side (here scale 2, so
-# 8192 x 8192 logical), not a multi-GiB allocation.
+       inh[2] == p.bound["wl_seat"][0] and "INHIBIT active" in out and want in out and proc.returncode == 0, (inh, proc.returncode, out))
+# A compositor asking for a huge window: the buffer is clamped to 16383 pixels a side (here scale 2, so
+# 8191 x 8191 logical), not a multi-GiB allocation.
 proc = subprocess.Popen([client_bin, "1"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()
 h = Fake(conn, cfg=(100000, 0x7fffffff))
@@ -312,7 +314,111 @@ size_line = proc.stdout.readline().decode().strip()
 proc.kill()
 proc.wait()
 conn.close()
-ok("a huge configure is clamped: 16384 x 16384 buffer pixels", size_line == "SIZE 16384 16384", size_line)
+ok("a huge configure is clamped: 16382 x 16382 buffer pixels at scale 2", size_line == "SIZE 16382 16382", size_line)
+# 16384 x 16384 at scale 1: two buffers of 4 bytes a pixel would be 2^31, which create_pool's int32 reads
+# as negative; the clamp keeps the pool size positive.
+proc = subprocess.Popen([client_bin, "1"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+h = Fake(conn, cfg=(16384, 16384), scale=1)
+h.pump(1.0)
+size_line = proc.stdout.readline().decode().strip()
+proc.kill()
+proc.wait()
+conn.close()
+ok("16384 x 16384 at scale 1: create_pool's size is positive and under 2^31 (read as int32)",
+   0 < h.pool_size < 2**31 and size_line == "SIZE 16383 16383", (h.pool_size, size_line))
+
+
+def kb_enter(f, keys):
+    arr = b"".join(struct.pack("<I", k) for k in keys)
+    f.send(f.kb, 1, struct.pack("<III", 1, 0, len(arr)) + arr)   # enter(serial, surface, keys)
+
+
+def run_mode(mode, script, secs=4):
+    """Runs the client in `mode` (it prints after each socket read) against a fresh fake; script(f) drives it."""
+    proc = subprocess.Popen([client_bin, str(secs), mode], env=env, stdout=subprocess.PIPE)
+    conn, _ = srv.accept()
+    f = Fake(conn)
+    f.pump(0.8)
+    script(f)
+    conn.close()
+    return proc.communicate(timeout=10)[0].decode().splitlines()
+
+
+def ping(f, wait):
+    f.send(f.bound["xdg_wm_base"][0], 0, struct.pack("<I", 1))   # makes the client read the socket (and print)
+    f.pump(wait)
+
+
+def key(f, k, down):
+    f.send(f.kb, 3, struct.pack("<IIII", 1, 0, k, down))
+
+
+def super_vals(lines):
+    return [int(l.split()[1]) for l in lines if l.startswith("SUPER ")]
+
+
+# Super timing (aisui's approval check): ms since Super went down while focused, -1 after the focus is lost.
+def t_super(f):
+    kb_enter(f, [])
+    key(f, 125, 1)
+    f.pump(0.2)
+    ping(f, 0.1)
+    f.send(f.kb, 2, struct.pack("<II", 2, 0))                    # leave
+    ping(f, 0.2)
+
+
+v = super_vals(run_mode("super", t_super))
+ok("Super pressed while focused: 150..1000 ms later it reads that, then -1 after the focus is lost",
+   any(150 <= x <= 1000 for x in v) and v[-1:] == [-1], v)
+
+
+def t_super_held(f):
+    kb_enter(f, [125])                  # focus arrives with Super already held (review I8)
+    f.pump(0.2)
+    ping(f, 0.1)
+
+
+v = super_vals(run_mode("super", t_super_held))
+ok("Super held when the focus arrives: counted from the enter", any(150 <= x <= 1000 for x in v), v)
+
+
+def t_super_empty(f):
+    kb_enter(f, [28])
+    f.pump(0.2)
+    ping(f, 0.1)
+
+
+v = super_vals(run_mode("super", t_super_empty))
+ok("an enter without Super in its keys: -1", v and all(x == -1 for x in v), v)
+
+
+def t_super_two(f):
+    kb_enter(f, [])
+    key(f, 125, 1)
+    f.pump(0.3)
+    key(f, 126, 1)
+    f.pump(0.1)
+    ping(f, 0.05)
+
+
+v = super_vals(run_mode("super", t_super_two))
+ok("two Super keys: the newest press counts (under 250 ms, not 400)", v and 0 <= v[-1] < 250, v)
+
+
+# Key repeat: a rate of 5000 and a delay of -1 (int32) must not make a zero interval or a disarmed timer.
+def t_repeat(f):
+    f.send(f.kb, 5, struct.pack("<ii", 5000, -1))
+    key(f, 30, 1)
+    f.pump(0.2)
+    ping(f, 0.1)
+    key(f, 30, 0)
+    f.pump(0.1)
+
+
+rl = [l.split() for l in run_mode("repeat", t_repeat) if l.startswith("REPEAT ")]
+ok("key repeat clamps rate 5000 and delay -1: interval >= 1 ms, timer armed (first delay 1 ms)",
+   rl and all(int(r[1]) >= 1000 and 0 < int(r[2]) <= 1000 for r in rl), rl)
 # The compositor going away ends the keyboard (EOF on fd 0) for a running client.
 proc = subprocess.Popen([client_bin, "5"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()

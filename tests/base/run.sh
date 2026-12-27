@@ -140,6 +140,13 @@ out=$(box /w/ais) && st=0 || st=$?
 [ $st != 124 ] || fail "bash: bare ais hangs"
 ok
 
+# `rsh --wl-probe restricted` is no mode (the probe is tests/wl/probe.c now): rsh runs as the shell with
+# a script argument, and prints no GLOBAL.
+fresh
+out=$(box /w/rsh --wl-probe restricted </dev/null) || true
+grep -q '^GLOBAL' <<<"$out" && fail "rsh --wl-probe is still a mode: $out"
+ok
+
 # Nothing above started `ais` through the search path.
 [ ! -e "$t/w/loop" ] || fail "an ais exec loop: $(cat "$t/w/loop")"
 ok
