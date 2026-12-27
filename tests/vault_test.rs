@@ -60,18 +60,27 @@ fn ais_conf_is_group_readable_only_in_a_setgid_vault() {
             vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "{n} in dir {dmode:o}");
         }
-        // skills: the Mind (aisgate, group ais) runs `ais skills`; a new skill folder inherits the setgid bit
-        std::fs::create_dir_all(d.join("skills/x")).unwrap();
-        for n in ["skills/README.md", "skills/x/SKILL.md"] {
-            let p = d.join(n);
-            vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "{n} in dir {dmode:o}");
-        }
+        // a copy keeps nothing of the source's mode: no setuid, no exec bits
+        let src = d.join("src-file");
+        std::fs::write(&src, "x").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let to = d.join("copy");
+        vault::copy_shared(src.to_str().unwrap(), to.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o7777, want, "copy in dir {dmode:o}");
         // any other new file (station.conf, memory.conf, history) is the controller's alone, even here
         let other = d.join("station.conf");
         vault::write_atomic(other.to_str().unwrap(), "a=1\n").unwrap();
         assert_eq!(std::fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn only_the_vaults_own_skills_folder_is_shared() {
+    for (p, want) in [("/vault/skills/x/SKILL.md", true), ("/vault/skills/README.md", true), ("/vault/ais.conf", true),
+                      ("/vault/orders.md", true), ("/vault/work/skills/a.md", false), ("/home/u/skills/z", false),
+                      ("/vault/skillset/a", false), ("/vault/station.conf", false)] {
+        assert_eq!(vault::shared(p, "/vault"), want, "{p}");
     }
 }
 

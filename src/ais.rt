@@ -1666,7 +1666,7 @@ fn install_skill(src: &str, replace: bool) -> Result<String, String> {
     for (rel, _) in &files {
         let to = format!("{dest}/{rel}");
         if let Some(parent) = std::path::Path::new(&to).parent() { fs::create_dir_all(parent).map_err(|e| format!("{e}"))?; }
-        fs::copy(format!("{src}/{rel}"), &to).map_err(|e| format!("{rel}: {e}"))?;
+        vault::copy_shared(&format!("{src}/{rel}"), &to).map_err(|e| format!("{rel}: {e}"))?;
     }
     Ok(name)
 }
