@@ -1,0 +1,653 @@
+# AIS on a traditional installed base: design
+
+Date: 2026-12-27. Status: **draft for review; no code.** The direction was approved by Tim in chat on 2026-12-26
+(section "Decisions already made"). The open decisions at the end (section 19) need Tim's answers before
+milestone T1 starts.
+
+AIS stops being a USB image whose PID 1 is `rsh`. It becomes an Arch Linux system installed on the Surface Pro 7's
+internal SSD, started by systemd. AIS is the **session** on top: the login, `aisui`, the Agent, the gate and the
+vault. The Agent runs as its own unprivileged user. Anything that needs root goes through one small root helper
+written in Rattle, with a closed request set, behind the gate and the Controller's approval. Btrfs snapshots before
+every update are bootable from the boot menu, so a bad update is undone by picking the previous entry.
+
+The public claim changes from "an operating system whose only program is a shell" to: **"the AIS shell and policy
+engine are compiled with Rattle; N modules are proven never to panic."**
+
+Items marked **UNVERIFIED** were not checked against a running system or upstream source while writing this. Each
+one has a check in a milestone.
+
+---
+
+## Decisions already made (Tim, 2026-12-26)
+
+| Question | Decision |
+|---|---|
+| Image or installed system | Installed. The image-based, `rsh`-as-PID-1 design is left behind. |
+| Base | Arch Linux, close to Tim's Omarchy setup. |
+| Where | The Surface Pro 7 internal SSD. Its current Omarchy install is a throwaway and is erased. |
+| Init | systemd starts the system. `rsh` is no longer PID 1. |
+| Rollback | Btrfs snapshots before every update, bootable from the boot menu (snapper + Limine or equivalent). |
+| Agent identity | Its own unprivileged user. No sudo. Root actions go through the gate and the Controller's approval. |
+| Disk encryption | Full-disk LUKS, unlocked at the AIS login. |
+| Packages | A declared package list in the repo, with drift detection and rollback. |
+| Package trust | pacman signed packages, so the browser, drivers and codecs work as on any Arch system. |
+| Claim | "The AIS shell and policy engine are compiled with Rattle; N modules proven never to panic." |
+
+---
+
+## 1. What exists today (grounding)
+
+Read at `origin/main` `f86af45` (browser M2 merged).
+
+- **PID 1 is `rsh`** (`src/main.rt`, 4258 lines). It unlocks the vault, brings up the network and the clock, starts
+  `aisui` on tty1 and supervises it, and gives a rescue prompt on tty2. The C side is `c/rsh_sys.c` (2187 lines, 62
+  axioms): `rsh_init`, `rsh_reap`, mounts, VT and framebuffer control, `rsh_ui_spawn`, `rsh_login_spawn`, the request
+  channel (`rsh_req_*`), the browser jail (`rsh_jail_spawn`), sockets and ptys.
+- **The Agent runs inside the shell, as root.** `ais ask` (`main.rt` `ask`) calls the model; each step is an
+  `ais act` (`main.rt` `act`), classified by `policy::classify` and decided by `policy::decide`
+  (`src/policy.rt`, pure, 292 lines). Classes: Observe, Reversible, Overwrite, Irreversible, Unissued, Unknown.
+  Paths the Agent may never read or change are listed in `undo::secret_path` and `undo::control_only`. The gate is
+  the only barrier: every process runs as uid 0. `policy.rt` itself is not yet proven; `verdict.rt` and `role.rt`
+  are.
+- **Request channel** (`src/req.rt`, proven): seven one-byte requests from `aisui` to PID 1: `Reboot`, `PowerOff`,
+  `NetUp`, `NetDown`, `TailscaleUp`, `BrowserShow`, `BrowserHide`. Today it is routing, not a security boundary.
+- **Vault** (`src/vault.rt`): LUKS2 (aes-xts, argon2id) partition on the stick, ext4 `AIS-DATA` at `/vault`, keyed by
+  the access code. Three wrong codes power off. Holds `ais.conf`, `intel/PROVIDER.key`, `net/wifi.conf`, mail,
+  missions, roles, the journal (`/vault/.undo`), the paper trail, `station.conf`, `theme.conf`, the browser profile.
+- **Network**: own DHCP, DNS and SNTP in Rattle (`dhcp.rt`, `dns.rt`, `sntp.rt`, all proven), `wpa_supplicant`,
+  `tailscaled`. Model calls use AIS's native TLS 1.3/1.2 client (`tls*.rt`, `x509.rt`, proven).
+- **UI**: `aisui` draws on `/dev/fb0` (tty1, `KD_GRAPHICS`, `VT_PROCESS`), reads evdev and the console mouse. Panels:
+  Agent, Terminal (pty `rsh`, `vt.rt`), Nano, instruments. Login page and first-boot setup are `aisui --login` /
+  setup pages over a close-on-exec socket; PID 1 holds the code.
+- **Browser** (spec `2026-12-26-browser-design.md`): M1 and M2 built and checked in QEMU only. Chromium and cage come
+  from a pinned Arch snapshot squashfs on the 1 GiB RSH boot partition; seatd, cage and Chromium run in
+  `rsh_jail_spawn` (own mount/PID/IPC/UTS namespaces, uid 1100 `web`, cgroup `browser`). A broker
+  (`rsh --browser`) owns the CDP pipe. M3 (audio), M4 (Agent tool) and M5 (app mode, uid 1101 `app`) are design only.
+- **Kernel**: 6.18 LTS, no modules, everything built in, firmware in the initramfs.
+
+---
+
+## 2. Architecture
+
+```
+ UEFI → Limine (menu: current + snapshot entries)
+      → linux-surface kernel + initramfs (systemd hooks)
+           → ais-unlock (Rattle, framebuffer): the AIS login page. Code → LUKS2 open → root mounted
+      → systemd
+           ├─ aisd.service            root, Rattle. Closed request set. Socket /run/ais/aisd.sock
+           ├─ ais-agent.service       uid aisgate. The Agent's mind: model loop, gate, keys (as credentials)
+           ├─ ais-exec.socket/.service uid agent. The Agent's hands: runs gate-approved commands, no network
+           ├─ ais-browser.service     root broker (few capabilities) → Chromium as uid web / app in bubblewrap
+           ├─ iwd, systemd-networkd, systemd-resolved, systemd-timesyncd, tailscaled
+           ├─ snapper timers, ais-drift.timer
+           └─ greetd → autologin once (initial_session) → controller's AIS session
+                 └─ compositor (sway, see section 5)
+                       ├─ aisui (Wayland client, fullscreen on workspace 1): Agent, Terminal (rsh as controller), Nano, instruments
+                       ├─ Chromium windows (browser, app mode)  ← spawned by the broker, not by the session
+                       └─ native apps (uid controller, or uid app when sandboxed)
+      tty2: getty → controller login (shell: rsh) — the rescue console
+```
+
+### 2.1 Users and groups
+
+| Name | uid | Purpose | Login | Groups |
+|---|---|---|---|---|
+| `controller` (named by Tim at install, for example `tim`) | 1000 | The human. Owns the session, `aisui`, Terminal windows. | Yes (autologin once per boot, tty2) | `wheel` (see D-4), `ais`, `ais-share` |
+| `agent` | 1200 | The Agent's hands. Every command the Agent runs runs as this uid. | No (`nologin`) | `ais-share` |
+| `aisgate` | system (below 1000) | The Agent's mind: the model loop, the gate, the model/mail credentials. Never runs a command the model wrote. | No | `ais` |
+| `web` | 1100 | Chromium for the web (kept from the browser spec). | No | `render` |
+| `app` | 1101 | Chromium in app mode, and sandboxed native apps (browser spec M5). | No | `render` |
+| `root` | 0 | `aisd`, the broker, system services. | Locked password (D-4) | |
+
+Groups: `ais` (read `ais.conf`, the role and standing orders), `ais-share` (folders the Controller shares with the
+Agent; setgid, mode 2770), `render` (GPU render node for Chromium). The controller gets seat devices (DRM, input,
+audio) from logind ACLs, not from groups. `agent` is in no group that grants devices, `wheel`, `systemd-journal` or
+`render`.
+
+**Why two uids for the Agent (`aisgate` and `agent`).** If the gate and the commands it allows ran as the same
+uid, an allowed command could kill, trace or feed false input to the gate process and its approval socket. With
+two uids, nothing the model makes run can touch the gate, the paper trail or the API key. The cost is one small
+socket protocol between them (`ais-exec`), which already exists in spirit: `act` today hands words to `sys::spawn`.
+
+### 2.2 How root actions are brokered: `aisd`
+
+`aisd` is a root daemon written in Rattle, socket-activated (`/run/ais/aisd.sock`, owner root, group `ais`, mode
+0660). It is the only way the AIS session or the Agent gets anything done as root.
+
+- **Closed request set.** `req.rt` grows from 7 to about 15 named requests. Each has fixed, typed arguments and a
+  fixed action. There is no request that takes a command line, a path outside a fixed list, or a package name not
+  in the declared list.
+
+  | Request | Argument | Action |
+  |---|---|---|
+  | `Reboot`, `PowerOff` | none | `systemctl reboot` / `poweroff`, after the browser shutdown order of browser spec section 5 |
+  | `NetUp`, `NetDown` | interface index | `networkctl up/down` |
+  | `WifiJoin`, `WifiForget` | SSID (validated: 1–32 bytes), passphrase over the socket, never on a command line | writes `/var/lib/iwd/SSID.psk` 0600 |
+  | `TailscaleUp`, `TailscaleDown` | none | `tailscale up --accept-dns=false` (flags from today's README) |
+  | `AgentStart`, `AgentStop` (standdown) | none | `systemctl start/stop ais-agent.service ais-exec.service` |
+  | `Update` | plan id from `UpdatePlan` | see section 8 |
+  | `UpdatePlan` | none | read-only: what `Update` would do, for the approval screen |
+  | `Rollback` | snapper snapshot number | `snapper rollback N` then reboot |
+  | `Rekey` | old and new code over the socket | `cryptsetup luksChangeKey`, `chpasswd` for the controller |
+  | `ShareFolder`, `UnshareFolder` | a path under the controller's home | set group `ais-share`, mode 2770, default ACL |
+  | `BrowserShow`, `BrowserHide`, `BrowserInstall` | none | kept from the browser spec, now on `aisd` |
+  | `ImportStick` | block device of an old AIS stick | section 11 |
+
+- **Who may ask.** `aisd` reads the peer's uid with `SO_PEERCRED`. Requests from `controller` are allowed (the
+  Controller typed them, as today). Requests from `aisgate` are allowed only with a **single-use approval token**
+  that `aisui` minted when the Controller pressed approve for exactly that request (the same mechanism as browser
+  decision D7). `agent` cannot open the socket (not in group `ais`). Every request and its answer go to the paper
+  trail and the system journal.
+- **Proof target.** The request parser and the token check (`req.rt`, a new `token.rt`) are `#[never_panics]`. What
+  `aisd` runs (`systemctl`, `snapper`, `cryptsetup`, `pacman`) is not Rattle and is listed as trusted.
+
+**Why a Rattle daemon and not polkit or sudo rules.**
+
+| | `aisd` (Rattle, closed set) | polkit rules | sudoers rules |
+|---|---|---|---|
+| What can be asked | Only the named requests; nothing else exists | Any action a polkit-aware tool exposes (`pkexec`, systemd, NetworkManager, udisks…) | Command lines matched as strings; argument escapes are a known class of bug |
+| Proof | Parser and token check proven never to panic | JavaScript rules, not proven | Not proven |
+| Approval tied to one request | Yes, single-use token from `aisui` | No; polkit asks an auth agent for a password, which the Agent cannot give, so it is all or nothing | No |
+| Audit | Paper trail entry per request | journal | journal |
+| Cost | One more daemon (≈ the size of today's `req` code plus action code) | Rules files | One file |
+
+polkit stays installed because systemd, iwd and others use it, but **no polkit rule grants anything to `agent` or
+`aisgate`**, and `pkexec` is removed or refused by the gate (see section 7). `sudo` is not configured for either.
+
+### 2.3 The Agent, end to end
+
+1. The Controller types in the Agent panel. `aisui` sends it to `ais-agent` over `/run/ais/agent.sock`
+   (owner `aisgate`, group `ais`, 0660).
+2. `ais-agent` (uid `aisgate`) calls the model over AIS's native TLS. The API key reaches it as a systemd
+   credential (`LoadCredential=`), readable only by that service. The model's reply is a list of `act` steps.
+3. For each step, `ais-agent` runs today's gate: `policy::classify`, `role::narrow`, `policy::decide`,
+   `undo::secret_path`. The paper trail is written by `ais-agent`, in a folder `agent` cannot write.
+4. A step that needs approval is sent to `aisui`, which shows it in the pinned approval overlay (section 5.3). The
+   answer comes back on the same socket.
+5. An allowed step is sent to `ais-exec` (uid `agent`) as a word list over `/run/ais/exec.sock` (owner `aisgate`,
+   0600; `ais-exec` checks `SO_PEERCRED` is `aisgate`). `ais-exec` journals the files it will change
+   (`undo.rt`, store in `/home/agent/.undo` and in each shared folder), runs the command with `rsh` in non-PID-1 mode,
+   and returns the output, capped and wrapped as untrusted where policy says so.
+6. A step that needs root becomes an `aisd` request plus the token from step 4. A step that needs a file the
+   `agent` uid cannot write is refused with "share the folder first (`ais share PATH`)" (decision D-3).
+
+---
+
+## 3. Boot and login
+
+### 3.1 Disk layout (internal SSD)
+
+| Part | Size | Content |
+|---|---|---|
+| 1 ESP | 2 GiB, FAT32 | Limine, kernels and initramfs for the current system and for snapshot entries |
+| 2 LUKS2 | rest | aes-xts-plain64, argon2id, label `AIS-ROOT`; inside, Btrfs |
+
+Btrfs subvolumes:
+
+| Subvolume | Mount | Snapshotted by | Notes |
+|---|---|---|---|
+| `@` | `/` | snapper `root`, pre/post every pacman transaction | system |
+| `@home` | `/home` | snapper `home`, daily, keep 7 (D-7) | controller, agent, web, app homes |
+| `@vault` | `/vault` | snapper `vault`, daily, keep 7 (D-7) | AIS data (section 6); kept at the old path so code changes little |
+| `@snapshots` | `/.snapshots` | — | mode 0750 root; old secrets in snapshots are not readable by `agent` |
+| `@log` | `/var/log` | — | logs survive a rollback |
+| `@pkg` | `/var/cache/pacman/pkg` | — | not in root snapshots |
+
+Swap: zram (`zram-generator`), no swap partition. No hibernation (out of scope).
+
+The ESP is not encrypted. It holds only signed (D-6) or hashed kernels and initramfs images, no secrets. Rolling back
+`/` must also roll back the kernel: Limine snapshot entries must carry their own kernel and initramfs copies
+(`limine-snapper-sync`, as Omarchy uses). **UNVERIFIED:** that `limine-snapper-sync` keeps per-snapshot kernel
+copies on the ESP and prunes them with snapper's cleanup; how much ESP space 10 entries need with the
+linux-surface kernel (estimate 60–80 MB each, so 2 GiB is enough).
+
+### 3.2 Unlock = the AIS login
+
+The LUKS passphrase **is** the access code. There is one prompt per boot, and it is the AIS login page.
+
+- The initramfs is built by `mkinitcpio` with the `systemd` and `sd-encrypt` hooks, plus a new hook `ais-unlock`.
+- `ais-unlock` is a small Rattle program in the initramfs. It reuses `login.rt` (proven), `fb.rt`, `psf.rt` and
+  `theme.rt` to draw today's login page on the framebuffer that the kernel's `simpledrm` / i915 fbdev emulation
+  gives (**UNVERIFIED** that the linux-surface kernel config has `DRM_FBDEV_EMULATION`; Arch's stock config does).
+  It reads the keyboard through evdev, as `aisui --login` does today.
+- It answers the systemd password query for `AIS-ROOT` as a password agent (the `systemd-ask-password` agent
+  protocol: `/run/systemd/ask-password/ask.*` files and a datagram socket). This keeps `sd-encrypt` and `crypttab`
+  standard; AIS only replaces the prompt. **UNVERIFIED:** that a non-Plymouth password agent in the initramfs is
+  picked over the console agent; fallback is to run `cryptsetup open` from `ais-unlock` and let `sd-encrypt` find
+  the mapping open.
+- Three wrong codes power the machine off, as today. The theme comes from a copy of `theme.conf` placed in the
+  initramfs at build time (the vault is not open yet).
+- If `ais-unlock` fails to start (no framebuffer), the stock text prompt of `systemd-ask-password` is the fallback.
+
+### 3.3 Into the session
+
+- `greetd` with `initial_session` logs the controller in once per boot without asking again: the access code was
+  just typed. Every later login (after logout, at tty2, at the lock screen) asks for the controller's password.
+- The controller's password is set equal to the access code at install and kept equal by `aisd Rekey`
+  (`ais reset`). It is one secret for the human.
+- The session command is `ais-session`: it starts the compositor with AIS's config, which starts `aisui`
+  fullscreen. If `aisui` exits, the compositor stays and a key brings it back; after 3 crashes in a minute the
+  session shows a Terminal window instead (today's PID 1 rule, moved).
+- **Screen lock** (new, needed now that the disk stays unlocked while the lid is closed): `swaylock` on lid close,
+  suspend and a key (D-8). The lock uses the controller's password, so it is the access code.
+
+### 3.4 Rescue
+
+| Problem | Way in |
+|---|---|
+| `aisui` broken | Ctrl+Alt+F2: getty on tty2, controller login, shell `rsh` (or `bash`, D-9) |
+| Session broken | Same, tty2 |
+| An update broke boot | Limine menu: pick the previous snapshot entry; then `ais rollback` to make it permanent |
+| systemd cannot reach the default target | `emergency.target`. Root is locked, so `SYSTEMD_SULOGIN_FORCE=1` lets it open without a root password. The disk was already unlocked with the access code, so this gives nothing to someone without it (D-4). |
+| Disk will not unlock / Limine broken | The AIS installer USB (section 10) has a rescue shell with `cryptsetup` and `arch-chroot` |
+
+---
+
+## 4. Kernel and Surface Pro 7 hardware
+
+Recommendation: **`linux-surface` kernel from the linux-surface pacman repo, with Arch `linux-lts` as a second boot
+entry** (D-1). The linux-surface repo is signed with its own key, which the installer adds to pacman's keyring
+(fingerprint pinned in the repo).
+
+| Hardware | Driver / package | Status |
+|---|---|---|
+| Wi-Fi (Intel AX201) | `iwlwifi`, `linux-firmware-intel` (`iwlwifi-Qu-c0-hr-b0-77.ucode`, as on the stick today) | Works on the stick today |
+| GPU (Ice Lake Iris Plus) | `i915`, `mesa`, `vulkan-intel`, `intel-media-driver` (VA-API) | Mainline; Omarchy already runs on this device. Video decode **UNVERIFIED** |
+| Type Cover keyboard and touchpad | `surface_aggregator`, `surface_hid`, `hid-multitouch` | Mainline for SP7 (**UNVERIFIED** detach/reattach) |
+| Touchscreen and pen | IPTS: needs linux-surface's kernel side plus the `iptsd` daemon | **UNVERIFIED**: which parts are in mainline 6.18; this is the main reason for the linux-surface kernel |
+| Audio | HDA codec + `sof-firmware`, PipeWire + WirePlumber | **UNVERIFIED** which path SP7 needs; browser spec section 11 listed SOF |
+| Battery, buttons, lid | `surface_aggregator` family (`surface_battery`, `surface_acpi_notify`, `soc_button_array`) | Mainline (**UNVERIFIED** on 6.18) |
+| Cameras | not supported | Out of scope |
+| Clock | `systemd-timesyncd` | The RTC reads 1970 at first boot (README); timesyncd fixes it after network |
+| Display | 2736×1824, scale 2 in the compositor | aisui's font sizes revisited (section 5) |
+
+Kernel cost of moving to Arch packages: modules are back (`CONFIG_MODULES=y`), user namespaces are on (bubblewrap,
+Chromium), and the kernel is not built by `boot/build-kernel.sh` any more. `boot/kernel/ais.config` is dropped.
+Module loading by the Agent is not a concern: it needs root, which only `aisd` has, and `aisd` has no request for it.
+
+---
+
+## 5. Graphics stack
+
+Tim wants one screen that runs `aisui`, the browser for the web, custom web apps (browser spec M5) and native
+software. Three options were compared.
+
+| | A. Keep today: `aisui` on fbdev tty1, Chromium in cage on tty3 | B. Wayland compositor; `aisui` as a native Wayland client | C. Wayland compositor; `aisui` as a text program in a terminal (foot) |
+|---|---|---|---|
+| Native apps | No (cage shows one window) | Yes | Yes |
+| Several browser/app windows | No | Yes | Yes |
+| `aisui` look | Unchanged | Unchanged: it already draws into a RAM back buffer; that buffer becomes a `wl_shm` buffer | Lost: pixel UI, mouse pointer, theme become terminal cells |
+| Riskiest part | fbdev after KMS on i915 (browser spec: QEMU only, never on the Surface); VT switching between two graphics owners | A Wayland client shim in C (new trusted code); approval overlay spoofing (5.3) | aisui rewrite |
+| Touch, pen, HiDPI scaling | aisui must do it all itself | Compositor does it | Compositor + terminal |
+| Code to keep | All | `fb.rt` drawing, `tile.rt`, `vt.rt`, `theme.rt`, `psf.rt`, damage tracking. Drop `mouse.rt`, VT and fb C | Little of the UI |
+
+**Recommendation: B**, with `aisui` fullscreen on workspace 1 keeping its own tiling inside, and Chromium and native
+apps as normal windows on other workspaces (or tiled beside it). Ctrl+B (browser spec D1) becomes "go to the browser
+workspace". The fbdev drawing code survives because `ais-unlock` still uses it in the initramfs.
+
+### 5.1 Which compositor
+
+| | sway | Hyprland (Omarchy) | niri |
+|---|---|---|---|
+| Base | wlroots (same family as cage, which M1/M2 already run) | own (aquamarine) | own (Smithay) |
+| Pace of breaking change | Slow, stable config | Fast; config and plugin breakage between releases | Fast, young |
+| Tiling model vs aisui | i3-style; simple to keep aisui fullscreen | Dynamic tiling, animations | Scrolling columns |
+| Touch and tablet | Basic touch; no gestures without extra tools | Better gestures (plugin) | Some |
+| Security-context protocol (`wp-security-context-v1`), to stop sandboxed clients using privileged protocols | **UNVERIFIED** (believed yes, since 1.9) | **UNVERIFIED** | **UNVERIFIED** |
+| Tim's familiarity | Low | High | Low |
+
+**Recommendation: sway** (D-2). It is boring and stable, it is the wlroots family the browser work already tested,
+and its config is a short static file AIS ships. Hyprland is the close second if Tim's daily comfort and touch
+gestures matter more than stability; the rest of this spec does not depend on the choice, except 5.3.
+
+### 5.2 `aisui` as a Wayland client
+
+- A small C file (`c/ais_wl.c`) wraps `libwayland-client`: connect, `xdg_toplevel` fullscreen, a `wl_shm` buffer the
+  Rattle side draws into, `wl_surface.damage_buffer` from the existing damage tracker, keyboard (xkbcommon keysyms
+  mapped to today's key codes), pointer and touch. This is new trusted code and new axioms; the goal is under 600
+  lines.
+- Terminal windows run `rsh` as the controller on a pty, as today (`AIS_PTY=1`). PID 1's "routing" role is gone:
+  `reboot`, `ais net up` and the rest become `aisd` requests from the controller.
+- HiDPI: the compositor scales by 2; `aisui` draws at the buffer scale it is given so the Terminus sizes (16/24/32)
+  stay sharp.
+
+### 5.3 The approval overlay must not be spoofable
+
+Today only `aisui` can draw, so its pinned approval overlay is trustworthy. Under a compositor, any client could draw
+a fake "Approve?" box, and any focused window gets keys. Rules:
+
+- Approval is confirmed by a **compositor-reserved key** (for example Super+Enter), bound in the compositor config to
+  send a message to `aisui` over its socket. Clients never receive that key, so a web page or app cannot press it.
+  Clicking a button is not enough.
+- The overlay is drawn by `aisui` as a layer-shell overlay. Chromium and `app`-uid clients connect through a
+  security-context socket (5.1), so they cannot create layer-shell surfaces, capture the screen or inject input.
+  **UNVERIFIED** for the chosen compositor; if not available, those clients get no access to layer-shell by
+  running them on a nested or filtered socket, or this becomes a stated risk.
+- Paste is still blocked while an approval is open (TUI spec section 3).
+
+---
+
+## 6. The vault on an encrypted disk
+
+The whole disk is LUKS now, so the vault's encryption moves to the disk. What stays is the **separation**: who can
+read what. The path `/vault` stays, as a subvolume, so `undo::secret_path` and the rest change little.
+
+| Path | Owner:group, mode | Readable by `agent`? | Notes |
+|---|---|---|---|
+| `/vault` | root:ais 0750 | No | |
+| `/vault/ais.conf` | controller:ais 0640 | No | `aisgate` reads it through group `ais` |
+| `/vault/intel/*.key`, `/vault/secrets/` | root:root 0600 | No | Given to `ais-agent.service` with `LoadCredential=`; not even `aisgate` can read the files directly |
+| `/vault/mail/` | aisgate:aisgate 0700 | No | mail runs in `ais-agent` |
+| `/vault/trail/`, journal of approvals | aisgate:ais 0750 | No | Append-only from the Agent's side: `agent` cannot write it |
+| `/vault/roles/`, `/vault/orders` | controller:ais 0640 | No | Controller-only edits, as today |
+| `/vault/missions/NAME/` | controller:ais-share 2770 when shared | Only shared missions | |
+| `/vault/station.conf`, `theme.conf` | controller 0600 | No | |
+| `/vault/browser/profile` | web:web 0700 | No | Browser spec section 5, unchanged |
+| `/vault/net/wifi.conf` | dropped | — | Wi-Fi moves to `/var/lib/iwd` (root 0600) |
+| `/home/agent` | agent:agent 0700 | Yes | The Agent's own workspace and its `.undo` |
+
+`undo::secret_path` and `control_only` stay as the gate's first check, so a refused path is refused with a clear
+message before the kernel would refuse it. File permissions are the second check, which the old design did not have.
+
+---
+
+## 7. Agent confinement
+
+Layers, from outside in. Every row has a test in the confinement suite (section 13).
+
+| Layer | Mechanism |
+|---|---|
+| Identity | Separate uids `aisgate` (mind) and `agent` (hands). `agent` has `nologin`, no password, not in `wheel`, `ais`, `render`, `audio`, `video`, `input`, `systemd-journal`. |
+| No privilege gain | No sudoers entry; no polkit rule; `NoNewPrivileges=yes` on both units, so setuid binaries (`sudo`, `su`, `pkexec`, `passwd`, `mount`…) cannot raise privilege. `RestrictSUIDSGID=yes`. |
+| The gate | `sudo`, `su`, `doas`, `pkexec`, `run0`, `systemd-run`, `machinectl` classified Unissued (never run). Root needs go through `aisd` requests with a token. |
+| Filesystem | `ais-exec.service`: `ProtectSystem=strict`, `ProtectHome=tmpfs` + `BindPaths=/home/agent` + each shared folder, `PrivateTmp=yes`, `PrivateDevices=yes`, `InaccessiblePaths=/vault /run/ais/aisd.sock`, `ProtectKernelTunables/Modules/Logs=yes`, `ProtectControlGroups=yes`, `ProtectProc=invisible` (cannot see other users' processes). |
+| Resources | `ais-agent.slice`: `MemoryMax=1G`, `TasksMax=256`, `CPUWeight=50` (numbers to tune on device). Out of memory kills Agent commands, not the session (today: OOM is a kernel panic). |
+| Network | `ais-exec.service`: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`. Network programs are "not yet issued" in `policy.rt` already. `ais-agent.service` (mind) may reach the internet for model, mail and Tailscale peers; an nftables `meta skuid` rule as a second lock (D-5 on narrowing it). |
+| Kernel calls | `SystemCallFilter=@system-service`, `LockPersonality`, `MemoryDenyWriteExecute` on `ais-agent` (not on `ais-exec`: interpreters need W^X exceptions), `RestrictNamespaces=yes` on both. |
+| Other users | `ptrace` blocked by Yama `ptrace_scope=1` plus different uids. The controller's Wayland and PipeWire sockets live in `/run/user/1000` (0700), so `agent` cannot reach the screen, keyboard or microphone. |
+| Display, browser | The Agent touches the browser only through the CDP broker's fixed subset (browser spec section 4 and M4), each non-Observe action with a token (D7). |
+
+What this does **not** stop: the Agent reading or changing anything in folders the Controller shared, or asking
+for (and getting, if approved) any `aisd` request. That is by design: those are the Controller's choices.
+
+---
+
+## 8. Updates, snapshots and drift
+
+### 8.1 Declared package list
+
+- `pkg/ais.packages` in the repo: the explicit packages (`pacman -Qqe` should equal it), one per line, with a comment
+  per group (base, kernel, Surface, graphics, browser, audio, network, AIS).
+- `pkg/archive.date`: the Arch Linux Archive date the system is pinned to (as `boot/browser/packages.lock` pins a
+  snapshot today). `/etc/pacman.d/mirrorlist` points at `https://archive.archlinux.org/repos/YYYY/MM/DD/$repo/os/$arch`.
+  The linux-surface repo has no archive; its packages are pinned by version in `pkg/surface.lock` (**UNVERIFIED**
+  that old linux-surface packages stay downloadable from their repo or GitHub releases).
+- The AIS programs themselves (`rsh`, `aisui`, `aisd`, `ais-unlock`, configs, units) are built into a local package
+  `ais` (a `PKGBUILD` in `pkg/ais/`), so pacman owns every file AIS installs and `pacman -Qkk ais` detects changes.
+
+### 8.2 Drift detection
+
+`ais-drift.timer` (daily) and `ais status` run `ais drift`:
+
+1. explicit packages vs `pkg/ais.packages`: extra, missing;
+2. installed versions vs the pinned date;
+3. `pacman -Qkk` on packages AIS owns and on `/etc` files those packages ship (changed config);
+4. enabled systemd units vs the list in `pkg/ais.units`.
+
+Drift is reported in `aisui`'s status bar and the paper trail. It is not fixed silently. `ais drift fix` asks for
+approval, then removes extras and installs missing packages through `aisd Update`.
+
+### 8.3 `ais update` and rollback
+
+1. The Controller (or the Agent, with approval) moves `pkg/archive.date` forward, normally by pulling the repo.
+2. `ais update` asks `aisd UpdatePlan`: the package diff, the download size, and the kernel change if any. The
+   approval overlay shows it.
+3. On approval, `aisd Update`: `snapper` pre snapshot (via `snap-pac`) → `pacman -Syu` against the pinned date and
+   the declared list → post snapshot → `limine-snapper-sync` writes a boot entry for the pre snapshot → `mkinitcpio`
+   (pacman hook) → `ais drift` must be clean.
+4. If any step fails, `aisd` reports it and does not reboot. The Controller can `ais rollback`.
+5. `ais rollback [N]`: `aisd Rollback` runs `snapper rollback N` (the default is the last pre-update snapshot) and
+   reboots. From an unbootable system: pick the snapshot entry in Limine, then `ais rollback` from it.
+
+Snapshot policy: `snap-pac` pre/post on every pacman run; keep the last 10 pairs (`NUMBER_LIMIT=10`); no timeline on
+`@`. `@vault` and `@home` follow D-7. Rollback of `/` never touches `@vault`, `@home` or `@log`.
+
+pacman itself checks package signatures (`SigLevel = Required DatabaseOptional`). AIS adds nothing to that.
+
+---
+
+## 9. What happens to today's code
+
+| Today | Fate | Where it goes |
+|---|---|---|
+| `rsh` as PID 1: init, reap, mounts, hostname (`rsh_init`, `rsh_reap`, `rsh_mount*`, `rsh_sethostname`) | **Dropped** | systemd, fstab, crypttab, hostnamed |
+| Vault unlock and seal (`vault.rt` `unlock`, `seal`, `find`) | **Dropped** from the session | `sd-encrypt`; `ais-unlock` for the prompt |
+| `vault.rt` `rekey`, `write_atomic`, `read_conf`, `update_conf*` | **Kept** | `rekey` moves into `aisd Rekey` |
+| Login page and first-boot setup (`login.rt`, `login_io.rt`, `setup*.rt`, `wizard.rt`) | **Ported** | `login.rt` → `ais-unlock` in the initramfs; setup runs in the first session (Agent codename, provider key by QR, Wi-Fi) |
+| Supervising `aisui`, crash rule, rescue on tty2 | **Ported** | `ais-session` + compositor; getty on tty2 |
+| Request channel (`req.rt`, `rsh_req_*`) | **Ported and extended** | `aisd` (section 2.2); the socket pair becomes a Unix socket with `SO_PEERCRED` |
+| DHCP, DNS, SNTP (`dhcp.rt`, `dns.rt`, `sntp.rt`), `wifi.rt`, `wpa_supplicant` | **Dropped from the running system** (D-5) | `systemd-networkd`, `systemd-resolved`, `systemd-timesyncd`, `iwd`. The Rattle modules stay in the tree and in the proof table |
+| `tailscale.rt` | Kept | runs `tailscale` against the packaged `tailscaled.service` |
+| Native TLS, X.509, crypto (`tls*.rt`, `x509.rt`, `p256.rt`, `rsa.rt`…) | **Kept** | model calls and mail in `ais-agent`. CA roots from Arch `ca-certificates` (one trust store with the browser) instead of `boot/roots-der.sh` (D-10) |
+| Gate (`policy.rt`, `verdict.rt`, `role.rt`, `undo.rt`, `trail.rt`) | **Kept** | in `ais-agent` (gate) and `ais-exec` (journal) |
+| `aisui` drawing, tiling, Terminal, Nano, instruments (`fb.rt`, `tile.rt`, `vt.rt`, `editor.rt`, `station.rt`, `instrument.rt`, `theme.rt`, `psf.rt`) | **Kept** | output goes to a `wl_shm` buffer |
+| Console mouse, VT and fb C (`mouse.rt`, `rsh_mouse_*`, `rsh_vt_*`, `rsh_console_*`, `rsh_fb_*`) | **Dropped** from `aisui`; fb kept for `ais-unlock` | Wayland input |
+| Browser jail (`rsh_jail_spawn`), seatd, cage, squashfs on the RSH partition, `BrowserInstall` from a stick | **Replaced** | Chromium from pacman (`chromium` package, version in `pkg/ais.packages`); jail = bubblewrap started by the broker as uid `web`/`app` (section 9.1) |
+| Browser broker, CDP subset, managed policy, lock/age policy (`browser.rt`, `browser_io.rt`) | **Kept**, I/O rewritten | broker as `ais-browser.service`; age policy reads the package build date |
+| Image build (`boot/build-initramfs.sh`, `make-usb-image.sh`, `write-stick.sh`, `build-kernel.sh`, `boot/kernel/`) | **Retired** (D-11) | tag `image-final`, then removed from `main` after T6 |
+| `boot/build-rattle.sh`, `prove.sh`, `proof-status.sh`, `build-standin.sh` | Kept | now also build the `ais` package |
+
+### 9.1 Browser under the new base
+
+- Chromium, mesa and codecs come from signed Arch packages. The squashfs, its sha256 lock, the RSH-partition
+  copy and the stick install path go away. Browser spec decisions D3, D4, D9 and D13 are replaced by "pinned by
+  `pkg/archive.date`, verified by pacman signatures".
+- `ais-browser.service` runs the broker as root with `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN`
+  (the last only if bubblewrap needs it to set up mounts; **UNVERIFIED**, aim for none by using unprivileged user
+  namespaces under uid `web`). It starts Chromium with `--remote-debugging-pipe` as uid `web` inside bubblewrap:
+  read-only `/usr`, `/etc/chromium`, fonts; read-write `/vault/browser/profile` and `/vault/downloads`; the GPU
+  render node; a security-context Wayland socket made for it by the session (5.3); the PipeWire socket for audio
+  (M3); no `/vault` otherwise, no `/home`, no `/run/ais`.
+- The cgroup becomes a systemd slice `ais-browser.slice` (`MemoryMax=2G`, `TasksMax=512`, from today's values) and
+  `ais-apps.slice` for M5.
+- The broker reaches Chromium's windows through the compositor, not a VT: `BrowserShow` focuses the browser
+  workspace.
+- Chromium's own sandbox works as on any Arch system (user namespaces on). `chrome://sandbox` is the check.
+
+---
+
+## 10. Installer: `ais install`
+
+Booted from an AIS installer USB: an `archiso` profile in the repo (`pkg/iso/`) that adds the `ais` package and
+`ais install`. Writing that USB is a manual step for Tim; this spec does not automate writing a drive.
+
+`ais install` is a Rattle program that computes a **plan** (a pure function from the answers to a list of steps,
+proven never to panic and tested on the host), shows it, and runs it after the Controller types the disk's model
+name to confirm.
+
+1. Pick the target disk (refuse the disk the installer booted from, and any disk under 64 GiB).
+2. Show the disk's current partitions and say plainly that everything on it is erased.
+3. `sgdisk`: ESP 2 GiB, LUKS rest (section 3.1).
+4. Ask for the access code twice (`login.rt` rules); `cryptsetup luksFormat --type luks2 --pbkdf argon2id`.
+5. `mkfs.btrfs`, create subvolumes, mount with `compress=zstd,noatime`.
+6. Add the linux-surface key; write the archive mirrorlist; `pacstrap` the declared list.
+7. `fstab`, `crypttab.initramfs`, `mkinitcpio` with `ais-unlock`, Limine on the ESP, `limine-snapper-sync`, snapper
+   configs, `snap-pac`.
+8. Users and groups (section 2.1); controller password = access code; root locked.
+9. Enable units; copy `ais` config; first snapshot `install`.
+10. Optional (D-6): Secure Boot with `sbctl` and own keys.
+11. Reboot. The first session runs AIS setup (Agent codename, provider key by phone QR, Wi-Fi), or imports a stick
+    vault (section 11).
+
+The installer never writes to a disk the Controller did not confirm. In QEMU it writes only to a disk image file.
+
+---
+
+## 11. Moving from the stick vault
+
+`ais import-stick` (an `aisd ImportStick` request, approved by the Controller):
+
+1. The Controller plugs the old AIS stick into the installed system.
+2. `aisd` finds the `AIS-VAULT` LUKS partition by label (`vault.rt` `find`, kept for this), asks for the old access
+   code, and opens it **read-only** (`cryptsetup open --readonly`, `mount -o ro`). The stick is never written.
+3. It shows what it will copy, then copies with the new owners and modes of section 6:
+   `ais.conf` (settings that no longer apply, such as the stick's boot options, dropped and listed),
+   `intel/*.key`, `secrets/`, `mail/`, `missions/`, `roles/`, orders, journal (`.undo`, last 50), paper trail,
+   `station.conf`, `theme.conf`, `browser/profile` (optional, asks), `downloads/`.
+4. `net/wifi.conf` (wpa_supplicant format) is converted to iwd `SSID.psk` files.
+5. It closes and detaches the stick. Tim keeps the stick as a cold backup.
+
+**UNVERIFIED:** that a Chromium profile from the squashfs build (Chromium 159.0.8154.112) opens in the packaged
+Chromium version without loss. If not, the profile copy is skipped and bookmarks are exported instead.
+
+---
+
+## 12. Proofs and the trusted base
+
+- Modules leaving the running system (`dhcp`, `dns`, `sntp`, `mouse`) stay in the tree and stay proven, but the
+  README must say they are not in the running system. The count N in the claim counts **modules in the shipped
+  programs** (`rsh`, `aisui`, `aisd`, `ais-agent`, `ais-exec`, `ais-unlock`, `ais install`), produced by
+  `boot/proof-status.sh`, not typed by hand.
+- New proof targets: `req.rt` (extended), `token.rt`, the install plan, `policy.rt` (not proven today; the claim
+  says "policy engine compiled with Rattle", not proven, until it is).
+- Trusted and not Rattle, named in the README: Linux, systemd, glibc, pacman, cryptsetup, btrfs-progs, snapper,
+  Limine, the compositor, PipeWire, iwd, tailscaled, Chromium, mesa, and AIS's C files (`c/rsh_sys.c` shrunk,
+  `c/ais_wl.c` new), each with its axiom count.
+
+---
+
+## 13. Testing
+
+| What | Where | How |
+|---|---|---|
+| Host tests | build box | existing `src/*.rt` tests; new ones for `req`/`token`, install plan, drift diff, path/permission table of section 6 |
+| Install | QEMU q35 + OVMF, 64 GiB qcow2 **file** | `ais install` from the archiso image; boots to the AIS login |
+| Unlock | QEMU | right code opens; 3 wrong codes power off; no framebuffer → text prompt |
+| Rollback | QEMU | install an update that breaks `aisui` (a test package); boot the snapshot entry from Limine; `ais rollback`; system as before; `@vault` unchanged |
+| Drift | QEMU | install an extra package by hand; `ais drift` reports it; `ais drift fix` removes it |
+| Confinement suite (`tests/confine/`) | QEMU, then device | as uid `agent`: read `/vault/intel/x.key`, `/vault/ais.conf`, controller's home → denied; write `/etc`, `/usr` → denied; `sudo -n true`, `pkexec`, `su` → fail; connect TCP/UDP to any address → denied; open `/run/ais/aisd.sock` → denied; `ptrace` / `kill` an `aisgate` or controller process → denied; see other users' processes in `/proc` → none; fork bomb → capped by `TasksMax`, session survives; allocate 4 GiB → only the Agent command is killed |
+| Gate end to end | QEMU | approve an `aisd` request with a token; replay the token → refused; request from `aisgate` without token → refused |
+| Overlay | QEMU, then device | a test Wayland client draws a fake approval box and sends Super+Enter → nothing approved |
+| Browser | QEMU, then device | browser spec checks (CDP subset, profile perms, `chrome://sandbox`), now under bubblewrap |
+| Device | Surface Pro 7 | everything in section 4's table; suspend/resume with lock; 8-hour idle; one real `ais update` and one rollback |
+
+Nothing in testing writes a real drive except the final Surface install, which Tim runs himself.
+
+---
+
+## 14. Milestones and acceptance criteria
+
+**T1: base install in QEMU.** `pkg/ais.packages`, `pkg/archive.date`, archiso profile, `ais install` (plan + run),
+snapper + Limine. Accept: installs to a qcow2 file; boots with the stock text LUKS prompt to a tty login;
+`pacman -S` makes a pre/post pair and a Limine entry; booting that entry works; `ais drift` is clean.
+
+**T2: AIS session.** `ais` package, greetd `initial_session`, sway config, `aisui` as a Wayland client, Terminal
+windows as controller `rsh`, tty2 rescue, swaylock. Accept: after unlock the session appears with no second prompt;
+all panels work; killing `aisui` 3 times in a minute falls back as specified; lock asks for the access code.
+
+**T3: users, `aisd` and the Agent split.** Users of 2.1, `aisd` with the request set, `ais-agent` and `ais-exec`
+units, credentials, the token path, `ais share`. Accept: `ais ask` works end to end; the confinement suite passes
+in full; every `aisd` request appears in the paper trail; `policy.rt` tests unchanged.
+
+**T4: the AIS login at unlock.** `ais-unlock` hook. Accept: the AIS login page is the only prompt at boot; 3 wrong
+codes power off; `ais reset` changes LUKS and the controller password together; text fallback works.
+
+**T5: browser on the new base.** Broker as a unit, bubblewrap jail, packaged Chromium, PipeWire audio (old M3),
+then M4 and M5 as specified in the browser spec. Accept: browser spec M2 checks pass in QEMU; overlay spoof test
+passes.
+
+**T6: Surface install and migration.** Tim erases Omarchy and runs `ais install` on the device; `ais import-stick`.
+Accept: section 4's table checked and filled in on the device; stick vault imported; the stick unchanged (its hash
+before and after, read-only); 1 week of daily use.
+
+**T7: updates and rollback on the device; Secure Boot (if D-6 yes).** Accept: one real `ais update` and one
+`ais rollback` on the device; drift timer reports in the status bar.
+
+**T8: README and claims.** Section 17. Accept: `boot/proof-status.sh` produces N; every "not Rattle" item of
+section 12 is listed; image scripts removed or tagged per D-11.
+
+---
+
+## 15. Risks
+
+| Risk | Mitigation |
+|---|---|
+| The trusted base grows from "a kernel and a shell" to a whole distribution | Said plainly in the README. The proven parts are the gate, the request parser, the UI's logic and crypto; the rest is the same as any Arch system |
+| Rolling-release breakage | Pinned archive date; pre-update snapshots; rollback from the boot menu |
+| Kernel/ESP mismatch after rollback | `limine-snapper-sync` per-snapshot kernels (UNVERIFIED); T1 rollback test covers a kernel update |
+| linux-surface repo is third-party and not archived | Its key pinned; `linux-lts` second entry; versions in `pkg/surface.lock` |
+| Approval spoofing by windows | Compositor-reserved key, security context (5.3), tested |
+| Autologin and an open laptop | Screen lock on lid and suspend; same code as the disk |
+| A gate bug | Now bounded by uid `agent`'s permissions and the unit sandbox, not "root" |
+| Controller's `wheel`/sudo misused by an approved command | The gate refuses `sudo`/`su`/`pkexec`/`run0` for the Agent; commands never run as the controller (D-3) |
+| Losing the stick's "plug in anywhere" property | Accepted by Tim's decision; the stick image is tagged and can still be built from the tag |
+| Shared folders give the Agent more than intended | `ais share` is explicit, listed in `ais status`, and the Agent cannot share by itself |
+| Erasing the wrong disk | Installer refuses its own disk, requires typing the model name, shows partitions first; Tim runs it |
+
+---
+
+## 16. Out of scope
+
+Dual boot; keeping Omarchy; hibernation; cameras; multiple Controllers or users; remote unlock (Tailscale SSH into
+initramfs); TPM2 auto-unlock (it would remove the code prompt that is the AIS login); an immutable/image-based root
+(ostree, systemd-sysext); Flatpak; a custom kernel build; porting the Rattle DHCP/DNS/SNTP to replace systemd's;
+`dm-verity`; AUR packages (none in the declared list without a decision).
+
+---
+
+## 17. README and public claims
+
+Changes, made in T8 and not before (the README describes what runs):
+
+- Line 3, "An operating system whose only program is a shell, with a Claude agent living inside it." becomes
+  "An Arch Linux system whose session is a Rattle shell, with a Claude agent living inside it under its own user."
+- Lines 5–7: remove "boots from a USB stick", "running as PID 1", "There is no distro, no systemd and no desktop".
+  Say: installed on the internal disk; systemd starts the system; AIS is the login, the session, the Agent and the
+  gate.
+- "The discretion gate": add that the Agent runs as its own user, and that root actions go through `aisd`'s fixed
+  request set with the Controller's approval.
+- "A sealed vault": now full-disk LUKS2, unlocked at the AIS login; three wrong codes still power off.
+- "Bare metal": replace "its own DHCP, DNS and SNTP code in Rattle … all from the stick" with the hardware list
+  of section 4, checked on the device. If D-5 keeps systemd's network stack, say the Rattle network modules are
+  proven but not used by the running system.
+- Status line: "**The AIS shell and policy engine are compiled with Rattle; N modules proven never to panic**",
+  N from `boot/proof-status.sh`, with the partial ones listed as today.
+- "What is not Rattle": replace the paragraph with section 12's list.
+- New sections: Installing (`ais install`), Updating and rollback, Users and the Agent's confinement.
+- The "rsh: a Rattle shell that boots on Linux" section and the PID 1 request-channel text move to a short "History:
+  the image-based AIS" section pointing at the `image-final` tag.
+
+---
+
+## 18. Order of work against open browser milestones
+
+Browser M3 (audio) and M4 (Agent tool) are not started on the image. Recommendation: pause them and do them as
+part of T5 on the new base, because the jail, audio stack and compositor all change.
+
+---
+
+## 19. Open decisions (for Tim)
+
+- **D-1 Kernel.** linux-surface kernel (touch and pen through IPTS) with `linux-lts` as a backup entry, or stock Arch
+  `linux` only? *Recommend linux-surface + linux-lts.*
+- **D-2 Compositor.** sway (stable, wlroots like cage, simple static config) or Hyprland (what Omarchy uses, better
+  touch gestures, faster-moving)? *Recommend sway.*
+- **D-3 Agent writes outside its home.** Only in folders the Controller shares with `ais share`, or may an approved
+  command run as the Controller? *Recommend shared folders only; no command ever runs as the Controller.*
+- **D-4 Controller's own root access.** Controller in `wheel` with sudo (password = access code) and root locked, or
+  no sudo at all (root only through `aisd` and the rescue USB)? *Recommend `wheel` + sudo, root locked.*
+- **D-5 Network stack.** systemd-networkd + resolved + timesyncd + iwd, or keep AIS's Rattle DHCP/DNS/SNTP running?
+  *Recommend the systemd stack; keep the Rattle modules proven in the tree.*
+- **D-6 Secure Boot.** Set it up in T7 with sbctl and own keys, or leave it off? *Recommend off for T1–T6, try in T7;
+  UNVERIFIED that the Surface UEFI accepts custom keys.*
+- **D-7 Snapshots of data.** Daily snapshots of `@vault` and `@home`, keep 7, or none (AIS's own journal only)?
+  *Recommend daily, keep 7.*
+- **D-8 Screen lock.** swaylock with the access code on lid close, suspend and a key, or no lock? *Recommend
+  swaylock.*
+- **D-9 Rescue shell.** Controller's shell on tty2 is `rsh` or `bash`? *Recommend `rsh` (same shell everywhere),
+  with `bash` available by typing it.*
+- **D-10 CA roots for the Agent's TLS.** Arch's `ca-certificates` (one store, updated by pacman) or AIS's own bundled
+  roots? *Recommend Arch's store.*
+- **D-11 Image code.** Tag `image-final` and delete the image scripts from `main` after T6, or keep them building?
+  *Recommend tag and delete.*
+- **D-12 Browser M3/M4.** Pause on the image and do them on the new base in T5? *Recommend yes.*
