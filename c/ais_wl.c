@@ -497,11 +497,9 @@ int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len) {
     return ev_len;
 }
 
-// aisui's approval check (session.rs approve_check). Gives the ms since the newest Super press (key 125
-// or 126) while aisui had the keyboard, or since the focus came with Super held; and only while a Super
-// key is still down or both went up at most 300 ms ago (the Super+Return command is spawned by niri
-// after the press, so the release may precede the check a little). -1: no press since the focus came,
-// focus lost since, or Super up for more than 300 ms. A tap long past is not an approval.
+// aisui's approval check (session.rs approve_check): ms since the newest Super press made while aisui had
+// the keyboard (or since the focus came with Super held), else -1: no press, focus lost, or both Super keys
+// up over 300 ms. Not 0 at release: niri spawns the Super+Return command after the press.
 int32_t ais_wl_super_ms(void) {
     if (super_at < 0) return -1;
     if (!super_down && now_ms() - super_up > 300) return -1;
