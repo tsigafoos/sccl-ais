@@ -175,7 +175,10 @@ int ais_wl_key_bytes(uint32_t k, uint32_t m, uint8_t *o) {
     return n;
 }
 
-static uint32_t rep_key = 0;
+// Repeats: the timer only asks; a repeat goes out when the compositor answers a wl_display.sync sent
+// at the timer (rep_cb). A release it sent before that answer is read first, so a compositor that
+// stalls (niri on virtio-gpu after idle, a busy GPU) delays the release without the key running on.
+static uint32_t rep_key = 0, rep_cb = 0, rep_due = 0;
 static void key_out(uint32_t k) {
     uint8_t b[16];
     int n = ais_wl_key_bytes(k, mods(), b);
@@ -183,6 +186,7 @@ static void key_out(uint32_t k) {
 }
 static void repeat(uint32_t k) {
     rep_key = k;
+    rep_due = 0;
     long ms = k && rep_rate ? (long)rep_delay : 0, iv = k && rep_rate ? 1000 / (long)rep_rate : 0;
     long spec[4] = {iv / 1000, (iv % 1000) * 1000000, ms / 1000, (ms % 1000) * 1000000};
     if (rep_fd >= 0) W4(S_TIMERFD_SETTIME, rep_fd, 0, spec, 0);
@@ -249,6 +253,10 @@ static void dispatch(uint32_t obj, uint32_t op, const uint32_t *a, uint32_t word
 #endif
     } else if (obj && obj == sync_id && op == 0) {
         synced = 1;
+    } else if (obj && obj == rep_cb && op == 0) {  // the repeat's sync: done
+        rep_cb = 0;
+        if (rep_due && rep_key) key_out(rep_key);
+        rep_due = 0;
     } else if (obj && obj == O_WM && op == 0) {  // ping
         begin(O_WM, 3); u32(a[0]); send0();
     } else if (obj && obj == O_XSURF && op == 0) {  // configure
@@ -428,7 +436,10 @@ int32_t rsh_wl_read(int32_t fd, uint8_t *out, size_t out_len) {
     if (fd == rep_fd) {
         uint64_t n = 0;
         if (W3(S_READ, fd, &n, 8) != 8) return -11;
-        for (uint64_t i = 0; i < n && i < 8 && rep_key; i++) key_out(rep_key);
+        if (n && rep_key) {
+            rep_due = 1;  // at most one per answer: repeats a stalled client or compositor missed are dropped
+            if (!rep_cb) { rep_cb = newid(); begin(O_DISPLAY, 0); u32(rep_cb); send0(); }
+        }
         return 0;
     }
     if (fd != sock) return -9;

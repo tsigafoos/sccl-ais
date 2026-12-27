@@ -54,9 +54,12 @@ class Fake:
             self.iface[reg] = "wl_registry"
             for name, i, v in self.GLOBALS:
                 self.send(reg, 0, struct.pack("<I", name) + s_arg(i) + struct.pack("<I", v))
-        elif it == "wl_display" and op == 0:    # sync
+        elif it == "wl_display" and op == 0:    # sync (held while the fake "stalls")
             cb = struct.unpack_from("<I", a)[0]
-            self.send(cb, 0, struct.pack("<I", 0))
+            if getattr(self, "stalled", None) is not None:
+                self.stalled.append(cb)
+            else:
+                self.send(cb, 0, struct.pack("<I", 0))
         elif it == "wl_registry" and op == 0:   # bind(name, interface, version, id)
             name = struct.unpack_from("<I", a)[0]
             i, at = read_str(a, 4)
@@ -197,6 +200,47 @@ evs = [l for l in out.splitlines() if l.startswith("EV")]
 ok("pointer: absolute buffer pixels, then SYN", evs[:3] == ["EV 3 0 21", "EV 3 1 40", "EV 0 0 0"], evs)
 ok("pointer: left button down", "EV 1 272 1" in evs, evs)
 ok("pointer: one wheel notch down is REL_WHEEL -1, once", evs.count("EV 2 8 -1") == 1 and not any(e.startswith("EV 2 8 ") and e != "EV 2 8 -1" for e in evs), evs)
+# A compositor that stalls between a key's press and its release (niri on virtio-gpu after idle: the
+# first key came out 11 times) must not make the key repeat: the release it sends when it resumes,
+# ahead of its answers to the syncs asked meanwhile, ends the key before any repeat goes out.
+proc = subprocess.Popen([client_bin, "3"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+s = Fake(conn)
+s.pump(0.8)
+s.send(s.kb, 5, struct.pack("<ii", 25, 100))
+s.send(s.kb, 3, struct.pack("<IIII", 1, 1000, 48, 1))
+s.stalled = []
+s.pump(1.0)
+s.send(s.kb, 3, struct.pack("<IIII", 2, 1100, 48, 0))
+for cb in s.stalled:
+    s.send(cb, 0, struct.pack("<I", 0))
+s.stalled = None
+s.pump(0.3)
+conn.close()
+out = proc.communicate(timeout=10)[0].decode()
+keys = [l for l in out.splitlines() if l.startswith("KEY")]
+b_count = sum(l.split()[1:].count("62") for l in keys)
+ok("a stalled compositor's late release: no repeats (one b)", b_count == 1, keys)
+# Held still, after the stall: repeats resume (one per answered sync).
+proc = subprocess.Popen([client_bin, "3"], env=env, stdout=subprocess.PIPE)
+conn, _ = srv.accept()
+s = Fake(conn)
+s.pump(0.8)
+s.send(s.kb, 5, struct.pack("<ii", 25, 100))
+s.send(s.kb, 3, struct.pack("<IIII", 1, 1000, 48, 1))
+s.stalled = []
+s.pump(0.5)
+for cb in s.stalled:
+    s.send(cb, 0, struct.pack("<I", 0))
+s.stalled = None
+s.pump(0.4)
+s.send(s.kb, 3, struct.pack("<IIII", 2, 1900, 48, 0))
+s.pump(0.2)
+conn.close()
+out = proc.communicate(timeout=10)[0].decode()
+keys = [l for l in out.splitlines() if l.startswith("KEY")]
+b_count = sum(l.split()[1:].count("62") for l in keys)
+ok("held through a stall: one repeat for the stall, then 25/s again", 6 <= b_count <= 13, keys)
 # The compositor going away ends the keyboard (EOF on fd 0) for a running client.
 proc = subprocess.Popen([client_bin, "5"], env=env, stdout=subprocess.PIPE)
 conn, _ = srv.accept()
