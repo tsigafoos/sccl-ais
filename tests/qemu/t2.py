@@ -30,10 +30,11 @@ CODE, USER, ok, sudo = t1.CODE, t1.USER, t1.ok, t1.sudo
 FILE_PORT = 8724
 GPU = ["-vga", "none", "-device", "virtio-vga-gl", "-display", "egl-headless,rendernode=/dev/dri/renderD128",
        "-device", "virtio-tablet-pci", "-qmp", f"unix:{W}/qmp.sock,server=on,wait=off"]
-# Spec 5.3: a security-context client gets none of these. niri also hides others the spec allows there.
+# Spec 5.1, 5.3: a security-context client gets none of these (c/ais_wl.c's FORBID). The two privileged
+# ones the spec allows there are logged if offered.
 FORBID = ["layer_shell", "session_lock", "screencopy", "image_copy_capture", "data_control", "virtual_keyboard",
-          "virtual_pointer"]
-SPEC_ALLOWED = ["input_method", "foreign_toplevel", "zwlr_output_manager"]
+          "virtual_pointer", "input_method", "zwlr_foreign_toplevel"]
+SPEC_ALLOWED = ["ext_foreign_toplevel_list", "zwlr_output_manager"]
 
 
 class GVM(t1.VM):
@@ -90,7 +91,7 @@ class GVM(t1.VM):
         """Runs `cmd`; gives (status, its output alone, between markers)."""
         st, seen = self.sh(f"echo B''EGIN; {cmd}; echo; echo E''ND", timeout)
         m = re.search(r"BEGIN\r?\n(.*)\r?\nEND", seen, re.S)
-        return st, (m.group(1).replace("\r", "") if m else seen)
+        return st, (m.group(1).replace("\r", "") if m else "")
 
 
 NAMES = {' ': 'spc', '\n': 'ret', '-': 'minus', '=': 'equal', '/': 'slash', '.': 'dot', ',': 'comma', ';': 'semicolon',
@@ -245,8 +246,8 @@ def panel_checks(vm):
     vm.click(0.75, 0.15)
     vm.type("touch /tmp/ais-t2-click\n")
     time.sleep(2)
-    _, o = vm.out("ls /tmp/ais-t2-click")
-    ok("pointer: a click moves focus to the Terminal window under it", "/tmp/ais-t2-click" in o and "No such" not in o, o)
+    _, o = vm.out("test -e /tmp/ais-t2-click && echo YES")
+    ok("pointer: a click moves focus to the Terminal window under it", o.strip() == "YES", o)
     shot(vm, "3-after-click")
 
 
@@ -283,6 +284,8 @@ def probes(vm):
     print(o, flush=True)
     ok("inhibit probe: the inhibitor is active and Return reached the probe (KEY 28 1)",
        "INHIBIT active" in o and re.search(r"^KEY 28 1$", o, re.M), o)
+    ok("the probe got Super's press (KEY 125 1), so Super+Return was really pressed at it",
+       re.search(r"^KEY 125 1$", o, re.M), o)
     ok("Super+Return does not reach a client that inhibits shortcuts", "SUPER_RETURN no" in o and "EXIT=0" in o, o)
     st, o = vm.out("rsh --wl-probe restricted; echo EXIT=$?")
     print(o, flush=True)
@@ -341,6 +344,14 @@ def crash_checks(vm):
     vm.key("meta_l-a")
     new = wait_for(ui, 15)
     ok("Super+A brings aisui back", new and any(w.get("app_id") == "ais.aisui" for w in windows(vm)), str(first))
+    # Focused, with the fallback foot still open: a key only aisui acts on (open the events instrument).
+    _, o = vm.out("niri msg -j focused-window")
+    ok("... and it has the focus (the fallback foot still open)", '"app_id":"ais.aisui"' in o, o)
+    vm.key("ctrl-p")
+    vm.type("events down\n")
+    time.sleep(5)
+    _, o = vm.out("cat /vault/station.conf")
+    ok("... and takes keys: Ctrl+P opens the events instrument", "events" in o, o)
     vm.sh("pkill -x foot")
 
 
@@ -399,6 +410,8 @@ def fresh_disks():
 
 
 def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
     reuse = sys.argv[1] == "--reuse"
     os.makedirs(f"{W}/www/up", exist_ok=True)
     here = os.path.dirname(os.path.abspath(__file__))

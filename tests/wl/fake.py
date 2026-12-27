@@ -261,10 +261,13 @@ ok("held through a stall: one repeat for the stall, then 25/s again", 6 <= b_cou
 # rsh --wl-probe restricted: makes a security-context listener, connects through it, and lists that
 # client's globals; a privileged one fails it. Malformed registry events (bad string lengths) are skipped.
 SAFE = [(1, "wl_compositor", 6), (2, "wl_shm", 1), (4, "wl_seat", 7)]
-# The forbidden set is the spec's (5.3): input-method, foreign-toplevel and output-management are allowed.
-ALLOWED = [(10, "zwp_input_method_manager_v2", 1), (11, "ext_foreign_toplevel_list_v1", 1), (12, "zwlr_output_manager_v1", 4)]
+# Injected input (input-method) and control of other windows (wlr foreign-toplevel management) are forbidden;
+# the read-only toplevel list and output-management are allowed.
+ALLOWED = [(11, "ext_foreign_toplevel_list_v1", 1), (12, "zwlr_output_manager_v1", 4)]
 for restricted, want in ((SAFE, 0), (SAFE + [(8, "zwlr_layer_shell_v1", 4)], 4), (SAFE + [(9, "ext_data_control_manager_v1", 1)], 4),
-                         (SAFE + ALLOWED, 0), (SAFE + [(13, "zwlr_screencopy_manager_v1", 3)], 4)):
+                         (SAFE + ALLOWED, 0), (SAFE + [(13, "zwlr_screencopy_manager_v1", 3)], 4),
+                         (SAFE + [(10, "zwp_input_method_manager_v2", 1)], 4),
+                         (SAFE + [(14, "zwlr_foreign_toplevel_manager_v1", 3)], 4)):
     proc = subprocess.Popen([client_bin, "probe", "r", "0"], env=env, stdout=subprocess.PIPE)
     conn, _ = srv.accept()
     p = Fake(conn, bad=True)
