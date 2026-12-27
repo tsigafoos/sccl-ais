@@ -143,7 +143,7 @@ socket protocol between them (`ais-exec`), which already exists in spirit: `act`
   is under, or holds, a listed share (no share inside a share). A path with a world-writable entry (anyone could
   swap it mid-walk) or a hard-linked file (its other names, outside the path, would change too) is refused with
   nothing changed. Every recursive change is a physical walk (`-P`). The drop-in binds `BindPaths=-PATH` and
-  `ReadOnlyPaths=-PATH/.git`, so the Agent cannot plant git hooks or config in a shared checkout. Unshare first
+  `ReadOnlyPaths=-PATH/.git`, a cheap partial guard so the Agent cannot plant git hooks or config in a shared checkout. It misses a nested or submodule `.git` and a `.git` the Agent made itself (where none existed); unshare moves an agent-made `.git` aside (below). Unshare first
   drops the share from the drop-in, then **stops the running `ais-exec@` steps** (one still holds the bind), then
   removes the ACLs and hands everything back to the controller. A `.git` the Agent made in the folder is **moved
   aside** to `.git.agent-<secs>-<n>` (never over an existing name: the next `n`) and kept as the Agent's, so
@@ -395,9 +395,9 @@ a fake "Approve?" box, and any focused window gets keys. Rules:
   a virtual keyboard and then run `ais approve` without a tty. The checks stop only a naive `ais approve` (a typed
   command, niri IPC spawn, a piped `yes`). This is accepted because a controller-uid program can ask `aisd`
   directly anyway (section 2.2: controller requests need no token). The token keeps **aisgate** (the Agent) from
-  acting as root on its own; it does not bind the Controller's own uid. The README states this.
+  acting as root on its own; it does not bind the Controller's own uid. The README must state this before release (Task 16).
 - (T3: D-T3-12) In T3 the approval is drawn inside `aisui`'s own pinned panel, as today; a Terminal `ais ask`
-  prints "approve in AIS: Super+A, then Super+Return". The layer-shell overlay and its spoof test belong to T5.
+  prints "Approval needed: open AIS (Super+A), then press Super+Return" and then "waiting for approval in AIS (Super+Return)" while it waits. The layer-shell overlay and its spoof test belong to T5.
 - `aisui` is a normal xdg toplevel (app id `ais.aisui`) that a niri window rule opens fullscreen on workspace 1
   (`window-rule { match app-id="^ais\\.aisui$"; open-on-workspace "1"; open-fullscreen true; }`).
 - The overlay is drawn by `aisui` as a layer-shell overlay. Chromium and `app`-uid clients connect through a
@@ -487,10 +487,10 @@ approval, then removes extras and installs missing packages through `aisd Update
 
 1. The Controller (or the Agent, with approval) moves `pkg/archive.date` forward, normally by pulling the repo.
 2. `ais update` asks `aisd UpdatePlan` (T3: D-T3-9, D-T3-18): the package diff, the download size, and the kernel
-   change if any. The approval overlay shows it. The plan is ordered by risk (remove, kernel, install, upgrade)
+   change if any. In T3 `ais update` prints the plan in the Terminal and asks "Update now? Type yes:" (only the Controller can ask, so no token); the approval overlay is T5. The plan is ordered by risk (remove, kernel, install, upgrade)
    and capped at about 3800 bytes; what does not fit is counted ("… and K more upgrades"), never dropped silently.
    The plan id is a hash of the shown text, so what is approved is what runs. The download size is the sum of
-   what is still to download. `UpdatePlan` works on a **scratch `--dbpath`** (`/run/aisd/db-ID`, with only
+   what is still to download. `UpdatePlan` also rewrites `/etc/pacman.d/mirrorlist` for the pinned archive date (0644). It works on a **scratch `--dbpath`** (`/run/aisd/db-ID`, with only
    `local` linked to the real `/var/lib/pacman/local`, removed first afterwards), so the real sync database is
    untouched until the Controller approves.
 3. On approval, `aisd Update` (controller-only, a long job): runs the real `pacman -Sy`, then `-Sup` for the
@@ -511,8 +511,8 @@ approval, then removes extras and installs missing packages through `aisd Update
    is unknown. A leftover `@rollback-new` from an earlier try is **renamed** to a fresh `@rollback-STAMP`, never
    deleted (it may be all that is left). After a success, `aisd` deletes all but the newest two `@rollback-*`.
    The rollback text says that **`/var/lib` goes back with `/`** (iwd's networks, tailscale state, `aisgate`'s
-   home); `@vault`, `@home` and `@log` do not. Tested from a normal boot (the default) and from a snapshot boot,
-   and with a step failing in the middle. From an unbootable system: pick the snapshot entry in Limine, then
+   home); `@vault`, `@home` and `@log` do not. Split tests with fakes cover the step order and the undo; the swap from a normal boot (the
+   default) and from a snapshot boot, and with a step failing in the middle, is **to be verified in QEMU (Task 15)**. From an unbootable system: pick the snapshot entry in Limine, then
    `ais rollback` from it.
 
 Snapshot policy: `snap-pac` pre/post on every pacman run; keep the last 10 pairs (`NUMBER_LIMIT=10`); no timeline on
