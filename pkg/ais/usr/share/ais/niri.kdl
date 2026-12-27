@@ -35,7 +35,7 @@ animations {
 workspace "1"
 
 // aisui: fullscreen on workspace 1. `ais ui` restarts it after a crash; after 3 crashes in a
-// minute it opens a Terminal window (foot) instead (spec 3.3).
+// minute it opens a Terminal window (foot running rsh) instead (spec 3.3).
 window-rule {
     match app-id="^ais\\.aisui$"
     open-on-workspace "1"
@@ -53,7 +53,8 @@ binds {
     Mod+Return allow-inhibiting=false { spawn "ais" "approve"; }
     Mod+A { spawn "ais" "ui"; }
     Mod+L allow-inhibiting=false { spawn "swaylock" "-f"; }
-    Mod+T { spawn "foot"; }
+    // A Terminal window runs rsh, named so the shell is rsh whatever $SHELL says.
+    Mod+T { spawn "foot" "rsh"; }
     Mod+Q { close-window; }
     Mod+F { fullscreen-window; }
     Mod+Left { focus-column-left; }
