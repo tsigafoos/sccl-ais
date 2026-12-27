@@ -13,6 +13,7 @@ trap 'rm -rf "$work"' EXIT
 cp -r "$here/pkg/ais/." "$work/"
 cp "$here/pkg/ais.packages" "$here/pkg/ais.units" "$here/pkg/archive.date" "$work/"
 install -m755 "$rsh" "$work/rsh"
+cp "$here/LICENSE" "$work/LICENSE"
 # aisui's fonts (Terminus, OFL): main.rt's FONT_DIR.
 install -Dm644 -t "$work/etc/ais/fonts" "$here"/fonts/ter-v16n.psf "$here"/fonts/ter-v24n.psf "$here"/fonts/ter-v32n.psf
 install -Dm644 "$here/fonts/OFL.TXT" "$work/usr/share/licenses/ais/terminus-OFL.TXT"

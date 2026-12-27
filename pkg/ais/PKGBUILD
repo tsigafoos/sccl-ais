@@ -1,13 +1,13 @@
 # AIS's own files on the installed Arch base (traditional-base spec 8.1): pacman owns every file AIS
 # installs, so `pacman -Qkk ais` (in `ais drift`) finds any that changed. Built by boot/build-ais-pkg.sh,
-# which puts rsh (boot/build-rattle.sh) and the declared lists next to this file first.
+# which puts rsh (boot/build-rattle.sh), LICENSE and the declared lists next to this file first.
 pkgname=ais
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='AIS: the Rattle shell, its commands, and the base configuration'
 arch=(x86_64)
 url='https://github.com/tsigafoos/sccl-ais'
-license=(custom)
+license=(LicenseRef-AIS)
 depends=(glibc gcc-libs systemd mkinitcpio snapper snap-pac limine sudo btrfs-progs)
 options=(!strip !debug)
 # Adds /usr/bin/rsh to /etc/shells: the controller's login shell (D-9).
@@ -24,6 +24,7 @@ package() {
   cd "$startdir"
   install -Dm755 rsh "$pkgdir/usr/bin/rsh"
   ln -s rsh "$pkgdir/usr/bin/ais"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/ais/LICENSE"
   install -Dm644 -t "$pkgdir/usr/share/ais" ais.packages ais.units archive.date
   local f
   while IFS= read -r f; do
