@@ -30,7 +30,7 @@ const fn f(path: &'static str, owner: Who, group: Who, mode: u32) -> Perm {
     Perm { path, owner, group, mode, dir: false, append_only: false }
 }
 
-pub const TABLE: [Perm; 16] = [
+pub const TABLE: [Perm; 17] = [
     d("/vault", Who::Controller, Who::Ais, 0o2750),
     f("/vault/ais.conf", Who::Controller, Who::Ais, 0o640),
     d("/vault/intel", Who::Controller, Who::Controller, 0o700),
@@ -42,6 +42,8 @@ pub const TABLE: [Perm; 16] = [
     f("/vault/orders.md", Who::Controller, Who::Ais, 0o640),
     d("/vault/missions", Who::Controller, Who::Ais, 0o2750),
     d("/vault/agent", Who::Gate, Who::Ais, 0o750),
+    // the Mind (aisgate) runs `ais skills`; NAME/ folders inherit setgid ais (rsh's umask 022 gives 2755)
+    d("/vault/skills", Who::Controller, Who::Ais, 0o2750),
     f("/vault/station.conf", Who::Controller, Who::Controller, 0o600),
     f("/vault/theme.conf", Who::Controller, Who::Controller, 0o600),
     d("/home/agent", Who::Agent, Who::Agent, 0o700),

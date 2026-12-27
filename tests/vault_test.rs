@@ -60,6 +60,13 @@ fn ais_conf_is_group_readable_only_in_a_setgid_vault() {
             vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "{n} in dir {dmode:o}");
         }
+        // skills: the Mind (aisgate, group ais) runs `ais skills`; a new skill folder inherits the setgid bit
+        std::fs::create_dir_all(d.join("skills/x")).unwrap();
+        for n in ["skills/README.md", "skills/x/SKILL.md"] {
+            let p = d.join(n);
+            vault::write_atomic(p.to_str().unwrap(), "a=1\n").unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, want, "{n} in dir {dmode:o}");
+        }
         // any other new file (station.conf, memory.conf, history) is the controller's alone, even here
         let other = d.join("station.conf");
         vault::write_atomic(other.to_str().unwrap(), "a=1\n").unwrap();

@@ -58,3 +58,11 @@ fn shares_dropin_round_trips_and_drops_bad_paths() {
     assert_eq!(shares_of(&d), p);
     assert_eq!(shares_of("[Service]\nBindPaths=-/etc\nBindPaths=-/home/tim/x y\nBindPaths=-/home/tim/x:/etc\nBindPaths=/home/tim/a\n"), Vec::<String>::new());
 }
+
+/// Fix round 2: the Mind (aisgate) reads skills, so their folder is the Controller's, group ais.
+#[test]
+fn skills_folder_is_group_ais() {
+    let s = row("/vault/skills");
+    assert!(s.dir && s.owner == Who::Controller && s.group == Who::Ais && s.mode == 0o2750);
+    assert!(tmpfiles("tim").contains("d /vault/skills 2750 tim ais -\n"));
+}
