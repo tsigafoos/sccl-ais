@@ -53,8 +53,9 @@ binds {
     Mod+Return allow-inhibiting=false { spawn "ais" "approve"; }
     Mod+A { spawn "ais" "ui"; }
     Mod+L allow-inhibiting=false { spawn "swaylock" "-f"; }
-    // A Terminal window runs rsh, named so the shell is rsh whatever $SHELL says.
-    Mod+T { spawn "foot" "rsh"; }
+    // A Terminal window runs rsh, named so the shell is rsh whatever $SHELL says, with AIS_PTY=1
+    // as in every Terminal window (spec 5.2).
+    Mod+T { spawn "foot" "env" "AIS_PTY=1" "rsh"; }
     Mod+Q { close-window; }
     Mod+F { fullscreen-window; }
     Mod+Left { focus-column-left; }

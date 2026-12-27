@@ -235,9 +235,10 @@ static int take_fd(void) {
 // rsh --wl-probe (rsh_wl_probe): 'r' prints the globals, 'i' the inhibitor's state and the keys.
 static int probe = 0;  // 'R': the restricted connection, whose globals are printed
 static uint32_t inh_name = 0, sc_name = 0, forbidden = 0, super_down = 0, super_ret = 0;
-// Globals a security-context (restricted) client must not see (traditional-base spec, niri's SecurityContextState).
+// Globals a security-context (restricted) client must not see: exactly spec 5.3's set. Others niri hides
+// (input-method, foreign-toplevel, output-management) are allowed there; the QEMU test logs them if offered.
 static const char *const FORBID[] = {"layer_shell", "session_lock", "screencopy", "image_copy_capture", "data_control",
-    "virtual_keyboard", "virtual_pointer", "input_method", "foreign_toplevel", "output_manage", 0};
+    "virtual_keyboard", "virtual_pointer", 0};
 static int shas(const uint8_t *s, uint32_t len, const char *n) {
     uint32_t k = (uint32_t)sstrlen(n);
     for (uint32_t i = 0; i + k <= len; i++) {

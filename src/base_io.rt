@@ -143,8 +143,9 @@ fn ui_main() -> i32 {
             session::Next::Fallback => {
                 let _ = fs::remove_file(&pid_file);
                 eprintln!("ais ui: aisui ended (status {status}), {} times in a minute; a Terminal window instead (Super+A tries aisui again)", crashes.len());
-                // rsh named, not foot's default ($SHELL), so the fallback is rsh whatever the session's environment.
-                return sys::run(&words(&["foot", "rsh"]), b"", b"", false);
+                // rsh named, not foot's default ($SHELL), so the fallback is rsh whatever the session's environment;
+                // AIS_PTY=1 as in every Terminal window (spec 5.2).
+                return sys::run(&words(&["foot", "env", "AIS_PTY=1", "rsh"]), b"", b"", false);
             }
         }
     }

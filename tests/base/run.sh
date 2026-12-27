@@ -75,7 +75,7 @@ ok
 # The third crash within 60 s: foot instead of aisui.
 fresh kill kill kill 0
 out=$(box /w/ais ui) || true
-expect_log $'aisui --ui\naisui --ui\naisui --ui\nfoot rsh' "third crash"
+expect_log $'aisui --ui\naisui --ui\naisui --ui\nfoot env AIS_PTY=1 rsh' "third crash"
 grep -q "3 times in a minute; a Terminal window instead" <<<"$out" || fail "fallback message: $out"
 [ ! -e "$t/w/ais-ui.pid" ] || fail "pid file left at fallback"
 ok
@@ -83,7 +83,7 @@ ok
 # Status 3 (aisui cannot run): the fallback at once.
 fresh 3 0
 out=$(box /w/ais ui) || true
-expect_log $'aisui --ui\nfoot rsh' "status 3"
+expect_log $'aisui --ui\nfoot env AIS_PTY=1 rsh' "status 3"
 ok
 
 # One instance: a second `ais ui` while aisui runs only says so.
@@ -107,7 +107,7 @@ grep -q foot "$t/w/log" || fail "no fallback before Super+A"
 out=$(box /w/ais ui) && st=0 || st=$?
 [ $st = 0 ] || fail "Super+A: status $st: $out"
 touch "$t/w/release"; wait $first
-expect_log $'aisui --ui\naisui --ui\naisui --ui\nfoot rsh\naisui --ui' "Super+A after the fallback"
+expect_log $'aisui --ui\naisui --ui\naisui --ui\nfoot env AIS_PTY=1 rsh\naisui --ui' "Super+A after the fallback"
 ok
 
 # ---- the two ais ---------------------------------------------------------------------------
